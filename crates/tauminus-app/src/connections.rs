@@ -477,6 +477,22 @@ impl Connections {
         }
     }
 
+    pub(crate) fn retire_host(&self, host: &HostId) {
+        let gate = self
+            .gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(host)
+            .cloned();
+        if let Some(gate) = gate {
+            gate.mode
+                .send_modify(|mode| *mode = (*mode & !1).wrapping_add(2));
+        }
+        // The next saved host using this ID gets a fresh lease. Existing
+        // consumers still own their connection independently of the registry.
+        self.lock().remove(host);
+    }
+
     fn find(&self, login: &Login) -> Option<Arc<dyn SshConnection>> {
         let mut live = self.lock();
         let found = live.get(&login.host).and_then(|l| l.serves(login));

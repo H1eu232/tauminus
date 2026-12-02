@@ -222,6 +222,18 @@ async fn import_maps_settings_into_one_group_and_skips_repeats() {
 #[tokio::test]
 async fn after_a_conflict_the_other_window_s_list_is_taken() {
     let (store, book) = book().await;
+    let observed = Arc::new(StdMutex::new(Vec::new()));
+    assert!(book.observe_publications({
+        let observed = Arc::clone(&observed);
+        move |_, inventory| {
+            observed.lock().unwrap().push(
+                inventory
+                    .hosts()
+                    .map(|host| host.id.clone())
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }));
     // Another window saved a host meanwhile.
     let theirs = sample(&book, "theirs");
     let theirs_id = theirs.id.clone();
@@ -242,6 +254,7 @@ async fn after_a_conflict_the_other_window_s_list_is_taken() {
         book.snapshot().await.host(&theirs_id).is_some(),
         "reloaded from the store"
     );
+    assert_eq!(*observed.lock().unwrap(), [vec![theirs_id]]);
     // Trying again keeps both.
     let both = book
         .edit(|inventory| inventory.put_host(mine))

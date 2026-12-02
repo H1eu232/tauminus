@@ -709,7 +709,9 @@ pub fn run() -> anyhow::Result<()> {
                     }
                     if let tauri::WindowEvent::Focused(focused) = event {
                         handle.state::<notices::Notices>().set_focused(*focused);
-                        handle.state::<host_links::SavedLinks>().focus(*focused);
+                        handle
+                            .state::<Arc<host_links::SavedLinks>>()
+                            .focus(*focused);
                     }
                     if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop {
                         paths,
@@ -737,7 +739,9 @@ pub fn run() -> anyhow::Result<()> {
                 // First, so an open that is still resolving registers nothing.
                 previews.page_reloaded();
                 tauri::async_runtime::spawn(async move { previews.close_retired().await });
-                webview.state::<host_links::SavedLinks>().clear_streams();
+                webview
+                    .state::<Arc<host_links::SavedLinks>>()
+                    .clear_streams();
                 host_opens::page_reloaded(webview);
             }
         })

@@ -695,3 +695,85 @@ async fn an_authorization_revision_cancels_a_pending_handshake() {
     rig.wait_for(|status| *status == LinkStatus::Connected)
         .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_control_prepared_before_removal_cannot_disable_the_recreated_host() {
+    let rig = Rig::new(Snapshot::Fresh);
+    let delayed = rig.links.disable(&rig.host, true);
+    rig.links.remove(&rig.host);
+    let current = rig.links.status(&rig.host);
+    assert!(!delayed.await);
+    assert_eq!(*current.borrow(), LinkStatus::Idle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn retiring_a_host_cancels_a_pending_dial_and_a_queued_control() {
+    let mut rig = Rig::new(Snapshot::Fresh);
+    *rig.connector.reply.lock().unwrap() = DialReply::Stall;
+    rig.reconnect().await;
+    rig.wait_for_dials(1).await;
+
+    let mut queued = std::pin::pin!(rig.links.disable(&rig.host, true));
+    poll_fn(|cx| {
+        assert!(queued.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    rig.links.remove(&rig.host);
+    assert!(!queued.await);
+    let closed = timeout(STEP_TIMEOUT, rig.status.wait_for(|_| false)).await;
+    assert!(closed.unwrap().is_err());
+    assert_eq!(rig.connector.in_flight.load(Ordering::Relaxed), 0);
+    assert_eq!(rig.targets(), [ADDRESS]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn retiring_the_supervisor_preserves_an_independently_held_shared_lease() {
+    let mut rig = Rig::new(Snapshot::Fresh);
+    let transport = rig.online().await;
+    let current = login(rig.host.as_str(), ADDRESS);
+    let shared = rig.connections.acquire(&current, prompter()).await.unwrap();
+    assert!(Arc::ptr_eq(
+        &(Arc::clone(&transport) as Arc<dyn SshConnection>),
+        &shared
+    ));
+    *transport.reply.lock().unwrap() = ProbeReply::Silent;
+    rig.links.wake();
+    transport.wait_for_probe().await;
+
+    rig.links.remove(&rig.host);
+    let closed = timeout(STEP_TIMEOUT, rig.status.wait_for(|_| false)).await;
+    assert!(closed.unwrap().is_err());
+    advance(ANSWER).await;
+    assert!(shared.is_open());
+    assert!(rig.connections.live(&current).is_none());
+
+    rig.status = rig.links.status(&rig.host);
+    rig.online().await;
+    assert_eq!(rig.targets(), [ADDRESS, ADDRESS]);
+    assert!(shared.is_open());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recreated_host_does_not_inherit_the_old_disabled_mode() {
+    let mut rig = Rig::new(Snapshot::Fresh);
+    assert!(rig.links.disable(&rig.host, true).await);
+    rig.links.remove(&rig.host);
+    rig.status = rig.links.status(&rig.host);
+    rig.online().await;
+    assert_eq!(rig.targets(), [ADDRESS]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removed_host_is_forgotten_even_without_a_supervisor() {
+    let rig = Rig::new(Snapshot::Fresh);
+    let current = login("other", ADDRESS);
+    let shared = rig.connections.acquire(&current, prompter()).await.unwrap();
+    rig.links.remove(&current.host);
+    assert!(rig.connections.live(&current).is_none());
+    assert!(shared.is_open());
+    let replacement = rig.connections.acquire(&current, prompter()).await.unwrap();
+    assert!(!Arc::ptr_eq(&shared, &replacement));
+    assert!(shared.is_open());
+    assert_eq!(rig.targets(), [ADDRESS, ADDRESS]);
+}

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use tauminus_domain::{
     EnvVar, ForwardError, ForwardId, ForwardRule, Group, GroupId, Hop, Host, HostId, HostName,
@@ -65,6 +65,8 @@ impl<T> std::ops::Deref for Reading<'_, T> {
     }
 }
 
+type PublicationObserver = Box<dyn Fn(&Inventory, &Inventory) + Send + Sync>;
+
 /// The saved hosts. Every change is saved before it becomes visible, so a
 /// failed write leaves the list as it was. Changes are serialized; each
 /// costs O(H + G) to copy and save, H ≤ 10 000.
@@ -72,6 +74,7 @@ pub struct HostBook {
     store: Arc<dyn HostStore>,
     inventory: Mutex<Inventory>,
     revision: watch::Sender<u64>,
+    observer: OnceLock<PublicationObserver>,
 }
 
 impl std::fmt::Debug for HostBook {
@@ -87,6 +90,7 @@ impl HostBook {
             store,
             inventory: Mutex::new(inventory),
             revision: watch::Sender::new(0),
+            observer: OnceLock::new(),
         })
     }
 
@@ -103,6 +107,23 @@ impl HostBook {
     /// Bumped on every change to the list, a sync's included.
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.revision.subscribe()
+    }
+
+    /// Observes each published inventory under the book lock. The observer
+    /// must be synchronous and must not re-enter this book. Only one can be
+    /// installed, before callers start using the book.
+    pub fn observe_publications(
+        &self,
+        observer: impl Fn(&Inventory, &Inventory) + Send + Sync + 'static,
+    ) -> bool {
+        self.observer.set(Box::new(observer)).is_ok()
+    }
+
+    fn publish(&self, before: &Inventory, inventory: &Inventory) {
+        self.revision.send_modify(|revision| *revision += 1);
+        if let Some(observer) = self.observer.get() {
+            observer(before, inventory);
+        }
     }
 
     pub fn new_host_id(&self) -> Result<HostId, HostsError> {
@@ -201,14 +222,15 @@ impl HostBook {
             Ok(()) => {}
             Err(StoreError::Conflict) => {
                 // Take the other window's list, so the next try builds on it.
-                *current = self.store.load().await?;
-                self.revision.send_modify(|r| *r += 1);
+                let loaded = self.store.load().await?;
+                let before = std::mem::replace(&mut *current, loaded);
+                self.publish(&before, &current);
                 return Err(StoreError::Conflict.into());
             }
             Err(e) => return Err(e.into()),
         }
         let before = std::mem::replace(&mut *current, next.clone());
-        self.revision.send_modify(|r| *r += 1);
+        self.publish(&before, &current);
         Ok((before, next))
     }
 
@@ -226,8 +248,8 @@ impl HostBook {
         }
         if *current != next {
             self.store.save(&next).await?;
-            *current = next;
-            self.revision.send_modify(|r| *r += 1);
+            let before = std::mem::replace(&mut *current, next);
+            self.publish(&before, &current);
         }
         Ok(true)
     }

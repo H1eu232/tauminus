@@ -15,7 +15,7 @@ use tauri::{App, Manager as _, WebviewWindow, WebviewWindowBuilder};
 
 use crate::{Paths, install, specta_builder};
 
-struct Scratch(std::path::PathBuf);
+pub(crate) struct Scratch(std::path::PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -23,7 +23,7 @@ impl Drop for Scratch {
     }
 }
 
-fn app(name: &str) -> (App<tauri::test::MockRuntime>, Scratch) {
+pub(crate) fn app(name: &str) -> (App<tauri::test::MockRuntime>, Scratch) {
     let dir = std::env::temp_dir().join(format!("tauminus-ipc-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     // A home whose ssh config names nothing, so no `ssh -G` runs.
@@ -69,7 +69,11 @@ fn consent(app: &App<tauri::test::MockRuntime>) -> Arc<TestConsent> {
     Arc::clone(&*tauri::Manager::state::<Arc<TestConsent>>(app))
 }
 
-fn call(app: &App<tauri::test::MockRuntime>, cmd: &str, args: Value) -> Result<Value, Value> {
+pub(crate) fn call(
+    app: &App<tauri::test::MockRuntime>,
+    cmd: &str,
+    args: Value,
+) -> Result<Value, Value> {
     let webview = match tauri::Manager::get_webview_window(app, "main") {
         Some(webview) => webview,
         None => WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())

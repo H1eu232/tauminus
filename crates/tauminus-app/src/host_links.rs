@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
-use std::future::{pending, poll_fn};
+use std::future::{Future, pending, poll_fn};
 use std::hash::BuildHasher as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
@@ -141,6 +141,14 @@ struct Link {
     commands: mpsc::Sender<Control>,
     wake: Arc<Notify>,
     status: watch::Receiver<LinkStatus>,
+    active: Arc<Mutex<bool>>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
 }
 
 /// One supervised shared connection per saved host. Private shell
@@ -170,16 +178,22 @@ impl HostLinks {
         self.entry(host, |link| link.status.clone())
     }
 
-    pub async fn reconnect(&self, host: &HostId, prompter: Arc<dyn Prompter>) {
-        self.command(host, Command::Reconnect(prompter)).await;
+    /// Selects the current worker now, then waits for it to apply the control
+    /// when the returned future is polled. False if the worker retired first.
+    pub fn reconnect(
+        &self,
+        host: &HostId,
+        prompter: Arc<dyn Prompter>,
+    ) -> impl Future<Output = bool> + use<> {
+        self.command(host, Command::Reconnect(prompter))
     }
 
-    pub async fn cancel(&self, host: &HostId) {
-        self.command(host, Command::Cancel).await;
+    pub fn cancel(&self, host: &HostId) -> impl Future<Output = bool> + use<> {
+        self.command(host, Command::Cancel)
     }
 
-    pub async fn disable(&self, host: &HostId, disabled: bool) {
-        self.command(host, Command::Disable(disabled)).await;
+    pub fn disable(&self, host: &HostId, disabled: bool) -> impl Future<Output = bool> + use<> {
+        self.command(host, Command::Disable(disabled))
     }
 
     pub fn wake(&self) {
@@ -189,20 +203,23 @@ impl HostLinks {
         }
     }
 
-    /// Removes the worker for a deleted host. Existing shared consumers
-    /// keep their leases until their own operations end.
+    /// Retires a deleted host's worker and shared registry entry. Existing
+    /// consumers keep their leases until their own operations end.
     pub fn remove(&self, host: &HostId) {
-        self.links
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(host);
+        let mut links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(link) = links.remove(host) {
+            // Serialize retirement with the worker's disconnect and mode
+            // updates before allowing a replacement under the same ID.
+            *link.active.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        }
+        self.connections.retire_host(host);
     }
 
-    async fn command(&self, host: &HostId, command: Command) {
+    fn command(&self, host: &HostId, command: Command) -> impl Future<Output = bool> + use<> {
         let commands = self.entry(host, |link| link.commands.clone());
-        let (handled, applied) = oneshot::channel();
-        if commands.send(Control { command, handled }).await.is_ok() {
-            let _ = applied.await;
+        async move {
+            let (handled, applied) = oneshot::channel();
+            commands.send(Control { command, handled }).await.is_ok() && applied.await.is_ok()
         }
     }
 
@@ -226,11 +243,14 @@ impl HostLinks {
                 random: RandomState::new(),
                 last_error: None,
             };
-            tokio::spawn(worker.run(receiver, Arc::clone(&wake)));
+            let active = Arc::new(Mutex::new(true));
+            let worker = tokio::spawn(worker.run(receiver, Arc::clone(&wake), Arc::clone(&active)));
             Link {
                 commands,
                 wake,
                 status: subscribed,
+                active,
+                worker,
             }
         });
         get(link)
@@ -260,13 +280,20 @@ struct Worker {
 }
 
 impl Worker {
-    async fn run(mut self, mut commands: mpsc::Receiver<Control>, wake: Arc<Notify>) {
+    async fn run(
+        mut self,
+        mut commands: mpsc::Receiver<Control>,
+        wake: Arc<Notify>,
+        active: Arc<Mutex<bool>>,
+    ) {
         let mut revisions = self.source.revisions();
         loop {
             tokio::select! {
                 biased;
                 command = commands.recv() => match command {
                     Some(Control { command, handled }) => {
+                        let active = active.lock().unwrap_or_else(PoisonError::into_inner);
+                        if !*active { break; }
                         self.control(command, &revisions);
                         let _ = handled.send(());
                     },
@@ -294,6 +321,8 @@ impl Worker {
                     }
                 },
                 () = &mut self.heartbeat => {
+                    let active = active.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !*active { break; }
                     self.stop(true);
                     self.failed(LinkFailure {
                         kind: Failure::Passing,

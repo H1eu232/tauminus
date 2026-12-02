@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Serialize;
@@ -11,7 +12,7 @@ use tauminus_app::ports::{BoxFuture, SshConnection};
 use tauminus_app::vault::{Vault, VaultError};
 use tauminus_app::{Connections, HostBook, Login, LoginError};
 use tauminus_domain::reconnect::Failure;
-use tauminus_domain::{HostId, Protocol, UserName};
+use tauminus_domain::{HostId, Inventory, Protocol, UserName};
 use tauri::{Manager, State, ipc::Channel};
 
 use crate::hosts::Hosts;
@@ -59,17 +60,22 @@ impl SavedLinks {
         }
     }
 
-    pub(crate) fn remove(&self, host: &HostId) {
-        if let Some(links) = &self.links {
-            links.remove(host);
-        }
-        if let Some(task) = self
-            .streams
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(host)
+    fn retire_removed(&self, before: &Inventory, current: &Inventory) {
+        for host in before
+            .hosts()
+            .filter(|host| current.host(&host.id).is_none())
         {
-            task.abort();
+            if let Some(links) = &self.links {
+                links.remove(&host.id);
+            }
+            if let Some(task) = self
+                .streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&host.id)
+            {
+                task.abort();
+            }
         }
     }
 }
@@ -83,12 +89,13 @@ struct SavedSource {
 
 impl SavedSource {
     async fn checked_login(&self, host: &HostId) -> Result<Login, LinkFailure> {
-        check_ssh(&self.hosts, host)
-            .await
-            .map_err(|error| LinkFailure {
+        {
+            let inventory = self.hosts.reading().await;
+            check_ssh(&inventory, host).map_err(|error| LinkFailure {
                 kind: Failure::UnsupportedPlatform,
                 reason: error.message,
             })?;
+        }
         let user = self.user.as_ref().ok_or_else(|| LinkFailure {
             kind: Failure::MissingPermission,
             reason: "The local SSH user name is unavailable".into(),
@@ -148,7 +155,8 @@ pub(crate) fn manage<R: tauri::Runtime>(
     vault: Arc<Vault>,
 ) {
     app.manage(Arc::clone(&connections));
-    let links = match &*app.state::<Hosts>() {
+    let hosts = app.state::<Hosts>();
+    let links = match &*hosts {
         Hosts::Ready(hosts) => {
             let source = SavedSource {
                 hosts: Arc::clone(hosts),
@@ -162,14 +170,25 @@ pub(crate) fn manage<R: tauri::Runtime>(
         }
         Hosts::Unavailable(_) => None,
     };
-    app.manage(SavedLinks {
+    let saved = Arc::new(SavedLinks {
         links,
         ..SavedLinks::default()
     });
+    if let Hosts::Ready(book) = &*hosts {
+        let weak = Arc::downgrade(&saved);
+        assert!(
+            book.observe_publications(move |before, inventory| {
+                if let Some(saved) = weak.upgrade() {
+                    saved.retire_removed(before, inventory);
+                }
+            }),
+            "host link observer already installed"
+        );
+    }
+    app.manage(saved);
 }
 
-async fn check_ssh(book: &HostBook, id: &HostId) -> Result<(), CommandError> {
-    let inventory = book.reading().await;
+fn check_ssh(inventory: &Inventory, id: &HostId) -> Result<(), CommandError> {
     let host = inventory
         .host(id)
         .ok_or_else(|| CommandError::new(ErrorCode::NotFound, "No saved host has that ID"))?;
@@ -183,11 +202,33 @@ async fn check_ssh(book: &HostBook, id: &HostId) -> Result<(), CommandError> {
     }
 }
 
-async fn host_id(hosts: &Hosts, value: &str) -> Result<HostId, CommandError> {
+async fn with_ssh_host<T>(
+    hosts: &Hosts,
+    value: &str,
+    register: impl FnOnce(HostId) -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
     let id = HostId::parse(value)
         .map_err(|error| CommandError::new(ErrorCode::InvalidArgument, error.to_string()))?;
-    check_ssh(hosts.book()?, &id).await?;
-    Ok(id)
+    let inventory = hosts.book()?.reading().await;
+    check_ssh(&inventory, &id)?;
+    register(id)
+}
+
+async fn control_link<F: Future<Output = bool>>(
+    hosts: &Hosts,
+    links: &SavedLinks,
+    id: &str,
+    control: impl FnOnce(&HostLinks, &HostId) -> F,
+) -> Result<(), CommandError> {
+    let command = with_ssh_host(hosts, id, |id| Ok(control(links.links()?, &id))).await?;
+    if command.await {
+        Ok(())
+    } else {
+        Err(CommandError::new(
+            ErrorCode::Cancelled,
+            "The saved host link retired",
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
@@ -262,72 +303,71 @@ impl From<LinkStatus> for LinkView {
 #[specta::specta]
 pub(crate) async fn link_status(
     hosts: State<'_, Hosts>,
-    links: State<'_, SavedLinks>,
+    links: State<'_, Arc<SavedLinks>>,
     id: String,
     on_status: Channel<LinkView>,
 ) -> Result<(), CommandError> {
-    let id = host_id(&hosts, &id).await?;
-    let mut status = links.links()?.status(&id);
-    let stream = tauri::async_runtime::spawn(async move {
-        loop {
-            let current = status.borrow_and_update().clone();
-            if on_status.send(current.into()).is_err() || status.changed().await.is_err() {
-                break;
+    with_ssh_host(&hosts, &id, |id| {
+        let mut status = links.links()?.status(&id);
+        let stream = tauri::async_runtime::spawn(async move {
+            loop {
+                let current = status.borrow_and_update().clone();
+                if on_status.send(current.into()).is_err() || status.changed().await.is_err() {
+                    break;
+                }
             }
+        });
+        let mut streams = links.streams.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(previous) = streams.insert(id, stream) {
+            previous.abort();
         }
-    });
-    let mut streams = links.streams.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(previous) = streams.insert(id, stream) {
-        previous.abort();
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn link_reconnect(
     hosts: State<'_, Hosts>,
-    links: State<'_, SavedLinks>,
+    links: State<'_, Arc<SavedLinks>>,
     broker: State<'_, Arc<ssh::PromptBroker>>,
     id: String,
     on_prompt: Channel<ssh::PromptRequest>,
 ) -> Result<(), CommandError> {
-    let id = host_id(&hosts, &id).await?;
-    links
-        .links()?
-        .reconnect(&id, ssh::prompter(&broker, on_prompt))
-        .await;
-    Ok(())
+    control_link(&hosts, &links, &id, |links, id| {
+        links.reconnect(id, ssh::prompter(&broker, on_prompt))
+    })
+    .await
 }
 
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn link_cancel(
     hosts: State<'_, Hosts>,
-    links: State<'_, SavedLinks>,
+    links: State<'_, Arc<SavedLinks>>,
     id: String,
 ) -> Result<(), CommandError> {
-    let id = host_id(&hosts, &id).await?;
-    links.links()?.cancel(&id).await;
-    Ok(())
+    control_link(&hosts, &links, &id, HostLinks::cancel).await
 }
 
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn link_disable(
     hosts: State<'_, Hosts>,
-    links: State<'_, SavedLinks>,
+    links: State<'_, Arc<SavedLinks>>,
     id: String,
     disabled: bool,
 ) -> Result<(), CommandError> {
-    let id = host_id(&hosts, &id).await?;
-    links.links()?.disable(&id, disabled).await;
-    Ok(())
+    control_link(&hosts, &links, &id, |links, id| links.disable(id, disabled)).await
 }
 
 #[tauri::command]
 #[specta::specta]
 #[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
-pub(crate) fn link_wake(links: State<'_, SavedLinks>) {
+pub(crate) fn link_wake(links: State<'_, Arc<SavedLinks>>) {
     links.wake();
 }
+
+#[cfg(test)]
+mod tests;
