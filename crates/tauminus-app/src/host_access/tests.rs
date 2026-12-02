@@ -10,9 +10,9 @@ use tokio::sync::{mpsc, watch};
 
 use crate::fakes::login;
 use crate::ports::{
-    ConnectError, ControlChannel, Download, ForwardHandle, HostStore, ProjectStore, RemoteEntry,
-    SftpPort, SshConnector, StoreError, TerminalInput, TerminalStream, Terminator,
-    TransferProgress, TunnelError, Upload,
+    Answer, ConnectError, ControlChannel, Download, ForwardHandle, HostStore, ProjectStore, Prompt,
+    Prompter, RemoteEntry, SftpPort, SshConnector, StoreError, TerminalInput, TerminalStream,
+    Terminator, TransferProgress, TunnelError, Upload,
 };
 use crate::projects::Projects;
 
@@ -315,19 +315,36 @@ impl SshConnection for FakeConn {
 struct FakeSsh {
     conn: StdMutex<Arc<FakeConn>>,
     logins: AtomicUsize,
+    needs_password: std::sync::atomic::AtomicBool,
+    stall_after_decline: std::sync::atomic::AtomicBool,
+    secret_answers: AtomicUsize,
 }
 
 impl SshConnector for FakeSsh {
     fn connection<'a>(
         &'a self,
         _target: &'a tauminus_domain::SshTarget,
-        _prompter: Arc<dyn Prompter>,
+        prompter: Arc<dyn Prompter>,
         _credentials: Arc<crate::ports::Credentials>,
         _forward_agent: bool,
     ) -> BoxFuture<'a, Result<Arc<dyn SshConnection>, ConnectError>> {
         self.logins.fetch_add(1, Ordering::SeqCst);
         let conn = Arc::clone(&self.conn.lock().unwrap()) as Arc<dyn SshConnection>;
-        Box::pin(async move { Ok(conn) })
+        Box::pin(async move {
+            if self.needs_password.load(Ordering::SeqCst) {
+                let answer = prompter
+                    .ask(Prompt::Password {
+                        endpoint: "ops@web.internal".into(),
+                    })
+                    .await;
+                if matches!(answer, Answer::Secret(_)) {
+                    self.secret_answers.fetch_add(1, Ordering::SeqCst);
+                } else if self.stall_after_decline.load(Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+            }
+            Ok(conn)
+        })
     }
     fn run_script<'a>(
         &'a self,
@@ -376,6 +393,9 @@ fn rig_with(missing: bool) -> Rig {
     let connector = Arc::new(FakeSsh {
         conn: StdMutex::new(Arc::clone(&conn)),
         logins: AtomicUsize::new(0),
+        needs_password: std::sync::atomic::AtomicBool::new(false),
+        stall_after_decline: std::sync::atomic::AtomicBool::new(false),
+        secret_answers: AtomicUsize::new(0),
     });
     let connections = Arc::new(Connections::new(
         Arc::clone(&connector) as Arc<dyn SshConnector>
@@ -439,6 +459,93 @@ async fn the_family_comes_from_the_login_directory_and_is_asked_once() {
     assert_eq!(w.hosts.family(&w.web).await, Ok(OsFamily::Windows));
     assert_eq!(family_of_login_dir("C:/Users/me"), OsFamily::Windows);
     assert_eq!(family_of_login_dir("/Users/me"), OsFamily::Posix);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_background_project_command_stops_when_sign_in_needs_the_user() {
+    struct Password;
+
+    impl Prompter for Password {
+        fn ask(&self, prompt: Prompt) -> BoxFuture<'_, Answer> {
+            assert!(matches!(prompt, Prompt::Password { .. }));
+            Box::pin(async { Answer::Secret(crate::ports::Secret::new("test password".into())) })
+        }
+    }
+
+    let r = rig();
+    r.connector.needs_password.store(true, Ordering::SeqCst);
+    for stall in [true, false] {
+        r.connector
+            .stall_after_decline
+            .store(stall, Ordering::SeqCst);
+        assert_eq!(
+            r.hosts
+                .run(&r.web, ExecRequest::new(vec!["git".into()]))
+                .await,
+            Err(ExecError::Unreachable("Sign-in needs you".into())),
+        );
+    }
+    assert_eq!(r.connector.secret_answers.load(Ordering::SeqCst), 0);
+    assert_eq!(r.conn.sftp.canonicalized.load(Ordering::SeqCst), 0);
+
+    let login = r
+        .logins
+        .login(&HostId::parse("web").unwrap())
+        .await
+        .unwrap();
+    let opened = r
+        .hosts
+        .connections
+        .acquire(&login, Arc::new(Password))
+        .await
+        .unwrap();
+    let reused = r
+        .hosts
+        .connections
+        .acquire_background(&login)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&opened, &reused));
+    assert_eq!(r.connector.secret_answers.load(Ordering::SeqCst), 1);
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_background_command_uses_its_deadline_while_an_interactive_login_waits() {
+    struct WaitingPassword(tokio::sync::Notify);
+
+    impl Prompter for WaitingPassword {
+        fn ask(&self, prompt: Prompt) -> BoxFuture<'_, Answer> {
+            assert!(matches!(prompt, Prompt::Password { .. }));
+            self.0.notify_one();
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Answer::Cancel
+            })
+        }
+    }
+
+    let r = rig();
+    r.connector.needs_password.store(true, Ordering::SeqCst);
+    let prompt = Arc::new(WaitingPassword(tokio::sync::Notify::new()));
+    let login = r
+        .logins
+        .login(&HostId::parse("web").unwrap())
+        .await
+        .unwrap();
+    let connections = Arc::clone(&r.hosts.connections);
+    let prompter = Arc::clone(&prompt) as Arc<dyn Prompter>;
+    let opening = tokio::spawn(async move { connections.acquire(&login, prompter).await });
+    tokio::time::timeout(Duration::from_secs(1), prompt.0.notified())
+        .await
+        .unwrap();
+
+    let request = ExecRequest::new(vec!["git".into()]).limited(1_024, Duration::from_secs(1));
+    assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 1);
+    assert!(!opening.is_finished());
+    opening.abort();
+    assert!(matches!(opening.await, Err(error) if error.is_cancelled()));
 }
 
 #[tokio::test]

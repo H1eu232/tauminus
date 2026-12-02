@@ -46,9 +46,9 @@ use tauminus_domain::{HostId, HostPath, HostRef, OsFamily, UserName};
 use crate::connections::{Connections, Login};
 use crate::hosts::HostBook;
 use crate::ports::{
-    Answer, BoxFuture, ConnectError, ControlChannel, EntryKind, ExecError, ExecOutput, ExecRequest,
-    FolderProblem, HostExec, HostFolders, Prompt, Prompter, SftpError, SftpPort, SshConnection,
-    TerminalEvent, TerminalStream,
+    BoxFuture, ConnectError, ControlChannel, EntryKind, ExecError, ExecOutput, ExecRequest,
+    FolderProblem, HostExec, HostFolders, SftpError, SftpPort, SshConnection, TerminalEvent,
+    TerminalStream,
 };
 use crate::vault::Vault;
 use tokio::sync::{Semaphore, oneshot, watch};
@@ -106,14 +106,6 @@ impl LoginSource for BookLogins {
     }
 }
 
-struct NoPrompts;
-
-impl Prompter for NoPrompts {
-    fn ask(&self, _prompt: Prompt) -> BoxFuture<'_, Answer> {
-        Box::pin(async { Answer::Cancel })
-    }
-}
-
 /// Runs argvs and looks at folders on saved hosts. Answers
 /// [`ExecError::Unreachable`] and [`FolderProblem::Unreachable`] for This
 /// computer: the router never sends it there.
@@ -147,7 +139,7 @@ impl SshHosts {
         let login = self.logins.login(id).await?;
         let connection = self
             .connections
-            .acquire(&login, Arc::new(NoPrompts))
+            .acquire_background(&login)
             .await
             .map_err(|e| e.to_string())?;
         Ok((id.clone(), connection))

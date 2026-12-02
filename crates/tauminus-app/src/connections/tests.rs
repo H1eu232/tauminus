@@ -92,6 +92,18 @@ async fn a_failed_login_is_not_kept() {
 }
 
 #[tokio::test]
+async fn a_background_connection_preserves_transport_errors() {
+    let connector = Arc::new(FakeConnector::default());
+    let connections = registry(&connector);
+    let db = login("db", "db.internal");
+    connector.unreachable.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        connections.acquire_background(&db).await,
+        Err(BackgroundLoginError::Connect(ConnectError::Timeout { .. }))
+    ));
+}
+
+#[tokio::test]
 async fn acquired_connections_never_forward_the_agent() {
     let connector = Arc::new(FakeConnector::default());
     let connections = registry(&connector);

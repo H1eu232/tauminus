@@ -15,15 +15,19 @@
 //! connection (ADR 0010).
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use tauminus_domain::{
     Endpoint, HostId, HostsError, IdentityId, NameError, SavedHost, SshTarget, UserName,
 };
 use thiserror::Error;
+use tokio::sync::watch;
 
 use crate::hosts::HostBook;
-use crate::ports::{ConnectError, Credentials, Prompter, SshConnection, SshConnector};
+use crate::ports::{
+    Answer, BoxFuture, ConnectError, Credentials, Prompt, Prompter, SshConnection, SshConnector,
+};
 use crate::vault::{Vault, VaultError};
 
 /// A saved host, resolved for one login.
@@ -104,6 +108,23 @@ impl Live {
     }
 }
 
+#[derive(Debug, Error)]
+pub(crate) enum BackgroundLoginError {
+    #[error("Sign-in needs you")]
+    PromptRequired,
+    #[error(transparent)]
+    Connect(#[from] ConnectError),
+}
+
+struct BackgroundPrompter(watch::Sender<bool>);
+
+impl Prompter for BackgroundPrompter {
+    fn ask(&self, _prompt: Prompt) -> BoxFuture<'_, Answer> {
+        self.0.send_replace(true);
+        Box::pin(async { Answer::Cancel })
+    }
+}
+
 /// The registry. Holds weak references only: a connection lives as long
 /// as a shell, SFTP session, or forward holds it.
 pub struct Connections {
@@ -136,6 +157,39 @@ impl Connections {
         login: &Login,
         prompter: Arc<dyn Prompter>,
     ) -> Result<Arc<dyn SshConnection>, ConnectError> {
+        self.acquire_with(login, self.connect(login, prompter))
+            .await
+    }
+
+    /// Acquires the same shared connection as an interactive login, but
+    /// abandons its own login as soon as it needs the user. A caller's
+    /// deadline also bounds waiting on any shared login already underway.
+    pub(crate) async fn acquire_background(
+        &self,
+        login: &Login,
+    ) -> Result<Arc<dyn SshConnection>, BackgroundLoginError> {
+        let (requested, mut asked) = watch::channel(false);
+        let connect = async {
+            let result = tokio::select! {
+                biased;
+                _ = asked.wait_for(|requested| *requested) => {
+                    return Err(BackgroundLoginError::PromptRequired);
+                }
+                result = self.connect(login, Arc::new(BackgroundPrompter(requested.clone()))) => result,
+            };
+            if *asked.borrow() {
+                return Err(BackgroundLoginError::PromptRequired);
+            }
+            Ok(result?)
+        };
+        self.acquire_with(login, connect).await
+    }
+
+    async fn acquire_with<E>(
+        &self,
+        login: &Login,
+        connect: impl Future<Output = Result<Arc<dyn SshConnection>, E>>,
+    ) -> Result<Arc<dyn SshConnection>, E> {
         let gate = Arc::clone(
             self.gates
                 .lock()
@@ -147,17 +201,24 @@ impl Connections {
         if let Some(connection) = self.find(login) {
             return Ok(connection);
         }
-        let connection = self
-            .connector
+        let connection = connect.await?;
+        self.offer(login, &connection);
+        Ok(connection)
+    }
+
+    async fn connect(
+        &self,
+        login: &Login,
+        prompter: Arc<dyn Prompter>,
+    ) -> Result<Arc<dyn SshConnection>, ConnectError> {
+        self.connector
             .connection(
                 &login.target,
                 prompter,
                 Arc::clone(&login.credentials),
                 false,
             )
-            .await?;
-        self.offer(login, &connection);
-        Ok(connection)
+            .await
     }
 
     /// The live connection for `login`, if there is one. It never logs in
