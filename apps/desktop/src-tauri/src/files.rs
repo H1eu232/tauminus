@@ -106,6 +106,8 @@ pub(crate) struct SftpHandle {
 pub(crate) enum DirectionSpec {
     Download,
     Upload,
+    /// From one host to another, through this machine.
+    Copy,
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
@@ -171,6 +173,7 @@ impl From<TransferState> for TransferView {
             direction: match state.direction {
                 Direction::Download => DirectionSpec::Download,
                 Direction::Upload => DirectionSpec::Upload,
+                Direction::Copy => DirectionSpec::Copy,
             },
             name: state.name,
             source: state.source,
@@ -214,7 +217,7 @@ impl From<FilesError> for CommandError {
             FilesError::TooManySessions | FilesError::TooManyTransfers | FilesError::Busy(_) => {
                 ErrorCode::LimitReached
             }
-            FilesError::Name(..) => ErrorCode::InvalidArgument,
+            FilesError::Name(..) | FilesError::SameFile(_) => ErrorCode::InvalidArgument,
             FilesError::Sftp(SftpError::Cancelled) => ErrorCode::Cancelled,
             FilesError::Sftp(SftpError::Closed) => ErrorCode::ConnectFailed,
             FilesError::Sftp(SftpError::Exists(_) | SftpError::TooLarge(_)) => {
@@ -476,6 +479,35 @@ pub(crate) fn transfer_upload(
     let transfer = files.upload(
         session(id),
         Path::new(checked(&local)?),
+        checked(&into)?,
+        overwrite,
+        state.0.clone(),
+    )?;
+    u32::try_from(transfer)
+        .map_err(|_| CommandError::new(ErrorCode::LimitReached, "too many transfers"))
+}
+
+/// Copies a file of one host into a folder of another (or the same) host.
+/// The bytes stream through this machine and touch no file on it.
+#[tauri::command]
+#[specta::specta]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Tauri injects State by value into command handlers"
+)]
+pub(crate) fn transfer_copy(
+    files: State<'_, Arc<Files>>,
+    state: State<'_, UploadState>,
+    from: u32,
+    path: String,
+    to: u32,
+    into: String,
+    overwrite: bool,
+) -> Result<u32, CommandError> {
+    let transfer = files.copy(
+        session(from),
+        checked(&path)?,
+        session(to),
         checked(&into)?,
         overwrite,
         state.0.clone(),

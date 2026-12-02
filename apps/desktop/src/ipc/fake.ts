@@ -17,6 +17,12 @@ import {
   type TopologyView,
 } from "./sessions.ts";
 
+declare global {
+  interface Window {
+    tauminusSentToHost?: string[];
+  }
+}
+
 const encoder = new TextEncoder();
 const PROMPT = "$ ";
 
@@ -33,12 +39,14 @@ export const fakeOutputTaps = new Map<number, (text: string) => void>();
 
 /** The Zmodem handler, and each fake shell waiting in `sz` or `rz`. */
 let receiveHandler: ((event: ZmodemView) => void) | undefined;
-const offers = new Map<number, { name: string; done: () => void }>();
+const offers = new Map<number, { name: string; protocol: "zmodem" | "trzsz"; done: () => void }>();
 
 /**
  * Answers as the backend would. `sz NAME`: `NAME` comes, 3 MB, unless the
- * user declines. `rz`: the "dialog" picks `notes.txt` and it goes.
+ * user declines. `rz`: the "dialog" picks `notes.txt` and it goes. `trz`:
+ * as trzsz's `trz`, it waits, and the "dialog" picks three files.
  */
+const TRZSZ_FILES = ["notes.txt", "todo.md", "photo.png"];
 export const fakeZmodem: ZmodemClient = {
   async listen(handler) {
     receiveHandler = handler;
@@ -47,14 +55,18 @@ export const fakeZmodem: ZmodemClient = {
     const offer = offers.get(session);
     if (!offer) return false;
     offers.delete(session);
+    const files = offer.protocol === "trzsz" ? TRZSZ_FILES : ["notes.txt"];
     receiveHandler?.({ kind: "started", session, folder: null });
-    receiveHandler?.({ kind: "file", session, name: "notes.txt", size: 2048 });
+    for (const name of files) {
+      receiveHandler?.({ kind: "file", session, name, size: 2048 });
+      receiveHandler?.({ kind: "progress", session, bytes: 2048, size: 2048 });
+    }
     setTimeout(() => {
       receiveHandler?.({
         kind: "finished",
         session,
         folder: null,
-        files: ["notes.txt"],
+        files,
         moreFiles: 0,
         skipped: [],
         moreSkipped: 0,
@@ -125,6 +137,9 @@ class FakeShell implements TerminalSession {
   }
 
   async write(data: string): Promise<void> {
+    // What the host received, for e2e tests: `window.tauminusSentToHost`.
+    window.tauminusSentToHost ??= [];
+    window.tauminusSentToHost.push(data);
     for (const char of data) {
       if (this.#ended) return;
       if (char === "\r" && this.#secret) {
@@ -211,6 +226,7 @@ class FakeShell implements TerminalSession {
         this.#print("rz\r");
         offers.set(this.id, {
           name: argument || "file.bin",
+          protocol: "zmodem",
           done: () => this.#print(`\r\n${this.#prompt}`),
         });
         receiveHandler?.({
@@ -226,6 +242,7 @@ class FakeShell implements TerminalSession {
         this.#print("\x1b[s");
         offers.set(this.id, {
           name: argument || "file.bin",
+          protocol: "trzsz",
           done: () => this.#print(`\r\n${this.#prompt}`),
         });
         receiveHandler?.({
@@ -241,6 +258,7 @@ class FakeShell implements TerminalSession {
         this.#print("rz waiting to receive.");
         offers.set(this.id, {
           name: "",
+          protocol: "zmodem",
           done: () => this.#print(`\r\n${this.#prompt}`),
         });
         receiveHandler?.({
@@ -249,6 +267,22 @@ class FakeShell implements TerminalSession {
           offer: 1,
           wants: "send",
           protocol: "zmodem",
+        });
+        return;
+      case "trz":
+        // As trzsz's `trz` does: its trigger line, then it waits for files.
+        this.#print("\x1b[s");
+        offers.set(this.id, {
+          name: "",
+          protocol: "trzsz",
+          done: () => this.#print(`\r\n${this.#prompt}`),
+        });
+        receiveHandler?.({
+          kind: "offered",
+          session: this.id,
+          offer: 1,
+          wants: "send",
+          protocol: "trzsz",
         });
         return;
       case "drop":

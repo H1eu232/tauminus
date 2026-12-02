@@ -216,7 +216,7 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
 
   const start = (
     id: number,
-    direction: "download" | "upload",
+    direction: "download" | "upload" | "copy",
     from: Tree,
     path: string,
     to: Tree,
@@ -369,6 +369,11 @@ export function fakeFiles(options: FakeFilesOptions = {}): FilesClient {
       settled(() => start(id, "download", remote, path, local, into, overwrite)),
     upload: (id, path, into, overwrite) =>
       settled(() => start(id, "upload", local, path, remote, into, overwrite)),
+    // The fake has one remote tree: a copy goes from it into it.
+    copy: (from, path, to, into, overwrite) => {
+      if (!sessions.has(from)) return Promise.reject(new Error("no such file session"));
+      return settled(() => start(to, "copy", remote, path, remote, into, overwrite));
+    },
     // A read alone delivers nothing: a finished row stays until acknowledged.
     transfers: () => Promise.resolve([...jobs.values()].map((j) => j.view)),
     ackTransfers: (acks) => {

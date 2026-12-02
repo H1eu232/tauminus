@@ -100,6 +100,7 @@ const COMMANDS: &[&str] = &[
     "local_home",
     "transfer_download",
     "transfer_upload",
+    "transfer_copy",
     "transfers_status",
     "transfer_cancel",
     "transfer_cancel_group",

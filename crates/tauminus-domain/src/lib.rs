@@ -85,8 +85,8 @@ pub use serial::{
 };
 pub use session::{LocalShell, SavedHost, SessionId, SessionKind, SessionMeta};
 pub use sftp::{
-    LocalOs, MAX_NAME, NameError as SftpNameError, Source, Start, TAIL_CHECK, local_name, plan,
-    remote_join, remote_parent, tail_start,
+    LocalOs, MAX_NAME, NameError as SftpNameError, Source, Start, TAIL_CHECK, copy_mode,
+    local_name, plan, remote_join, remote_parent, tail_start,
 };
 pub use snippet::{
     Library, MAX_BODY, MAX_FILLED, MAX_LIBRARY, MAX_SNIPPETS, MAX_VALUE, MAX_VARIABLES, Snippet,

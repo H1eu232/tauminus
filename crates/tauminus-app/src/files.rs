@@ -41,7 +41,8 @@ use tokio::sync::watch;
 
 use crate::connections::{Connections, Login};
 use crate::ports::{
-    ConnectError, Download, Prompter, SftpError, SftpPort, TransferJob, TransferProgress, Upload,
+    ConnectError, Download, HostCopy, OWNER_ID_BITS, Prompter, SftpError, SftpPort, TransferJob,
+    TransferProgress, Upload,
 };
 
 /// Most SFTP sessions open at once.
@@ -63,6 +64,8 @@ pub enum FilesError {
     Name(String, tauminus_domain::SftpNameError),
     #[error("{0} is already being downloaded")]
     Busy(String),
+    #[error("{0} is the file being copied: choose another folder or another host")]
+    SameFile(String),
     #[error("no such transfer")]
     NoTransfer,
     #[error("{0}")]
@@ -83,6 +86,8 @@ impl From<TransferTransitionError> for FilesError {
 pub enum Direction {
     Download,
     Upload,
+    /// From one host to another, through this machine.
+    Copy,
 }
 
 /// One transfer as the view lists it.
@@ -133,13 +138,44 @@ struct Session {
     prompter: Arc<dyn Prompter>,
 }
 
-/// What a transfer needs to reach its host on its own.
+/// What a transfer needs to reach a host on its own.
+#[derive(Clone)]
+struct Side {
+    host: HostId,
+    login: Login,
+    prompter: Arc<dyn Prompter>,
+}
+
+/// What a transfer needs to reach its host on its own. A host-to-host copy
+/// has the destination here and the source in `origin`.
 #[derive(Clone)]
 struct Target {
     host: HostId,
     login: Login,
     prompter: Arc<dyn Prompter>,
     job: TransferJob,
+    origin: Option<Side>,
+}
+
+impl Target {
+    /// The destination, as a side.
+    fn side(&self) -> Side {
+        Side {
+            host: self.host.clone(),
+            login: self.login.clone(),
+            prompter: Arc::clone(&self.prompter),
+        }
+    }
+
+    /// Whether the transfer reaches the server of `login`, on either side,
+    /// as the same account.
+    fn uses(&self, login: &Login) -> bool {
+        (self.host == login.host && same_login(&self.login, login))
+            || self
+                .origin
+                .as_ref()
+                .is_some_and(|o| o.host == login.host && same_login(&o.login, login))
+    }
 }
 
 /// A discard to try again.
@@ -191,6 +227,21 @@ struct Refusal {
 /// with.
 type IdleSession = (Arc<dyn SftpPort>, u64, Login);
 
+/// What a login resolves to, as a short hash: the same comparison as
+/// [`same_login`], made storable. It changes when the host is edited to
+/// another endpoint, route or identity.
+fn login_fingerprint(login: &Login) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let digest = Sha256::new()
+        .chain_update(format!("{:?}\n{:?}", login.target, login.identity).as_bytes())
+        .finalize();
+    digest.iter().take(16).fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
+}
+
 /// Whether two logins reach the same server as the same account: the same
 /// resolved target (endpoint, jump hosts, proxy, authentication and host key
 /// policy) and identity. This is the comparison the shared connection pool
@@ -238,6 +289,10 @@ struct Inner {
     connections: Arc<Connections>,
     state: Mutex<State>,
     started: tokio::time::Instant,
+    /// Seconds since the epoch when this run began, the high bits of every
+    /// owner token: item ids restart at 1 in each run, so a part file's
+    /// owner from an earlier run is told from a live one by them.
+    epoch: u64,
 }
 
 pub struct Files {
@@ -267,8 +322,17 @@ impl Files {
                 connections,
                 state: Mutex::default(),
                 started: tokio::time::Instant::now(),
+                epoch: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(1, |d| d.as_secs().max(1)),
             }),
         }
+    }
+
+    /// The owner token of item `id` in this run: see [`Inner::epoch`] and
+    /// [`OWNER_ID_BITS`].
+    pub fn owner_token(&self, id: u64) -> u64 {
+        (self.inner.epoch << OWNER_ID_BITS) | (id & ((1 << OWNER_ID_BITS) - 1))
     }
 
     /// What the queue reads from the settings now.
@@ -389,6 +453,7 @@ impl Files {
                 login,
                 prompter,
                 job: TransferJob::Download(job),
+                origin: None,
             },
         )
     }
@@ -412,7 +477,7 @@ impl Files {
         let (host, login, prompter) = self.session_parts(id)?;
         let remote = remote_join(into, &name);
         // By host, not session: two sessions to one host share the file.
-        let key = format!("{host}/{remote}");
+        let key = remote_key(&host, &remote);
         let job = Upload {
             local: local.to_owned(),
             remote: remote.clone(),
@@ -434,6 +499,76 @@ impl Files {
                 login,
                 prompter,
                 job: TransferJob::Upload(job),
+                origin: None,
+            },
+        )
+    }
+
+    /// Queues the file `from` of the session `source` to be copied into the
+    /// folder `into` of the session `destination`, under its name. The
+    /// bytes stream through this machine and touch no file on it: `state`
+    /// keeps only the small record a resume needs. The two sessions may be
+    /// to one host or to two.
+    ///
+    /// # Errors
+    /// [`FilesError::NoSession`], [`FilesError::Name`], [`FilesError::Busy`]
+    /// or [`FilesError::TooManyTransfers`].
+    pub fn copy(
+        &self,
+        source: u64,
+        from: &str,
+        destination: u64,
+        into: &str,
+        overwrite: bool,
+        state: PathBuf,
+    ) -> Result<u64, FilesError> {
+        let base = from
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(from);
+        let name = local_name(base, LocalOs::Unix)
+            .map_err(|e| FilesError::Name(base.to_owned(), e))?
+            .to_owned();
+        let (from_host, from_login, from_prompter) = self.session_parts(source)?;
+        let (host, login, prompter) = self.session_parts(destination)?;
+        let to = remote_join(into, &name);
+        // The target is `into/name`, so a folder that holds the source
+        // gives the source itself. Compared by path on the same saved host;
+        // the copy compares what the server resolves before it starts.
+        if from_host == host && lexical(from) == lexical(&to) {
+            return Err(FilesError::SameFile(to));
+        }
+        let key = remote_key(&host, &to);
+        let job = HostCopy {
+            from: from.to_owned(),
+            from_host: from_host.to_string(),
+            to: to.clone(),
+            to_host: host.to_string(),
+            from_login: login_fingerprint(&from_login),
+            to_login: login_fingerprint(&login),
+            overwrite,
+            state,
+            resume: true,
+            owner: 0,
+        };
+        self.queue(
+            destination,
+            Direction::Copy,
+            name,
+            format!("{from_host}:{from}"),
+            format!("{host}:{to}"),
+            key,
+            Target {
+                host,
+                login,
+                prompter,
+                job: TransferJob::Copy(job),
+                origin: Some(Side {
+                    host: from_host,
+                    login: from_login,
+                    prompter: from_prompter,
+                }),
             },
         )
     }
@@ -478,20 +613,42 @@ impl Files {
     ) -> Result<(), FilesError> {
         {
             let mut state = self.inner.lock();
-            let host = state
+            let (host, origin) = state
                 .items
                 .get(&transfer)
-                .map(|i| i.target.host.clone())
+                .map(|i| {
+                    (
+                        i.target.host.clone(),
+                        i.target.origin.as_ref().map(|o| o.host.clone()),
+                    )
+                })
                 .ok_or(FilesError::NoTransfer)?;
             let took = claim(&mut state, transfer)?;
+            // The target and source of other transfers may have changed
+            // hands since this one stopped.
+            let target = state
+                .items
+                .get(&transfer)
+                .map(|i| (i.target.clone(), i.key.clone()));
+            if let Some((target, key)) = target
+                && let Err(error) = check_source(&state, Some(transfer), &target, &key)
+            {
+                if took {
+                    release(&mut state, transfer);
+                }
+                return Err(error);
+            }
             if let Err(error) = step(&mut state.machine, transfer) {
                 if took {
                     release(&mut state, transfer);
                 }
                 return Err(error.into());
             }
-            // A user action clears the verdict of the host.
+            // A user action clears the verdict of the hosts it reaches.
             state.refused.retain(|r| r.login.host != host);
+            if let Some(origin) = origin {
+                state.refused.retain(|r| r.login.host != origin);
+            }
             if let Some(item) = state.items.get_mut(&transfer) {
                 item.note = None;
             }
@@ -631,6 +788,7 @@ impl Files {
             if state.writing.contains_key(&key) {
                 return Err(FilesError::Busy(key));
             }
+            check_source(&state, None, &target, &key)?;
             let id = state.machine.add()?;
             state.writing.insert(key.clone(), id);
             state.take_seq += 1;
@@ -638,9 +796,11 @@ impl Files {
             // The part file is recorded as this item's, so a discard for an
             // older row of the same file leaves it alone.
             let mut target = target;
+            let owner = self.owner_token(id);
             match &mut target.job {
-                TransferJob::Download(job) => job.owner = id,
-                TransferJob::Upload(job) => job.owner = id,
+                TransferJob::Download(job) => job.owner = owner,
+                TransferJob::Upload(job) => job.owner = owner,
+                TransferJob::Copy(job) => job.owner = owner,
             }
             // A new transfer of the file resumes or replaces what a
             // cancelled one could not remove.
@@ -671,6 +831,69 @@ impl Files {
         pump(&self.inner);
         Ok(id)
     }
+}
+
+/// The key `writing` holds for `path` on `host`, the same for every
+/// spelling of one file (`/srv//f`, `/srv/./f`, `/x/../srv/f`). Not
+/// normalized: letter case on hosts whose file names ignore it, and
+/// backslashes and drive letters on Windows hosts.
+fn remote_key(host: &impl std::fmt::Display, path: &str) -> String {
+    format!("{host}/{}", lexical(path))
+}
+
+/// A copy reads its source until it ends: nothing writes there meanwhile,
+/// and a copy does not start from a file being written. `me` is the item
+/// being checked again (a retry or a resume), when it is not new.
+fn check_source(
+    state: &State,
+    me: Option<u64>,
+    target: &Target,
+    key: &str,
+) -> Result<(), FilesError> {
+    if let TransferJob::Copy(job) = &target.job {
+        let source = remote_key(&job.from_host, &job.from);
+        if state.writing.contains_key(&source) {
+            return Err(FilesError::Busy(source));
+        }
+    }
+    let reads_it = state
+        .writing
+        .values()
+        .filter(|holder| Some(**holder) != me)
+        .filter_map(|holder| state.items.get(holder))
+        .any(|item| match &item.target.job {
+            TransferJob::Copy(job) => remote_key(&job.from_host, &job.from) == key,
+            _ => false,
+        });
+    if reads_it {
+        return Err(FilesError::Busy(key.to_owned()));
+    }
+    Ok(())
+}
+
+/// `path` with repeated and trailing separators, `.` and `..` folded, as an
+/// absolute or relative remote path. Links are not followed, so a `..`
+/// after a link is folded as if the link were a folder: `/l/../f` is `/f`
+/// here and the link's parent's `f` on the server. Two spellings that
+/// differ only so are not seen as one file; the copy asks the server for
+/// the real paths when it starts.
+fn lexical(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| *last != "..") {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    format!("{}{}", if absolute { "/" } else { "" }, parts.join("/"))
 }
 
 /// A target as `writing` keys it. On macOS and Windows, file names ignore
@@ -922,7 +1145,7 @@ async fn discard_and_report(
     let _held = KeyGuard::new(inner, key, id);
     let result = discard_target(inner, target, hint).await;
     let mut state = inner.lock();
-    let upload = matches!(target.job, TransferJob::Upload(_));
+    let upload = matches!(target.job, TransferJob::Upload(_) | TransferJob::Copy(_));
     let leftover = match result {
         Discarded::Done => None,
         Discarded::Unreachable => {
@@ -981,7 +1204,10 @@ async fn retry_one(inner: Arc<Inner>, session: Arc<dyn SftpPort>, id: u64) {
         let pending = state.pending.remove(at);
         if state.writing.contains_key(&pending.key) {
             // A newer transfer of the file has it now.
-            let upload = matches!(pending.target.job, TransferJob::Upload(_));
+            let upload = matches!(
+                pending.target.job,
+                TransferJob::Upload(_) | TransferJob::Copy(_)
+            );
             set_leftover(&mut state, id, upload.then(|| MAY_REMAIN.to_owned()));
             return;
         }
@@ -1009,11 +1235,11 @@ async fn retry_one(inner: Arc<Inner>, session: Arc<dyn SftpPort>, id: u64) {
 /// The error a refused login gave, if the target is that login. A verdict
 /// belongs to the login it was given for: an edited host is another login
 /// and is not refused by it. Opening or retrying a host clears its verdicts.
-fn refusal_for(state: &State, target: &Target) -> Option<String> {
+fn refusal_for(state: &State, login: &Login) -> Option<String> {
     state
         .refused
         .iter()
-        .find(|r| r.login.host == target.host && same_login(&r.login, &target.login))
+        .find(|r| r.login.host == login.host && same_login(&r.login, login))
         .map(|r| r.cause.clone())
 }
 
@@ -1032,7 +1258,8 @@ fn pump(inner: &Arc<Inner>) {
                 continue;
             };
             let target = item.target.clone();
-            if let Some(cause) = refusal_for(&state, &target) {
+            let refusal = refusal_of(&state, &target);
+            if let Some(cause) = refusal {
                 let _ = state.machine.finish(id, TransferOutcome::Failed(cause));
                 release(&mut state, id);
                 prune(&mut state);
@@ -1089,8 +1316,9 @@ enum Ended {
 async fn work(inner: Arc<Inner>, run: Run) {
     let mut sftp: Option<Arc<dyn SftpPort>> = None;
     let mut last: Option<Arc<dyn SftpPort>> = None;
+    let mut origin: Option<Arc<dyn SftpPort>> = None;
     let ended = {
-        let attempts = attempt(&inner, &run, &mut sftp, &mut last);
+        let attempts = attempt(&inner, &run, &mut sftp, &mut last, &mut origin);
         tokio::pin!(attempts);
         let mut tick = tokio::time::interval(SAMPLE_EVERY);
         loop {
@@ -1265,9 +1493,12 @@ async fn attempt(
     run: &Run,
     sftp: &mut Option<Arc<dyn SftpPort>>,
     last: &mut Option<Arc<dyn SftpPort>>,
+    origin: &mut Option<Arc<dyn SftpPort>>,
 ) -> Ended {
     let mut cancelled = run.cancel.clone();
     let mut why = SftpError::Closed.to_string();
+    // Why the source side of a copy could not be opened, for `why`.
+    let mut later: Option<String> = None;
     // A session another transfer left may have died since: it costs no try.
     let mut pooled = false;
     if let Some(session) = take_idle(inner, &run.target.login) {
@@ -1277,18 +1508,18 @@ async fn attempt(
     }
     let mut waits = RETRY_AFTER.iter();
     loop {
-        let verdict = refusal_for(&inner.lock(), &run.target);
-        if let Some(cause) = verdict {
+        if let Some(cause) = verdict(inner, &run.target) {
             return Ended::Refused(cause);
         }
         set_note(inner, run.id, None);
         let session = if let Some(session) = sftp.clone() {
             Some(session)
         } else {
+            let side = run.target.side();
             let opened = tokio::select! {
                 biased;
                 _ = cancelled.changed() => return Ended::Ran(Err(SftpError::Cancelled)),
-                opened = open_session(inner, &run.target) => opened,
+                opened = open_side(inner, &side) => opened,
             };
             match opened {
                 Ok(session) => {
@@ -1315,11 +1546,20 @@ async fn attempt(
                         .upload(job, run.progress.clone(), run.cancel.clone())
                         .await
                 }
+                TransferJob::Copy(job) => {
+                    match copy_job(inner, run, origin, &*session, job, &mut later).await {
+                        Ok(result) => result,
+                        Err(ended) => return ended,
+                    }
+                }
             };
             match result {
                 Err(SftpError::Closed) => {
                     *sftp = None;
-                    why = SftpError::Closed.to_string();
+                    *origin = None;
+                    why = later
+                        .take()
+                        .unwrap_or_else(|| SftpError::Closed.to_string());
                     if pooled {
                         pooled = false;
                         continue;
@@ -1349,6 +1589,65 @@ async fn attempt(
     Ended::Failed(why)
 }
 
+/// The error of a refused login on either host of the transfer, if any.
+fn refusal_of(state: &State, target: &Target) -> Option<String> {
+    refusal_for(state, &target.login).or_else(|| {
+        let from = target.origin.as_ref()?;
+        refusal_for(state, &from.login)
+    })
+}
+
+fn verdict(inner: &Inner, target: &Target) -> Option<String> {
+    refusal_of(&inner.lock(), target)
+}
+
+/// Runs a host-to-host copy to `session`, the destination, opening the
+/// source side first. `Err` ends the worker: the login was refused, or the
+/// transfer was cancelled meanwhile. A source that cannot be reached for
+/// now is a closed connection, with its cause in `later`.
+async fn copy_job(
+    inner: &Arc<Inner>,
+    run: &Run,
+    origin: &mut Option<Arc<dyn SftpPort>>,
+    session: &dyn SftpPort,
+    job: &HostCopy,
+    later: &mut Option<String>,
+) -> Result<Result<u64, SftpError>, Ended> {
+    // The source gets a session of its own, so a copy holds one per side
+    // whatever the hosts are.
+    let from = if let Some(from) = origin.clone() {
+        from
+    } else if let Some(side) = &run.target.origin {
+        let mut cancelled = run.cancel.clone();
+        let opened = tokio::select! {
+            biased;
+            _ = cancelled.changed() => return Err(Ended::Ran(Err(SftpError::Cancelled))),
+            opened = open_side(inner, side) => opened,
+        };
+        match opened {
+            Ok(from) => {
+                *origin = Some(Arc::clone(&from));
+                from
+            }
+            Err(Opened::Refused(cause)) => return Err(Ended::Refused(cause)),
+            Err(Opened::Later(cause)) => {
+                *later = Some(cause);
+                return Ok(Err(SftpError::Closed));
+            }
+        }
+    } else {
+        return Ok(Err(SftpError::Closed));
+    };
+    Ok(crate::copy::copy(
+        &*from,
+        session,
+        job,
+        run.progress.clone(),
+        run.cancel.clone(),
+    )
+    .await)
+}
+
 fn set_note(inner: &Inner, id: u64, note: Option<String>) {
     if let Some(item) = inner.lock().items.get_mut(&id) {
         item.note = note;
@@ -1366,16 +1665,16 @@ enum Opened {
 /// An SFTP session of its own on the host's shared connection. One login
 /// at a time per host: a worker that waited behind a refusal finds the
 /// verdict instead of asking again.
-async fn open_session(inner: &Arc<Inner>, target: &Target) -> Result<Arc<dyn SftpPort>, Opened> {
-    let gate = Arc::clone(inner.lock().gates.entry(target.host.clone()).or_default());
+async fn open_side(inner: &Arc<Inner>, side: &Side) -> Result<Arc<dyn SftpPort>, Opened> {
+    let gate = Arc::clone(inner.lock().gates.entry(side.host.clone()).or_default());
     let connection = {
         let _one = gate.lock().await;
-        if let Some(cause) = refusal_for(&inner.lock(), target) {
+        if let Some(cause) = refusal_for(&inner.lock(), &side.login) {
             return Err(Opened::Refused(cause));
         }
         match inner
             .connections
-            .acquire(&target.login, Arc::clone(&target.prompter))
+            .acquire(&side.login, Arc::clone(&side.prompter))
             .await
         {
             Ok(connection) => connection,
@@ -1387,7 +1686,7 @@ async fn open_session(inner: &Arc<Inner>, target: &Target) -> Result<Arc<dyn Sft
                 | ConnectError::HostKeyRejected { .. }),
             ) => {
                 let cause = error.to_string();
-                refuse(inner, &target.login, &cause);
+                refuse(inner, &side.login, &cause);
                 return Err(Opened::Refused(cause));
             }
             Err(error) => return Err(Opened::Later(error.to_string())),
@@ -1397,7 +1696,7 @@ async fn open_session(inner: &Arc<Inner>, target: &Target) -> Result<Arc<dyn Sft
         .open_sftp()
         .await
         .map_err(|error| Opened::Later(error.to_string()))?;
-    retry_discards(inner, &target.login, Arc::clone(&session));
+    retry_discards(inner, &side.login, Arc::clone(&session));
     Ok(session)
 }
 
@@ -1420,7 +1719,7 @@ fn refuse(inner: &Arc<Inner>, login: &Login, cause: &str) {
     let waiting: Vec<u64> = state
         .items
         .iter()
-        .filter(|(_, item)| same_login(&item.target.login, login) && item.target.host == login.host)
+        .filter(|(_, item)| item.target.uses(login))
         .map(|(id, _)| *id)
         .collect();
     for id in waiting {

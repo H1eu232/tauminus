@@ -151,6 +151,25 @@ describe("fake queue", () => {
     expect(kinds(await client.transfers())).toEqual(["completed"]);
   });
 
+  it("copies between two sessions as a copy row with both ends", async () => {
+    const { client, id } = await session({ steps: 2 });
+    const { id: other } = await client.open("web", cancelPrompt);
+    const copy = await client.copy(id, "/home/ops/app.log", other, "/srv", true);
+    const [row] = await client.transfers();
+    expect(row).toMatchObject({
+      id: copy,
+      session: other,
+      direction: "copy",
+      source: "/home/ops/app.log",
+      destination: "/srv/app.log",
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(kinds(await client.transfers())).toEqual(["completed"]);
+    await expect(client.copy(999, "/home/ops/app.log", other, "/srv", true)).rejects.toThrow(
+      "no such file session",
+    );
+  });
+
   it("refuses the same target twice while the first is in the queue", async () => {
     const { client, id } = await session();
     await client.download(id, "/home/ops/app.log", "/home/me", true);

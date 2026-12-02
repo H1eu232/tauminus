@@ -157,6 +157,14 @@ fn queue_errors_map_to_stable_codes() {
 }
 
 #[test]
+fn a_host_to_host_copy_reaches_the_view_as_a_copy() {
+    let mut copy = state(TransferStatus::Transferring);
+    copy.direction = Direction::Copy;
+    let view = serde_json::to_value(TransferView::from(copy)).unwrap();
+    assert_eq!(view["direction"], "copy");
+}
+
+#[test]
 fn a_part_file_left_behind_reaches_the_view() {
     let mut row = state(TransferStatus::Cancelled);
     row.leftover = Some("The part file was left on the host".into());

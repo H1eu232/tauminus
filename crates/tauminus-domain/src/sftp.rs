@@ -182,9 +182,40 @@ pub fn tail_start(offset: u64) -> u64 {
     offset.saturating_sub(TAIL_CHECK)
 }
 
+/// The permission bits a copy to another server gives its file: the
+/// source's, and never more than the file it replaces had, and never
+/// setuid, setgid or sticky. A source with no mode (a server that sends
+/// none) and no file to replace gets owner-only access, the least a
+/// usable file has. O(1).
+pub fn copy_mode(source: Option<u32>, existing: Option<u32>) -> u32 {
+    match (source, existing) {
+        (Some(source), Some(existing)) => source & existing & 0o777,
+        (Some(only), None) | (None, Some(only)) => only & 0o777,
+        (None, None) => 0o600,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_never_widens_the_mode() {
+        assert_eq!(copy_mode(Some(0o600), None), 0o600);
+        assert_eq!(copy_mode(Some(0o644), Some(0o600)), 0o600);
+        assert_eq!(copy_mode(Some(0o400), Some(0o644)), 0o400);
+        assert_eq!(copy_mode(Some(0o4755), None), 0o755);
+        assert_eq!(copy_mode(None, Some(0o640)), 0o640);
+        assert_eq!(copy_mode(None, None), 0o600);
+        // Whatever the inputs, the result is within both.
+        for source in [0o000, 0o640, 0o777, 0o7777] {
+            for existing in [0o000, 0o600, 0o755, 0o7777] {
+                let mode = copy_mode(Some(source), Some(existing));
+                assert_eq!(mode & !(source & 0o777), 0);
+                assert_eq!(mode & !(existing & 0o777), 0);
+            }
+        }
+    }
 
     #[test]
     fn ordinary_names_pass_everywhere() {

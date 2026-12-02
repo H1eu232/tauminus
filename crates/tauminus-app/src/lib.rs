@@ -10,6 +10,7 @@
 
 pub mod cloud;
 mod connections;
+pub mod copy;
 #[cfg(test)]
 mod fakes;
 mod files;

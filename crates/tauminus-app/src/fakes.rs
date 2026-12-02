@@ -105,6 +105,8 @@ pub(crate) struct FakeConnector {
     /// Every connection made, so a test can close one.
     pub(crate) made: Mutex<Vec<Arc<FakeConnection>>>,
     pub(crate) refuse: AtomicBool,
+    /// Files each new connection's server holds, by path.
+    pub(crate) seeded: Mutex<std::collections::BTreeMap<String, FakeFile>>,
     /// Fails logins as an unreachable network would, for a while.
     pub(crate) unreachable: AtomicBool,
     /// Ports other processes hold: a listener on one fails as busy.
@@ -143,6 +145,16 @@ impl SshConnector for FakeConnector {
                 service: Arc::clone(&self.service),
                 ..FakeConnection::default()
             });
+            // Files every new connection's server holds from the start.
+            for (path, file) in self.seeded.lock().unwrap().iter() {
+                connection
+                    .sftp
+                    .store
+                    .files
+                    .lock()
+                    .unwrap()
+                    .insert(path.clone(), file.clone());
+            }
             self.made.lock().unwrap().push(Arc::clone(&connection));
             Ok(connection as Arc<dyn SshConnection>)
         })
@@ -247,6 +259,296 @@ pub(crate) struct FakeSftp {
     pub(crate) discard_panics: AtomicBool,
     pub(crate) plans: Mutex<Vec<crate::ports::TransferJob>>,
     pub(crate) discards: Mutex<Vec<crate::ports::TransferJob>>,
+    /// The files this server holds, and what a host-to-host copy keeps.
+    pub(crate) store: Arc<Store>,
+}
+
+/// File data in memory, for host-to-host copies.
+#[derive(Clone, Default)]
+pub(crate) struct FakeFile {
+    pub(crate) data: Vec<u8>,
+    pub(crate) modified: Option<u64>,
+    pub(crate) mode: Option<u32>,
+}
+
+/// A partial copy on the destination, as the adapter's part file and
+/// record keep it.
+#[derive(Clone, Default)]
+pub(crate) struct FakePart {
+    pub(crate) data: Vec<u8>,
+    pub(crate) acked: u64,
+    /// Size and time of the source it copies.
+    pub(crate) source: (u64, Option<u64>, String, String),
+}
+
+/// Bytes read from a source and not yet acknowledged by a destination,
+/// shared by the two fakes of a copy so the most at once is seen.
+#[derive(Default)]
+pub(crate) struct Meter {
+    pub(crate) held: AtomicUsize,
+    pub(crate) peak: AtomicUsize,
+}
+
+impl Meter {
+    fn take(&self, bytes: usize) {
+        let now = self.held.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+    }
+
+    fn give(&self, bytes: usize) {
+        self.held.fetch_sub(bytes, Ordering::SeqCst);
+    }
+}
+
+/// The state of a fake server's files, shared with its readers and writers.
+#[derive(Default)]
+pub(crate) struct Store {
+    pub(crate) files: Mutex<std::collections::BTreeMap<String, FakeFile>>,
+    pub(crate) parts: Mutex<std::collections::BTreeMap<String, FakePart>>,
+    pub(crate) meter: Mutex<Arc<Meter>>,
+    pub(crate) read_delay: Mutex<Duration>,
+    pub(crate) write_delay: Mutex<Duration>,
+    /// Writes at or past this offset fail as a dropped connection, once.
+    pub(crate) cut_at: Mutex<Option<u64>>,
+    /// Reads (offset, len) in the order they were asked.
+    pub(crate) reads: Mutex<Vec<(u64, u32)>>,
+    /// Sessions ended by [`crate::ports::RemoteRead::close`].
+    pub(crate) closed_reads: AtomicUsize,
+    pub(crate) checkpoints: AtomicUsize,
+    /// Paths the fake server resolves to another (links), for `canonicalize`.
+    pub(crate) resolves: Mutex<std::collections::BTreeMap<String, String>>,
+    /// Opening a file for reading never answers.
+    pub(crate) stall_open_read: AtomicBool,
+    /// Opening the destination of a copy never answers, once it has made
+    /// its part file (which it removes again when dropped, as the adapter
+    /// does).
+    pub(crate) stall_open_write: AtomicBool,
+    /// Reads never answer.
+    pub(crate) stall_read: AtomicBool,
+    /// The server reports no size for a file it opens for reading.
+    pub(crate) no_size: AtomicBool,
+    /// `canonicalize` fails as a lost link, this many times.
+    pub(crate) canon_lost: AtomicUsize,
+    /// `canonicalize` never answers.
+    pub(crate) canon_stalls: AtomicBool,
+    /// `canonicalize` fails.
+    pub(crate) canon_fails: AtomicBool,
+    /// What `fstat` says the time of the open file is, over the file's.
+    pub(crate) fstat_modified: Mutex<Option<u64>>,
+    /// The copies opened on this server, as the adapter received them.
+    pub(crate) opened: Mutex<Vec<crate::ports::HostCopy>>,
+    /// Targets whose record of a partial copy is on disk.
+    pub(crate) records: Mutex<std::collections::BTreeSet<String>>,
+    /// How long `finish` takes.
+    pub(crate) finish_delay: Mutex<Duration>,
+    /// How many partial copies were dropped for a mismatch.
+    pub(crate) restarts: AtomicUsize,
+    /// Every [`RemoteWrite::feed`](crate::ports::RemoteWrite::feed), in order.
+    pub(crate) fed: Mutex<Vec<(u64, Vec<u8>)>>,
+    /// Mode and time each finished copy was given.
+    pub(crate) finished: Mutex<Vec<(String, crate::ports::CopyMeta)>>,
+    /// Bytes the fake gives per read and takes per write.
+    pub(crate) chunk: AtomicUsize,
+}
+
+impl Store {
+    fn chunk(&self) -> u32 {
+        match self.chunk.load(Ordering::SeqCst) {
+            0 => 64 * 1024,
+            n => u32::try_from(n).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+struct FakeReader {
+    store: Arc<Store>,
+    entry: crate::ports::RemoteEntry,
+}
+
+impl crate::ports::RemoteRead for FakeReader {
+    fn entry(&self) -> &crate::ports::RemoteEntry {
+        &self.entry
+    }
+    fn chunk(&self) -> u32 {
+        self.store.chunk()
+    }
+    fn read(
+        &self,
+        offset: u64,
+        len: u32,
+    ) -> BoxFuture<'_, Result<Vec<u8>, crate::ports::SftpError>> {
+        let meter = Arc::clone(&self.store.meter.lock().unwrap());
+        meter.take(len as usize);
+        self.store.reads.lock().unwrap().push((offset, len));
+        let delay = *self.store.read_delay.lock().unwrap();
+        let stalled = self.store.stall_read.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if stalled {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(delay).await;
+            let files = self.store.files.lock().unwrap();
+            let data = files.get(&self.entry.name).map_or(&[][..], |f| &f.data[..]);
+            let from = usize::try_from(offset).unwrap_or(usize::MAX);
+            let to = from.saturating_add(len as usize);
+            if to > data.len() {
+                meter.give(len as usize);
+                return Err(crate::ports::SftpError::Changed);
+            }
+            Ok(data[from..to].to_vec())
+        })
+    }
+    fn fstat(&self) -> BoxFuture<'_, Result<crate::ports::RemoteEntry, crate::ports::SftpError>> {
+        let found = self
+            .store
+            .files
+            .lock()
+            .unwrap()
+            .get(&self.entry.name)
+            .cloned();
+        let mut entry = self.entry.clone();
+        if let Some(file) = found {
+            entry.size = file.data.len() as u64;
+            entry.modified = file.modified;
+        }
+        if let Some(modified) = *self.store.fstat_modified.lock().unwrap() {
+            entry.modified = Some(modified);
+        }
+        Box::pin(async move { Ok(entry) })
+    }
+    fn close(&self) -> BoxFuture<'_, ()> {
+        self.store.closed_reads.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {})
+    }
+}
+
+struct FakeWriter {
+    store: Arc<Store>,
+    job: crate::ports::HostCopy,
+    offset: AtomicU64,
+    ended: AtomicBool,
+}
+
+impl crate::ports::RemoteWrite for FakeWriter {
+    fn offset(&self) -> u64 {
+        self.offset.load(Ordering::SeqCst)
+    }
+    fn chunk(&self) -> u32 {
+        self.store.chunk()
+    }
+    fn tail(&self, from: u64, to: u64) -> BoxFuture<'_, Option<Vec<u8>>> {
+        let part = self.store.parts.lock().unwrap().get(&self.job.to).cloned();
+        Box::pin(async move {
+            let part = part?;
+            let (from, to) = (usize::try_from(from).ok()?, usize::try_from(to).ok()?);
+            part.data.get(from..to).map(<[u8]>::to_vec)
+        })
+    }
+    fn restart(&self) -> BoxFuture<'_, Result<(), crate::ports::SftpError>> {
+        self.store.restarts.fetch_add(1, Ordering::SeqCst);
+        if let Some(part) = self.store.parts.lock().unwrap().get_mut(&self.job.to) {
+            part.data.clear();
+            part.acked = 0;
+        }
+        self.offset.store(0, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+    fn feed(&self, at: u64, data: &[u8]) {
+        self.store.fed.lock().unwrap().push((at, data.to_vec()));
+    }
+    fn write(
+        &self,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> BoxFuture<'_, Result<(), crate::ports::SftpError>> {
+        let delay = *self.store.write_delay.lock().unwrap();
+        let meter = Arc::clone(&self.store.meter.lock().unwrap());
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            let len = data.len();
+            let cut = {
+                let mut cut = self.store.cut_at.lock().unwrap();
+                if cut.is_some_and(|at| offset >= at) {
+                    cut.take();
+                    true
+                } else {
+                    false
+                }
+            };
+            if cut {
+                meter.give(len);
+                return Err(crate::ports::SftpError::Closed);
+            }
+            if let Some(part) = self.store.parts.lock().unwrap().get_mut(&self.job.to) {
+                let at = usize::try_from(offset).unwrap_or(usize::MAX);
+                if part.data.len() < at + len {
+                    part.data.resize(at + len, 0);
+                }
+                part.data[at..at + len].copy_from_slice(&data);
+            }
+            meter.give(len);
+            Ok(())
+        })
+    }
+    fn checkpoint(&self) -> BoxFuture<'_, ()> {
+        self.store.checkpoints.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {})
+    }
+    fn acked(&self, upto: u64) {
+        if let Some(part) = self.store.parts.lock().unwrap().get_mut(&self.job.to) {
+            part.acked = upto;
+        }
+    }
+    fn finish(
+        &self,
+        meta: crate::ports::CopyMeta,
+    ) -> BoxFuture<'_, Result<(), crate::ports::SftpError>> {
+        self.ended.store(true, Ordering::SeqCst);
+        let delay = *self.store.finish_delay.lock().unwrap();
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            let mut files = self.store.files.lock().unwrap();
+            if !self.job.overwrite && files.contains_key(&self.job.to) {
+                // A file appeared there meanwhile: the part and its record go.
+                self.store.parts.lock().unwrap().remove(&self.job.to);
+                self.store.records.lock().unwrap().remove(&self.job.to);
+                return Err(crate::ports::SftpError::Exists(self.job.to.clone()));
+            }
+            let part = self.store.parts.lock().unwrap().remove(&self.job.to);
+            self.store.records.lock().unwrap().remove(&self.job.to);
+            let existing = files.get(&self.job.to).and_then(|f| f.mode);
+            files.insert(
+                self.job.to.clone(),
+                FakeFile {
+                    data: part.map(|p| p.data).unwrap_or_default(),
+                    modified: meta.modified,
+                    mode: Some(tauminus_domain::copy_mode(meta.mode, existing)),
+                },
+            );
+            self.store
+                .finished
+                .lock()
+                .unwrap()
+                .push((self.job.to.clone(), meta));
+            Ok(())
+        })
+    }
+    fn abort(&self, keep: bool) -> BoxFuture<'_, ()> {
+        if self.ended.load(Ordering::SeqCst) {
+            return Box::pin(async {});
+        }
+        if keep {
+            self.store
+                .records
+                .lock()
+                .unwrap()
+                .insert(self.job.to.clone());
+        } else {
+            self.store.parts.lock().unwrap().remove(&self.job.to);
+            self.store.records.lock().unwrap().remove(&self.job.to);
+        }
+        Box::pin(async {})
+    }
 }
 
 impl FakeSftp {
@@ -333,13 +635,150 @@ impl crate::ports::SftpPort for FakeSftp {
         &'a self,
         path: &'a str,
     ) -> BoxFuture<'a, Result<crate::ports::RemoteEntry, crate::ports::SftpError>> {
-        Box::pin(async move { Err(crate::ports::SftpError::Server(format!("no {path}"))) })
+        let found = self.store.files.lock().unwrap().get(path).cloned();
+        Box::pin(async move {
+            match found {
+                Some(file) => Ok(crate::ports::RemoteEntry {
+                    name: path.to_owned(),
+                    kind: crate::ports::EntryKind::File,
+                    size: file.data.len() as u64,
+                    modified: file.modified,
+                    mode: file.mode,
+                }),
+                None => Err(crate::ports::SftpError::Server(format!("no {path}"))),
+            }
+        })
+    }
+    fn open_read<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Arc<dyn crate::ports::RemoteRead>, crate::ports::SftpError>> {
+        let store = Arc::clone(&self.store);
+        let found = store.files.lock().unwrap().get(path).cloned();
+        let unsized_source = store.no_size.load(Ordering::SeqCst);
+        let stalled = store.stall_open_read.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if stalled {
+                std::future::pending::<()>().await;
+            }
+            if unsized_source {
+                return Err(crate::ports::SftpError::Server(
+                    "the source host does not report the file size".into(),
+                ));
+            }
+            let file =
+                found.ok_or_else(|| crate::ports::SftpError::Server(format!("no {path}")))?;
+            Ok(Arc::new(FakeReader {
+                store,
+                entry: crate::ports::RemoteEntry {
+                    // The path, so the reader finds the file again.
+                    name: path.to_owned(),
+                    kind: crate::ports::EntryKind::File,
+                    size: file.data.len() as u64,
+                    modified: file.modified,
+                    mode: file.mode,
+                },
+            }) as Arc<dyn crate::ports::RemoteRead>)
+        })
+    }
+    fn open_write<'a>(
+        &'a self,
+        job: &'a crate::ports::HostCopy,
+        source: &'a crate::ports::RemoteEntry,
+    ) -> BoxFuture<'a, Result<Arc<dyn crate::ports::RemoteWrite>, crate::ports::SftpError>> {
+        let store = Arc::clone(&self.store);
+        store.opened.lock().unwrap().push(job.clone());
+        Box::pin(async move {
+            if !job.overwrite && store.files.lock().unwrap().contains_key(&job.to) {
+                return Err(crate::ports::SftpError::Exists(job.to.clone()));
+            }
+            let now = (
+                source.size,
+                source.modified,
+                job.from_login.clone(),
+                job.to_login.clone(),
+            );
+            let offset = {
+                let mut parts = store.parts.lock().unwrap();
+                let kept = parts
+                    .get(&job.to)
+                    .filter(|p| {
+                        job.resume
+                            && now.1.is_some()
+                            && p.source == now
+                            && p.acked > 0
+                            && p.acked < source.size
+                    })
+                    .map(|p| p.acked);
+                let offset = kept.unwrap_or(0);
+                if let Some(acked) = kept
+                    && let Some(part) = parts.get_mut(&job.to)
+                {
+                    part.data
+                        .truncate(usize::try_from(acked).unwrap_or(usize::MAX));
+                } else {
+                    parts.insert(
+                        job.to.clone(),
+                        FakePart {
+                            source: now,
+                            ..FakePart::default()
+                        },
+                    );
+                }
+                offset
+            };
+            if store.stall_open_write.load(Ordering::SeqCst) {
+                // The adapter's guard: a part file this try made goes when
+                // the open is dropped; one it continues stays.
+                struct Made(Arc<Store>, String, bool);
+                impl Drop for Made {
+                    fn drop(&mut self) {
+                        if self.2 {
+                            self.0.parts.lock().unwrap().remove(&self.1);
+                        }
+                    }
+                }
+                let _guard = Made(Arc::clone(&store), job.to.clone(), offset == 0);
+                std::future::pending::<()>().await;
+            }
+            Ok(Arc::new(FakeWriter {
+                store,
+                job: job.clone(),
+                offset: AtomicU64::new(offset),
+                ended: AtomicBool::new(false),
+            }) as Arc<dyn crate::ports::RemoteWrite>)
+        })
     }
     fn canonicalize<'a>(
         &'a self,
-        _path: &'a str,
+        path: &'a str,
     ) -> BoxFuture<'a, Result<String, crate::ports::SftpError>> {
-        Box::pin(async { Ok("/home/ops".to_owned()) })
+        let resolved = self.store.resolves.lock().unwrap().get(path).cloned();
+        let broken = self.store.canon_fails.load(Ordering::SeqCst);
+        let stalled = self.store.canon_stalls.load(Ordering::SeqCst);
+        let lost = self
+            .store
+            .canon_lost
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        Box::pin(async move {
+            if lost {
+                return Err(crate::ports::SftpError::Closed);
+            }
+            if stalled {
+                std::future::pending::<()>().await;
+            }
+            if broken {
+                return Err(crate::ports::SftpError::Server("no realpath".into()));
+            }
+            Ok(resolved.unwrap_or_else(|| {
+                if path == "." {
+                    "/home/ops".to_owned()
+                } else {
+                    path.to_owned()
+                }
+            }))
+        })
     }
     fn mkdir<'a>(&'a self, _path: &'a str) -> BoxFuture<'a, Result<(), crate::ports::SftpError>> {
         Box::pin(async { Ok(()) })
@@ -399,9 +838,17 @@ impl crate::ports::SftpPort for FakeSftp {
             crate::ports::TransferJob::Upload(u) => {
                 (u.resume, format!("{}\n{}", u.remote, u.local.display()))
             }
+            crate::ports::TransferJob::Copy(c) => (c.resume, format!("{}\n{}", c.to, c.from)),
         };
-        let resume = resume && self.part_owner.lock().unwrap().as_ref() == Some(&owner);
-        let part = *self.part.lock().unwrap();
+        let (resume, part) = if let crate::ports::TransferJob::Copy(c) = job {
+            (
+                resume,
+                self.store.parts.lock().unwrap().get(&c.to).map(|p| p.acked),
+            )
+        } else {
+            let ours = self.part_owner.lock().unwrap().as_ref() == Some(&owner);
+            (resume && ours, *self.part.lock().unwrap())
+        };
         let total = self.total();
         let delay = *self.plan_delay.lock().unwrap();
         Box::pin(async move {
@@ -429,6 +876,7 @@ impl crate::ports::SftpPort for FakeSftp {
             crate::ports::TransferJob::Upload(u) => {
                 format!("{}\n{}", u.remote, u.local.display())
             }
+            crate::ports::TransferJob::Copy(c) => format!("{}\n{}", c.to, c.from),
         };
         Box::pin(async move {
             tokio::time::sleep(delay).await;
@@ -450,6 +898,9 @@ impl crate::ports::SftpPort for FakeSftp {
             *part = None;
             drop(part);
             self.discards.lock().unwrap().push(job.clone());
+            if let crate::ports::TransferJob::Copy(c) = job {
+                self.store.parts.lock().unwrap().remove(&c.to);
+            }
             *self.part.lock().unwrap() = None;
             Ok(())
         })

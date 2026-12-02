@@ -19,12 +19,18 @@ use std::time::{Duration, Instant};
 
 use russh_sftp::client::error::Error as RawError;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
-use tauminus_app::ports::{Download, EntryKind, SftpError, TransferJob, TransferProgress, Upload};
+use tauminus_app::ports::{
+    Download, EntryKind, HostCopy, OWNER_ID_BITS, SftpError, TransferJob, TransferProgress, Upload,
+};
 use tauminus_domain::{Source, Start, plan, tail_start};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::watch;
 
 use super::{InFlight, Sftp, is_eof, server_error};
+
+mod relay;
+
+pub(super) use relay::{open_read, open_write};
 
 const PART: &str = ".tauminus-part";
 const RECORD_VERSION: &str = "tauminus-part 1";
@@ -149,6 +155,31 @@ pub(super) async fn resume_plan(sftp: &Sftp, job: &TransferJob) -> Result<Start,
             let recorded = read_record(&with_suffix(&part, ".info")).await;
             Ok(plan(recorded.as_ref(), &now, private_file_len(&part).await))
         }
+        TransferJob::Copy(job) => {
+            // Against its own record: the source is not at hand on this
+            // session, so a source that changed since is only found when the
+            // copy starts and turns the resume into a fresh start.
+            let record = job.state.join(copy_record_name(&job.to_host, &job.to));
+            let recorded = if job.resume {
+                read_record(&record)
+                    .await
+                    .zip(read_part_record(&with_suffix(&record, ".part")).await)
+            } else {
+                None
+            };
+            // A record made with other logins is of another source.
+            let recorded = recorded.filter(|(source, _)| source.host == copy_hosts(job));
+            let Some((source, (part, acked, _owner))) = recorded else {
+                return Ok(Start::Fresh);
+            };
+            if !is_part_name(&part, &job.to) {
+                return Ok(Start::Fresh);
+            }
+            let Some(size) = resumable(sftp, &part).await else {
+                return Ok(Start::Fresh);
+            };
+            Ok(plan(Some(&source), &source, size.min(acked)))
+        }
         TransferJob::Upload(job) => {
             let local = tokio::fs::metadata(&job.local).await?;
             let now = Source {
@@ -208,28 +239,65 @@ pub(super) async fn discard(sftp: &Sftp, job: &TransferJob) -> Result<(), SftpEr
             }
         }
         TransferJob::Upload(job) => {
-            let record = job.state.join(record_name(&job.host, &job.remote));
-            let part_record = with_suffix(&record, ".part");
-            if read_record(&record)
-                .await
-                .is_some_and(|source| !upload_is_for(&source, job))
-                || !may_discard(job.owner, read_owner(&record).await)
-            {
-                return Ok(());
-            }
-            if let Some((part, _, _)) = read_part_record(&part_record).await
-                && is_part_name(&part, &job.remote)
-            {
-                // A part file that cannot be removed keeps its records, so a
-                // later try or a resume still finds it. Only a part file
-                // that is not there lets them go.
-                remove_part(sftp, &part).await?;
-            }
-            remove_if_file(&part_record).await?;
-            remove_if_file(&record).await?;
-            remove_if_file(&owner_path(&record)).await?;
+            discard_remote(
+                sftp,
+                state_record(&job.state, record_name(&job.host, &job.remote)),
+                &job.remote,
+                job.owner,
+                |source| upload_is_for(source, job),
+            )
+            .await?;
+        }
+        TransferJob::Copy(job) => {
+            // A swap cut short leaves the original under another name:
+            // it is put back first, or its loss is reported.
+            relay::reconcile_swap(sftp, job).await?;
+            discard_remote(
+                sftp,
+                state_record(&job.state, copy_record_name(&job.to_host, &job.to)),
+                &job.to,
+                job.owner,
+                |source| copy_is_for(source, job),
+            )
+            .await?;
         }
     }
+    Ok(())
+}
+
+/// The path of a record named `name` in the state folder `state`.
+fn state_record(state: &Path, name: String) -> PathBuf {
+    state.join(name)
+}
+
+/// Removes the partial file on the server that `record` names, and the
+/// records, unless the record is of another
+/// transfer (`is_for` says whose it is) or of a newer owner. A part file
+/// that cannot be removed keeps its records, so a later try or a resume
+/// still finds it.
+async fn discard_remote(
+    sftp: &Sftp,
+    record: PathBuf,
+    remote: &str,
+    owner: u64,
+    is_for: impl Fn(&Source) -> bool,
+) -> Result<(), SftpError> {
+    let part_record = with_suffix(&record, ".part");
+    if read_record(&record)
+        .await
+        .is_some_and(|source| !is_for(&source))
+        || !may_discard(owner, read_owner(&record).await)
+    {
+        return Ok(());
+    }
+    if let Some((part, _, _)) = read_part_record(&part_record).await
+        && is_part_name(&part, remote)
+    {
+        remove_part(sftp, &part).await?;
+    }
+    remove_if_file(&part_record).await?;
+    remove_if_file(&record).await?;
+    remove_if_file(&owner_path(&record)).await?;
     Ok(())
 }
 
@@ -267,9 +335,13 @@ async fn read_owner(record: &Path) -> Option<u64> {
 }
 
 /// Whether a job of `owner` may remove a part file recorded for
-/// `recorded`: unless both are known and differ.
+/// `recorded`: unless both are known and differ. An owner of an earlier run
+/// of the program (the bits above [`OWNER_ID_BITS`]) is gone, so what it
+/// left is anyone's to remove.
 fn may_discard(owner: u64, recorded: Option<u64>) -> bool {
-    owner == 0 || recorded.is_none_or(|r| r == 0 || r == owner)
+    owner == 0
+        || recorded
+            .is_none_or(|r| r == 0 || r == owner || r >> OWNER_ID_BITS != owner >> OWNER_ID_BITS)
 }
 
 /// Whether `source`, the record beside a partial download, was made for
@@ -300,6 +372,21 @@ async fn remove_part(sftp: &Sftp, part: &str) -> Result<(), SftpError> {
         Err(error) if gone(&error) => Ok(()),
         Err(error) => Err(server_error(error)),
     }
+}
+
+/// Whether `source`, the record of a partial host-to-host copy, was made
+/// for `job`: the same two hosts and the same two files.
+fn copy_is_for(source: &Source, job: &HostCopy) -> bool {
+    source.host == copy_hosts(job) && source.path == format!("{}\n{}", job.to, job.from)
+}
+
+/// The two hosts of a copy and the logins they resolve to, as its record
+/// keeps them.
+fn copy_hosts(job: &HostCopy) -> String {
+    format!(
+        "{}\n{}\n{}\n{}",
+        job.from_host, job.to_host, job.from_login, job.to_login
+    )
 }
 
 #[cfg(unix)]
@@ -682,14 +769,17 @@ async fn prepare_part(
             && here == there
             && let Some(handle) = open_resumable(sftp, part, offset, *owner).await
         {
-            write_owner(record, job.owner).await?;
+            if let Err(error) = write_owner(record, job.owner).await {
+                let _ = sftp.raw.close(handle.as_str()).await;
+                return Err(error);
+            }
             return Ok((part.clone(), handle, offset, *owner));
         }
     }
     if let Some((_, (old, _, _))) = &recorded {
         let _ = sftp.raw.remove(old.as_str()).await;
     }
-    fresh_part(sftp, job, record, part_record, now).await
+    fresh_part(sftp, (&job.remote, job.owner), record, part_record, now).await
 }
 
 /// Sets the finished file's permissions on its handle, so nothing at the
@@ -769,18 +859,83 @@ async fn open_resumable(
     Some(handle)
 }
 
+/// Closes an open remote handle, and removes the part file a try made, when
+/// the future that holds it is dropped before it finishes: a pause or a
+/// cancel does not wait for the steps that open a destination, and must not
+/// leave a handle or an unrecorded part file behind. The cleanup runs in the
+/// background.
+pub(super) struct OpenGuard {
+    sftp: Sftp,
+    handle: std::sync::Mutex<Option<String>>,
+    part: Option<String>,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl OpenGuard {
+    /// Guards the part file `part`, if the open makes one.
+    pub(super) fn new(sftp: &Sftp, part: Option<&str>) -> Self {
+        Self {
+            sftp: sftp.clone(),
+            handle: std::sync::Mutex::new(None),
+            part: part.map(str::to_owned),
+            armed: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+
+    /// The handle the open got, to close.
+    pub(super) fn set_handle(&self, handle: &str) {
+        *self
+            .handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle.to_owned());
+    }
+
+    /// The open finished: what it opened is the caller's now.
+    pub(super) fn disarm(&self) {
+        self.armed.store(false, Ordering::Relaxed);
+    }
+}
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        if !self.armed.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let handle = self
+            .handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let (sftp, part) = (self.sftp.clone(), self.part.take());
+        runtime.spawn(async move {
+            if let Some(handle) = handle {
+                let _ = sftp.raw.close(handle.as_str()).await;
+            }
+            if let Some(part) = part {
+                let _ = sftp.raw.remove(part.as_str()).await;
+            }
+        });
+    }
+}
+
 /// A new partial upload under an unguessable name, created exclusively so
 /// a link planted there is refused, and its records.
 async fn fresh_part(
     sftp: &Sftp,
-    job: &Upload,
+    (remote, job_owner): (&str, u64),
     record: &Path,
     part_record: &Path,
     now: &Source,
 ) -> Result<(String, String, u64, Option<u32>), SftpError> {
     use rand::RngExt;
     let tag: u64 = rand::rng().random();
-    let part = format!("{}{PART}-{tag:016x}", job.remote);
+    let part = format!("{remote}{PART}-{tag:016x}");
+    // From before the open request goes out: a drop while its reply is on
+    // the way must still remove the file the server may be making.
+    let guard = OpenGuard::new(sftp, Some(&part));
     remove_if_file(record).await?;
     remove_if_file(part_record).await?;
     let private = FileAttributes {
@@ -797,23 +952,36 @@ async fn fresh_part(
         .await
         .map_err(server_error)?
         .handle;
+    guard.set_handle(&handle);
     let owner = sftp
         .raw
         .fstat(handle.as_str())
         .await
         .ok()
         .and_then(|a| a.attrs.uid);
-    write_record(record, now).await?;
-    write_owner(record, job.owner).await?;
     let acked = AtomicU64::new(0);
-    PartRecord {
-        path: part_record,
-        part: &part,
-        acked: &acked,
-        uid: owner,
+    let saved = async {
+        write_record(record, now).await?;
+        write_owner(record, job_owner).await?;
+        PartRecord {
+            path: part_record,
+            part: &part,
+            acked: &acked,
+            uid: owner,
+        }
+        .save()
+        .await?;
+        Ok::<(), SftpError>(())
     }
-    .save()
-    .await?;
+    .await;
+    if let Err(error) = saved {
+        // No record names the new part file: it must not outlive the try.
+        guard.disarm();
+        let _ = sftp.raw.close(handle.as_str()).await;
+        let _ = sftp.raw.remove(part.as_str()).await;
+        return Err(error);
+    }
+    guard.disarm();
     Ok((part, handle, 0, owner))
 }
 
@@ -1006,6 +1174,21 @@ fn record_name(host: &str, remote: &str) -> String {
     format!("{}.upload", data_encoding::HEXLOWER.encode(&digest))
 }
 
+/// The record of a host-to-host copy to `remote`: a name of its own, so a
+/// copy and an upload to one target keep separate records and each finds
+/// its own part file to resume or discard.
+fn copy_record_name(host: &str, remote: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(b"copy")
+        .chain_update([0])
+        .chain_update(host.as_bytes())
+        .chain_update([0])
+        .chain_update(remote.as_bytes())
+        .finalize();
+    format!("{}.copy", data_encoding::HEXLOWER.encode(&digest))
+}
+
 fn record_text(source: &Source) -> String {
     let hex = |text: &str| data_encoding::HEXLOWER.encode(text.as_bytes());
     format!(
@@ -1167,6 +1350,10 @@ mod tests {
         assert!(may_discard(5, Some(0)));
         assert!(may_discard(5, Some(5)));
         assert!(!may_discard(5, Some(6)));
+        // Owners of another run are gone: their files are anyone's.
+        let (now, before) = (7 << OWNER_ID_BITS, 6 << OWNER_ID_BITS);
+        assert!(may_discard(now | 3, Some(before | 9)));
+        assert!(!may_discard(now | 3, Some(now | 9)));
     }
 
     #[test]

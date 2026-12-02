@@ -98,6 +98,7 @@
     "allow-local-home",
     "allow-transfer-download",
     "allow-transfer-upload",
+    "allow-transfer-copy",
     "allow-transfers-status",
     "allow-transfer-cancel",
     "allow-transfer-cancel-group",

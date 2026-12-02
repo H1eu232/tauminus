@@ -33,6 +33,12 @@ export interface FilesClient {
   localHome(): Promise<string>;
   download(id: number, remote: string, into: string, overwrite: boolean): Promise<number>;
   upload(id: number, local: string, into: string, overwrite: boolean): Promise<number>;
+  /**
+   * Queues a copy of `path` on the host of session `from` into `into` on
+   * the host of session `to`. The bytes stream through this machine and
+   * touch no file on it.
+   */
+  copy(from: number, path: string, to: number, into: string, overwrite: boolean): Promise<number>;
   transfers(): Promise<TransferView[]>;
   /** Stops a transfer for good and removes its part files; false once it ended. */
   cancel(transfer: number): Promise<boolean>;
@@ -84,6 +90,8 @@ export const tauriFiles: FilesClient = {
     unwrap(commands.transferDownload(id, remote, into, overwrite)),
   upload: (id, local, into, overwrite) =>
     unwrap(commands.transferUpload(id, local, into, overwrite)),
+  copy: (from, path, to, into, overwrite) =>
+    unwrap(commands.transferCopy(from, path, to, into, overwrite)),
   transfers: () => commands.transfersStatus(),
   cancel: (transfer) => commands.transferCancel(transfer),
   cancelGroup: (transfers) => commands.transferCancelGroup([...transfers]),

@@ -20,8 +20,8 @@ use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as RawError;
 use russh_sftp::protocol::{FileAttributes, StatusCode};
 use tauminus_app::ports::{
-    BoxFuture, ConnectError, Download, EntryKind, RemoteEntry, SftpError, SftpPort, TransferJob,
-    TransferProgress, Upload,
+    BoxFuture, ConnectError, Download, EntryKind, HostCopy, RemoteEntry, RemoteRead, RemoteWrite,
+    SftpError, SftpPort, TransferJob, TransferProgress, Upload,
 };
 use tokio::sync::watch;
 
@@ -52,7 +52,9 @@ const REQUEST_TIMEOUT: u64 = 30;
 
 const POSIX_RENAME: &str = "posix-rename@openssh.com";
 
-/// One SFTP session. It holds a lease on its connection.
+/// One SFTP session. It holds a lease on its connection. Cloning shares
+/// the session: the ends of a host-to-host copy hold one each.
+#[derive(Clone)]
 pub(crate) struct Sftp {
     raw: Arc<RawSftpSession>,
     posix_rename: bool,
@@ -149,7 +151,7 @@ pub(crate) fn kind(attrs: &FileAttributes) -> EntryKind {
     }
 }
 
-fn entry(name: String, attrs: &FileAttributes) -> RemoteEntry {
+pub(crate) fn entry(name: String, attrs: &FileAttributes) -> RemoteEntry {
     RemoteEntry {
         name,
         kind: kind(attrs),
@@ -362,6 +364,21 @@ impl SftpPort for Sftp {
         cancel: watch::Receiver<()>,
     ) -> BoxFuture<'a, Result<u64, SftpError>> {
         Box::pin(transfer::upload(self, job, progress, cancel))
+    }
+
+    fn open_read<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Arc<dyn RemoteRead>, SftpError>> {
+        Box::pin(transfer::open_read(self.clone(), path))
+    }
+
+    fn open_write<'a>(
+        &'a self,
+        job: &'a HostCopy,
+        source: &'a RemoteEntry,
+    ) -> BoxFuture<'a, Result<Arc<dyn RemoteWrite>, SftpError>> {
+        Box::pin(transfer::open_write(self.clone(), job, source))
     }
 
     fn resume_plan<'a>(

@@ -1033,11 +1033,96 @@ pub struct Upload {
     pub owner: u64,
 }
 
+/// Low bits of an owner token that hold the queue item id; the bits above
+/// them name the run of the program that made it. A part file recorded for
+/// an owner of an earlier run belongs to no live item.
+pub const OWNER_ID_BITS: u32 = 24;
+
+/// A file to copy from one server to another through this machine. The
+/// copy is written beside `to` under a temporary name on the destination
+/// and renamed over it once complete; `state` is a local directory that
+/// keeps what a resume needs (a small record, never file data).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCopy {
+    pub from: String,
+    pub from_host: String,
+    pub to: String,
+    pub to_host: String,
+    /// What each side's login resolves to (endpoint, jump hosts, proxy,
+    /// authentication, identity): a saved host repointed elsewhere is
+    /// another source, whatever its id. The record of a partial copy keeps
+    /// them, and a copy only continues one made with the same.
+    pub from_login: String,
+    pub to_login: String,
+    pub overwrite: bool,
+    pub state: std::path::PathBuf,
+    /// Continue a partial copy of the same file; off, it starts over.
+    pub resume: bool,
+    /// The queue item that owns the part file; see [`Download::owner`].
+    pub owner: u64,
+}
+
 /// A transfer as the queue keeps it, to plan, run or discard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransferJob {
     Download(Download),
     Upload(Upload),
+    Copy(HostCopy),
+}
+
+/// An open file on a server, read at any offset. Several reads may be in
+/// flight at once.
+pub trait RemoteRead: Send + Sync + 'static {
+    /// The file as the server described it when it was opened.
+    fn entry(&self) -> &RemoteEntry;
+    /// The most bytes one read should ask for.
+    fn chunk(&self) -> u32;
+    /// Exactly `len` bytes at `offset`. A file that ends sooner changed
+    /// while it was copied: [`SftpError::Changed`].
+    fn read(&self, offset: u64, len: u32) -> BoxFuture<'_, Result<Vec<u8>, SftpError>>;
+    /// The open file as the server describes it now.
+    fn fstat(&self) -> BoxFuture<'_, Result<RemoteEntry, SftpError>>;
+    fn close(&self) -> BoxFuture<'_, ()>;
+}
+
+/// What a finished copy gives the file it made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyMeta {
+    /// The source's permission bits, when it has them. The file never gets
+    /// more than these, nor more than the file it replaces had.
+    pub mode: Option<u32>,
+    /// The source's modification time, in seconds since the epoch.
+    pub modified: Option<u64>,
+}
+
+/// The partial copy on the destination of a [`HostCopy`], written at any
+/// offset. Several writes may be in flight at once.
+pub trait RemoteWrite: Send + Sync + 'static {
+    /// Where writing starts: 0, or the end of the partial copy it continues.
+    fn offset(&self) -> u64;
+    /// The most bytes one write should carry.
+    fn chunk(&self) -> u32;
+    /// `[from, to)` of the partial copy, or `None` when it cannot be read.
+    fn tail(&self, from: u64, to: u64) -> BoxFuture<'_, Option<Vec<u8>>>;
+    /// Drops the partial copy and starts over at offset 0.
+    fn restart(&self) -> BoxFuture<'_, Result<(), SftpError>>;
+    /// Shows the writer the bytes the next [`RemoteWrite::write`] at `at`
+    /// carries. Called in order of offset, before the write is sent, so a
+    /// writer sees the file's bytes in sequence (a digest of them, say)
+    /// although the writes land in any order.
+    fn feed(&self, at: u64, data: &[u8]);
+    fn write(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, Result<(), SftpError>>;
+    /// Every byte before `upto` is written, in order.
+    fn acked(&self, upto: u64);
+    /// Saves the acknowledged prefix, so a crash loses little. Called every
+    /// 32 MiB.
+    fn checkpoint(&self) -> BoxFuture<'_, ()>;
+    /// Sets mode and time, closes the file and puts it in place. It ends the
+    /// copy: a later [`RemoteWrite::abort`] does nothing.
+    fn finish(&self, meta: CopyMeta) -> BoxFuture<'_, Result<(), SftpError>>;
+    /// Closes the file. `keep` leaves the partial copy and its record for a
+    /// resume; otherwise both go.
+    fn abort(&self, keep: bool) -> BoxFuture<'_, ()>;
 }
 
 /// Files on one server, over the SFTP subsystem of a connection.
@@ -1077,6 +1162,19 @@ pub trait SftpPort: Send + Sync + 'static {
         &'a self,
         job: &'a TransferJob,
     ) -> BoxFuture<'a, Result<tauminus_domain::Start, SftpError>>;
+    /// Opens a regular file for reading, for a copy to another server.
+    fn open_read<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Arc<dyn RemoteRead>, SftpError>>;
+    /// Opens the destination of `job`: continues the partial copy its
+    /// record names when it may, else starts a new one. `source` is the
+    /// file as the source server described it.
+    fn open_write<'a>(
+        &'a self,
+        job: &'a HostCopy,
+        source: &'a RemoteEntry,
+    ) -> BoxFuture<'a, Result<Arc<dyn RemoteWrite>, SftpError>>;
     /// Removes the partial copy of `job` and its record, for a cancel.
     /// Never touches a finished file. Nothing to remove is not an error.
     fn discard<'a>(&'a self, job: &'a TransferJob) -> BoxFuture<'a, Result<(), SftpError>>;

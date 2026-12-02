@@ -152,6 +152,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         files::local_home,
         files::transfer_download,
         files::transfer_upload,
+        files::transfer_copy,
         files::transfers_status,
         files::transfer_cancel,
         files::transfer_cancel_group,

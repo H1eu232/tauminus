@@ -375,6 +375,11 @@ export const commands = {
 	transferDownload: (id: number, remote: string, into: string, overwrite: boolean) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_download", { id, remote, into, overwrite })),
 	/**  Copies a local file into a remote folder under its name. */
 	transferUpload: (id: number, local: string, into: string, overwrite: boolean) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_upload", { id, local, into, overwrite })),
+	/**
+	 *  Copies a file of one host into a folder of another (or the same) host.
+	 *  The bytes stream through this machine and touch no file on it.
+	 */
+	transferCopy: (from: number, path: string, to: number, into: string, overwrite: boolean) => typedError<number, CommandError>(__TAURI_INVOKE("transfer_copy", { from, path, to, into, overwrite })),
 	transfersStatus: () => __TAURI_INVOKE<TransferView[]>("transfers_status"),
 	/**
 	 *  Stops a transfer for good and removes its part files. False when it
@@ -665,7 +670,9 @@ export type Direction =
 /**  The host takes (`rz`): the user sends. */
 "send";
 
-export type DirectionSpec = "download" | "upload";
+export type DirectionSpec = "download" | "upload" | 
+/**  From one host to another, through this machine. */
+"copy";
 
 export type DroppedFiles = {
 	paths: string[],

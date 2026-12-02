@@ -24,6 +24,8 @@ mod rejected;
 mod sftp;
 mod sk;
 mod socks;
+#[doc(hidden)]
+pub mod testing;
 mod transport;
 mod tunnel;
 #[cfg_attr(

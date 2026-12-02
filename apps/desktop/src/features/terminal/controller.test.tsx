@@ -1520,6 +1520,27 @@ describe("files the host sends", () => {
     expect(client.receive).toHaveBeenCalledTimes(1);
   });
 
+  it("shows the accept bar beside the terminal grid, not in it, and sends nothing before an answer", async () => {
+    const { sessions, controller, screen, client, send } = await receiving();
+    send({ kind: "offered", session: 1, offer: 1, wants: "send", protocol: "trzsz" });
+    await expect.poll(() => banner(screen)).toContain("waits for files (trz)");
+    const bar = screen.getByTestId("receive").element();
+    const grid = screen.getByTestId("terminal-host").element();
+    expect(grid.contains(bar)).toBe(false);
+    // Both are children of the pane's view.
+    expect(bar.parentElement).toBe(grid.parentElement);
+    expect(bar.getBoundingClientRect().top).toBeGreaterThanOrEqual(
+      grid.getBoundingClientRect().bottom - 1,
+    );
+    // Nothing went to the backend or the host. An answer before the offer
+    // has settled (SETTLE ms) is ignored, so this call is a no-op.
+    controller.answerZmodem(true);
+    expect(client.choose).not.toHaveBeenCalled();
+    expect(client.receive).not.toHaveBeenCalled();
+    expect(client.cancel).not.toHaveBeenCalled();
+    expect(sessions.session.write).not.toHaveBeenCalled();
+  });
+
   it("keeps keys from the host while files come, and Ctrl+C stops them", async () => {
     const { sessions, controller, screen, client, send } = await receiving();
     send({ kind: "offered", session: 1, offer: 1, wants: "receive", protocol: "zmodem" });

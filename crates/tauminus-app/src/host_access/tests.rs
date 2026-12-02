@@ -104,6 +104,19 @@ impl SftpPort for FakeSftp {
     ) -> BoxFuture<'a, Result<u64, SftpError>> {
         Box::pin(async { Err(SftpError::Closed) })
     }
+    fn open_read<'a>(
+        &'a self,
+        _p: &'a str,
+    ) -> BoxFuture<'a, Result<Arc<dyn crate::ports::RemoteRead>, SftpError>> {
+        Box::pin(async { Err(SftpError::Closed) })
+    }
+    fn open_write<'a>(
+        &'a self,
+        _j: &'a crate::ports::HostCopy,
+        _s: &'a RemoteEntry,
+    ) -> BoxFuture<'a, Result<Arc<dyn crate::ports::RemoteWrite>, SftpError>> {
+        Box::pin(async { Err(SftpError::Closed) })
+    }
     fn resume_plan<'a>(
         &'a self,
         _j: &'a crate::ports::TransferJob,
