@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Seams for the integration tests, which reach the crate only through its
-//! public API. Not for use outside tests: nothing in the app registers one.
+//! public API. Built only with the `testing` feature, which the integration
+//! tests enable through a dev-dependency on this crate.
 //!
 //! A registered hook is keyed by a remote path and runs only for that
 //! path, so tests that run at once do not see each other's hooks. With

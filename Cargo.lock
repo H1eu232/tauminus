@@ -5698,6 +5698,7 @@ dependencies = [
  "tauminus-fido",
  "tauminus-mosh",
  "tauminus-pty",
+ "tauminus-ssh",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

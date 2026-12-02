@@ -24,6 +24,7 @@ mod rejected;
 mod sftp;
 mod sk;
 mod socks;
+#[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod testing;
 mod transport;

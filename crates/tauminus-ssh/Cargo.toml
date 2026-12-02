@@ -58,7 +58,13 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_WindowsProgramming",
 ] }
 
+[features]
+# Seams for the integration tests in `tests/`; nothing in the app enables it.
+testing = []
+
 [dev-dependencies]
+# The integration tests use the `testing` seams.
+tauminus-ssh = { path = ".", features = ["testing"] }
 # Stand-in security keys: they sign as a FIDO2 key would.
 ed25519-dalek = "3"
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pem", "pkcs8"] }

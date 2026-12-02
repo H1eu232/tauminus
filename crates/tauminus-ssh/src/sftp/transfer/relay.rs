@@ -1182,6 +1182,7 @@ async fn holds(
         Err(error) => return lost_or_no(error),
     };
     let read = digest_of(sftp, &handle, proof.size).await;
+    #[cfg(any(test, feature = "testing"))]
     crate::testing::verify_read(path);
     // The file read must still be the published one after the read: a
     // mode, owner, time or size changed meanwhile is not the copy.
