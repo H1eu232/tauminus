@@ -154,6 +154,7 @@ pub struct Trust {
     store: Arc<dyn TrustStore>,
     /// Changes to the notes, one at a time in this process.
     writing: Mutex<()>,
+    authorization: tokio::sync::watch::Sender<u64>,
 }
 
 /// Tries at a change another window keeps beating with its own.
@@ -365,7 +366,12 @@ impl Trust {
         Ok(Self {
             store,
             writing: Mutex::new(()),
+            authorization: tokio::sync::watch::Sender::new(0),
         })
+    }
+
+    pub fn sign_in_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.authorization.subscribe()
     }
 
     /// Whether anything is noted: a local edit with nothing noted moves
@@ -387,6 +393,7 @@ impl Trust {
             if next == *before {
                 return Ok(());
             }
+            let _change = crate::host_links::AuthorizationEdit::begin(&self.authorization);
             match self.store.save(&next, read).await {
                 Err(StoreError::Conflict) if attempt < ATTEMPTS => {}
                 result => return result,

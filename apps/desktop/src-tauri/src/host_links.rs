@@ -1,0 +1,332 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use serde::Serialize;
+use specta::Type;
+use tauminus_app::host_links::{HostLinks, LinkFailure, LinkSource, LinkStatus};
+use tauminus_app::ports::{BoxFuture, SshConnection};
+use tauminus_app::vault::{Vault, VaultError};
+use tauminus_app::{Connections, HostBook, Login, LoginError};
+use tauminus_domain::reconnect::Failure;
+use tauminus_domain::{HostId, Protocol, UserName};
+use tauri::{Manager, State, ipc::Channel};
+
+use crate::hosts::Hosts;
+use crate::ipc::{CommandError, ErrorCode};
+use crate::{ssh, sync};
+
+#[derive(Default)]
+pub(crate) struct SavedLinks {
+    links: Option<HostLinks>,
+    streams: Mutex<HashMap<HostId, tauri::async_runtime::JoinHandle<()>>>,
+    away_since: Mutex<Option<std::time::Instant>>,
+}
+
+impl SavedLinks {
+    fn links(&self) -> Result<&HostLinks, CommandError> {
+        self.links
+            .as_ref()
+            .ok_or_else(|| CommandError::new(ErrorCode::NotAllowed, "Saved hosts are unavailable"))
+    }
+
+    pub(crate) fn wake(&self) {
+        if let Some(links) = &self.links {
+            links.wake();
+        }
+    }
+
+    pub(crate) fn focus(&self, focused: bool) {
+        let mut away = self
+            .away_since
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !focused {
+            *away = Some(std::time::Instant::now());
+        } else if away
+            .take()
+            .is_some_and(|when| when.elapsed().as_secs() >= 15)
+        {
+            self.wake();
+        }
+    }
+    pub(crate) fn clear_streams(&self) {
+        let mut streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+        for (_, task) in streams.drain() {
+            task.abort();
+        }
+    }
+
+    pub(crate) fn remove(&self, host: &HostId) {
+        if let Some(links) = &self.links {
+            links.remove(host);
+        }
+        if let Some(task) = self
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(host)
+        {
+            task.abort();
+        }
+    }
+}
+
+struct SavedSource {
+    hosts: Arc<HostBook>,
+    vault: Arc<Vault>,
+    gate: sync::Gate,
+    user: Option<UserName>,
+}
+
+impl SavedSource {
+    async fn checked_login(&self, host: &HostId) -> Result<Login, LinkFailure> {
+        check_ssh(&self.hosts, host)
+            .await
+            .map_err(|error| LinkFailure {
+                kind: Failure::UnsupportedPlatform,
+                reason: error.message,
+            })?;
+        let user = self.user.as_ref().ok_or_else(|| LinkFailure {
+            kind: Failure::MissingPermission,
+            reason: "The local SSH user name is unavailable".into(),
+        })?;
+        let login = Login::resolve(&self.hosts, &self.vault, host, user)
+            .await
+            .map_err(|error| match error {
+                LoginError::Vault(VaultError::Locked) => LinkFailure {
+                    kind: Failure::SignInRequired,
+                    reason: "Sign-in needs you".into(),
+                },
+                error => LinkFailure {
+                    kind: Failure::MissingPermission,
+                    reason: error.to_string(),
+                },
+            })?;
+        self.gate
+            .check(&Hosts::Ready(Arc::clone(&self.hosts)), host)
+            .await
+            .map_err(|error| LinkFailure {
+                kind: Failure::MissingPermission,
+                reason: error.message,
+            })?;
+        Ok(login)
+    }
+}
+
+impl LinkSource for SavedSource {
+    fn revisions(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.hosts.changes()
+    }
+
+    fn authorization_revisions(&self) -> Vec<tokio::sync::watch::Receiver<u64>> {
+        std::iter::once(self.vault.sign_in_changes())
+            .chain(self.gate.sign_in_changes())
+            .collect()
+    }
+
+    fn login<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<Login, LinkFailure>> {
+        Box::pin(self.checked_login(host))
+    }
+
+    fn refresh<'a>(
+        &'a self,
+        _host: &'a HostId,
+        _connection: &'a dyn SshConnection,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async {
+            Err("Current runtime inventory, sessions, and journal position are unavailable".into())
+        })
+    }
+}
+
+pub(crate) fn manage<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+    connections: Arc<Connections>,
+    vault: Arc<Vault>,
+) {
+    let links = match &*app.state::<Hosts>() {
+        Hosts::Ready(hosts) => {
+            let source = SavedSource {
+                hosts: Arc::clone(hosts),
+                vault,
+                gate: app.state::<sync::Gate>().inner().clone(),
+                user: ssh::local_user()
+                    .ok()
+                    .and_then(|user| UserName::parse(&user).ok()),
+            };
+            Some(HostLinks::new(connections, Arc::new(source)))
+        }
+        Hosts::Unavailable(_) => None,
+    };
+    app.manage(SavedLinks {
+        links,
+        ..SavedLinks::default()
+    });
+}
+
+async fn check_ssh(book: &HostBook, id: &HostId) -> Result<(), CommandError> {
+    let inventory = book.reading().await;
+    let host = inventory
+        .host(id)
+        .ok_or_else(|| CommandError::new(ErrorCode::NotFound, "No saved host has that ID"))?;
+    if host.protocol == Protocol::Ssh {
+        Ok(())
+    } else {
+        Err(CommandError::new(
+            ErrorCode::NotAllowed,
+            "This host uses a different connection protocol",
+        ))
+    }
+}
+
+async fn host_id(hosts: &Hosts, value: &str) -> Result<HostId, CommandError> {
+    let id = HostId::parse(value)
+        .map_err(|error| CommandError::new(ErrorCode::InvalidArgument, error.to_string()))?;
+    check_ssh(hosts.book()?, &id).await?;
+    Ok(id)
+}
+
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum LinkView {
+    Idle,
+    Connecting,
+    Syncing,
+    Connected,
+    StateUnavailable {
+        reason: String,
+    },
+    Reconnecting {
+        attempt: u32,
+        retry_at_ms: f64,
+    },
+    NeedsAttention {
+        reason: String,
+        retry_at_ms: Option<f64>,
+    },
+    Unreachable {
+        since_ms: f64,
+        reason: String,
+    },
+    Disabled,
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "absolute dates in milliseconds fit a JavaScript number"
+)]
+fn milliseconds(value: u64) -> f64 {
+    value as f64
+}
+
+impl From<LinkStatus> for LinkView {
+    fn from(status: LinkStatus) -> Self {
+        match status {
+            LinkStatus::Idle => Self::Idle,
+            LinkStatus::Connecting => Self::Connecting,
+            LinkStatus::Syncing => Self::Syncing,
+            LinkStatus::Connected => Self::Connected,
+            LinkStatus::StateUnavailable { reason } => Self::StateUnavailable { reason },
+            LinkStatus::Reconnecting {
+                attempt,
+                retry_at_ms,
+            } => Self::Reconnecting {
+                attempt,
+                retry_at_ms: milliseconds(retry_at_ms),
+            },
+            LinkStatus::NeedsAttention {
+                reason,
+                retry_at_ms,
+            } => Self::NeedsAttention {
+                reason,
+                retry_at_ms: retry_at_ms.map(milliseconds),
+            },
+            LinkStatus::Unreachable { since_ms, reason } => Self::Unreachable {
+                since_ms: milliseconds(since_ms),
+                reason,
+            },
+            LinkStatus::Disabled => Self::Disabled,
+        }
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn link_status(
+    hosts: State<'_, Hosts>,
+    links: State<'_, SavedLinks>,
+    id: String,
+    on_status: Channel<LinkView>,
+) -> Result<(), CommandError> {
+    let id = host_id(&hosts, &id).await?;
+    let mut status = links.links()?.status(&id);
+    let stream = tauri::async_runtime::spawn(async move {
+        loop {
+            let current = status.borrow_and_update().clone();
+            if on_status.send(current.into()).is_err() || status.changed().await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut streams = links.streams.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(previous) = streams.insert(id, stream) {
+        previous.abort();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn link_reconnect(
+    hosts: State<'_, Hosts>,
+    links: State<'_, SavedLinks>,
+    broker: State<'_, Arc<ssh::PromptBroker>>,
+    id: String,
+    on_prompt: Channel<ssh::PromptRequest>,
+) -> Result<(), CommandError> {
+    let id = host_id(&hosts, &id).await?;
+    links
+        .links()?
+        .reconnect(&id, ssh::prompter(&broker, on_prompt))
+        .await;
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn link_cancel(
+    hosts: State<'_, Hosts>,
+    links: State<'_, SavedLinks>,
+    id: String,
+) -> Result<(), CommandError> {
+    let id = host_id(&hosts, &id).await?;
+    links.links()?.cancel(&id).await;
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn link_disable(
+    hosts: State<'_, Hosts>,
+    links: State<'_, SavedLinks>,
+    id: String,
+    disabled: bool,
+) -> Result<(), CommandError> {
+    let id = host_id(&hosts, &id).await?;
+    links.links()?.disable(&id, disabled).await;
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
+pub(crate) fn link_wake(links: State<'_, SavedLinks>) {
+    links.wake();
+}

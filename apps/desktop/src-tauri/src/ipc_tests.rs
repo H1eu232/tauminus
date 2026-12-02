@@ -126,6 +126,15 @@ fn hosts_commands_run_against_the_managed_state() {
 
     let imported = call(&app, "hosts_import_ssh_config", json!({})).unwrap();
     assert_eq!(imported["added"], 0);
+    assert!(
+        call(
+            &app,
+            "link_disable",
+            json!({"id": host_id, "disabled": true})
+        )
+        .is_ok()
+    );
+    assert!(call(&app, "link_wake", json!({})).is_ok());
     let after = call(&app, "host_delete", json!({"id": host_id})).unwrap();
     assert_eq!(after["hosts"], json!([]));
     assert!(call(&app, "group_delete", json!({"id": group_id})).is_ok());

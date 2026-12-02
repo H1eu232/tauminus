@@ -237,6 +237,8 @@ pub enum ConnectError {
     },
     #[error("proxy failed: {0}")]
     Proxy(String),
+    #[error("the saved host is disabled")]
+    HostDisabled,
     #[error(
         "the host key for {host}:{port} has changed: the server presented {fingerprint}, \
          which does not match {recorded}; this can mean someone is intercepting the connection"
@@ -491,9 +493,21 @@ pub trait ControlChannel: Send + 'static {
     fn close(self: Box<Self>) -> BoxFuture<'static, ()>;
 }
 
+/// Transport controls used by the saved-host link. Closing this transport
+/// invalidates every lease of it without affecting separate shell logins.
+pub trait SshLink: Send + Sync {
+    fn idle_for(&self) -> std::time::Duration;
+    fn ping(&self) -> BoxFuture<'_, bool>;
+    fn disconnect(&self);
+}
+
 /// One login to a host, shared by the shell, SFTP, and forwards that use
 /// it. It closes when the last of them drops it.
 pub trait SshConnection: Send + Sync + 'static {
+    fn link(&self) -> Option<&dyn SshLink> {
+        None
+    }
+
     /// Opens a shell with a PTY. Agent forwarding is decided when the
     /// connection is made, not here.
     fn open_shell<'a>(

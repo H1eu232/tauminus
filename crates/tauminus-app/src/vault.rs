@@ -292,6 +292,14 @@ pub struct Credentials {
 }
 
 impl Credentials {
+    pub(crate) fn same_sign_in(&self, other: &Self) -> bool {
+        self.user == other.user
+            && self.password == other.password
+            && self.private_key == other.private_key
+            && self.passphrase == other.passphrase
+            && self.references == other.references
+    }
+
     fn stored(&self, slot: SecretSlot) -> Option<&Secret> {
         match slot {
             SecretSlot::Password => self.password.as_ref(),
@@ -499,6 +507,7 @@ struct State {
     sessions: u64,
     /// Whether the vault is open, for whoever follows it (the history).
     unlocked: watch::Sender<bool>,
+    authorization: watch::Sender<u64>,
 }
 
 /// Locks and unlocks the vault and keeps it locked when unused. Operations
@@ -509,11 +518,12 @@ pub struct Vault {
     presence: Arc<dyn Presence>,
     /// One presence prompt at a time.
     asking: Mutex<()>,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
     /// One Argon2id run at a time: each takes the file's memory cost (64 MiB
     /// by default), so parallel unlocks must not add up.
     kdf: Mutex<()>,
     secrets: std::sync::OnceLock<Arc<dyn SecretSource>>,
+    authorization: watch::Sender<u64>,
 }
 
 impl std::fmt::Debug for Vault {
@@ -535,19 +545,22 @@ impl Vault {
         idle: Duration,
         presence: Arc<dyn Presence>,
     ) -> Arc<Self> {
+        let authorization = watch::Sender::new(0);
         let vault = Arc::new(Self {
             backend,
             presence,
             asking: Mutex::new(()),
-            state: Mutex::new(State {
+            state: Arc::new(Mutex::new(State {
                 open: None,
                 unlocked: watch::Sender::new(false),
+                authorization: authorization.clone(),
                 idle: idle.clamp(MIN_IDLE, MAX_IDLE),
                 locks: 0,
                 sessions: 0,
-            }),
+            })),
             kdf: Mutex::new(()),
             secrets: std::sync::OnceLock::new(),
+            authorization,
         });
         tokio::spawn(auto_lock(Arc::downgrade(&vault)));
         vault
@@ -557,6 +570,10 @@ impl Vault {
     /// a lock, an idle lock, or a save that locked it.
     pub async fn watch(&self) -> watch::Receiver<bool> {
         self.state.lock().await.unlocked.subscribe()
+    }
+
+    pub fn sign_in_changes(&self) -> watch::Receiver<u64> {
+        self.authorization.subscribe()
     }
 
     /// Whether the vault is open now: past its idle time it locks first,
@@ -728,12 +745,18 @@ impl Vault {
     pub async fn save_identity(&self, input: IdentityInput) -> Result<String, VaultError> {
         check_identity(&input)?;
         let new_id = self.backend.new_id();
-        self.with_open(move |vault| save_into(vault, &input, new_id))
-            .await
+        let revision = self.authorization.clone();
+        self.with_open(move |vault| {
+            let _change = crate::host_links::AuthorizationEdit::begin(&revision);
+            save_into(vault, &input, new_id)
+        })
+        .await
     }
 
     pub async fn delete_identity(&self, id: String) -> Result<(), VaultError> {
+        let revision = self.authorization.clone();
         self.with_open(move |vault| {
+            let _change = crate::host_links::AuthorizationEdit::begin(&revision);
             if !vault.remove_identity(&id) {
                 return Err(VaultError::NoSuchIdentity(id).into());
             }
@@ -949,7 +972,17 @@ impl Vault {
         used: bool,
         work: impl FnOnce(&mut dyn OpenVault) -> Result<T, Failed> + Send + 'static,
     ) -> Result<T, VaultError> {
-        let mut state = self.state.lock().await;
+        let state = Arc::clone(&self.state).lock_owned().await;
+        tokio::spawn(async move { Self::work_on_open(state, used, work).await })
+            .await
+            .map_err(|_| VaultError::Io("the vault worker stopped".into()))?
+    }
+
+    async fn work_on_open<T: Send + 'static>(
+        mut state: tokio::sync::OwnedMutexGuard<State>,
+        used: bool,
+        work: impl FnOnce(&mut dyn OpenVault) -> Result<T, Failed> + Send + 'static,
+    ) -> Result<T, VaultError> {
         state.expire();
         let mut open = state.open.take().ok_or(VaultError::Locked)?;
         let joined = tokio::task::spawn_blocking(move || {
@@ -1061,8 +1094,13 @@ impl State {
     /// Tells followers whether the vault is open, when that changed.
     fn publish(&self) {
         let open = self.open.is_some();
-        self.unlocked
-            .send_if_modified(|was| std::mem::replace(was, open) != open);
+        if self
+            .unlocked
+            .send_if_modified(|was| std::mem::replace(was, open) != open)
+        {
+            self.authorization
+                .send_modify(|revision| *revision = revision.wrapping_add(2));
+        }
     }
 }
 

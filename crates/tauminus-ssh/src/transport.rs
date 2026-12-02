@@ -4,6 +4,10 @@
 //! The byte stream to the first SSH hop: a direct TCP connection, a
 //! `ProxyCommand`, a SOCKS5 proxy, or an HTTP CONNECT proxy.
 
+mod link;
+
+pub(crate) use link::LinkState;
+
 use std::io;
 use std::pin::Pin;
 use std::process::Stdio;

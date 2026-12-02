@@ -85,6 +85,12 @@ pub(crate) struct Before<T> {
 }
 
 impl Gate {
+    pub(crate) fn sign_in_changes(
+        &self,
+    ) -> impl Iterator<Item = tokio::sync::watch::Receiver<u64>> {
+        self.trust.iter().map(|trust| trust.sign_in_changes())
+    }
+
     pub(crate) fn new(
         trust: Result<Arc<Trust>, String>,
         snippets: Option<Arc<SnippetBook>>,

@@ -12,6 +12,7 @@ mod files;
 mod fill;
 mod forwards;
 mod history;
+mod host_links;
 mod hosts;
 mod import;
 mod ipc;
@@ -80,6 +81,11 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         ssh::ssh_open,
         ssh::ssh_prompt_reply,
         hosts::hosts_list,
+        host_links::link_status,
+        host_links::link_reconnect,
+        host_links::link_cancel,
+        host_links::link_disable,
+        host_links::link_wake,
         hosts::host_save,
         hosts::host_delete,
         hosts::group_save,
@@ -445,7 +451,7 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
         app,
         &config_dir,
         home.as_deref(),
-        connections,
+        Arc::clone(&connections),
         Arc::clone(&vault),
     );
     manage_history(app, &vault, &config_dir);
@@ -472,6 +478,7 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     app.manage(fill::FillState(fill));
     remove_retired_ai_settings(&config_dir);
     manage_sync(app, &vault, &config_dir, trust);
+    host_links::manage(app, connections, Arc::clone(&vault));
     app.manage(vault);
     let local = ssh::local_user().unwrap_or_default();
     app.manage(hosts::SshConfig(
@@ -700,6 +707,7 @@ pub fn run() -> anyhow::Result<()> {
                     }
                     if let tauri::WindowEvent::Focused(focused) = event {
                         handle.state::<notices::Notices>().set_focused(*focused);
+                        handle.state::<host_links::SavedLinks>().focus(*focused);
                     }
                     if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop {
                         paths,
@@ -728,6 +736,7 @@ pub fn run() -> anyhow::Result<()> {
                 previews.page_reloaded();
                 tauri::async_runtime::spawn(async move { previews.close_retired().await });
                 webview.state::<Arc<ssh::PromptBroker>>().cancel_all();
+                webview.state::<host_links::SavedLinks>().clear_streams();
                 let closed = webview.state::<Arc<SessionManager>>().close_all();
                 if closed > 0 {
                     info!(closed, "page reloaded; closed orphaned sessions");

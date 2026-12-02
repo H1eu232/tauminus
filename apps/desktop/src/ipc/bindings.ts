@@ -84,6 +84,11 @@ export const commands = {
 	/**  Answers a prompt. Returns false when the prompt is no longer waiting. */
 	sshPromptReply: (id: number, answer: AnswerSpec) => __TAURI_INVOKE<boolean>("ssh_prompt_reply", { id, answer }),
 	hostsList: () => typedError<HostsView, CommandError>(__TAURI_INVOKE("hosts_list")),
+	linkStatus: (id: string, onStatus: Channel<LinkView>) => typedError<null, CommandError>(__TAURI_INVOKE("link_status", { id, onStatus })),
+	linkReconnect: (id: string, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("link_reconnect", { id, onPrompt })),
+	linkCancel: (id: string) => typedError<null, CommandError>(__TAURI_INVOKE("link_cancel", { id })),
+	linkDisable: (id: string, disabled: boolean) => typedError<null, CommandError>(__TAURI_INVOKE("link_disable", { id, disabled })),
+	linkWake: () => __TAURI_INVOKE<void>("link_wake"),
 	/**  Adds a host, or replaces the one with the same id. */
 	hostSave: (host: HostInput) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_save", { host })),
 	hostDelete: (id: string) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_delete", { id })),
@@ -1164,6 +1169,8 @@ export type LegacySkipView = {
 	workspace: string,
 	why: string,
 };
+
+export type LinkView = { kind: "idle" } | { kind: "connecting" } | { kind: "syncing" } | { kind: "connected" } | { kind: "stateUnavailable"; reason: string } | { kind: "reconnecting"; attempt: number; retryAtMs: number | null } | { kind: "needsAttention"; reason: string; retryAtMs: number | null } | { kind: "unreachable"; sinceMs: number | null; reason: string } | { kind: "disabled" };
 
 /**  A folder's entries and where it is, so the view can go up. */
 export type Listing = {

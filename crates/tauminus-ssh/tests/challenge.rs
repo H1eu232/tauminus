@@ -292,6 +292,39 @@ fn dyn_prompter(p: &Arc<ScriptedPrompter>) -> Arc<dyn Prompter> {
 }
 
 #[tokio::test]
+async fn a_link_probe_gets_a_reply_and_disconnect_only_closes_that_transport() {
+    let scratch = Scratch::new("link-probe");
+    let port = start(&scratch).await;
+    let connector = connector(&scratch);
+    let target = target(port, vec![AuthMethod::Password]);
+    let open = || async {
+        let prompter = ScriptedPrompter::new(vec![
+            Answer::TrustHostKey { remember: false },
+            Answer::Secret(secret(PASSWORD)),
+        ]);
+        connector
+            .connection(&target, dyn_prompter(&prompter), Arc::default(), false)
+            .await
+            .unwrap()
+    };
+    let watched = open().await;
+    let private = open().await;
+    let link = watched.link().unwrap();
+    let limit = Duration::from_secs(1);
+    assert!(tokio::time::timeout(limit, link.ping()).await.unwrap());
+    link.disconnect();
+    assert!(!watched.is_open());
+    tokio::time::timeout(limit, watched.closed()).await.unwrap();
+    assert!(!link.ping().await);
+    assert!(private.is_open());
+    assert!(
+        tokio::time::timeout(limit, private.link().unwrap().ping())
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn password_is_asked_again_after_a_wrong_one() {
     let scratch = Scratch::new("password");
     let port = start(&scratch).await;

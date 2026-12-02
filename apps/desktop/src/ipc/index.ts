@@ -221,7 +221,12 @@ export async function sessionClient(): Promise<SessionClient> {
   if (import.meta.env.MODE === "e2e") {
     return (await import("./fake.ts")).fakeSessions;
   }
+  globalThis.addEventListener?.("online", wakeHostLinks);
   return (await import("./sessions.ts")).tauriSessions;
+}
+
+function wakeHostLinks(): void {
+  void import("./bindings.ts").then(({ commands }) => commands.linkWake()).catch(() => undefined);
 }
 
 /** The hosts client for this build; the `e2e` build keeps hosts in memory. */

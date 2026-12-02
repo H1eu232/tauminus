@@ -504,6 +504,7 @@ impl From<SshOpenError> for CommandError {
                         ErrorCode::Cancelled
                     }
                     ConnectError::AuthFailed { .. } => ErrorCode::AuthFailed,
+                    ConnectError::HostDisabled => ErrorCode::NotAllowed,
                     ConnectError::Secret(_) => ErrorCode::SecretUnavailable,
                     ConnectError::Resolve { .. }
                     | ConnectError::Refused { .. }

@@ -8,16 +8,18 @@
 //! so a tunnel closes before the hop that carries it.
 
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use russh::Disconnect;
 use russh::client::Handle;
 use tauminus_app::ports::{
-    BoxFuture, ConnectError, ControlChannel, ForwardHandle, SftpPort, SshConnection,
+    BoxFuture, ConnectError, ControlChannel, ForwardHandle, SftpPort, SshConnection, SshLink,
     TerminalStream, TunnelError,
 };
 use tauminus_domain::{Encoding, Forward, SessionOptions, TerminalSize};
 use tokio::sync::watch;
 
+use crate::transport::LinkState;
 use crate::tunnel::Routes;
 use crate::{Client, bridge, protocol, tunnel};
 
@@ -25,8 +27,7 @@ pub(crate) struct Connection {
     me: Weak<Connection>,
     /// Every hop, innermost last; never empty.
     hops: Vec<Handle<Client>>,
-    /// Turns true when any hop's session ends.
-    closed: watch::Receiver<bool>,
+    link: LinkState,
     /// Remote forwards running on the last hop.
     pub(crate) routes: Arc<Routes>,
     /// Bytes forwarded connections may hold for their peers; see `pipe`.
@@ -58,7 +59,7 @@ impl Connection {
     /// Must be called on a Tokio runtime, which also runs the teardown.
     pub(crate) fn new(
         hops: Vec<Handle<Client>>,
-        closed: watch::Receiver<bool>,
+        link: LinkState,
         routes: Arc<Routes>,
         forward_agent: bool,
         ledger: crate::pipe::Ledger,
@@ -68,7 +69,7 @@ impl Connection {
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
             hops,
-            closed,
+            link,
             routes,
             ledger: Arc::new(ledger),
             preview_opens: Arc::new(tokio::sync::Semaphore::new(
@@ -97,7 +98,7 @@ impl Connection {
     }
 
     pub(crate) fn closed_watch(&self) -> watch::Receiver<bool> {
-        self.closed.clone()
+        self.link.closed.subscribe()
     }
 
     async fn shell(
@@ -182,6 +183,10 @@ impl ControlChannel for Session {
 }
 
 impl SshConnection for Connection {
+    fn link(&self) -> Option<&dyn SshLink> {
+        Some(self)
+    }
+
     fn open_session(&self) -> BoxFuture<'_, Result<Box<dyn ControlChannel>, ConnectError>> {
         Box::pin(async move {
             let session = self.session().await?;
@@ -219,15 +224,35 @@ impl SshConnection for Connection {
     }
 
     fn is_open(&self) -> bool {
-        !*self.closed.borrow() && !self.last().is_closed()
+        !*self.link.closed.borrow() && !self.last().is_closed()
     }
 
     fn closed(&self) -> BoxFuture<'_, ()> {
-        let mut closed = self.closed.clone();
+        let mut closed = self.closed_watch();
         Box::pin(async move {
             // An error means every hop's handler is gone: closed as well.
             let _ = closed.wait_for(|closed| *closed).await;
         })
+    }
+}
+
+impl SshLink for Connection {
+    fn idle_for(&self) -> Duration {
+        self.link.idle_for()
+    }
+
+    fn ping(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async {
+            tokio::select! {
+                biased;
+                () = self.closed() => false,
+                result = self.last().send_ping() => result.is_ok() && self.is_open(),
+            }
+        })
+    }
+
+    fn disconnect(&self) {
+        self.link.close();
     }
 }
 

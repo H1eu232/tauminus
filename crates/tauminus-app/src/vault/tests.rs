@@ -876,6 +876,31 @@ fn op(reference: &str) -> SecretRef {
 }
 
 #[tokio::test]
+async fn cancelling_a_waiter_keeps_the_open_vault() {
+    let (_, vault) = vault();
+    vault.create(secret("correct horse")).await.unwrap();
+    let (started, reading) = tokio::sync::oneshot::channel();
+    let (finish, finished) = std::sync::mpsc::channel();
+    let caller = tokio::spawn({
+        let vault = Arc::clone(&vault);
+        async move {
+            vault
+                .with_open(move |_| {
+                    started.send(()).unwrap();
+                    finished.recv().unwrap();
+                    Ok(())
+                })
+                .await
+        }
+    });
+    reading.await.unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    finish.send(()).unwrap();
+    assert!(vault.is_open().await);
+}
+
+#[tokio::test]
 async fn a_reference_takes_its_slot_from_the_vault_and_back() {
     let (_, vault) = vault();
     vault.create(secret("correct horse")).await.unwrap();

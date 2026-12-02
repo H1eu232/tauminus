@@ -128,6 +128,10 @@ impl RusshConnector {
 
     /// Connects every hop in order and signs in on each; the last hop
     /// gets `credentials`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one cancellation scope owns all partial hops"
+    )]
     async fn connect(
         &self,
         target: &SshTarget,
@@ -155,8 +159,8 @@ impl RusshConnector {
         // a socket that answers nothing.
         let forward_agent = forward_agent && agent != AgentSource::None;
         let mut connections: Vec<Handle<Client>> = Vec::with_capacity(hops.len());
-        let (alarm, closed) = watch::channel(false);
-        let alarm = Arc::new(alarm);
+        let link = transport::LinkState::new();
+        let pending = link.pending();
         let routes = Arc::new(Routes::default());
         // The address the destination was reached at, when it was reached
         // straight over TCP.
@@ -194,7 +198,7 @@ impl RusshConnector {
             let handler = Client {
                 forward: (last && forward_agent).then(|| forward::AgentForward::new(agent.clone())),
                 routes: last.then(|| Arc::clone(&routes)),
-                _alarm: Alarm(Arc::clone(&alarm)),
+                _alarm: Alarm(Arc::clone(&link.closed)),
                 host: hop.host.to_string(),
                 port: hop.port,
                 known,
@@ -204,6 +208,7 @@ impl RusshConnector {
                 alive: alive.clone(),
                 goodbye: Arc::clone(&goodbye),
             };
+            let io = link.wrap(io, last);
             let mut handle =
                 handshake(config, io, handler, &reached, hop, self.connect_timeout).await?;
             auth::Authenticator {
@@ -236,9 +241,10 @@ impl RusshConnector {
             tracing::debug!(hop = %hop, index, "authenticated");
             connections.push(handle);
         }
+        pending.established();
         Ok(Connection::new(
             connections,
-            closed,
+            link,
             routes,
             forward_agent,
             pipe::Ledger::new(self.forward_budget, self.forward_stall),
