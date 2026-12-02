@@ -1004,7 +1004,7 @@ impl SecurityKeySigner<'_> {
             });
             tokio::select! {
                 biased;
-                result = signing => result,
+                result = signing, if self.prompter.allows_interaction() => result,
                 _ = asked => {
                     self.failed = Some("a FIDO2 key, whose touch was cancelled");
                     return Err(CANCELLED);
@@ -1297,6 +1297,63 @@ fn asks_for_password(text: &str, echo: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_touch_never_starts_the_security_key() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use russh::keys::ssh_key::{private, public};
+        use tauminus_app::ports::BoxFuture;
+        use tauminus_fido::{Assertion, AssertionRequest, SecurityKeyError};
+
+        struct Background;
+
+        impl Prompter for Background {
+            fn ask(&self, prompt: Prompt) -> BoxFuture<'_, Answer> {
+                assert!(matches!(prompt, Prompt::SecurityKeyTouch { .. }));
+                Box::pin(async { Answer::Cancel })
+            }
+
+            fn allows_interaction(&self) -> bool {
+                false
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct Device(AtomicBool);
+
+        impl SecurityKey for Device {
+            fn get_assertion(
+                &self,
+                _: AssertionRequest<'_>,
+            ) -> Result<Assertion, SecurityKeyError> {
+                self.0.store(true, Ordering::Relaxed);
+                Err(SecurityKeyError::NoDevice)
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let public = public::SkEd25519::new(public::Ed25519PublicKey([9; 32]), "ssh:");
+            let keypair = private::SkEd25519::new(public, sk::USER_PRESENCE, [1; 64]).unwrap();
+            let key = PrivateKey::new(KeypairData::SkEd25519(keypair), "").unwrap();
+            let device = Arc::new(Device::default());
+            let mut signer = SecurityKeySigner {
+                security_key: &(Arc::clone(&device) as Arc<dyn SecurityKey>),
+                key: &key,
+                prompter: &(Arc::new(Background) as Arc<dyn Prompter>),
+                shown: "key",
+                failed: None,
+            };
+            assert!(signer.sign(b"test request").await.is_none());
+            tokio::task::spawn_blocking(|| {}).await.unwrap();
+            assert!(!device.0.load(Ordering::Relaxed));
+        });
+    }
 
     #[test]
     fn a_host_s_identity_agent_picks_the_agent() {

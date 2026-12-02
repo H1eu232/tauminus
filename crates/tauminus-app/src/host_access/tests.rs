@@ -315,9 +315,9 @@ impl SshConnection for FakeConn {
 struct FakeSsh {
     conn: StdMutex<Arc<FakeConn>>,
     logins: AtomicUsize,
-    needs_password: std::sync::atomic::AtomicBool,
+    prompt: StdMutex<Option<Prompt>>,
     stall_after_decline: std::sync::atomic::AtomicBool,
-    secret_answers: AtomicUsize,
+    answers: AtomicUsize,
 }
 
 impl SshConnector for FakeSsh {
@@ -330,15 +330,12 @@ impl SshConnector for FakeSsh {
     ) -> BoxFuture<'a, Result<Arc<dyn SshConnection>, ConnectError>> {
         self.logins.fetch_add(1, Ordering::SeqCst);
         let conn = Arc::clone(&self.conn.lock().unwrap()) as Arc<dyn SshConnection>;
+        let prompt = self.prompt.lock().unwrap().clone();
         Box::pin(async move {
-            if self.needs_password.load(Ordering::SeqCst) {
-                let answer = prompter
-                    .ask(Prompt::Password {
-                        endpoint: "ops@web.internal".into(),
-                    })
-                    .await;
-                if matches!(answer, Answer::Secret(_)) {
-                    self.secret_answers.fetch_add(1, Ordering::SeqCst);
+            if let Some(prompt) = prompt {
+                let answer = prompter.ask(prompt).await;
+                if !matches!(answer, Answer::Cancel) {
+                    self.answers.fetch_add(1, Ordering::SeqCst);
                 } else if self.stall_after_decline.load(Ordering::SeqCst) {
                     std::future::pending::<()>().await;
                 }
@@ -393,9 +390,9 @@ fn rig_with(missing: bool) -> Rig {
     let connector = Arc::new(FakeSsh {
         conn: StdMutex::new(Arc::clone(&conn)),
         logins: AtomicUsize::new(0),
-        needs_password: std::sync::atomic::AtomicBool::new(false),
+        prompt: StdMutex::default(),
         stall_after_decline: std::sync::atomic::AtomicBool::new(false),
-        secret_answers: AtomicUsize::new(0),
+        answers: AtomicUsize::new(0),
     });
     let connections = Arc::new(Connections::new(
         Arc::clone(&connector) as Arc<dyn SshConnector>
@@ -473,19 +470,39 @@ async fn a_background_project_command_stops_when_sign_in_needs_the_user() {
     }
 
     let r = rig();
-    r.connector.needs_password.store(true, Ordering::SeqCst);
-    for stall in [true, false] {
-        r.connector
-            .stall_after_decline
-            .store(stall, Ordering::SeqCst);
-        assert_eq!(
-            r.hosts
-                .run(&r.web, ExecRequest::new(vec!["git".into()]))
-                .await,
-            Err(ExecError::Unreachable("Sign-in needs you".into())),
-        );
+    let password = Prompt::Password {
+        endpoint: "ops@web.internal".into(),
+    };
+    for prompt in [
+        password.clone(),
+        Prompt::UnknownHostKey {
+            host: "web.internal".into(),
+            port: 22,
+            algorithm: "ssh-ed25519".into(),
+            fingerprint: "SHA256:test".into(),
+            certificate_expected: false,
+        },
+        Prompt::Passphrase {
+            key_path: "key".into(),
+        },
+        Prompt::SecurityKeyTouch {
+            key_path: "security-key".into(),
+        },
+    ] {
+        *r.connector.prompt.lock().unwrap() = Some(prompt);
+        for stall in [true, false] {
+            r.connector
+                .stall_after_decline
+                .store(stall, Ordering::SeqCst);
+            assert_eq!(
+                r.hosts
+                    .run(&r.web, ExecRequest::new(vec!["git".into()]))
+                    .await,
+                Err(ExecError::Unreachable("Sign-in needs you".into())),
+            );
+        }
     }
-    assert_eq!(r.connector.secret_answers.load(Ordering::SeqCst), 0);
+    assert_eq!(r.connector.answers.load(Ordering::SeqCst), 0);
     assert_eq!(r.conn.sftp.canonicalized.load(Ordering::SeqCst), 0);
 
     let login = r
@@ -493,6 +510,7 @@ async fn a_background_project_command_stops_when_sign_in_needs_the_user() {
         .login(&HostId::parse("web").unwrap())
         .await
         .unwrap();
+    *r.connector.prompt.lock().unwrap() = Some(password);
     let opened = r
         .hosts
         .connections
@@ -506,8 +524,8 @@ async fn a_background_project_command_stops_when_sign_in_needs_the_user() {
         .await
         .unwrap();
     assert!(Arc::ptr_eq(&opened, &reused));
-    assert_eq!(r.connector.secret_answers.load(Ordering::SeqCst), 1);
-    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 3);
+    assert_eq!(r.connector.answers.load(Ordering::SeqCst), 1);
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 9);
 }
 
 #[tokio::test(start_paused = true)]
@@ -526,7 +544,9 @@ async fn a_background_command_uses_its_deadline_while_an_interactive_login_waits
     }
 
     let r = rig();
-    r.connector.needs_password.store(true, Ordering::SeqCst);
+    *r.connector.prompt.lock().unwrap() = Some(Prompt::Password {
+        endpoint: "ops@web.internal".into(),
+    });
     let prompt = Arc::new(WaitingPassword(tokio::sync::Notify::new()));
     let login = r
         .logins

@@ -52,8 +52,8 @@ impl Ladder {
         self.up_since_ms = Some(now_ms);
     }
 
-    /// A multiplier of 1000 leaves the passing-fault delay unchanged.
-    /// Samples outside 750–1250 are clamped to keep jitter within 25%.
+    /// Maps samples from 750 to 1250 across the permitted jitter interval.
+    /// Near the cap the interval narrows to keep every retry within 120 s.
     pub fn failed(&mut self, now_ms: u64, failure: Failure, jitter_per_mille: u16) -> Retry {
         if self
             .up_since_ms
@@ -66,7 +66,9 @@ impl Ladder {
         match failure {
             Failure::Passing => {
                 let multiplier = u64::from(jitter_per_mille.clamp(750, 1_250));
-                let delay_ms = (self.passing_delay_ms * multiplier / 1_000).min(MAX_DELAY_MS);
+                let earliest_ms = self.passing_delay_ms * 3 / 4;
+                let latest_ms = (self.passing_delay_ms * 5 / 4).min(MAX_DELAY_MS);
+                let delay_ms = earliest_ms + (latest_ms - earliest_ms) * (multiplier - 750) / 500;
                 self.passing_attempt = self.passing_attempt.saturating_add(1);
                 self.passing_delay_ms = (self.passing_delay_ms * 2).min(MAX_DELAY_MS);
                 Retry::Reconnecting {
@@ -103,8 +105,13 @@ mod tests {
         for attempt in 1..=30 {
             let step = usize::try_from(attempt - 1).unwrap().min(delays.len() - 1);
             let at_ms = now_ms + delays[step];
+            let sample = if delays[step] == 120_000 {
+                1_250
+            } else {
+                1_000
+            };
             assert_eq!(
-                ladder.failed(now_ms, Failure::Passing, 1_000),
+                ladder.failed(now_ms, Failure::Passing, sample),
                 Retry::Reconnecting { attempt, at_ms },
             );
             now_ms = at_ms;
@@ -130,7 +137,7 @@ mod tests {
             );
         }
 
-        for (sample, expected) in [(750, 90_000), (1_250, 120_000)] {
+        for (sample, expected) in [(750, 90_000), (1_000, 105_000), (1_250, 120_000)] {
             let mut ladder = Ladder::default();
             let mut now_ms = 0;
             for _ in 0..8 {

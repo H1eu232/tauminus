@@ -204,6 +204,12 @@ pub enum Answer {
 /// longer sees it.
 pub trait Prompter: Send + Sync + 'static {
     fn ask(&self, prompt: Prompt) -> BoxFuture<'_, Answer>;
+
+    /// Whether an operation that requires a user action, such as a
+    /// security-key touch, can start alongside its prompt.
+    fn allows_interaction(&self) -> bool {
+        true
+    }
 }
 
 /// The methods an `AuthFailed` tried, or that none could be.

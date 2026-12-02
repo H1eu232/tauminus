@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::*;
 use crate::fakes::{FakeConnector, login, prompter};
+use crate::ports::Secret;
+use crate::vault::{SecretError, SecretSource};
+use tauminus_domain::{SecretRef, SecretSlot};
 
 fn registry(connector: &Arc<FakeConnector>) -> Connections {
     Connections::new(Arc::clone(connector) as Arc<dyn SshConnector>)
@@ -101,6 +104,45 @@ async fn a_background_connection_preserves_transport_errors() {
         connections.acquire_background(&db).await,
         Err(BackgroundLoginError::Connect(ConnectError::Timeout { .. }))
     ));
+}
+
+#[tokio::test]
+async fn an_external_password_reference_requires_interactive_sign_in() {
+    #[derive(Default)]
+    struct PasswordManager(AtomicUsize);
+
+    impl SecretSource for PasswordManager {
+        fn fetch<'a>(
+            &'a self,
+            _reference: &'a SecretRef,
+            _slot: SecretSlot,
+        ) -> BoxFuture<'a, Result<Secret, SecretError>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(Secret::new("fake response".into())) })
+        }
+    }
+
+    let connector = Arc::new(FakeConnector {
+        fetch_password: true,
+        ..FakeConnector::default()
+    });
+    let connections = registry(&connector);
+    let mut db = login("db", "db.internal");
+    let manager = Arc::new(PasswordManager::default());
+    let credentials = Arc::make_mut(&mut db.credentials);
+    credentials.references.password = Some(SecretRef::OnePassword {
+        reference: "op://test/item/password".into(),
+    });
+    credentials.source = Some(Arc::clone(&manager) as Arc<dyn SecretSource>);
+
+    assert!(matches!(
+        connections.acquire_background(&db).await,
+        Err(BackgroundLoginError::PromptRequired),
+    ));
+    assert_eq!(manager.0.load(Ordering::Relaxed), 0);
+    assert!(connections.live(&db).is_none());
+    assert!(connections.acquire(&db, prompter()).await.is_ok());
+    assert_eq!(manager.0.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

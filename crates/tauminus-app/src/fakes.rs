@@ -102,6 +102,7 @@ pub(crate) struct FakeConnector {
     pub(crate) logins: Mutex<Vec<bool>>,
     /// How long each login takes.
     pub(crate) delay: Duration,
+    pub(crate) fetch_password: bool,
     /// Every connection made, so a test can close one.
     pub(crate) made: Mutex<Vec<Arc<FakeConnection>>>,
     pub(crate) refuse: AtomicBool,
@@ -122,7 +123,7 @@ impl SshConnector for FakeConnector {
         &'a self,
         _target: &'a SshTarget,
         _prompter: Arc<dyn Prompter>,
-        _credentials: Arc<Credentials>,
+        credentials: Arc<Credentials>,
         forward_agent: bool,
     ) -> BoxFuture<'a, Result<Arc<dyn SshConnection>, ConnectError>> {
         Box::pin(async move {
@@ -136,6 +137,11 @@ impl SshConnector for FakeConnector {
                     port: 22,
                     seconds: 15,
                 });
+            }
+            if self.fetch_password {
+                credentials
+                    .fetch(tauminus_domain::SecretSlot::Password)
+                    .await?;
             }
             self.logins.lock().unwrap().push(forward_agent);
             let connection = Arc::new(FakeConnection {

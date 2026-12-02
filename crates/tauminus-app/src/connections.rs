@@ -19,16 +19,18 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use tauminus_domain::{
-    Endpoint, HostId, HostsError, IdentityId, NameError, SavedHost, SshTarget, UserName,
+    Endpoint, HostId, HostsError, IdentityId, NameError, SavedHost, SecretRef, SecretSlot,
+    SshTarget, UserName,
 };
 use thiserror::Error;
 use tokio::sync::watch;
 
 use crate::hosts::HostBook;
 use crate::ports::{
-    Answer, BoxFuture, ConnectError, Credentials, Prompt, Prompter, SshConnection, SshConnector,
+    Answer, BoxFuture, ConnectError, Credentials, Prompt, Prompter, Secret, SshConnection,
+    SshConnector,
 };
-use crate::vault::{Vault, VaultError};
+use crate::vault::{SecretError, SecretSource, Vault, VaultError};
 
 /// A saved host, resolved for one login.
 #[derive(Debug, Clone)]
@@ -116,12 +118,33 @@ pub(crate) enum BackgroundLoginError {
     Connect(#[from] ConnectError),
 }
 
-struct BackgroundPrompter(watch::Sender<bool>);
+struct BackgroundAuth(watch::Sender<bool>);
 
-impl Prompter for BackgroundPrompter {
+impl Prompter for BackgroundAuth {
     fn ask(&self, _prompt: Prompt) -> BoxFuture<'_, Answer> {
         self.0.send_replace(true);
         Box::pin(async { Answer::Cancel })
+    }
+
+    fn allows_interaction(&self) -> bool {
+        false
+    }
+}
+
+impl SecretSource for BackgroundAuth {
+    fn fetch<'a>(
+        &'a self,
+        reference: &'a SecretRef,
+        _slot: SecretSlot,
+    ) -> BoxFuture<'a, Result<Secret, SecretError>> {
+        self.0.send_replace(true);
+        Box::pin(async move {
+            Err(SecretError {
+                manager: reference.manager(),
+                message: "background sign-in cannot open a password manager".into(),
+                sign_in: reference.sign_in(),
+            })
+        })
     }
 }
 
@@ -157,8 +180,11 @@ impl Connections {
         login: &Login,
         prompter: Arc<dyn Prompter>,
     ) -> Result<Arc<dyn SshConnection>, ConnectError> {
-        self.acquire_with(login, self.connect(login, prompter))
-            .await
+        self.acquire_with(
+            login,
+            self.connect(login, prompter, Arc::clone(&login.credentials)),
+        )
+        .await
     }
 
     /// Acquires the same shared connection as an interactive login, but
@@ -170,12 +196,18 @@ impl Connections {
     ) -> Result<Arc<dyn SshConnection>, BackgroundLoginError> {
         let (requested, mut asked) = watch::channel(false);
         let connect = async {
+            let auth = Arc::new(BackgroundAuth(requested));
+            let mut credentials = Arc::clone(&login.credentials);
+            if !credentials.references.is_empty() {
+                Arc::make_mut(&mut credentials).source =
+                    Some(Arc::clone(&auth) as Arc<dyn SecretSource>);
+            }
             let result = tokio::select! {
                 biased;
                 _ = asked.wait_for(|requested| *requested) => {
                     return Err(BackgroundLoginError::PromptRequired);
                 }
-                result = self.connect(login, Arc::new(BackgroundPrompter(requested.clone()))) => result,
+                result = self.connect(login, Arc::clone(&auth) as Arc<dyn Prompter>, credentials) => result,
             };
             if *asked.borrow() {
                 return Err(BackgroundLoginError::PromptRequired);
@@ -210,14 +242,10 @@ impl Connections {
         &self,
         login: &Login,
         prompter: Arc<dyn Prompter>,
+        credentials: Arc<Credentials>,
     ) -> Result<Arc<dyn SshConnection>, ConnectError> {
         self.connector
-            .connection(
-                &login.target,
-                prompter,
-                Arc::clone(&login.credentials),
-                false,
-            )
+            .connection(&login.target, prompter, credentials, false)
             .await
     }
 
