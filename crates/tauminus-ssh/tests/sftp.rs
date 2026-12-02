@@ -588,12 +588,12 @@ fn queue_over_sshd(setup: &Setup) -> (tauminus_app::Files, tauminus_app::Login) 
     );
     let connector = RusshConnector::new(store, Some(setup.scratch.0.clone()), AgentSource::None);
     let connections = Arc::new(tauminus_app::Connections::new(Arc::new(connector)));
-    let login = tauminus_app::Login {
-        host: tauminus_domain::HostId::parse("test").unwrap(),
-        target: setup.target.clone(),
-        identity: None,
-        credentials: Arc::default(),
-    };
+    let login = tauminus_app::Login::new(
+        tauminus_domain::HostId::parse("test").unwrap(),
+        setup.target.clone(),
+        None,
+        Arc::default(),
+    );
     (tauminus_app::Files::new(connections), login)
 }
 

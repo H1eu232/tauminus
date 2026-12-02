@@ -147,6 +147,7 @@ pub(crate) fn manage<R: tauri::Runtime>(
     connections: Arc<Connections>,
     vault: Arc<Vault>,
 ) {
+    app.manage(Arc::clone(&connections));
     let links = match &*app.state::<Hosts>() {
         Hosts::Ready(hosts) => {
             let source = SavedSource {

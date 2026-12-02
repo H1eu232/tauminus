@@ -13,6 +13,7 @@ mod fill;
 mod forwards;
 mod history;
 mod host_links;
+mod host_opens;
 mod hosts;
 mod import;
 mod ipc;
@@ -52,7 +53,6 @@ use tauminus_store::{
 };
 use tauri::Manager;
 use tauri::webview::PageLoadEvent;
-use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 /// Typed command registry. The same builder serves IPC at runtime and
@@ -64,7 +64,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         commands::session_write,
         fill::session_fill_offer,
         fill::session_fill_password,
-        tmux::tmux_open,
+        tmux::tmux_open::<tauri::Wry>,
         tmux::tmux_pane_attach,
         tmux::tmux_new_window,
         tmux::tmux_detach,
@@ -80,6 +80,8 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         commands::session_close,
         ssh::ssh_open,
         ssh::ssh_prompt_reply,
+        host_opens::host_open_begin,
+        host_opens::host_open_cancel,
         hosts::hosts_list,
         host_links::link_status,
         host_links::link_reconnect,
@@ -617,11 +619,11 @@ fn manage_terminals<R: tauri::Runtime>(
         ))),
         Arc::clone(sessions),
     ));
-    app.manage(Arc::new(tauminus_app::TmuxSessions::new(
-        Arc::clone(&connector),
-        Arc::clone(sessions),
-    )));
+    app.manage(Arc::new(tauminus_app::TmuxSessions::new(Arc::clone(
+        sessions,
+    ))));
     app.manage(SshSessions::new(connector, Arc::clone(sessions)));
+    app.manage(host_opens::PendingOpens::default());
 }
 
 /// Deletes `ai.json`, the settings file of the retired AI assistant. A
@@ -735,12 +737,8 @@ pub fn run() -> anyhow::Result<()> {
                 // First, so an open that is still resolving registers nothing.
                 previews.page_reloaded();
                 tauri::async_runtime::spawn(async move { previews.close_retired().await });
-                webview.state::<Arc<ssh::PromptBroker>>().cancel_all();
                 webview.state::<host_links::SavedLinks>().clear_streams();
-                let closed = webview.state::<Arc<SessionManager>>().close_all();
-                if closed > 0 {
-                    info!(closed, "page reloaded; closed orphaned sessions");
-                }
+                host_opens::page_reloaded(webview);
             }
         })
         .run(tauri::generate_context!())?;

@@ -15,7 +15,7 @@
 //! connection (ADR 0010).
 
 use std::collections::HashMap;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use tauminus_domain::{
@@ -23,7 +23,7 @@ use tauminus_domain::{
     SshTarget, UserName,
 };
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::hosts::HostBook;
 use crate::ports::{
@@ -32,6 +32,8 @@ use crate::ports::{
 };
 use crate::vault::{SecretError, SecretSource, Vault, VaultError};
 
+const CONNECTS_PER_HOST: usize = 6;
+
 /// A saved host, resolved for one login.
 #[derive(Debug, Clone)]
 pub struct Login {
@@ -39,9 +41,65 @@ pub struct Login {
     pub target: SshTarget,
     pub identity: Option<IdentityId>,
     pub credentials: Arc<Credentials>,
+    sign_in_sources: Vec<SignInSource>,
+}
+
+#[derive(Debug, Clone)]
+struct SignInSource {
+    changes: watch::Receiver<u64>,
+    stable: bool,
 }
 
 impl Login {
+    pub fn new(
+        host: HostId,
+        target: SshTarget,
+        identity: Option<IdentityId>,
+        credentials: Arc<Credentials>,
+    ) -> Self {
+        Self {
+            host,
+            target,
+            identity,
+            credentials,
+            sign_in_sources: Vec::new(),
+        }
+    }
+
+    /// Remembers the revisions checked by the caller, so a delayed dial
+    /// cannot use a login that was changed while waiting for admission.
+    #[must_use]
+    pub fn with_sign_in_sources(
+        mut self,
+        sources: impl IntoIterator<Item = watch::Receiver<u64>>,
+    ) -> Self {
+        self.sign_in_sources
+            .extend(sources.into_iter().map(|changes| {
+                let stable = changes.borrow().is_multiple_of(2);
+                SignInSource { changes, stable }
+            }));
+        self
+    }
+
+    fn sign_in_guards(&self) -> Result<Vec<watch::Ref<'_, u64>>, ConnectError> {
+        self.sign_in_sources
+            .iter()
+            .map(|source| {
+                let guard = source.changes.borrow();
+                (source.stable && matches!(source.changes.has_changed(), Ok(false)))
+                    .then_some(guard)
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(ConnectError::Cancelled)
+    }
+
+    pub(crate) fn supervised(mut self) -> Self {
+        // The supervisor already holds these revisions during each poll.
+        // Reborrowing one here could wait behind a writer waiting for it.
+        self.sign_in_sources.clear();
+        self
+    }
+
     /// What a session opened with this login records of it.
     pub fn saved(&self) -> SavedHost {
         SavedHost {
@@ -72,6 +130,7 @@ impl Login {
         host: &HostId,
         local_user: &UserName,
     ) -> Result<Self, LoginError> {
+        let hosts = book.changes();
         let (mut target, identity) = {
             let inventory = book.reading().await;
             (
@@ -79,6 +138,7 @@ impl Login {
                 inventory.identity(host)?,
             )
         };
+        let vault_revision = identity.is_some().then(|| vault.sign_in_changes());
         let credentials = match &identity {
             Some(identity) => vault.credentials(identity.as_str()).await?,
             None => Credentials::default(),
@@ -91,12 +151,12 @@ impl Login {
                 destination.port,
             )?;
         }
-        Ok(Self {
-            host: host.clone(),
-            target,
-            identity,
-            credentials: Arc::new(credentials),
-        })
+        let mut login = Self::new(host.clone(), target, identity, Arc::new(credentials));
+        login.sign_in_sources.push(SignInSource {
+            changes: hosts,
+            stable: true,
+        });
+        Ok(login.with_sign_in_sources(vault_revision))
     }
 }
 
@@ -163,12 +223,61 @@ pub struct Connections {
     gates: Mutex<HashMap<HostId, Arc<HostGate>>>,
 }
 
-#[derive(Default)]
 pub(crate) struct HostGate {
+    slots: Arc<Semaphore>,
     pub(crate) dialing: tokio::sync::Mutex<()>,
     /// Odd epochs are disabled. Enable advances the epoch too, so an
     /// earlier pending acquisition cannot publish after re-enabling.
     pub(crate) mode: watch::Sender<u64>,
+}
+
+impl Default for HostGate {
+    fn default() -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(CONNECTS_PER_HOST)),
+            dialing: tokio::sync::Mutex::default(),
+            mode: watch::Sender::default(),
+        }
+    }
+}
+
+/// Admission to one saved host's SSH authentication. Released before
+/// opening session channels, or as soon as the authentication is dropped.
+pub struct DialPermit<'a> {
+    connector: &'a dyn SshConnector,
+    host: &'a HostId,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl std::fmt::Debug for DialPermit<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DialPermit").finish_non_exhaustive()
+    }
+}
+
+impl DialPermit<'_> {
+    pub(crate) async fn connect(
+        self,
+        login: &Login,
+        prompter: Arc<dyn Prompter>,
+        credentials: Arc<Credentials>,
+        forward_agent: bool,
+    ) -> Result<Arc<dyn SshConnection>, ConnectError> {
+        if self.host != &login.host {
+            return Err(ConnectError::Cancelled);
+        }
+        let connect = async {
+            self.connector
+                .connection(&login.target, prompter, credentials, forward_agent)
+                .await
+        };
+        let mut connect = std::pin::pin!(connect);
+        poll_fn(|cx| {
+            let _authorized = login.sign_in_guards()?;
+            connect.as_mut().poll(cx)
+        })
+        .await
+    }
 }
 
 impl std::fmt::Debug for Connections {
@@ -244,18 +353,26 @@ impl Connections {
         E: From<ConnectError>,
     {
         let gate = self.gate(&login.host);
-        let _one_login = gate.dialing.lock().await;
         let mut mode = gate.mode.subscribe();
-        let admitted = {
-            let mode = mode.borrow_and_update();
-            if !mode.is_multiple_of(2) {
+        let admitted = *mode.borrow_and_update();
+        if !admitted.is_multiple_of(2) {
+            return Err(ConnectError::HostDisabled.into());
+        }
+        let _one_login = tokio::select! {
+            biased;
+            _ = mode.changed() => return Err(ConnectError::HostDisabled.into()),
+            guard = gate.dialing.lock() => guard,
+        };
+        {
+            let _authorized = login.sign_in_guards()?;
+            let current = mode.borrow();
+            if *current != admitted {
                 return Err(ConnectError::HostDisabled.into());
             }
             if let Some(connection) = self.find(login) {
                 return Ok(connection);
             }
-            *mode
-        };
+        }
         let connection = tokio::select! {
             biased;
             _ = mode.changed() => return Err(ConnectError::HostDisabled.into()),
@@ -275,14 +392,34 @@ impl Connections {
         )
     }
 
+    /// Waits for admission in arrival order. The caller can drop the wait.
+    ///
+    /// # Panics
+    ///
+    /// If the internal semaphore is closed. It stays open for the lifetime
+    /// of the registry.
+    pub async fn reserve_dial<'a>(&'a self, host: &'a HostId) -> DialPermit<'a> {
+        let slots = Arc::clone(&self.gate(host).slots);
+        let slot = slots
+            .acquire_owned()
+            .await
+            .expect("dial slots are never closed");
+        DialPermit {
+            connector: self.connector.as_ref(),
+            host,
+            _slot: slot,
+        }
+    }
+
     pub(crate) async fn connect(
         &self,
         login: &Login,
         prompter: Arc<dyn Prompter>,
         credentials: Arc<Credentials>,
     ) -> Result<Arc<dyn SshConnection>, ConnectError> {
-        self.connector
-            .connection(&login.target, prompter, credentials, false)
+        self.reserve_dial(&login.host)
+            .await
+            .connect(login, prompter, credentials, false)
             .await
     }
 

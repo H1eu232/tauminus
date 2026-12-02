@@ -27,6 +27,8 @@ const COMMANDS: &[&str] = &[
     "session_close",
     "ssh_open",
     "ssh_prompt_reply",
+    "host_open_begin",
+    "host_open_cancel",
     "hosts_list",
     "link_status",
     "link_reconnect",

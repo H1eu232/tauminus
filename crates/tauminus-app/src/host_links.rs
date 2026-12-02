@@ -526,7 +526,7 @@ async fn dial(
             })
             .collect::<Option<Vec<_>>>()
     };
-    let login = source.login(host).await?;
+    let login = source.login(host).await?.supervised();
     let changed = || LinkFailure {
         kind: Failure::Passing,
         reason: "Host configuration changed during sign-in".into(),

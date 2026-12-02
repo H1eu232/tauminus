@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tauri::ipc::{CallbackFn, InvokeBody};
 use tauri::test::{INVOKE_KEY, get_ipc_response, mock_builder, mock_context, noop_assets};
 use tauri::webview::InvokeRequest;
-use tauri::{App, WebviewWindowBuilder};
+use tauri::{App, Manager as _, WebviewWindow, WebviewWindowBuilder};
 
 use crate::{Paths, install, specta_builder};
 
@@ -76,8 +76,16 @@ fn call(app: &App<tauri::test::MockRuntime>, cmd: &str, args: Value) -> Result<V
             .build()
             .unwrap(),
     };
+    call_from(&webview, cmd, args)
+}
+
+fn call_from(
+    webview: &WebviewWindow<tauri::test::MockRuntime>,
+    cmd: &str,
+    args: Value,
+) -> Result<Value, Value> {
     get_ipc_response(
-        &webview,
+        webview,
         InvokeRequest {
             cmd: cmd.into(),
             callback: CallbackFn(0),
@@ -96,6 +104,100 @@ fn call(app: &App<tauri::test::MockRuntime>, cmd: &str, args: Value) -> Result<V
         },
     )
     .map(|body| body.deserialize::<Value>().unwrap())
+}
+
+#[test]
+fn pending_saved_host_commands_share_admission_and_settle_without_a_prompt() {
+    use crate::host_opens::PendingOpens;
+    use std::time::{Duration, Instant};
+
+    let (app, _dir) = app("pending-host-open");
+    let inserted = call(
+        &app,
+        "host_save",
+        json!({"host": {"label": "db", "address": "db.invalid"}}),
+    )
+    .unwrap();
+    let id = inserted["hosts"][0]["id"].as_str().unwrap();
+    let host = tauminus_domain::HostId::parse(id).unwrap();
+    let connections = app.state::<Arc<tauminus_app::Connections>>();
+    let webview = app.get_webview_window("main").unwrap();
+    let mut full = tauri::async_runtime::block_on(async {
+        let mut permits = Vec::new();
+        for _ in 0..6 {
+            permits.push(connections.reserve_dial(&host).await);
+        }
+        permits
+    });
+    let opens = app.state::<PendingOpens>();
+    let begin = |kind| {
+        let id = call(&app, "host_open_begin", json!({"hostId": id, "kind": kind})).unwrap();
+        serde_json::from_value::<u32>(id).unwrap()
+    };
+    let shell_args = |attempt| {
+        json!({
+            "id": id, "attempt": attempt, "size": {"cols": 80, "rows": 24},
+            "onOutput": "__CHANNEL__:1", "onExit": "__CHANNEL__:2", "onPrompt": "__CHANNEL__:3"
+        })
+    };
+    let wait_for_claim = |ticket| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !opens.is_claimed(ticket) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        opens.is_claimed(ticket)
+    };
+    let before_invoke = begin("shell");
+    assert_eq!(
+        call(&app, "host_open_cancel", json!({"attempt": before_invoke})),
+        Ok(json!(true))
+    );
+    let cancelled = call(&app, "host_connect", shell_args(before_invoke)).unwrap_err();
+    assert_eq!(cancelled["code"], "cancelled");
+
+    let seventh = begin("shell");
+    let result = std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| call_from(&webview, "host_connect", shell_args(seventh)));
+        let claimed = wait_for_claim(seventh);
+        let cancelled = call(&app, "host_open_cancel", json!({"attempt": seventh}));
+        if !claimed || cancelled != Ok(json!(true)) {
+            opens.cancel_all();
+        }
+        assert!(claimed, "shell must be waiting in the backend");
+        assert_eq!(cancelled, Ok(json!(true)));
+        waiter.join().unwrap()
+    })
+    .unwrap_err();
+    assert_eq!(result["code"], "cancelled");
+
+    let next = begin("tmux");
+    let result = std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            call_from(
+                &webview,
+                "tmux_open",
+                json!({
+                    "id": id, "attempt": next, "size": {"cols": 80, "rows": 24},
+                    "onTopology": "__CHANNEL__:4", "onPrompt": "__CHANNEL__:5"
+                }),
+            )
+        });
+        let claimed = wait_for_claim(next);
+        let removed = call(&app, "host_delete", json!({"id": id}));
+        drop(full.pop());
+        assert!(claimed, "tmux must be waiting in the same backend queue");
+        assert!(removed.is_ok());
+        waiter.join().unwrap()
+    })
+    .unwrap_err();
+    assert_eq!(
+        result["code"], "invalid_argument",
+        "host must resolve after admission"
+    );
+    assert_eq!(
+        call(&app, "host_open_cancel", json!({"attempt": next})),
+        Ok(json!(false))
+    );
 }
 
 #[test]

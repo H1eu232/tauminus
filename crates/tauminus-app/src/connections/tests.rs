@@ -154,3 +154,59 @@ async fn acquired_connections_never_forward_the_agent() {
     let _forward = connections.acquire(&agent, prompter()).await.unwrap();
     assert_eq!(*connector.logins.lock().unwrap(), [false]);
 }
+
+#[tokio::test]
+async fn a_shared_dial_queued_before_disable_cannot_start_after_enable() {
+    let connector = Arc::new(FakeConnector::default());
+    let connections = registry(&connector);
+    let db = login("db", "db.internal");
+    let gate = connections.gate(&db.host);
+    let one_login = gate.dialing.lock().await;
+    let mut queued = std::pin::pin!(connections.acquire(&db, prompter()));
+    poll_fn(|cx| {
+        assert!(queued.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    connections.set_disabled(&db.host, true);
+    connections.set_disabled(&db.host, false);
+    drop(one_login);
+    assert!(matches!(queued.await, Err(ConnectError::HostDisabled)));
+    assert_eq!(connector.logins(), 0);
+}
+
+#[tokio::test]
+async fn a_delayed_shared_acquisition_does_not_reuse_a_stale_login() {
+    let connector = Arc::new(FakeConnector::default());
+    let connections = registry(&connector);
+    let db = login("db", "db.internal");
+    let live = connections.acquire(&db, prompter()).await.unwrap();
+    let (revision, changed) = watch::channel(0);
+    let checked = db.with_sign_in_sources([changed]);
+    let gate = connections.gate(&checked.host);
+    let one_login = gate.dialing.lock().await;
+    let mut queued = std::pin::pin!(connections.acquire(&checked, prompter()));
+    poll_fn(|cx| {
+        assert!(queued.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    revision.send_replace(2);
+    drop(one_login);
+    assert!(matches!(queued.await, Err(ConnectError::Cancelled)));
+    assert!(live.is_open());
+    assert_eq!(connector.logins(), 1);
+}
+
+#[tokio::test]
+async fn authorization_being_edited_cannot_start_a_dial() {
+    let connector = Arc::new(FakeConnector::default());
+    let connections = registry(&connector);
+    let (_revision, changed) = watch::channel(1);
+    let db = login("db", "db.internal").with_sign_in_sources([changed]);
+    assert!(matches!(
+        connections.acquire(&db, prompter()).await,
+        Err(ConnectError::Cancelled)
+    ));
+    assert_eq!(connector.logins(), 0);
+}

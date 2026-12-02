@@ -270,6 +270,7 @@ export class TerminalController {
   #connectedAt = 0;
   /** Counts opens; an open's callbacks act only while it is the latest. */
   #openEpoch = 0;
+  #openingAbort: AbortController | undefined;
   /** The host whose reconnect slot this pane holds, while it holds one. */
   #slot: string | undefined;
   /** A try that came from a wake, not the timer: it does not count. */
@@ -567,9 +568,8 @@ export class TerminalController {
     clearTimeout(this.#reconnectTimer);
     this.#reconnectTimer = undefined;
     this.#reconnects = 0;
-    // A try still in flight is closed when it opens, and its questions
-    // are withdrawn.
     this.#openEpoch += 1;
+    this.#openingAbort?.abort();
     this.#opening = false;
     this.#settleOpened?.(undefined);
     for (const pending of this.#prompts.splice(0)) pending.resolve(CANCEL);
@@ -1389,6 +1389,7 @@ export class TerminalController {
     globalThis.removeEventListener?.("online", this.#onWake);
     globalThis.removeEventListener?.("focus", this.#onWake);
     this.#openEpoch += 1;
+    this.#openingAbort?.abort();
     this.#leaveLine();
     this.#retireWebgl();
     this.#guard?.dispose();
@@ -1420,11 +1421,13 @@ export class TerminalController {
   }
 
   #open(): void {
-    // The slot is this connect's until it settles, even if the pane stops
-    // waiting for it: the backend keeps signing in until then.
+    // Only a settled open confirms that its reconnect slot is free.
     const slot = this.#slot;
     this.#slot = undefined;
+    const abort = new AbortController();
+    this.#openingAbort = abort;
     const release = () => {
+      if (this.#openingAbort === abort) this.#openingAbort = undefined;
       if (slot !== undefined) freeSlot(slot);
     };
     const epoch = ++this.#openEpoch;
@@ -1442,8 +1445,12 @@ export class TerminalController {
     this.#sessions
       .open(this.spec, this.#sentSize, {
         ...(this.#tmux ? { tmux: this.#tmux } : {}),
-        onPrompt: (prompt, withdrawn) => this.#ask(prompt, withdrawn),
-        onOutput: (data) => this.#write(data),
+        signal: abort.signal,
+        onPrompt: (prompt, withdrawn) =>
+          current() ? this.#ask(prompt, withdrawn) : Promise.resolve(CANCEL),
+        onOutput: (data) => {
+          if (current()) this.#write(data);
+        },
         onExit: (code, lost) => {
           ended = true;
           if (!current()) return;

@@ -37,7 +37,7 @@ export const commands = {
 	 *  (before 3.2, a split window, not UTF-8): the view joins it the plain
 	 *  way instead.
 	 */
-	tmuxOpen: (id: string, size: GridSize, onTopology: Channel<TopologyView>, onPrompt: Channel<PromptRequest>) => typedError<TmuxOpenedView, CommandError>(__TAURI_INVOKE("tmux_open", { id, size, onTopology, onPrompt })),
+	tmuxOpen: (id: string, attempt: number, size: GridSize, onTopology: Channel<TopologyView>, onPrompt: Channel<PromptRequest>) => typedError<TmuxOpenedView, CommandError>(__TAURI_INVOKE("tmux_open", { id, attempt, size, onTopology, onPrompt })),
 	/**  Shows `pane` of control client `control` in a session of its own. */
 	tmuxPaneAttach: (control: number, pane: number, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("tmux_pane_attach", { control, pane, size, onOutput, onExit })),
 	/**  A new tmux window; it comes back as a topology event. */
@@ -83,6 +83,8 @@ export const commands = {
 	sshOpen: (target: SshTargetSpec, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("ssh_open", { target, size, onOutput, onExit, onPrompt })),
 	/**  Answers a prompt. Returns false when the prompt is no longer waiting. */
 	sshPromptReply: (id: number, answer: AnswerSpec) => __TAURI_INVOKE<boolean>("ssh_prompt_reply", { id, answer }),
+	hostOpenBegin: (hostId: string, kind: HostOpenKind) => typedError<number, CommandError>(__TAURI_INVOKE("host_open_begin", { hostId, kind })),
+	hostOpenCancel: (attempt: number) => __TAURI_INVOKE<boolean>("host_open_cancel", { attempt }),
 	hostsList: () => typedError<HostsView, CommandError>(__TAURI_INVOKE("hosts_list")),
 	linkStatus: (id: string, onStatus: Channel<LinkView>) => typedError<null, CommandError>(__TAURI_INVOKE("link_status", { id, onStatus })),
 	linkReconnect: (id: string, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("link_reconnect", { id, onPrompt })),
@@ -300,7 +302,7 @@ export const commands = {
 	 */
 	updateInstall: (onProgress: Channel<number>) => typedError<null, CommandError>(__TAURI_INVOKE("update_install", { onProgress })),
 	/**  Connects to a saved host, with its settings and its groups' applied. */
-	hostConnect: (id: string, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("host_connect", { id, size, onOutput, onExit, onPrompt })),
+	hostConnect: (id: string, attempt: number, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("host_connect", { id, attempt, size, onOutput, onExit, onPrompt })),
 	/**
 	 *  Starts a saved rule, reusing a live connection to its host or logging
 	 *  in, with any question on `on_prompt`. Returns the port listening. A
@@ -1020,6 +1022,8 @@ export type HostInput = {
 	/**  Absent is SSH. */
 	protocol?: ProtocolSpec,
 };
+
+export type HostOpenKind = "shell" | "tmux";
 
 export type HostView = {
 	id: string,

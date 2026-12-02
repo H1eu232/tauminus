@@ -9,6 +9,7 @@ import {
   type EndpointSpec,
   type ErrorCode,
   type GridSize,
+  type HostOpenKind,
   type PaneLaunchSpec,
   type PromptKind,
   type PromptRequest,
@@ -135,6 +136,8 @@ export interface SessionEvents {
   onExit(exitCode: number | null, lost?: boolean): void;
   /** Called for each question an SSH connect raises. Without it, every prompt is declined. */
   onPrompt?: PromptHandler;
+  /** Stops a pending saved-host open. An opened session is closed separately. */
+  signal?: AbortSignal;
   /** For a `tmux` session that starts its control client. */
   tmux?: TmuxEvents;
 }
@@ -186,38 +189,84 @@ async function done(result: CommandResult<null>): Promise<void> {
 }
 
 const CANCEL: AnswerSpec = { kind: "cancel" };
+const MAX_PENDING_TOPOLOGY = 256;
+
+function openCancelled(): SessionCommandError {
+  return new SessionCommandError({ code: "cancelled", message: "Connection cancelled" });
+}
+
+function topologyOverflow(): SessionCommandError {
+  return new SessionCommandError({ code: "busy", message: "The tmux windows changed too quickly" });
+}
+
+function openCleanupFailed(error: unknown): void {
+  console.warn("connection cleanup failed", error);
+}
+
+async function withHostOpen<T>(
+  hostId: string,
+  kind: HostOpenKind,
+  signal: AbortSignal | undefined,
+  open: (attempt: number) => CommandResult<T>,
+): CommandResult<T> {
+  if (signal?.aborted) throw openCancelled();
+  const attempt = await unwrap(commands.hostOpenBegin(hostId, kind));
+  const cancel = () => commands.hostOpenCancel(attempt).catch(openCleanupFailed);
+  if (signal?.aborted) {
+    await cancel();
+    throw openCancelled();
+  }
+  const abort = () => void cancel();
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    return await open(attempt);
+  } catch (error) {
+    // The IPC call can fail before the backend claims this ticket.
+    await cancel();
+    throw error;
+  } finally {
+    signal?.removeEventListener("abort", abort);
+  }
+}
 
 export const tauriSessions: SessionClient = {
   async open(spec, size, events) {
-    const output = new Channel<ArrayBuffer>();
-    output.onmessage = (buffer) => events.onOutput(new Uint8Array(buffer));
-    const exit = new Channel<SessionExit>();
-    exit.onmessage = (event) => events.onExit(event.exitCode, event.lost);
-
     if (spec.kind === "unavailable") {
       throw new SessionCommandError({ code: "not_found", message: spec.message });
     }
+    const channels = () => {
+      const output = new Channel<ArrayBuffer>();
+      output.onmessage = (buffer) => events.onOutput(new Uint8Array(buffer));
+      const exit = new Channel<SessionExit>();
+      exit.onmessage = (event) => events.onExit(event.exitCode, event.lost);
+      return [output, exit] as const;
+    };
     const prompts = () => promptChannel(events.onPrompt);
     let opening: CommandResult<number>;
     if (spec.kind === "tmux" && spec.control !== undefined && spec.pane !== undefined) {
-      opening = commands.tmuxPaneAttach(spec.control, spec.pane, size, output, exit);
+      opening = commands.tmuxPaneAttach(spec.control, spec.pane, size, ...channels());
     } else if (spec.kind === "tmux") {
-      opening = openTmux(spec.hostId, size, output, exit, prompts(), events.tmux);
+      opening = openTmux(spec.hostId, size, channels, events);
     } else if (spec.kind === "local") {
-      opening = commands.sessionOpen(size, output, exit);
+      opening = commands.sessionOpen(size, ...channels());
     } else if (spec.kind === "telnet") {
-      opening = commands.telnetConnect(spec.hostId, size, output, exit);
+      opening = commands.telnetConnect(spec.hostId, size, ...channels());
     } else if (spec.kind === "serial") {
-      opening = commands.serialOpen(spec.port, output, exit);
+      opening = commands.serialOpen(spec.port, ...channels());
+    } else if (spec.kind === "mosh") {
+      opening = commands.moshConnect(spec.hostId, size, ...channels(), prompts());
+    } else if (spec.kind === "host") {
+      opening = withHostOpen(spec.hostId, "shell", events.signal, (attempt) =>
+        commands.hostConnect(spec.hostId, attempt, size, ...channels(), prompts()),
+      );
     } else {
-      opening =
-        spec.kind === "mosh"
-          ? commands.moshConnect(spec.hostId, size, output, exit, prompts())
-          : spec.kind === "host"
-            ? commands.hostConnect(spec.hostId, size, output, exit, prompts())
-            : commands.sshOpen(spec.target, size, output, exit, prompts());
+      opening = commands.sshOpen(spec.target, size, ...channels(), prompts());
     }
     const id = await unwrap(opening);
+    if (events.signal?.aborted && (spec.kind === "host" || spec.kind === "tmux")) {
+      await commands.sessionClose(id).catch(openCleanupFailed);
+      throw openCancelled();
+    }
     return {
       id,
       write: (data) => done(commands.sessionWrite(id, data)),
@@ -240,37 +289,79 @@ export const tauriSessions: SessionClient = {
 async function openTmux(
   hostId: string,
   size: GridSize,
-  output: Channel<ArrayBuffer>,
-  exit: Channel<SessionExit>,
-  prompts: Channel<PromptRequest>,
-  tmux: TmuxEvents | undefined,
+  channels: () => readonly [Channel<ArrayBuffer>, Channel<SessionExit>],
+  { onPrompt, signal, tmux }: SessionEvents,
 ): CommandResult<number> {
-  const topology = new Channel<TopologyView>();
-  topology.onmessage = (event) => tmux?.topology(event);
-  const opened = await commands.tmuxOpen(hostId, size, topology, prompts);
+  const publish = (event: TopologyView) => tmux?.topology(event);
+  const pending: TopologyView[] = [];
+  let overflow = false;
+  const buffer = (event: TopologyView) => {
+    if (pending.length === MAX_PENDING_TOPOLOGY) overflow = true;
+    else pending.push(event);
+  };
+  let adopted = false;
+  let receive: ((event: TopologyView) => void) | undefined = buffer;
+  const deliver = (event: TopologyView) => {
+    if (adopted || !signal?.aborted) receive?.(event);
+  };
+  const opened = await withHostOpen(hostId, "tmux", signal, (attempt) => {
+    const topology = new Channel<TopologyView>();
+    topology.onmessage = deliver;
+    return commands.tmuxOpen(hostId, attempt, size, topology, promptChannel(onPrompt));
+  });
   if (opened.status === "error") {
+    receive = undefined;
+    pending.length = 0;
+    if (signal?.aborted) throw openCancelled();
     if (opened.error.code !== "unsupported") return opened;
     tmux?.fellBack(opened.error.message);
-    return commands.hostConnect(hostId, size, output, exit, prompts);
+    return withHostOpen(hostId, "shell", signal, (attempt) =>
+      commands.hostConnect(hostId, attempt, size, ...channels(), promptChannel(onPrompt)),
+    );
   }
-  const [first, ...rest] = opened.data.windows;
-  if (!first) {
-    return {
-      status: "error",
-      error: { code: "not_found", message: "the tmux session has no window" },
+  const { control, windows } = opened.data;
+  let detaching: Promise<unknown> | undefined;
+  const detach = () => (detaching ??= commands.tmuxDetach(control).catch(openCleanupFailed));
+  const abort = () => void detach();
+  try {
+    if (signal?.aborted) throw openCancelled();
+    if (overflow) throw topologyOverflow();
+    const [first, ...rest] = windows;
+    if (!first) {
+      return {
+        status: "error",
+        error: { code: "not_found", message: "the tmux session has no window" },
+      };
+    }
+    receive = (event) => {
+      buffer(event);
+      if (overflow) void detach();
     };
+    signal?.addEventListener("abort", abort, { once: true });
+    const attached = await commands.tmuxPaneAttach(control, first.pane, size, ...channels());
+    if (signal?.aborted || overflow) {
+      if (attached.status === "ok")
+        await commands.sessionClose(attached.data).catch(openCleanupFailed);
+      if (overflow) throw topologyOverflow();
+      throw openCancelled();
+    }
+    if (attached.status === "ok") {
+      signal?.removeEventListener("abort", abort);
+      tmux?.opened(control, first, rest);
+      adopted = true;
+      receive = publish;
+      for (const event of pending) deliver(event);
+    }
+    return attached;
+  } finally {
+    signal?.removeEventListener("abort", abort);
+    pending.length = 0;
+    // A client no tab shows would stay attached, holding window sizes.
+    if (!adopted) {
+      receive = undefined;
+      await detach();
+    }
   }
-  tmux?.opened(opened.data.control, first, rest);
-  const attached = await commands.tmuxPaneAttach(
-    opened.data.control,
-    first.pane,
-    size,
-    output,
-    exit,
-  );
-  // A client no tab shows would stay attached, holding window sizes.
-  if (attached.status === "error") await commands.tmuxDetach(opened.data.control);
-  return attached;
 }
 
 /** What the app asks of a tmux session shown as tabs. */

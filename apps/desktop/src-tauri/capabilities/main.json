@@ -25,6 +25,8 @@
     "allow-session-close",
     "allow-ssh-open",
     "allow-ssh-prompt-reply",
+    "allow-host-open-begin",
+    "allow-host-open-cancel",
     "allow-hosts-list",
     "allow-snippets-list",
     "allow-snippet-save",

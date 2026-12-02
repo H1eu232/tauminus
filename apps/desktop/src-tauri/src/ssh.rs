@@ -12,7 +12,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauminus_app::ports::{Answer, BoxFuture, ConnectError, Credentials, Prompt, Prompter};
-use tauminus_app::{Forwards, Login, LoginError, SshOpenError, SshSessions};
+use tauminus_app::{
+    Connections, Forwards, Login, LoginError, SessionManager, SshOpenError, SshSessions,
+};
 use tauminus_domain::{
     AuthMethod, AuthOptions, Endpoint, HostName, IdentityAgent, Route, SshTarget, UserName,
 };
@@ -21,6 +23,7 @@ use tauri::ipc::Channel;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
+use crate::host_opens::{HostOpenKind, PendingOpens, check_saved_host, parse_host};
 use crate::ipc::{
     ChannelSink, CommandError, ErrorCode, GridSize, OutputChunk, SessionExit, SessionHandle,
 };
@@ -549,43 +552,51 @@ pub(crate) async fn ssh_open(
 /// Connects to a saved host, with its settings and its groups' applied.
 #[tauri::command]
 #[specta::specta]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Tauri passes each IPC argument separately"
-)]
 pub(crate) async fn host_connect<R: tauri::Runtime>(
-    // The sync gate and the forwards, past specta's ten arguments.
     app: tauri::AppHandle<R>,
-    ssh: State<'_, SshSessions>,
-    broker: State<'_, Arc<PromptBroker>>,
-    hosts: State<'_, crate::hosts::Hosts>,
-    vault: State<'_, Arc<tauminus_app::vault::Vault>>,
     id: String,
+    attempt: u32,
     size: GridSize,
     on_output: Channel<OutputChunk>,
     on_exit: Channel<SessionExit>,
     on_prompt: Channel<PromptRequest>,
 ) -> Result<SessionHandle, CommandError> {
     use tauri::Manager as _;
+    let host = parse_host(&id)?;
+    let opens = app.state::<PendingOpens>();
+    let opening = opens.claim(attempt, &host, HostOpenKind::Shell)?;
+    let size = size.try_into()?;
+    let connections = app.state::<Arc<Connections>>();
     let gate = app.state::<crate::sync::Gate>();
     let forwards = app.state::<Arc<Forwards>>();
-    // Before resolving: an edit that moves the host from here on voids
-    // the rules that would start with it on what was resolved.
-    let mark = tauminus_domain::HostId::parse(&id)
-        .ok()
-        .map(|host| forwards.host_mark(&host));
-    let login = login(&hosts, &vault, &gate, &id).await?;
-    let prompter = prompter(&broker, on_prompt);
-    let sink = ChannelSink {
-        output: on_output,
-        exit: on_exit,
-    };
-    let session = ssh
-        .open_saved(&login, size.try_into()?, sink, Arc::clone(&prompter))
+    let hosts = app.state::<crate::hosts::Hosts>();
+    let vault = app.state::<Arc<tauminus_app::vault::Vault>>();
+    let broker = app.state::<Arc<PromptBroker>>();
+    let ssh = app.state::<SshSessions>();
+    let sessions = app.state::<Arc<SessionManager>>();
+    let (session, login, mark, prompter) = opening
+        .run(
+            async {
+                check_saved_host(&hosts, &host).await?;
+                let dial = connections.reserve_dial(&host).await;
+                let mark = forwards.host_mark(&host);
+                let login = login(&hosts, &vault, &gate, &id).await?;
+                let prompter = prompter(&broker, on_prompt);
+                let sink = ChannelSink {
+                    output: on_output,
+                    exit: on_exit,
+                };
+                let session = ssh
+                    .open_saved(dial, &login, size, sink, Arc::clone(&prompter))
+                    .await?;
+                Ok((session, login, mark, prompter))
+            },
+            |(session, ..)| {
+                let _ = sessions.close(*session);
+            },
+        )
         .await?;
-    if let Some(mark) = mark {
-        crate::forwards::start_with_host(&hosts, &gate, &forwards, login, mark, prompter);
-    }
+    crate::forwards::start_with_host(&hosts, &gate, &forwards, login, mark, prompter);
     SessionHandle::try_from(session)
 }
 
@@ -609,6 +620,7 @@ pub(crate) async fn login(
             LoginError::Name(error) => invalid(&error),
         })?;
     // After the read: a sync that saved what was read noted it first.
+    let login = login.with_sign_in_sources(gate.sign_in_changes());
     gate.check(hosts, &id).await?;
     Ok(login)
 }

@@ -10,11 +10,12 @@ use std::time::Duration;
 use tauminus_domain::{SshTarget, TmuxSession};
 
 use super::*;
-use crate::SessionConfig;
 use crate::fakes::{login, prompter};
 use crate::ports::{
-    BoxFuture, Credentials, ForwardHandle, ScriptOutcome, SftpPort, SshConnection, TunnelError,
+    BoxFuture, Credentials, ForwardHandle, ScriptOutcome, SftpPort, SshConnection, SshConnector,
+    TunnelError,
 };
+use crate::{Connections, SessionConfig};
 
 /// What the fake tmux holds, and what it was sent.
 #[derive(Default)]
@@ -296,6 +297,7 @@ impl Sink {
 struct World {
     tmux: FakeTmux,
     tmuxes: TmuxSessions,
+    connections: Connections,
     sessions: Arc<SessionManager>,
     topology: Topology,
 }
@@ -304,7 +306,8 @@ fn world(version: &str, windows: &[&str]) -> World {
     let tmux = FakeTmux::new(version, windows);
     let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
     World {
-        tmuxes: TmuxSessions::new(Arc::new(Connector(tmux.clone())), Arc::clone(&sessions)),
+        tmuxes: TmuxSessions::new(Arc::clone(&sessions)),
+        connections: Connections::new(Arc::new(Connector(tmux.clone()))),
         tmux,
         sessions,
         topology: Topology::default(),
@@ -319,9 +322,12 @@ fn work_login() -> Login {
 
 impl World {
     async fn open(&self) -> Result<Opened, TmuxError> {
+        let login = work_login();
+        let dial = self.connections.reserve_dial(&login.host).await;
         self.tmuxes
             .open(
-                &work_login(),
+                dial,
+                &login,
                 TerminalSize::new(100, 30).unwrap(),
                 prompter(),
                 self.topology.clone(),
@@ -675,7 +681,8 @@ async fn an_attach_the_session_table_refuses_leaves_the_pane_to_show_later() {
         ..SessionConfig::default()
     }));
     let world = World {
-        tmuxes: TmuxSessions::new(Arc::new(Connector(tmux.clone())), Arc::clone(&sessions)),
+        tmuxes: TmuxSessions::new(Arc::clone(&sessions)),
+        connections: Connections::new(Arc::new(Connector(tmux.clone()))),
         tmux,
         sessions,
         topology: Topology::default(),
@@ -798,6 +805,7 @@ async fn a_host_without_a_tmux_session_or_utf_8_is_refused() {
     let error = world
         .tmuxes
         .open(
+            world.connections.reserve_dial(&plain.host).await,
             &plain,
             TerminalSize::default(),
             prompter(),
@@ -811,6 +819,7 @@ async fn a_host_without_a_tmux_session_or_utf_8_is_refused() {
     let error = world
         .tmuxes
         .open(
+            world.connections.reserve_dial(&plain.host).await,
             &plain,
             TerminalSize::default(),
             prompter(),
@@ -1003,11 +1012,14 @@ mod real {
         let socket = format!("tauminus-flood-{}", std::process::id());
         let _server = Server::new(socket.clone());
         let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
-        let tmuxes = TmuxSessions::new(Arc::new(LocalConnector(socket)), Arc::clone(&sessions));
+        let tmuxes = TmuxSessions::new(Arc::clone(&sessions));
+        let connections = Connections::new(Arc::new(LocalConnector(socket)));
+        let login = work_login();
+        let dial = connections.reserve_dial(&login.host).await;
         let topology = Topology::default();
         let size = TerminalSize::new(100, 30).unwrap();
         let opened = tmuxes
-            .open(&work_login(), size, prompter(), topology.clone())
+            .open(dial, &login, size, prompter(), topology.clone())
             .await
             .unwrap();
         let flood = Sink::default();
@@ -1081,11 +1093,15 @@ mod real {
         let socket = format!("tauminus-test-{}", std::process::id());
         let _server = Server::new(socket.clone());
         let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
-        let tmuxes = TmuxSessions::new(Arc::new(LocalConnector(socket)), Arc::clone(&sessions));
+        let tmuxes = TmuxSessions::new(Arc::clone(&sessions));
+        let connections = Connections::new(Arc::new(LocalConnector(socket)));
+        let login = work_login();
+        let dial = connections.reserve_dial(&login.host).await;
         let topology = Topology::default();
         let opened = tmuxes
             .open(
-                &work_login(),
+                dial,
+                &login,
                 TerminalSize::new(100, 30).unwrap(),
                 prompter(),
                 topology.clone(),

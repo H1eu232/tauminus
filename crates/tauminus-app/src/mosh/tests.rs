@@ -122,12 +122,12 @@ fn login(route: Route) -> Login {
         22,
     )
     .unwrap();
-    Login {
-        host: HostId::parse("db").unwrap(),
-        target: SshTarget::new(destination, vec![], route, AuthOptions::default()).unwrap(),
-        identity: None,
-        credentials: Arc::default(),
-    }
+    Login::new(
+        HostId::parse("db").unwrap(),
+        SshTarget::new(destination, vec![], route, AuthOptions::default()).unwrap(),
+        None,
+        Arc::default(),
+    )
 }
 
 fn sessions(output: &str) -> (MoshSessions, Arc<ScriptedServer>, Arc<RecordingClient>) {

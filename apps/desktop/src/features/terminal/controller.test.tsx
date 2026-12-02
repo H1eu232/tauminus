@@ -425,8 +425,11 @@ describe("TerminalController with TerminalView", () => {
       }
       for (const { sessions } of panes) sessions.events.onExit(null, true);
       for (const { controller } of panes) controller.reconnectNow();
-      // The backend is still signing in for the stopped pane.
+      const signal = panes[0]?.sessions.events.signal;
+      expect(signal?.aborted).toBe(false);
       panes[0]?.controller.stopReconnecting();
+      expect(signal?.aborted).toBe(true);
+      // The slot is held until the backend settles the open.
       await vi.advanceTimersByTimeAsync(0);
       expect(panes[6]?.sessions.opened).toHaveLength(1);
       panes[0]?.sessions.resolveOpen();
@@ -771,8 +774,10 @@ describe("TerminalController with TerminalView", () => {
     expect(controller.getPrompt()).toBeUndefined();
 
     controller.retry();
+    const signal = sessions.events.signal;
     const later = sessions.events.onPrompt?.({ kind: "password", endpoint: "a@db" });
     controller.dispose();
+    expect(signal?.aborted).toBe(true);
     await expect(later).resolves.toEqual({ kind: "cancel" });
   });
 

@@ -1120,12 +1120,12 @@ pub(crate) fn login(id: &str, address: &str) -> Login {
         22,
     )
     .unwrap();
-    Login {
-        host: HostId::parse(id).unwrap(),
-        target: SshTarget::new(destination, vec![], Route::Direct, AuthOptions::default()).unwrap(),
-        identity: None,
-        credentials: Arc::default(),
-    }
+    Login::new(
+        HostId::parse(id).unwrap(),
+        SshTarget::new(destination, vec![], Route::Direct, AuthOptions::default()).unwrap(),
+        None,
+        Arc::default(),
+    )
 }
 
 /// A host list in memory.

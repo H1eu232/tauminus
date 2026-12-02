@@ -30,10 +30,10 @@ use thiserror::Error;
 use tokio::sync::{Notify, mpsc, oneshot};
 use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::connections::Login;
+use crate::connections::{DialPermit, Login};
 use crate::ports::{
-    ConnectError, OutputSink, Prompter, SinkClosed, SshConnector, TerminalEvent, TerminalInput,
-    TerminalStream, Terminator,
+    ConnectError, OutputSink, Prompter, SinkClosed, TerminalEvent, TerminalInput, TerminalStream,
+    Terminator,
 };
 use crate::session::{SessionError, SessionManager};
 
@@ -116,7 +116,6 @@ pub struct Opened {
 
 /// Opens tmux sessions as tabs.
 pub struct TmuxSessions {
-    connector: Arc<dyn SshConnector>,
     sessions: Arc<SessionManager>,
     controls: StdMutex<HashMap<ControlId, Arc<Control>>>,
     next: AtomicU64,
@@ -214,9 +213,8 @@ impl Pane {
 }
 
 impl TmuxSessions {
-    pub fn new(connector: Arc<dyn SshConnector>, sessions: Arc<SessionManager>) -> Self {
+    pub fn new(sessions: Arc<SessionManager>) -> Self {
         Self {
-            connector,
             sessions,
             controls: StdMutex::default(),
             next: AtomicU64::new(1),
@@ -229,6 +227,7 @@ impl TmuxSessions {
     /// instead.
     pub async fn open(
         &self,
+        dial: DialPermit<'_>,
         login: &Login,
         size: TerminalSize,
         prompter: Arc<dyn Prompter>,
@@ -243,14 +242,8 @@ impl TmuxSessions {
         if login.target.session.encoding != Encoding::Utf8 {
             return Err(TmuxError::Encoding);
         }
-        let connection = self
-            .connector
-            .connection(
-                &login.target,
-                prompter,
-                Arc::clone(&login.credentials),
-                false,
-            )
+        let connection = dial
+            .connect(login, prompter, Arc::clone(&login.credentials), false)
             .await?;
         let stream = connection.open_control(&tmux.control_command()).await?;
         let (outgoing, requests) = mpsc::channel(256);
@@ -429,9 +422,29 @@ impl TmuxSessions {
         Ok(())
     }
 
+    /// Closes a local control connection whose result never reached its view.
+    pub fn retire(&self, id: ControlId) {
+        if let Some(control) = lock(&self.controls).remove(&id) {
+            control.terminator.terminate();
+        }
+    }
+
+    pub fn retire_all(&self) {
+        for (_, control) in std::mem::take(&mut *lock(&self.controls)) {
+            control.terminator.terminate();
+        }
+    }
+
     /// Leaves the session running and stops showing it.
     pub fn detach(&self, id: ControlId) -> Result<(), TmuxError> {
-        self.control(id)?.send(TmuxCommand::Detach);
+        let control = self.control(id)?;
+        if control
+            .outgoing
+            .try_send(Outgoing::Command(TmuxCommand::Detach, None))
+            .is_err()
+        {
+            self.retire(id);
+        }
         Ok(())
     }
 }
