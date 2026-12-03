@@ -116,6 +116,8 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         workspaces::workspace_closed,
         layout::layout_open_branches,
         layout::layout_save_open_branches,
+        layout::layout_sidebar,
+        layout::layout_save_sidebar,
         triggers::trigger_defaults_save,
         triggers::trigger_pattern_check,
         triggers::trigger_prepare,
@@ -322,7 +324,8 @@ fn manage_workspaces<R: tauri::Runtime>(app: &tauri::App<R>) {
     app.manage(workspaces::CloseGate::default());
 }
 
-/// The device layout in `state.db`: the open branches of the sidebar tree.
+/// The device layout in `state.db`: the open branches of the sidebar tree
+/// and the sidebar's form and width.
 fn manage_layouts<R: tauri::Runtime>(app: &tauri::App<R>) {
     let store = app.state::<settings::StateDb>().store.clone();
     app.manage(match store {

@@ -98,8 +98,8 @@ void importLegacyWorkspaces(safeLocalStorage(), workspaces).then((notice) => {
   if (notice) shell.hosts.notify(notice);
 });
 await shell.restoreWorkspace(workspaces, shell.settings.launchMode === "restore");
-// The host tree opens as it was left, with its projects in.
-await Promise.all([shell.projects.load(), shell.tree.load()]);
+// The sidebar and its tree open as they were left, with the projects in.
+await Promise.all([shell.projects.load(), shell.tree.load(), shell.loadSidebar()]);
 void shell.snippets?.load();
 void shell.sync?.listen().catch((error: unknown) => console.warn("sync listen failed", error));
 void shell.triggers?.load();

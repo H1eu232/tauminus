@@ -32,14 +32,23 @@ export class FramePage {
   }
 
   // Header.
+  get header(): Locator {
+    return this.page.getByRole("banner");
+  }
+  /**
+   * The header's sidebar button: it switches between the tree and the rail,
+   * or opens the tree's sheet in a narrow window.
+   */
   get sidebarToggle(): Locator {
-    return this.page.getByRole("button", { name: /^(Show|Hide) sidebar$/u });
+    return this.header.getByRole("button", {
+      name: /^(Collapse sidebar|Expand sidebar|Show hosts|Hide hosts)$/u,
+    });
   }
   get inspectorToggle(): Locator {
     return this.page.getByRole("button", { name: /^(Show|Hide) Inspector$/u });
   }
   get searchButton(): Locator {
-    return this.page.getByRole("button", { name: "Search commands", exact: true });
+    return this.header.getByRole("button", { name: "Search commands", exact: true });
   }
   get appMenuButton(): Locator {
     return this.page.getByRole("button", { name: "tauminus" });
@@ -95,6 +104,24 @@ export class FramePage {
       .getByRole("menu", { name: "Sidebar actions" })
       .getByRole("menuitem", { name: action, exact: true })
       .click();
+  }
+  /** The sidebar as an icon rail: docked in its place, and always in a narrow window. */
+  get rail(): Locator {
+    return this.page.getByRole("navigation", { name: "Hosts (collapsed)" });
+  }
+  /** A host's button on the rail, by its name. */
+  railHost(name: string): Locator {
+    return this.rail.getByRole("list", { name: "Hosts with projects" }).getByRole("button", {
+      name: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")},`, "u"),
+    });
+  }
+  /** A rail host's flyout of projects and tabs. */
+  flyout(host: string): Locator {
+    return this.page.getByRole("dialog", { name: `${host} projects and tabs` });
+  }
+  /** The edge between the sidebar and the work area, dragged to resize. */
+  get sidebarEdge(): Locator {
+    return this.page.getByRole("separator", { name: "Resize sidebar" });
   }
   get sidebarSheet(): Locator {
     return this.page.getByRole("dialog", { name: "Sidebar" });

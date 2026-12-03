@@ -570,3 +570,40 @@ async fn duplicating_into_a_full_rule_list_is_refused() {
         )))
     ));
 }
+
+#[tokio::test]
+async fn login_revisions_follow_effective_inheritance_instead_of_inventory_edits() {
+    let (_, book) = book().await;
+    let mut group = Group {
+        id: book.new_group_id().unwrap(),
+        name: Label::parse("fleet").unwrap(),
+        parent: None,
+        settings: Settings::default(),
+    };
+    let mut inherited = sample(&book, "inherited");
+    inherited.group = Some(group.id.clone());
+    let mut override_port = sample(&book, "override");
+    override_port.group = Some(group.id.clone());
+    override_port.settings.port = Some(22);
+    book.edit(|inventory| {
+        inventory.put_group(group.clone())?;
+        inventory.put_host(inherited.clone())?;
+        inventory.put_host(override_port.clone())
+    })
+    .await
+    .unwrap();
+    let user = UserName::parse("ops").unwrap();
+    let inherited_changes = book.login_changes(&inherited.id, &user);
+    let override_changes = book.login_changes(&override_port.id, &user);
+    inherited.label = Label::parse("Database").unwrap();
+    book.edit(|inventory| inventory.put_host(inherited))
+        .await
+        .unwrap();
+    assert!(!inherited_changes.has_changed().unwrap());
+    group.settings.port = Some(2222);
+    book.edit(|inventory| inventory.put_group(group))
+        .await
+        .unwrap();
+    assert!(inherited_changes.has_changed().unwrap());
+    assert!(!override_changes.has_changed().unwrap());
+}

@@ -165,7 +165,7 @@ async fn a_shared_dial_queued_before_disable_cannot_start_after_enable() {
     let mut queued = std::pin::pin!(connections.acquire(&db, prompter()));
     poll_fn(|cx| {
         assert!(queued.as_mut().poll(cx).is_pending());
-        std::task::Poll::Ready(())
+        Poll::Ready(())
     })
     .await;
     connections.set_disabled(&db.host, true);
@@ -188,12 +188,12 @@ async fn a_delayed_shared_acquisition_does_not_reuse_a_stale_login() {
     let mut queued = std::pin::pin!(connections.acquire(&checked, prompter()));
     poll_fn(|cx| {
         assert!(queued.as_mut().poll(cx).is_pending());
-        std::task::Poll::Ready(())
+        Poll::Ready(())
     })
     .await;
     revision.send_replace(2);
     drop(one_login);
-    assert!(matches!(queued.await, Err(ConnectError::Cancelled)));
+    assert!(matches!(queued.await, Err(ConnectError::LoginChanged)));
     assert!(live.is_open());
     assert_eq!(connector.logins(), 1);
 }
@@ -206,7 +206,52 @@ async fn authorization_being_edited_cannot_start_a_dial() {
     let db = login("db", "db.internal").with_sign_in_sources([changed]);
     assert!(matches!(
         connections.acquire(&db, prompter()).await,
-        Err(ConnectError::Cancelled)
+        Err(ConnectError::LoginChanged)
     ));
+    assert_eq!(connector.logins(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn private_authentication_observes_disable_before_admission_and_during_auth() {
+    let connector = Arc::new(FakeConnector {
+        delay: Duration::from_secs(1),
+        ..FakeConnector::default()
+    });
+    let connections = registry(&connector);
+    let db = login("db", "db.internal");
+    let old_epoch = *connections.gate(&db.host).mode.borrow();
+    let mut full = Vec::new();
+    for _ in 0..CONNECTS_PER_HOST {
+        full.push(connections.reserve_dial(&db.host).await.unwrap());
+    }
+    let mut queued = std::pin::pin!(connections.reserve_dial(&db.host));
+    poll_fn(|cx| {
+        assert!(queued.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    connections.set_disabled(&db.host, true);
+    assert!(matches!(
+        connections.reserve_dial(&db.host).await,
+        Err(ConnectError::HostDisabled)
+    ));
+    connections.set_disabled(&db.host, false);
+    assert!(matches!(queued.await, Err(ConnectError::HostDisabled)));
+    assert!(matches!(
+        connections.reserve(&db.host, Some(old_epoch)).await,
+        Err(ConnectError::HostDisabled)
+    ));
+    drop(full);
+
+    let permit = connections.reserve_dial(&db.host).await.unwrap();
+    let mut attempt =
+        std::pin::pin!(permit.connect(&db, prompter(), Arc::clone(&db.credentials), true));
+    poll_fn(|cx| {
+        assert!(attempt.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    connections.set_disabled(&db.host, true);
+    assert!(matches!(attempt.await, Err(ConnectError::HostDisabled)));
     assert_eq!(connector.logins(), 0);
 }

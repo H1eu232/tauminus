@@ -7,7 +7,15 @@
 // from the projects store, the tabs from the workspace, and the open
 // branches from the tree state, so a collapse here closes no tab.
 
-import { type ReactNode, useDeferredValue, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  type ReactNode,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 import { Button, IconButton } from "@/design/Button.tsx";
 import { Close, CollapseAll, ExpandAll, More, Plus, Reveal, Search } from "@/design/icons.tsx";
@@ -25,19 +33,19 @@ import type { AppShell } from "@/app/shell.ts";
 
 import { CloudImportDialog } from "./CloudImportDialog.tsx";
 import { type Editing, EditorDialog } from "./HostEditor.tsx";
-import { type HostNode, type TabRef, indexTree, revealOf, unlistedHosts } from "./host-tree.ts";
+import { THIS_COMPUTER, hostNodes, useTabRefs } from "./host-nodes.ts";
+import { type HostNode, indexTree, revealOf } from "./host-tree.ts";
 import { HostTree } from "./HostTree.tsx";
 import { messageOf } from "./hosts-store.ts";
 import { ImportMenu } from "./ImportMenu.tsx";
 import { searchHosts } from "./search.ts";
 
-export const THIS_COMPUTER = "This computer";
+export { THIS_COMPUTER };
 /** Why Reveal active tab is unavailable. */
 export const NO_OPEN_TAB = "No tab is open";
 /** What Reveal active tab says when the tab has no row. */
 export const NO_TAB_ROW = "The active tab has no row in the host tree";
 
-const LOCAL: HostNode = { id: null, label: THIS_COMPUTER, guarded: false, saved: undefined };
 const NO_IDENTITIES: readonly IdentityView[] = [];
 const noop = () => {};
 
@@ -78,7 +86,10 @@ export function HostsPanel({
     shell.workspace.getSnapshot,
   );
   // Picking a project with no tab changes the shell's state, not the workspace's.
-  const { pickedProject } = useSyncExternalStore(shell.subscribe, shell.getState);
+  const { pickedProject, addingHost, treeFocus } = useSyncExternalStore(
+    shell.subscribe,
+    shell.getState,
+  );
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState<Editing | undefined>();
   const [cloud, setCloud] = useState(false);
@@ -98,49 +109,47 @@ export function HostsPanel({
   );
   // Each tab goes where the shell places it (rule H1), the place a
   // project's selection follows too. O(panes).
-  const { tabRefs, hostLabels } = useMemo(() => {
-    const labels = new Map<string, string>();
-    const refs = tabs.map((tab): TabRef => {
-      const { host, project, hostLabel } = shell.tabPlace(tab);
-      if (host !== null && hostLabel !== undefined && !labels.has(host)) {
-        labels.set(host, hostLabel);
-      }
-      return { id: tab.id, host, project };
-    });
-    return { tabRefs: refs, hostLabels: labels };
-  }, [tabs, shell]);
+  const { tabRefs, hostLabels } = useTabRefs(shell);
 
   const hosts = useMemo<HostNode[]>(() => {
     const needle = deferredQuery.trim().toLowerCase();
-    const local = !needle || THIS_COMPUTER.toLowerCase().includes(needle) ? [LOCAL] : [];
-    // A host that holds tabs but is not saved, or not read yet, keeps its
-    // tabs in reach under a row that says why.
-    const why =
-      state.status === "ready"
-        ? "This saved host was deleted"
-        : state.status === "failed"
-          ? `Saved hosts are unavailable: ${state.error ?? "unknown error"}`
-          : "The saved hosts are loading";
-    const unlisted = needle
-      ? []
-      : unlistedHosts(new Set(saved.map((host) => host.id)), tabRefs).map((id): HostNode => ({
-          id,
-          label: hostLabels.get(id) ?? "Saved host",
-          guarded: false,
-          saved: undefined,
-          gone: why,
-        }));
-    return [
-      ...local,
-      ...matches.map((host) => ({
-        id: host.id,
-        label: host.label,
-        guarded: host.guarded,
-        saved: host,
-      })),
-      ...unlisted,
-    ];
+    return hostNodes({
+      local: !needle || THIS_COMPUTER.toLowerCase().includes(needle),
+      listed: matches,
+      saved,
+      tabs: tabRefs,
+      hostLabels,
+      state: { status: state.status, error: state.error },
+      // A host that holds tabs but is not saved, or not read yet, keeps its
+      // tabs in reach under a row that says why.
+      unlisted: !needle,
+    });
   }, [matches, deferredQuery, saved, tabRefs, hostLabels, state.status, state.error]);
+
+  // Add host chosen on the rail: the frame docks this tree (or opens its
+  // sheet), then the editor opens here, where its dialog is in the page.
+  const aside = useRef<HTMLElement>(null);
+  const addFromRail = useRef(false);
+  useEffect(() => {
+    if (!addingHost || addFromRail.current || !aside.current?.isConnected) return;
+    addFromRail.current = true;
+    setEditing({ kind: "host", host: undefined });
+  }, [addingHost]);
+  // The tree was asked to take the keyboard as it showed: its search does.
+  const search = useRef<HTMLInputElement>(null);
+  const focusSeen = useRef(treeFocus);
+  useEffect(() => {
+    if (treeFocus === focusSeen.current) return;
+    focusSeen.current = treeFocus;
+    if (search.current?.isConnected) search.current.focus();
+  }, [treeFocus]);
+  const closeEditor = () => {
+    setEditing(undefined);
+    if (addFromRail.current) {
+      addFromRail.current = false;
+      shell.addHostDone();
+    }
+  };
   // A pane's session kind never changes, so the set follows the tabs. O(panes).
   const tmuxTabs = useMemo(
     () =>
@@ -219,6 +228,7 @@ export function HostsPanel({
 
   return (
     <aside
+      ref={aside}
       aria-label="Hosts"
       className="flex min-h-0 w-full flex-1 shrink-0 flex-col border-r border-line bg-surface-1 text-[13px]"
     >
@@ -250,6 +260,7 @@ export function HostsPanel({
       <div className="relative px-2.5 pb-2">
         <Search className="pointer-events-none absolute top-1/2 left-5 size-3.5 -translate-y-[calc(50%+4px)] text-faint" />
         <input
+          ref={search}
           type="search"
           data-autofocus
           aria-label="Search hosts"
@@ -392,7 +403,7 @@ export function HostsPanel({
           identities={identities}
           {...(snippets ? { snippets } : {})}
           {...(highlightSets ? { highlightSets } : {})}
-          onClose={() => setEditing(undefined)}
+          onClose={closeEditor}
         />
       )}
     </aside>

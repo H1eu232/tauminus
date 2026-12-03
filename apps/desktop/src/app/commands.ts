@@ -131,8 +131,12 @@ export function registerCommands(shell: AppShell): void {
   add("palette.open", "Show all commands", "App", ["search", "find"], () =>
     shell.setPaletteOpen(true),
   );
-  add("hosts.toggle", "Show or hide saved hosts", "Hosts", ["sidebar", "panel"], () =>
-    shell.toggleSidebar(),
+  add(
+    "hosts.toggle",
+    "Switch the sidebar between tree and rail",
+    "Hosts",
+    ["sidebar", "panel", "collapse", "expand", "hosts"],
+    () => shell.toggleSidebar(),
   );
   add(
     "app.startScreen",
@@ -364,7 +368,7 @@ export function registerCommands(shell: AppShell): void {
     ["hosts.importCsv", "Import hosts from a CSV file"],
   ] as const) {
     add(id, label, "Hosts", ["import", "migrate"], () => {
-      shell.showSidebar(true);
+      shell.showTree();
       const kind = IMPORTS[id];
       const done = kind === undefined ? shell.hosts.importConfig() : shell.hosts.importFrom(kind);
       return done.then(

@@ -135,7 +135,10 @@ pub(crate) async fn tmux_open<R: tauri::Runtime>(
         .run(
             async {
                 check_saved_host(&hosts, &host).await?;
-                let dial = connections.reserve_dial(&host).await;
+                let dial = connections
+                    .reserve_dial(&host)
+                    .await
+                    .map_err(SshOpenError::from)?;
                 let mark = forwards.host_mark(&host);
                 let login = login(&hosts, &vault, &gate, &id).await?;
                 if !hosts

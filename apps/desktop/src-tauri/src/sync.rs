@@ -87,8 +87,13 @@ pub(crate) struct Before<T> {
 impl Gate {
     pub(crate) fn sign_in_changes(
         &self,
-    ) -> impl Iterator<Item = tokio::sync::watch::Receiver<u64>> {
-        self.trust.iter().map(|trust| trust.sign_in_changes())
+        host: &HostId,
+        identity: Option<&tauminus_domain::IdentityId>,
+    ) -> Vec<tokio::sync::watch::Receiver<u64>> {
+        self.trust.as_ref().map_or_else(
+            |_| Vec::new(),
+            |trust| trust.sign_in_changes(host, identity),
+        )
     }
 
     pub(crate) fn new(

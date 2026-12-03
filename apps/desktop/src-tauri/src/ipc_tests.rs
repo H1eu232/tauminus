@@ -129,7 +129,7 @@ fn pending_saved_host_commands_share_admission_and_settle_without_a_prompt() {
     let mut full = tauri::async_runtime::block_on(async {
         let mut permits = Vec::new();
         for _ in 0..6 {
-            permits.push(connections.reserve_dial(&host).await);
+            permits.push(connections.reserve_dial(&host).await.unwrap());
         }
         permits
     });
@@ -194,9 +194,12 @@ fn pending_saved_host_commands_share_admission_and_settle_without_a_prompt() {
         waiter.join().unwrap()
     })
     .unwrap_err();
-    assert_eq!(
-        result["code"], "invalid_argument",
-        "host must resolve after admission"
+    assert!(
+        matches!(
+            result["code"].as_str(),
+            Some("not_allowed" | "invalid_argument")
+        ),
+        "deletion rejects the old admission or the lookup before it: {result}"
     );
     assert_eq!(
         call(&app, "host_open_cancel", json!({"attempt": next})),
@@ -1026,6 +1029,57 @@ fn a_local_project_opens_its_shell_in_its_folder() {
     assert_ne!(id, "home");
     let shell = shell_for(&app, id).unwrap();
     assert_eq!(shell.cwd, Some(work));
+}
+
+#[test]
+fn the_sidebar_loads_back_from_state_db_clamped() {
+    let (app, _dir) = app("sidebar-layout");
+    // Nothing saved yet.
+    assert_eq!(
+        call(&app, "layout_sidebar", json!({})).unwrap(),
+        Value::Null
+    );
+    call(
+        &app,
+        "layout_save_sidebar",
+        json!({"sidebar": {"form": "rail", "width": 300}}),
+    )
+    .unwrap();
+    // The tree's branches are saved beside it and keep it.
+    call(
+        &app,
+        "layout_save_open_branches",
+        json!({"branches": {"hostsOpen": true, "projectsOpen": false, "flipped": []}}),
+    )
+    .unwrap();
+    assert_eq!(
+        call(&app, "layout_sidebar", json!({})).unwrap(),
+        json!({"form": "rail", "width": 300})
+    );
+    // A width out of range is clamped, never refused.
+    call(
+        &app,
+        "layout_save_sidebar",
+        json!({"sidebar": {"form": "tree", "width": 5000}}),
+    )
+    .unwrap();
+    assert_eq!(
+        call(&app, "layout_sidebar", json!({})).unwrap(),
+        json!({"form": "tree", "width": 420})
+    );
+    // A form that does not exist is refused, and the saved one stays.
+    assert!(
+        call(
+            &app,
+            "layout_save_sidebar",
+            json!({"sidebar": {"form": "hidden", "width": 200}}),
+        )
+        .is_err()
+    );
+    assert_eq!(
+        call(&app, "layout_sidebar", json!({})).unwrap(),
+        json!({"form": "tree", "width": 420})
+    );
 }
 
 #[test]

@@ -503,9 +503,9 @@ impl From<SshOpenError> for CommandError {
                 let code = match &error {
                     ConnectError::HostKeyChanged { .. } => ErrorCode::HostKeyChanged,
                     ConnectError::HostKeyRevoked { .. } => ErrorCode::HostKeyRevoked,
-                    ConnectError::HostKeyRejected { .. } | ConnectError::Cancelled => {
-                        ErrorCode::Cancelled
-                    }
+                    ConnectError::HostKeyRejected { .. }
+                    | ConnectError::Cancelled
+                    | ConnectError::LoginChanged => ErrorCode::Cancelled,
                     ConnectError::AuthFailed { .. } => ErrorCode::AuthFailed,
                     ConnectError::HostDisabled => ErrorCode::NotAllowed,
                     ConnectError::Secret(_) => ErrorCode::SecretUnavailable,
@@ -578,7 +578,10 @@ pub(crate) async fn host_connect<R: tauri::Runtime>(
         .run(
             async {
                 check_saved_host(&hosts, &host).await?;
-                let dial = connections.reserve_dial(&host).await;
+                let dial = connections
+                    .reserve_dial(&host)
+                    .await
+                    .map_err(SshOpenError::from)?;
                 let mark = forwards.host_mark(&host);
                 let login = login(&hosts, &vault, &gate, &id).await?;
                 let prompter = prompter(&broker, on_prompt);
@@ -620,7 +623,8 @@ pub(crate) async fn login(
             LoginError::Name(error) => invalid(&error),
         })?;
     // After the read: a sync that saved what was read noted it first.
-    let login = login.with_sign_in_sources(gate.sign_in_changes());
+    let revisions = gate.sign_in_changes(&id, login.identity.as_ref());
+    let login = login.with_sign_in_sources(revisions);
     gate.check(hosts, &id).await?;
     Ok(login)
 }

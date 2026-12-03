@@ -165,6 +165,231 @@
 }
 
 @layer components {
+  /*
+   * The sidebar as an icon rail (spec 7.4-R6): 60 px, the host list
+   * scrolls, the bottom group stays pinned.
+   */
+  .tm-rail {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    min-height: 0;
+    padding: var(--tm-space-2) 0;
+    border-right: 1px solid var(--tm-line);
+    background: var(--tm-rail);
+  }
+  .tm-rail .tm-rail-btn {
+    flex: none;
+    width: 40px;
+    height: 40px;
+  }
+  .tm-rail-sep {
+    flex: none;
+    width: 24px;
+    height: 1px;
+    margin: var(--tm-space-1) 0;
+    background: var(--tm-line);
+  }
+  .tm-rail-hosts {
+    display: flex;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    flex: 0 1 auto;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    width: 100%;
+    min-height: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+  .tm-rail-host {
+    display: grid;
+    flex: none;
+    grid-template-rows: auto auto;
+    align-content: center;
+    justify-items: center;
+    gap: 3px;
+    width: 52px;
+    height: 46px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--tm-radius);
+    background: transparent;
+    color: var(--tm-muted);
+    cursor: pointer;
+  }
+  .tm-rail-host:hover {
+    background: var(--tm-hover);
+    color: var(--tm-text);
+  }
+  .tm-rail-host:focus-visible {
+    outline: var(--tm-focus-ring);
+    outline-offset: -1px;
+  }
+  .tm-rail-host.is-current {
+    background: var(--tm-select);
+    color: var(--tm-text);
+  }
+  .tm-rail-host.is-open {
+    box-shadow: inset 0 0 0 1px var(--tm-line-strong);
+  }
+  .tm-rail-ico {
+    position: relative;
+    display: grid;
+    place-items: center;
+  }
+  .tm-rail-host.is-prod .tm-rail-ico::after {
+    content: "";
+    position: absolute;
+    top: -4px;
+    left: -5px;
+    width: 7px;
+    height: 7px;
+    background: var(--tm-red);
+    clip-path: polygon(0 0, 100% 0, 0 100%);
+  }
+  /* No host reports its state before M3: a hollow dot says unknown. */
+  .tm-rail-dot {
+    position: absolute;
+    top: -3px;
+    right: -5px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    box-shadow:
+      inset 0 0 0 1.5px var(--tm-dim),
+      0 0 0 2px var(--tm-rail);
+  }
+  .tm-rail-name {
+    max-width: 48px;
+    overflow: hidden;
+    color: var(--tm-dim);
+    font-size: 9px;
+    line-height: 1;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tm-rail-host.is-current .tm-rail-name {
+    color: var(--tm-text);
+  }
+  .tm-rail.no-labels .tm-rail-name {
+    display: none;
+  }
+  .tm-rail-bottom {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    gap: 2px;
+    margin-top: auto;
+    padding-top: var(--tm-space-2);
+    border-top: 1px solid var(--tm-line);
+  }
+
+  /* A rail host's projects and tabs, beside its button. */
+  .tm-flyout {
+    position: fixed;
+    z-index: 55;
+    inset: auto;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    box-sizing: border-box;
+    max-width: calc(100vw - 16px);
+    border: 1px solid var(--tm-line-strong);
+    border-radius: var(--tm-radius);
+    background: var(--tm-elev);
+    color: var(--tm-text);
+    box-shadow: var(--tm-elev-2);
+    font-size: var(--tm-fs-md);
+    animation: tm-pop var(--tm-dur-fast) var(--tm-ease);
+  }
+  .tm-flyout:focus-visible {
+    outline: var(--tm-focus-ring);
+    outline-offset: -1px;
+  }
+  .tm-flyout-head {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: var(--tm-space-2);
+    padding: var(--tm-space-1) var(--tm-space-1) var(--tm-space-1) var(--tm-space-3);
+    border-bottom: 1px solid var(--tm-line);
+  }
+  .tm-flyout-body {
+    min-height: 0;
+    padding: var(--tm-space-1);
+    overflow-y: auto;
+  }
+  .tm-flyout-row {
+    display: flex;
+    align-items: center;
+    gap: var(--tm-space-2);
+    width: 100%;
+    min-height: 28px;
+    padding: 0 var(--tm-space-2);
+    border: 0;
+    border-radius: var(--tm-radius-sm);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .tm-flyout-row:hover {
+    background: var(--tm-hover);
+  }
+  .tm-flyout-row.is-selected {
+    background: var(--tm-select);
+  }
+  .tm-flyout-row:focus-visible {
+    outline: var(--tm-focus-ring);
+    outline-offset: -1px;
+  }
+  .tm-flyout-tab {
+    padding-left: 28px;
+  }
+  .tm-flyout-place {
+    display: block;
+    padding: var(--tm-space-1) var(--tm-space-2);
+    color: var(--tm-dim);
+    font-size: var(--tm-fs-sm);
+  }
+
+  /* The sidebar's edge: a 6 px handle over the border, by pointer or key. */
+  .tm-sidebar-edge {
+    position: relative;
+    z-index: 5;
+    flex: none;
+    align-self: stretch;
+    width: 6px;
+    height: auto;
+    margin: 0 -3px;
+    border: 0;
+    cursor: col-resize;
+    touch-action: none;
+  }
+  .tm-sidebar-edge::after {
+    content: "";
+    position: absolute;
+    inset-block: 0;
+    left: 2px;
+    width: 2px;
+    transition: background var(--tm-dur-fast) var(--tm-ease);
+  }
+  .tm-sidebar-edge:hover::after,
+  .tm-sidebar-edge:focus-visible::after {
+    background: var(--tm-accent);
+  }
+  .tm-sidebar-edge:focus-visible {
+    outline: none;
+  }
+
   /* Buttons: one base, variants change only color. */
   .btn {
     display: inline-flex;

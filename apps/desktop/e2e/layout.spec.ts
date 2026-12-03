@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Layout across window sizes: the frame modes (wide, medium, narrow), the
-// phone drawer, dialogs that fit the window, touch target sizes, and the
+// rail with the tree as a sheet in a narrow window, dialogs that fit the window, touch target sizes, and the
 // theme switch.
 
 import { type Page, expect, test } from "@playwright/test";
@@ -135,13 +135,18 @@ test.describe("on a phone", () => {
   });
 });
 
-test("hides the docked hosts in a narrow window and brings them back", async ({ page }) => {
+test("docks the rail in place of the tree in a narrow window and brings the tree back", async ({
+  page,
+}) => {
   await page.goto("/");
   await expect(sidebar(page)).toBeVisible();
+  await expect(frame(page).rail).toHaveCount(0);
   await page.setViewportSize(PHONE);
   await expect(sidebar(page)).toHaveCount(0);
+  await expect(frame(page).rail).toBeVisible();
   await page.setViewportSize({ width: 1200, height: 760 });
   await expect(sidebar(page)).toBeVisible();
+  await expect(frame(page).rail).toHaveCount(0);
 });
 
 test("keeps the saved host-list choice through a narrow window", async ({ page }) => {
@@ -193,7 +198,7 @@ test.describe("on a touch screen", () => {
     await expect(focusedScreen(page)).toContainText("$");
     await importConfig(page);
     const names = [
-      "Hide sidebar",
+      "Collapse sidebar",
       "New tab",
       "Search commands",
       "Collapse all hosts and projects",
@@ -314,9 +319,14 @@ test.describe("frame modes", () => {
       await page.goto("/");
       await frame(page).ready();
       await expect(frame(page).root).toHaveAttribute("data-frame-mode", mode);
-      // Wide and medium dock the sidebar; narrow leaves the work area alone.
-      if (mode === "narrow") await expect(sidebar(page)).toHaveCount(0);
-      else await expect(sidebar(page)).toBeVisible();
+      // Wide and medium dock the tree; narrow docks the rail.
+      if (mode === "narrow") {
+        await expect(sidebar(page)).toHaveCount(0);
+        await expect(frame(page).rail).toBeVisible();
+      } else {
+        await expect(sidebar(page)).toBeVisible();
+        await expect(frame(page).rail).toHaveCount(0);
+      }
       await expect(frame(page).sidebarSheet).toHaveCount(0);
       await expect(frame(page).statusBar).toContainText("Local shell");
       await noSideScroll(page);
@@ -340,13 +350,16 @@ test.describe("frame modes", () => {
     }
   });
 
-  test("docks and hides the sidebar with its button in a medium window", async ({ page }) => {
+  test("switches the docked sidebar between the tree and the rail in a medium window", async ({
+    page,
+  }) => {
     await page.setViewportSize({ width: 900, height: 760 });
     await page.goto("/");
     await frame(page).ready();
     await expect(sidebar(page)).toBeVisible();
     await hostsButton(page).click();
     await expect(sidebar(page)).toHaveCount(0);
+    await expect(frame(page).rail).toBeVisible();
     await expect(frame(page).sidebarSheet).toHaveCount(0);
     await hostsButton(page).click();
     await expect(sidebar(page)).toBeVisible();

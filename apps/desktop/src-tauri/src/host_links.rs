@@ -112,6 +112,8 @@ impl SavedSource {
                     reason: error.to_string(),
                 },
             })?;
+        let revisions = self.gate.sign_in_changes(host, login.identity.as_ref());
+        let login = login.with_sign_in_sources(revisions);
         self.gate
             .check(&Hosts::Ready(Arc::clone(&self.hosts)), host)
             .await
@@ -124,14 +126,11 @@ impl SavedSource {
 }
 
 impl LinkSource for SavedSource {
-    fn revisions(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.hosts.changes()
-    }
-
-    fn authorization_revisions(&self) -> Vec<tokio::sync::watch::Receiver<u64>> {
-        std::iter::once(self.vault.sign_in_changes())
-            .chain(self.gate.sign_in_changes())
-            .collect()
+    fn revisions(&self, host: &HostId) -> tokio::sync::watch::Receiver<u64> {
+        self.user.as_ref().map_or_else(
+            || self.hosts.changes(),
+            |user| self.hosts.login_changes(host, user),
+        )
     }
 
     fn login<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<Login, LinkFailure>> {

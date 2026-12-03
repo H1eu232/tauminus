@@ -239,6 +239,8 @@ pub enum ConnectError {
     Proxy(String),
     #[error("the saved host is disabled")]
     HostDisabled,
+    #[error("the saved login changed during sign-in")]
+    LoginChanged,
     #[error(
         "the host key for {host}:{port} has changed: the server presented {fingerprint}, \
          which does not match {recorded}; this can mean someone is intercepting the connection"

@@ -3,6 +3,7 @@
 
 use std::fmt::Write as _;
 
+use tauminus_domain::sidebar::{Sidebar, SidebarForm};
 use tauminus_domain::tree::TreeNode;
 use tauminus_domain::{HostId, HostRef, ProjectId};
 
@@ -68,6 +69,35 @@ impl LayoutCodec for Lines {
         out.push(tree);
         Ok(out.join("\n"))
     }
+
+    fn sidebar(&self, layout: &str) -> Result<Option<Sidebar>, String> {
+        let Some(line) = layout.lines().find_map(|l| l.strip_prefix("sidebar ")) else {
+            return Ok(None);
+        };
+        let (form, width) = line.split_once(' ').ok_or("no width")?;
+        let form = match form {
+            "tree" => SidebarForm::Tree,
+            "rail" => SidebarForm::Rail,
+            _ => return Err("bad form".to_owned()),
+        };
+        let width: f64 = width.parse().map_err(|_| "bad width")?;
+        Ok(Some(Sidebar::new(form, width)))
+    }
+
+    fn with_sidebar(&self, layout: Option<&str>, sidebar: &Sidebar) -> Result<String, String> {
+        let mut out: Vec<String> = layout
+            .unwrap_or("")
+            .lines()
+            .filter(|l| !l.starts_with("sidebar "))
+            .map(str::to_owned)
+            .collect();
+        let form = match sidebar.form() {
+            SidebarForm::Tree => "tree",
+            SidebarForm::Rail => "rail",
+        };
+        out.push(format!("sidebar {form} {}", sidebar.width()));
+        Ok(out.join("\n"))
+    }
 }
 
 /// Refuses every write.
@@ -78,6 +108,12 @@ impl LayoutCodec for Full {
         Err("never".to_owned())
     }
     fn with_open_branches(&self, _: Option<&str>, _: &OpenBranches) -> Result<String, String> {
+        Err("too large".to_owned())
+    }
+    fn sidebar(&self, _: &str) -> Result<Option<Sidebar>, String> {
+        Err("never".to_owned())
+    }
+    fn with_sidebar(&self, _: Option<&str>, _: &Sidebar) -> Result<String, String> {
         Err("too large".to_owned())
     }
 }
@@ -178,6 +214,12 @@ impl LayoutCodec for Huge {
     fn with_open_branches(&self, _: Option<&str>, _: &OpenBranches) -> Result<String, String> {
         Ok("x".repeat(crate::state::MAX_LAYOUT_BYTES + 1))
     }
+    fn sidebar(&self, _: &str) -> Result<Option<Sidebar>, String> {
+        Ok(None)
+    }
+    fn with_sidebar(&self, _: Option<&str>, _: &Sidebar) -> Result<String, String> {
+        Ok("x".repeat(crate::state::MAX_LAYOUT_BYTES + 1))
+    }
 }
 
 #[tokio::test]
@@ -188,5 +230,88 @@ async fn a_layout_the_store_refuses_is_a_state_error() {
         .await
         .unwrap_err();
     assert!(matches!(err, LayoutError::State(_)), "{err:?}");
+    assert_eq!(store.layout(DeviceClass::Desktop).await.unwrap(), None);
+}
+
+fn rail() -> Sidebar {
+    Sidebar::new(SidebarForm::Rail, 300.0)
+}
+
+#[tokio::test]
+async fn a_device_without_a_layout_has_no_saved_sidebar() {
+    let (_, layouts) = layouts(Arc::new(Lines));
+    assert_eq!(layouts.sidebar(DeviceClass::Desktop).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_saved_sidebar_loads_back_per_device_class() {
+    let (_, layouts) = layouts(Arc::new(Lines));
+    layouts
+        .save_sidebar(DeviceClass::Desktop, &rail())
+        .await
+        .unwrap();
+    assert_eq!(
+        layouts.sidebar(DeviceClass::Desktop).await.unwrap(),
+        Some(rail())
+    );
+    assert_eq!(layouts.sidebar(DeviceClass::Phone).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn the_sidebar_and_the_tree_keep_each_other() {
+    let (store, layouts) = layouts(Arc::new(Lines));
+    layouts
+        .save_open_branches(DeviceClass::Desktop, &sample())
+        .await
+        .unwrap();
+    layouts
+        .save_sidebar(DeviceClass::Desktop, &rail())
+        .await
+        .unwrap();
+    layouts
+        .save_open_branches(DeviceClass::Desktop, &OpenBranches::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        layouts.sidebar(DeviceClass::Desktop).await.unwrap(),
+        Some(rail())
+    );
+    let text = store.layout(DeviceClass::Desktop).await.unwrap().unwrap();
+    assert_eq!(text, "sidebar rail 300\ntree 1 0");
+}
+
+#[tokio::test]
+async fn a_saved_width_out_of_range_loads_clamped() {
+    let (store, layouts) = layouts(Arc::new(Lines));
+    store
+        .put_layout(DeviceClass::Desktop, "sidebar tree 9000".to_owned())
+        .await
+        .unwrap();
+    let sidebar = layouts
+        .sidebar(DeviceClass::Desktop)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sidebar.width(), tauminus_domain::sidebar::MAX_WIDTH);
+}
+
+#[tokio::test]
+async fn an_unreadable_sidebar_loads_as_none_saved() {
+    let (store, layouts) = layouts(Arc::new(Lines));
+    store
+        .put_layout(DeviceClass::Desktop, "sidebar hidden 200".to_owned())
+        .await
+        .unwrap();
+    assert_eq!(layouts.sidebar(DeviceClass::Desktop).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_sidebar_that_cannot_be_written_is_an_error_and_nothing_is_stored() {
+    let (store, layouts) = layouts(Arc::new(Full));
+    let err = layouts
+        .save_sidebar(DeviceClass::Desktop, &rail())
+        .await
+        .unwrap_err();
+    assert_eq!(err, LayoutError::Encode("too large".to_owned()));
     assert_eq!(store.layout(DeviceClass::Desktop).await.unwrap(), None);
 }

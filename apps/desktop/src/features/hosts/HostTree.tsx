@@ -655,7 +655,7 @@ function Chevron({ open }: { open: boolean }) {
   );
 }
 
-function OsMark({ host, localOs }: { host: HostNode; localOs: LocalOs }) {
+export function OsMark({ host, localOs }: { host: HostNode; localOs: LocalOs }) {
   const props = { className: "shrink-0 text-muted", "data-os": host.id === null ? localOs : "" };
   if (host.id !== null) return <Server {...props} />;
   if (localOs === "macOS") return <MacMark {...props} />;
@@ -664,7 +664,7 @@ function OsMark({ host, localOs }: { host: HostNode; localOs: LocalOs }) {
 }
 
 /** A host's tooltip: a saved host names where it connects. */
-function hostTip(host: HostNode): string {
+export function hostTip(host: HostNode): string {
   const saved = host.saved;
   if (!saved) return host.label;
   // The user a connect would sign in as, with the group's applied.

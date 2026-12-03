@@ -88,3 +88,32 @@ fn sync_removal_retires_the_old_worker_and_stream_before_recreation() {
     assert!(has_stream(&retained));
     saved.clear_streams();
 }
+
+#[test]
+fn a_disabled_host_refuses_new_shell_and_tmux_opens_before_sign_in() {
+    let (app, _scratch) = app("disabled-opens");
+    let inventory = call(
+        &app,
+        "host_save",
+        json!({
+            "host": {"label": "db", "address": "db.invalid", "settings": {"identity": "ops"}}
+        }),
+    )
+    .unwrap();
+    let id = inventory["hosts"][0]["id"].as_str().unwrap();
+    call(&app, "link_disable", json!({"id": id, "disabled": true})).unwrap();
+    for (kind, command) in [("shell", "host_connect"), ("tmux", "tmux_open")] {
+        let attempt = call(&app, "host_open_begin", json!({"hostId": id, "kind": kind})).unwrap();
+        let error = call(
+            &app,
+            command,
+            json!({
+                "id": id, "attempt": attempt, "size": {"cols": 80, "rows": 24},
+                "onTopology": "__CHANNEL__:1", "onPrompt": "__CHANNEL__:2",
+                "onOutput": "__CHANNEL__:3", "onExit": "__CHANNEL__:4"
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(error["code"], "not_allowed", "{command}: {error}");
+    }
+}

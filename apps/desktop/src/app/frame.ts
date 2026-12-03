@@ -6,7 +6,7 @@ import type { SessionSpec } from "@/ipc/index.ts";
 
 /** The narrowest work area the frame keeps beside its panels, in CSS px. */
 export const MAIN_MIN = 520;
-/** Width of the docked sidebar. */
+/** The tree's default width, which sets where the window turns narrow. */
 export const SIDEBAR_WIDTH = 256;
 /** Width of the docked Inspector. */
 export const INSPECTOR_WIDTH = 320;
@@ -14,7 +14,8 @@ export const INSPECTOR_WIDTH = 320;
 /**
  * How the body lays out its columns: `wide` docks the sidebar and the
  * Inspector beside the work area, `medium` docks the sidebar and shows the
- * Inspector as a sheet, `narrow` shows both as sheets.
+ * Inspector as a sheet, `narrow` docks the icon rail and shows the tree and
+ * the Inspector as sheets.
  */
 export type FrameMode = "wide" | "medium" | "narrow";
 

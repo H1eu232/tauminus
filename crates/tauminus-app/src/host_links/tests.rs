@@ -1,17 +1,23 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::future::poll_fn;
 use std::sync::Weak;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
 
-use tauminus_domain::{Forward, IdentityId, SessionOptions, SshTarget, TerminalSize};
+use tauminus_domain::{
+    Forward, Host, HostName, IdentityId, Label, SessionOptions, SshTarget, TerminalSize, UserName,
+};
 use tokio::time::advance;
 
-use crate::fakes::{FakeConnection, login, prompter};
+use crate::HostBook;
+use crate::fakes::{FakeConnection, FakeHostStore, login, prompter};
 use crate::ports::{
     Answer, Credentials, ForwardHandle, Prompt, ScriptOutcome, Secret, SftpPort, SshConnector,
     SshLink, TerminalStream, TunnelError,
 };
+use crate::vault::{IdentityInput, Vault, tests::vault};
 
 use super::*;
 
@@ -26,7 +32,15 @@ enum Snapshot {
     Unavailable,
 }
 
+#[derive(Clone)]
+struct SavedFixture {
+    book: Arc<HostBook>,
+    vault: Arc<Vault>,
+    user: UserName,
+}
+
 struct Source {
+    saved: Option<SavedFixture>,
     address: Mutex<&'static str>,
     password: Mutex<Option<&'static str>>,
     revision: watch::Sender<u64>,
@@ -37,16 +51,26 @@ struct Source {
 }
 
 impl LinkSource for Source {
-    fn revisions(&self) -> watch::Receiver<u64> {
-        self.revision.subscribe()
-    }
-
-    fn authorization_revisions(&self) -> Vec<watch::Receiver<u64>> {
-        vec![self.authorization.subscribe()]
+    fn revisions(&self, host: &HostId) -> watch::Receiver<u64> {
+        self.saved.as_ref().map_or_else(
+            || self.revision.subscribe(),
+            |saved| saved.book.login_changes(host, &saved.user),
+        )
     }
 
     fn login<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<Login, LinkFailure>> {
-        let mut login = login(host.as_str(), *self.address.lock().unwrap());
+        if let Some(saved) = &self.saved {
+            return Box::pin(async move {
+                Login::resolve(&saved.book, &saved.vault, host, &saved.user)
+                    .await
+                    .map_err(|error| LinkFailure {
+                        kind: Failure::SignInRequired,
+                        reason: error.to_string(),
+                    })
+            });
+        }
+        let mut login = login(host.as_str(), *self.address.lock().unwrap())
+            .with_sign_in_sources([self.authorization.subscribe()]);
         if let Some(password) = *self.password.lock().unwrap() {
             login.identity = Some(IdentityId::parse("ops").unwrap());
             login.credentials = Arc::new(Credentials {
@@ -133,10 +157,9 @@ impl SshConnector for Connector {
                             endpoint: target.destination.to_string(),
                         })
                         .await;
-                    if let Answer::Cancel = answer {
+                    if !matches!(answer, Answer::Secret(_)) {
                         return Err(ConnectError::Cancelled);
                     }
-                    panic!("automatic sign-in answered its password prompt");
                 }
             }
             let connection = Arc::new(Transport::new());
@@ -273,6 +296,10 @@ struct Rig {
 
 impl Rig {
     fn new(snapshot: Snapshot) -> Self {
+        Self::new_with_saved(snapshot, None)
+    }
+
+    fn new_with_saved(snapshot: Snapshot, saved: Option<SavedFixture>) -> Self {
         let connector = Arc::new(Connector {
             reply: Mutex::new(DialReply::Up),
             release: Notify::new(),
@@ -282,6 +309,7 @@ impl Rig {
             peak_in_flight: AtomicUsize::new(0),
         });
         let source = Arc::new(Source {
+            saved,
             address: Mutex::new(ADDRESS),
             password: Mutex::new(None),
             revision: watch::Sender::new(0),
@@ -508,23 +536,142 @@ async fn disabling_after_a_queued_reconnect_revokes_the_original_shared_transpor
     assert_eq!(rig.targets(), [ADDRESS]);
 }
 
+async fn saved_rig(with_identity: bool) -> (Rig, SavedFixture) {
+    let book = Arc::new(
+        HostBook::open(Arc::new(FakeHostStore::default()))
+            .await
+            .unwrap(),
+    );
+    let (_, vault) = vault();
+    let user = UserName::parse("ops").unwrap();
+    let mut db = Host::new(
+        HostId::parse("db").unwrap(),
+        Label::parse("Database").unwrap(),
+        HostName::parse(ADDRESS).unwrap(),
+    );
+    if with_identity {
+        vault
+            .create(Secret::new("a vault password".into()))
+            .await
+            .unwrap();
+        let id = vault
+            .save_identity(IdentityInput {
+                name: "ops".into(),
+                ..IdentityInput::default()
+            })
+            .await
+            .unwrap();
+        db.settings.identity = Some(IdentityId::parse(&id).unwrap());
+    }
+    book.edit(|inventory| inventory.put_host(db)).await.unwrap();
+    let saved = SavedFixture { book, vault, user };
+    (
+        Rig::new_with_saved(Snapshot::Fresh, Some(saved.clone())),
+        saved,
+    )
+}
+
+async fn save_other_host(book: &HostBook) {
+    let host = Host::new(
+        HostId::parse("other").unwrap(),
+        Label::parse("Other").unwrap(),
+        HostName::parse("other.example").unwrap(),
+    );
+    book.edit(|inventory| inventory.put_host(host))
+        .await
+        .unwrap();
+}
+
+struct WaitingPassword {
+    answered: Mutex<Option<oneshot::Receiver<Answer>>>,
+    shown: Arc<Notify>,
+}
+
+impl Prompter for WaitingPassword {
+    fn ask(&self, prompt: Prompt) -> BoxFuture<'_, Answer> {
+        assert!(matches!(prompt, Prompt::Password { .. }));
+        let reply = self.answered.lock().unwrap().take().expect("one prompt");
+        self.shown.notify_one();
+        Box::pin(async move { reply.await.unwrap_or(Answer::Cancel) })
+    }
+}
+
+fn password_prompt() -> (Arc<dyn Prompter>, Arc<Notify>, oneshot::Sender<Answer>) {
+    let (answer, receiver) = oneshot::channel();
+    let shown = Arc::new(Notify::new());
+    let prompt = WaitingPassword {
+        answered: Mutex::new(Some(receiver)),
+        shown: Arc::clone(&shown),
+    };
+    (Arc::new(prompt), shown, answer)
+}
+
 #[tokio::test(start_paused = true)]
-async fn an_unrelated_host_revision_keeps_the_only_lease_and_does_not_redial() {
-    let mut rig = Rig::new(Snapshot::Fresh);
+async fn a_vault_lock_and_unrelated_save_keep_an_authenticated_link() {
+    let (mut rig, saved) = saved_rig(true).await;
     let transport = rig.online().await;
     let original = Arc::downgrade(&transport);
     let mut probes = transport.probes.subscribe();
     drop(transport);
-
-    rig.source.revision.send_replace(1);
+    saved.vault.lock().await;
+    assert!(rig.source.login(&rig.host).await.is_err());
+    save_other_host(&saved.book).await;
     rig.links.wake();
     timeout(STEP_TIMEOUT, probes.wait_for(|count| *count == 1))
         .await
         .unwrap()
         .unwrap();
-
     assert!(original.upgrade().is_some_and(|lease| lease.is_open()));
     assert_eq!(*rig.status.borrow(), LinkStatus::Connected);
+    assert_eq!(rig.targets(), [ADDRESS]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unrelated_save_keeps_the_pending_manual_reconnect_prompt() {
+    let (mut rig, saved) = saved_rig(false).await;
+    *rig.connector.reply.lock().unwrap() = DialReply::Password;
+    let (prompter, shown, answer) = password_prompt();
+    rig.links.reconnect(&rig.host, prompter).await;
+    timeout(STEP_TIMEOUT, shown.notified()).await.unwrap();
+    save_other_host(&saved.book).await;
+    tokio::task::yield_now().await;
+    assert!(
+        answer
+            .send(Answer::Secret(Secret::new("test password".into())))
+            .is_ok()
+    );
+    rig.wait_for(|status| *status == LinkStatus::Connected)
+        .await;
+    assert_eq!(rig.targets(), [ADDRESS]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unrelated_save_keeps_pending_private_authentication() {
+    let (rig, saved) = saved_rig(false).await;
+    *rig.connector.reply.lock().unwrap() = DialReply::Password;
+    let (prompter, shown, answer) = password_prompt();
+    let attempt = tokio::spawn({
+        let connections = Arc::clone(&rig.connections);
+        let host = rig.host.clone();
+        let login = rig.source.login(&host).await.unwrap();
+        async move {
+            connections
+                .reserve_dial(&host)
+                .await
+                .unwrap()
+                .connect(&login, prompter, Arc::clone(&login.credentials), true)
+                .await
+        }
+    });
+    timeout(STEP_TIMEOUT, shown.notified()).await.unwrap();
+    save_other_host(&saved.book).await;
+    tokio::task::yield_now().await;
+    assert!(
+        answer
+            .send(Answer::Secret(Secret::new("test password".into())))
+            .is_ok()
+    );
+    assert!(attempt.await.unwrap().unwrap().is_open());
     assert_eq!(rig.targets(), [ADDRESS]);
 }
 

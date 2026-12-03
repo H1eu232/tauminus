@@ -323,7 +323,7 @@ fn work_login() -> Login {
 impl World {
     async fn open(&self) -> Result<Opened, TmuxError> {
         let login = work_login();
-        let dial = self.connections.reserve_dial(&login.host).await;
+        let dial = self.connections.reserve_dial(&login.host).await.unwrap();
         self.tmuxes
             .open(
                 dial,
@@ -805,7 +805,7 @@ async fn a_host_without_a_tmux_session_or_utf_8_is_refused() {
     let error = world
         .tmuxes
         .open(
-            world.connections.reserve_dial(&plain.host).await,
+            world.connections.reserve_dial(&plain.host).await.unwrap(),
             &plain,
             TerminalSize::default(),
             prompter(),
@@ -819,7 +819,7 @@ async fn a_host_without_a_tmux_session_or_utf_8_is_refused() {
     let error = world
         .tmuxes
         .open(
-            world.connections.reserve_dial(&plain.host).await,
+            world.connections.reserve_dial(&plain.host).await.unwrap(),
             &plain,
             TerminalSize::default(),
             prompter(),
@@ -1015,7 +1015,7 @@ mod real {
         let tmuxes = TmuxSessions::new(Arc::clone(&sessions));
         let connections = Connections::new(Arc::new(LocalConnector(socket)));
         let login = work_login();
-        let dial = connections.reserve_dial(&login.host).await;
+        let dial = connections.reserve_dial(&login.host).await.unwrap();
         let topology = Topology::default();
         let size = TerminalSize::new(100, 30).unwrap();
         let opened = tmuxes
@@ -1096,7 +1096,7 @@ mod real {
         let tmuxes = TmuxSessions::new(Arc::clone(&sessions));
         let connections = Connections::new(Arc::new(LocalConnector(socket)));
         let login = work_login();
-        let dial = connections.reserve_dial(&login.host).await;
+        let dial = connections.reserve_dial(&login.host).await.unwrap();
         let topology = Topology::default();
         let opened = tmuxes
             .open(

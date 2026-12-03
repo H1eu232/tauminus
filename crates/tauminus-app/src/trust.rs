@@ -11,9 +11,9 @@
 //! check sees it. A check never clears a note; accepting moves it to the
 //! fingerprint the user was shown.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use sha2::{Digest, Sha256};
 use tauminus_domain::{
@@ -154,7 +154,7 @@ pub struct Trust {
     store: Arc<dyn TrustStore>,
     /// Changes to the notes, one at a time in this process.
     writing: Mutex<()>,
-    authorization: tokio::sync::watch::Sender<u64>,
+    authorization: StdMutex<HashMap<Subject, tokio::sync::watch::Sender<u64>>>,
 }
 
 /// Tries at a change another window keeps beating with its own.
@@ -366,12 +366,47 @@ impl Trust {
         Ok(Self {
             store,
             writing: Mutex::new(()),
-            authorization: tokio::sync::watch::Sender::new(0),
+            authorization: StdMutex::default(),
         })
     }
 
-    pub fn sign_in_changes(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.authorization.subscribe()
+    pub fn sign_in_changes(
+        &self,
+        host: &HostId,
+        identity: Option<&tauminus_domain::IdentityId>,
+    ) -> Vec<tokio::sync::watch::Receiver<u64>> {
+        let mut revisions = self
+            .authorization
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        std::iter::once(Subject::Host(host.clone()))
+            .chain(identity.map(|id| Subject::Identity(id.as_str().into())))
+            .map(|subject| revisions.entry(subject).or_default().subscribe())
+            .collect()
+    }
+
+    fn mark_changed_notes(
+        &self,
+        before: &Approvals,
+        after: &Approvals,
+    ) -> Vec<crate::host_links::AuthorizationEdit> {
+        let mut revisions = self
+            .authorization
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        revisions.retain(|_, revision| revision.receiver_count() > 0);
+        before
+            .keys()
+            .chain(after.keys())
+            .filter(|subject| before.get(*subject) != after.get(*subject))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|subject| {
+                crate::host_links::AuthorizationEdit::begin(
+                    revisions.entry(subject.clone()).or_default(),
+                )
+            })
+            .collect()
     }
 
     /// Whether anything is noted: a local edit with nothing noted moves
@@ -393,9 +428,21 @@ impl Trust {
             if next == *before {
                 return Ok(());
             }
-            let _change = crate::host_links::AuthorizationEdit::begin(&self.authorization);
+            let _change = self.mark_changed_notes(&before, &next);
             match self.store.save(&next, read).await {
-                Err(StoreError::Conflict) if attempt < ATTEMPTS => {}
+                Err(StoreError::Conflict) => {
+                    // The other writer may have changed subjects outside our edit.
+                    let revisions = self
+                        .authorization
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    for revision in revisions.values() {
+                        revision.send_modify(|value| *value = value.wrapping_add(2));
+                    }
+                    if attempt == ATTEMPTS {
+                        return Err(StoreError::Conflict);
+                    }
+                }
                 result => return result,
             }
         }

@@ -45,7 +45,10 @@ export class PalettePage {
 
   /** Runs a command from the header's search button, for a window with no shortcut at hand. */
   async runFromHeader(command: string): Promise<void> {
-    await this.page.getByRole("button", { name: "Search commands", exact: true }).click();
+    await this.page
+      .getByRole("banner")
+      .getByRole("button", { name: "Search commands", exact: true })
+      .click();
     await this.input.fill(command);
     await this.input.press("Enter");
   }

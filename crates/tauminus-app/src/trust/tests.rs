@@ -817,3 +817,41 @@ async fn a_host_with_no_note_waits_while_the_identity_it_uses_does() {
             .all(|s| s.to_string() != "identity:a:b")
     );
 }
+
+#[tokio::test]
+async fn syncing_another_hosts_note_preserves_the_checked_hosts_revision() {
+    let fixture = fixture().await;
+    fixture
+        .hosts
+        .edit(|inventory| {
+            inventory.put_host(host("db"))?;
+            inventory.put_host(host("other"))
+        })
+        .await
+        .unwrap();
+    let mut target = fixture.trust.sign_in_changes(&hid("db"), None);
+    let mut other = fixture.trust.sign_in_changes(&hid("other"), None);
+    let mut next = fixture.data().await;
+    let mut edited = next.hosts.host(&hid("other")).unwrap().clone();
+    edited.settings.port = Some(2222);
+    next.hosts.put_host(edited).unwrap();
+    fixture.sync(next).await;
+    assert!(!target[0].has_changed().unwrap());
+    assert!(other[0].has_changed().unwrap());
+    assert_eq!(*target[0].borrow_and_update(), 0);
+    assert_eq!(*other[0].borrow_and_update(), 2);
+}
+
+#[tokio::test]
+async fn a_sign_in_subscribing_during_its_identity_edit_sees_the_edit_in_progress() {
+    let fixture = fixture().await;
+    let identity = tauminus_domain::IdentityId::parse("ops").unwrap();
+    let before = Approvals::new();
+    let after = Approvals::from([(Subject::Identity("ops".into()), None)]);
+    let pending = fixture.trust.mark_changed_notes(&before, &after);
+    let revisions = fixture.trust.sign_in_changes(&hid("db"), Some(&identity));
+    assert_eq!(*revisions[0].borrow(), 0);
+    assert_eq!(*revisions[1].borrow(), 1);
+    drop(pending);
+    assert_eq!(*revisions[1].borrow(), 2);
+}

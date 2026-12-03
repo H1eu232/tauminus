@@ -256,7 +256,7 @@ mod tests {
         let saved = login("db", "db.example");
         let id = ssh
             .open_saved(
-                connections.reserve_dial(&saved.host).await,
+                connections.reserve_dial(&saved.host).await.unwrap(),
                 &saved,
                 TerminalSize::default(),
                 Quiet,
@@ -293,7 +293,7 @@ mod tests {
             let ssh = &ssh;
             let connections = &connections;
             async move {
-                let permit = connections.reserve_dial(&saved.host).await;
+                let permit = connections.reserve_dial(&saved.host).await.unwrap();
                 ssh.open_saved(permit, &saved, TerminalSize::default(), Quiet, prompter())
                     .await
             }

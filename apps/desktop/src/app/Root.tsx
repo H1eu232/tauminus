@@ -11,6 +11,7 @@ import { TooltipLayer } from "@/design/Tooltip.tsx";
 import { HostsPanel } from "@/features/hosts/HostsPanel.tsx";
 import { displayChord } from "@/features/keymap/keymap.ts";
 import { SettingsMount } from "@/features/settings-dialog/controller.tsx";
+import { Rail } from "@/features/sidebar/Rail.tsx";
 import { PaneTree } from "@/features/workspace/PaneTree.tsx";
 import { TabDialogs } from "@/features/workspace/TabDialogs.tsx";
 import { TabStrip } from "@/features/workspace/TabStrip.tsx";
@@ -39,10 +40,8 @@ export function Root({ shell }: { shell: AppShell }) {
   const active = tabs.find((tab) => tab.id === activeTabId);
   // The compiler caches a call on `workspace` that no hook reads, so the focused pane is read through the store.
   const focusedSpec = useSyncExternalStore(workspace.subscribe, () => workspace.focusedSpec());
-  const { sidebarOpen, navSheet, maximized, pickedProject, pickedHost } = useSyncExternalStore(
-    shell.subscribe,
-    shell.getState,
-  );
+  const { sidebar, addingHost, navSheet, maximized, pickedProject, pickedHost } =
+    useSyncExternalStore(shell.subscribe, shell.getState);
   const projects = useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
   const picked = projects.projects.find((p) => p.id === pickedProject);
   // Typing and clicking keep an open vault from locking. Capture phase: the
@@ -100,8 +99,9 @@ export function Root({ shell }: { shell: AppShell }) {
     <>
       <Frame
         status={statusHostOf(focusedSpec)}
-        sidebarOpen={sidebarOpen}
-        onSidebarOpenChange={(open) => shell.setSidebarOpen(open)}
+        sidebarLayout={sidebar}
+        onSidebarLayoutChange={(next) => shell.setSidebar(next)}
+        treeHeld={addingHost}
         navSheet={navSheet}
         onNavSheetChange={(open) => shell.setNavSheet(open)}
         onModeChange={(mode) => shell.setFrameMode(mode)}
@@ -115,6 +115,13 @@ export function Root({ shell }: { shell: AppShell }) {
         }}
         banner={shell.updates && <UpdateBanner store={shell.updates} />}
         sidebar={<HostSidebar shell={shell} />}
+        rail={
+          <Rail
+            shell={shell}
+            toggleChord={chord("hosts.toggle")}
+            searchChord={chord("palette.open")}
+          />
+        }
       >
         {/* The work area never scrolls sideways; only the tab strip does. */}
         <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">

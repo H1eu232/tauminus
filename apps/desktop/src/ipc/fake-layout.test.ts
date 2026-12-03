@@ -80,4 +80,63 @@ describe("fakeLayout", () => {
     await save({ kind: "project", id: "x".repeat(64) });
     expect(layout.saves).toBe(2);
   });
+
+  it("has no sidebar until one is saved, then finds it after a reload", async () => {
+    const storage = new MemoryStorage();
+    const layout = fakeLayout({ storage });
+    expect(await layout.sidebar()).toBeNull();
+    await layout.saveSidebar({ form: "rail", width: 300 });
+    expect(await fakeLayout({ storage }).sidebar()).toEqual({ form: "rail", width: 300 });
+  });
+
+  it("clamps a sidebar width as the backend does", async () => {
+    const layout = fakeLayout();
+    const cases: [number, number][] = [
+      [0, 184],
+      [1, 184],
+      [9000, 420],
+      [251, 251],
+    ];
+    for (const [width, kept] of cases) {
+      // oxlint-disable-next-line no-await-in-loop -- each save is read back before the next
+      await layout.saveSidebar({ form: "tree", width });
+      // oxlint-disable-next-line no-await-in-loop -- see above
+      expect(await layout.sidebar()).toEqual({ form: "tree", width: kept });
+    }
+  });
+
+  it("refuses a width the command would not parse", async () => {
+    const layout = fakeLayout();
+    await Promise.all(
+      [-40, 250.6, Number.NaN].map((width) =>
+        expect(layout.saveSidebar({ form: "tree", width })).rejects.toMatchObject({
+          code: "invalid_argument",
+        }),
+      ),
+    );
+    expect(layout.saves).toBe(0);
+  });
+
+  it("clamps or drops a corrupt sidebar in storage", async () => {
+    const storage = new MemoryStorage();
+    storage.setItem("tauminus.e2e.sidebar", JSON.stringify({ form: "rail", width: 5 }));
+    expect(await fakeLayout({ storage }).sidebar()).toEqual({ form: "rail", width: 184 });
+    storage.setItem("tauminus.e2e.sidebar", JSON.stringify({ form: "hidden", width: 200 }));
+    expect(await fakeLayout({ storage }).sidebar()).toBeNull();
+    storage.setItem("tauminus.e2e.sidebar", "{not json");
+    expect(await fakeLayout({ storage }).sidebar()).toBeNull();
+  });
+
+  it("refuses an unknown form and fails like a closed store", async () => {
+    const layout = fakeLayout();
+    // What an older or edited frontend could send; the type allows no such form.
+    const hidden = JSON.parse('{"form":"hidden","width":200}');
+    await expect(layout.saveSidebar(hidden)).rejects.toMatchObject({ code: "invalid_argument" });
+    layout.fail(true);
+    await expect(layout.sidebar()).rejects.toMatchObject({ code: "store_failed" });
+    await expect(layout.saveSidebar({ form: "tree", width: 200 })).rejects.toMatchObject({
+      code: "store_failed",
+    });
+    expect(layout.saves).toBe(0);
+  });
 });

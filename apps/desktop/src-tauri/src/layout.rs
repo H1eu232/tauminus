@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The device layout over IPC (ADR 0042): which branches of the sidebar
-//! tree are open. Only the desktop class exists until a phone build ships.
+//! tree are open, and the sidebar's form and width. Only the desktop class
+//! exists until a phone build ships.
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauminus_app::layout::{DeviceLayouts, LayoutError};
 use tauminus_app::state::DeviceClass;
+use tauminus_domain::sidebar::{Sidebar, SidebarForm};
 use tauminus_domain::tree::{OpenBranches, TreeNode};
 use tauminus_domain::{HostId, HostRef, ProjectId};
 use tauri::State;
@@ -120,6 +122,69 @@ pub(crate) async fn layout_save_open_branches(
     state
         .layouts()?
         .save_open_branches(DeviceClass::Desktop, &branches)
+        .await?;
+    Ok(())
+}
+
+/// The sidebar's form: the full tree or the icon rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SidebarFormSpec {
+    Tree,
+    Rail,
+}
+
+/// The sidebar of this device. `width` is the tree's in whole CSS px, kept
+/// while the rail shows; the backend clamps it to 184 to 420.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SidebarSpec {
+    form: SidebarFormSpec,
+    width: u32,
+}
+
+fn sidebar_spec(sidebar: Sidebar) -> SidebarSpec {
+    SidebarSpec {
+        form: match sidebar.form() {
+            SidebarForm::Tree => SidebarFormSpec::Tree,
+            SidebarForm::Rail => SidebarFormSpec::Rail,
+        },
+        width: u32::from(sidebar.width()),
+    }
+}
+
+/// The sidebar saved on this device, clamped to its bounds, or `null` when
+/// none was saved or the save cannot be read.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn layout_sidebar(
+    state: State<'_, LayoutsState>,
+) -> Result<Option<SidebarSpec>, CommandError> {
+    let sidebar = state
+        .layouts()?
+        .sidebar(DeviceClass::Desktop)
+        .await
+        .map_err(|e| CommandError::new(ErrorCode::StoreFailed, e.to_string()))?;
+    Ok(sidebar.map(sidebar_spec))
+}
+
+/// Saves the sidebar of this device. A width out of range is clamped.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn layout_save_sidebar(
+    state: State<'_, LayoutsState>,
+    sidebar: SidebarSpec,
+) -> Result<(), CommandError> {
+    let form = match sidebar.form {
+        SidebarFormSpec::Tree => SidebarForm::Tree,
+        SidebarFormSpec::Rail => SidebarForm::Rail,
+    };
+    state
+        .layouts()?
+        .save_sidebar(
+            DeviceClass::Desktop,
+            &Sidebar::new(form, f64::from(sidebar.width)),
+        )
         .await?;
     Ok(())
 }

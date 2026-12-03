@@ -5,10 +5,9 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
-use std::future::{Future, pending, poll_fn};
+use std::future::{Future, pending};
 use std::hash::BuildHasher as _;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::task::Poll;
 use std::time::Duration;
 
 use tauminus_domain::HostId;
@@ -92,13 +91,9 @@ impl From<BackgroundLoginError> for LinkFailure {
 /// credentials and authorization for every dial. Revisions invalidate
 /// attempts and snapshots taken against older input.
 pub trait LinkSource: Send + Sync + 'static {
-    fn revisions(&self) -> watch::Receiver<u64>;
+    /// Changes to this host's effective saved login.
+    fn revisions(&self, host: &HostId) -> watch::Receiver<u64>;
 
-    /// Additional even revisions guard credentials and permission. Odd
-    /// values mean an edit is still in progress.
-    fn authorization_revisions(&self) -> Vec<watch::Receiver<u64>> {
-        Vec::new()
-    }
     fn login<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<Login, LinkFailure>>;
 
     /// Reads and publishes fresh remote state over `connection`. An
@@ -111,16 +106,16 @@ pub trait LinkSource: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<(), String>>;
 }
 
-pub(crate) struct AuthorizationEdit<'a>(&'a watch::Sender<u64>);
+pub(crate) struct AuthorizationEdit(watch::Sender<u64>);
 
-impl<'a> AuthorizationEdit<'a> {
-    pub(crate) fn begin(revision: &'a watch::Sender<u64>) -> Self {
+impl AuthorizationEdit {
+    pub(crate) fn begin(revision: &watch::Sender<u64>) -> Self {
         revision.send_modify(|value| *value = value.wrapping_add(1));
-        Self(revision)
+        Self(revision.clone())
     }
 }
 
-impl Drop for AuthorizationEdit<'_> {
+impl Drop for AuthorizationEdit {
     fn drop(&mut self) {
         self.0.send_modify(|value| *value = value.wrapping_add(1));
     }
@@ -260,7 +255,6 @@ impl HostLinks {
 enum Progress {
     Dialed(Result<Arc<dyn SshConnection>, LinkFailure>),
     Refreshed(Result<(), String>),
-    Rechecked(Result<bool, LinkFailure>),
     Retry,
 }
 
@@ -286,7 +280,7 @@ impl Worker {
         wake: Arc<Notify>,
         active: Arc<Mutex<bool>>,
     ) {
-        let mut revisions = self.source.revisions();
+        let mut revisions = self.source.revisions(&self.host);
         loop {
             tokio::select! {
                 biased;
@@ -294,7 +288,7 @@ impl Worker {
                     Some(Control { command, handled }) => {
                         let active = active.lock().unwrap_or_else(PoisonError::into_inner);
                         if !*active { break; }
-                        self.control(command, &revisions);
+                        self.control(command);
                         let _ = handled.send(());
                     },
                     None => break,
@@ -306,10 +300,8 @@ impl Worker {
                         break;
                     }
                     let connecting = matches!(*self.status.borrow(), LinkStatus::Connecting);
-                    if let Some(lease) = &self.lease {
-                        self.recheck(Arc::clone(lease));
-                    } else if connecting {
-                        self.begin(None, &revisions);
+                    if self.lease.is_some() || connecting {
+                        self.begin(None);
                     }
                 },
                 () = wake.notified() => {
@@ -317,7 +309,7 @@ impl Worker {
                     if self.lease.is_some() {
                         self.probe.notify_one();
                     } else if retry {
-                        self.begin(None, &revisions);
+                        self.begin(None);
                     }
                 },
                 () = &mut self.heartbeat => {
@@ -339,28 +331,17 @@ impl Worker {
                             Err(reason) => LinkStatus::StateUnavailable { reason },
                         });
                     },
-                    Progress::Rechecked(Ok(true)) => {
-                        let syncing = matches!(*self.status.borrow(), LinkStatus::Syncing);
-                        self.work = Box::pin(pending());
-                        if syncing && let Some(lease) = &self.lease {
-                            self.refresh_state(Arc::clone(lease));
-                        }
-                    },
-                    Progress::Rechecked(Ok(false)) | Progress::Retry => self.begin(None, &revisions),
-                    Progress::Rechecked(Err(error)) => {
-                        self.stop(false);
-                        self.failed(error);
-                    },
+                    Progress::Retry => self.begin(None),
                 },
             }
         }
     }
 
-    fn control(&mut self, command: Command, revisions: &watch::Receiver<u64>) {
+    fn control(&mut self, command: Command) {
         let status = self.status.borrow().clone();
         match command {
             Command::Reconnect(prompter) if status != LinkStatus::Disabled => {
-                self.begin(Some(prompter), revisions);
+                self.begin(Some(prompter));
             }
             Command::Cancel
                 if matches!(
@@ -401,24 +382,15 @@ impl Worker {
         }
     }
 
-    fn begin(&mut self, prompter: Option<Arc<dyn Prompter>>, revisions: &watch::Receiver<u64>) {
+    fn begin(&mut self, prompter: Option<Arc<dyn Prompter>>) {
         self.stop(false);
         self.status.send_replace(LinkStatus::Connecting);
         let source = Arc::clone(&self.source);
         let connections = Arc::clone(&self.connections);
         let host = self.host.clone();
-        let revisions = revisions.clone();
-        let revision = *revisions.borrow();
         let interactive = prompter.is_some();
         self.work = Box::pin(async move {
-            let attempt = dial(
-                &connections,
-                source.as_ref(),
-                &host,
-                prompter,
-                &revisions,
-                revision,
-            );
+            let attempt = dial(&connections, source.as_ref(), &host, prompter);
             let result = if interactive {
                 attempt.await
             } else {
@@ -447,19 +419,6 @@ impl Worker {
         let probe = Arc::clone(&self.probe);
         self.heartbeat = Box::pin(monitor(Arc::clone(&lease), probe));
         self.refresh_state(lease);
-    }
-
-    fn recheck(&mut self, lease: Arc<dyn SshConnection>) {
-        let source = Arc::clone(&self.source);
-        let connections = Arc::clone(&self.connections);
-        let host = self.host.clone();
-        self.work = Box::pin(async move {
-            Progress::Rechecked(source.login(&host).await.map(|login| {
-                connections
-                    .live(&login)
-                    .is_some_and(|current| Arc::ptr_eq(&lease, &current))
-            }))
-        });
     }
 
     fn refresh_state(&mut self, lease: Arc<dyn SshConnection>) {
@@ -529,78 +488,29 @@ async fn dial(
     source: &dyn LinkSource,
     host: &HostId,
     prompter: Option<Arc<dyn Prompter>>,
-    revisions: &watch::Receiver<u64>,
-    revision: u64,
 ) -> Result<Arc<dyn SshConnection>, LinkFailure> {
     let gate = connections.gate(host);
-    let _one_login = gate.dialing.lock().await;
-    let admitted = *gate.mode.borrow();
+    let mut mode = gate.mode.subscribe();
+    let admitted = *mode.borrow_and_update();
     if !admitted.is_multiple_of(2) {
         return Err(ConnectError::HostDisabled.into());
     }
-    let authorization: Vec<_> = source
-        .authorization_revisions()
-        .into_iter()
-        .map(|changes| {
-            let initial = *changes.borrow();
-            (changes, initial)
-        })
-        .collect();
-    let authorization_guards = || {
-        authorization
-            .iter()
-            .map(|(source, initial)| {
-                let guard = source.borrow();
-                (*guard == *initial && guard.is_multiple_of(2)).then_some(guard)
-            })
-            .collect::<Option<Vec<_>>>()
-    };
-    let login = source.login(host).await?.supervised();
-    let changed = || LinkFailure {
-        kind: Failure::Passing,
-        reason: "Host configuration changed during sign-in".into(),
-    };
-    {
-        let revision_guard = revisions.borrow();
-        let authorization_guard = authorization_guards();
-        let mode = gate.mode.borrow();
-        if *revision_guard != revision || authorization_guard.is_none() || *mode != admitted {
-            return Err(changed());
-        }
-        if let Some(lease) = connections.live(&login) {
-            return Ok(lease);
-        }
-    }
-    let mut watched = authorization.clone();
-    watched.push((revisions.clone(), revision));
-    watched.push((gate.mode.subscribe(), admitted));
-    let attempt = async {
-        match prompter {
-            Some(prompter) => connections
-                .connect(&login, prompter, Arc::clone(&login.credentials))
-                .await
-                .map_err(LinkFailure::from),
-            None => connections
-                .connect_background(&login)
-                .await
-                .map_err(LinkFailure::from),
-        }
-    };
-    tokio::pin!(attempt);
-    let lease = tokio::select! {
+    let _one_login = tokio::select! {
         biased;
-        () = revision_changed(&watched) => return Err(changed()),
-        result = poll_fn(|cx| {
-            // An edit may begin between polls. Hold the revisions while
-            // the connector initiates effects and release them on Pending.
-            let revision_guard = revisions.borrow();
-            let authorization_guard = authorization_guards();
-            let mode = gate.mode.borrow();
-            if *revision_guard != revision || authorization_guard.is_none() || *mode != admitted {
-                return Poll::Ready(Err(changed()));
-            }
-            attempt.as_mut().poll(cx)
-        }) => result?,
+        _ = mode.changed() => return Err(ConnectError::HostDisabled.into()),
+        guard = gate.dialing.lock() => guard,
+    };
+    let login = source.login(host).await?;
+    if let Some(lease) = connections.authorized_live(&login, admitted)? {
+        return Ok(lease);
+    }
+    let lease = match prompter {
+        Some(prompter) => {
+            connections
+                .connect(&login, prompter, Arc::clone(&login.credentials), admitted)
+                .await?
+        }
+        None => connections.connect_background(&login, admitted).await?,
     };
     let checked = source.login(host).await;
     let same = checked.as_ref().is_ok_and(|rechecked| {
@@ -608,39 +518,16 @@ async fn dial(
             && login.target == rechecked.target
             && login.credentials.same_sign_in(&rechecked.credentials)
     });
-    let revision_guard = revisions.borrow();
-    let authorization_guard = authorization_guards();
-    if !same || *revision_guard != revision || authorization_guard.is_none() {
+    if !same {
         if let Some(link) = lease.link() {
             link.disconnect();
         }
-        return Err(checked.err().unwrap_or_else(changed));
+        return Err(checked
+            .err()
+            .unwrap_or_else(|| ConnectError::LoginChanged.into()));
     }
     connections.offer(&login, &lease, admitted)?;
     Ok(lease)
-}
-
-async fn revision_changed(watched: &[(watch::Receiver<u64>, u64)]) {
-    let mut waits: Vec<_> = watched
-        .iter()
-        .cloned()
-        .map(|(mut source, initial)| {
-            Box::pin(async move {
-                let _ = source.wait_for(|revision| *revision != initial).await;
-            })
-        })
-        .collect();
-    poll_fn(|cx| {
-        if waits
-            .iter_mut()
-            .any(|wait| wait.as_mut().poll(cx).is_ready())
-        {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    })
-    .await;
 }
 
 async fn monitor(lease: Arc<dyn SshConnection>, probe: Arc<Notify>) {

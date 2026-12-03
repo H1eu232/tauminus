@@ -49,6 +49,8 @@
     "allow-workspace-closed",
     "allow-layout-open-branches",
     "allow-layout-save-open-branches",
+    "allow-layout-sidebar",
+    "allow-layout-save-sidebar",
     "allow-trigger-defaults-save",
     "allow-trigger-pattern-check",
     "allow-trigger-prepare",

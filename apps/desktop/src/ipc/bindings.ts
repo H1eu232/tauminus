@@ -177,6 +177,16 @@ export const commands = {
 	 *  nodes in `flipped`, none twice.
 	 */
 	layoutSaveOpenBranches: (branches: OpenBranchesSpec) => typedError<null, CommandError>(__TAURI_INVOKE("layout_save_open_branches", { branches })),
+	/**
+	 *  The sidebar saved on this device, clamped to its bounds, or `null` when
+	 *  none was saved or the save cannot be read.
+	 */
+	layoutSidebar: () => typedError<{
+	form: SidebarFormSpec,
+	width: number,
+} | null, CommandError>(__TAURI_INVOKE("layout_sidebar")),
+	/**  Saves the sidebar of this device. A width out of range is clamped. */
+	layoutSaveSidebar: (sidebar: SidebarSpec) => typedError<null, CommandError>(__TAURI_INVOKE("layout_save_sidebar", { sidebar })),
 	/**  The sets every session gets, in precedence order. */
 	triggerDefaultsSave: (ids: string[]) => typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_defaults_save", { ids })),
 	/**
@@ -1655,6 +1665,18 @@ export type SftpHandle = {
 	id: number,
 	/**  The login folder, where browsing starts. */
 	home: string,
+};
+
+/**  The sidebar's form: the full tree or the icon rail. */
+export type SidebarFormSpec = "tree" | "rail";
+
+/**
+ *  The sidebar of this device. `width` is the tree's in whole CSS px, kept
+ *  while the rail shows; the backend clamps it to 184 to 420.
+ */
+export type SidebarSpec = {
+	form: SidebarFormSpec,
+	width: number,
 };
 
 export type SkippedHost = {

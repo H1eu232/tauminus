@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import "@/app/styles.css";
+
 import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
@@ -12,7 +14,9 @@ import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeSnippets } from "@/ipc/fake-snippets.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
+import { fakeLayout } from "@/ipc/fake-layout.ts";
 import type { SessionClient, TerminalSession } from "@/ipc/index.ts";
+import type { LayoutClient } from "@/ipc/layout.ts";
 
 import { Root } from "./Root.tsx";
 import { AppShell } from "./shell.ts";
@@ -21,6 +25,8 @@ const bar = () => document.querySelector('footer[aria-label="Status bar"]')?.tex
 
 const name = () => document.querySelector<HTMLInputElement>("dialog[open] input[required]");
 const dock = () => document.querySelector('aside[aria-label="Hosts"]');
+const rail = () => document.querySelector('nav[aria-label="Hosts (collapsed)"]');
+const openFlyout = () => document.querySelector("dialog.tm-flyout");
 const query = () =>
   document.querySelector<HTMLInputElement>('input[aria-label="Search hosts"]')?.value;
 
@@ -30,10 +36,15 @@ afterEach(() => {
   resetTheme();
 });
 
-function shell(sessions: SessionClient = fakeSessions, hosts = fakeHosts()): AppShell {
+function shell(
+  sessions: SessionClient = fakeSessions,
+  hosts = fakeHosts(),
+  layout?: LayoutClient,
+): AppShell {
   const made = new AppShell({
     sessions,
     hosts,
+    ...(layout ? { layout } : {}),
     vault: fakeVault(),
     snippets: fakeSnippets(() => []),
     userAgent: "test",
@@ -92,7 +103,9 @@ describe("Root", () => {
     app.workspace.newTab(HOME_TERMINAL);
     const view = await render(<Root shell={app} />);
     await expect.element(view.getByRole("banner")).toBeVisible();
-    await expect.element(view.getByRole("button", { name: "Search commands" })).toBeVisible();
+    await expect
+      .element(view.getByRole("banner").getByRole("button", { name: "Search commands" }))
+      .toBeVisible();
     await expect.element(view.getByRole("tablist", { name: "Terminal tabs" })).toBeVisible();
     await expect
       .element(view.getByRole("contentinfo", { name: "Status bar" }).first())
@@ -141,7 +154,9 @@ describe("Root", () => {
     const app = shell();
     app.workspace.newTab(HOME_TERMINAL);
     const view = await render(<Root shell={app} />);
-    await userEvent.click(view.getByRole("button", { name: "Search commands" }));
+    await userEvent.click(
+      view.getByRole("banner").getByRole("button", { name: "Search commands" }),
+    );
     await expect.element(view.getByRole("dialog", { name: "Command palette" })).toBeVisible();
     await expect.element(view.getByText("Host tools", { exact: true })).toBeVisible();
     await expect.element(view.getByRole("option", { name: /Open the vault/u })).toBeVisible();
@@ -151,9 +166,9 @@ describe("Root", () => {
     expect(sync.element().textContent).toContain("not available in this window");
   });
 
-  it("opens the sidebar sheet of a narrow window from hosts.toggle, and saves no choice", async () => {
-    localStorage.setItem("tauminus.sidebar", "1");
-    const app = shell();
+  it("opens the tree as a sheet over the rail of a narrow window from hosts.toggle, and saves no choice", async () => {
+    const layout = fakeLayout();
+    const app = shell(fakeSessions, fakeHosts(), layout);
     app.workspace.newTab(HOME_TERMINAL);
     await render(
       <div style={{ width: 500, height: 600 }}>
@@ -161,21 +176,25 @@ describe("Root", () => {
       </div>,
     );
     await vi.waitFor(() => expect(app.getState().frameMode).toBe("narrow"));
+    expect(rail()).not.toBeNull();
     expect(app.commands.run("hosts.toggle")).toEqual({ status: "ran" });
     await vi.waitFor(() => expect(document.querySelector('[aria-label="Sidebar"]')).not.toBeNull());
     expect(app.getState().navSheet).toBe(true);
-    expect(localStorage.getItem("tauminus.sidebar")).toBe("1");
+    // The rail stays docked beside the sheet.
+    expect(rail()).not.toBeNull();
     app.commands.run("hosts.toggle");
     await vi.waitFor(() => expect(document.querySelector('[aria-label="Sidebar"]')).toBeNull());
+    expect(rail()).not.toBeNull();
     // An import shows the list it adds to, in the sheet, and still saves nothing.
     app.commands.run("hosts.importCsv");
     await vi.waitFor(() => expect(document.querySelector('[aria-label="Sidebar"]')).not.toBeNull());
-    expect(localStorage.getItem("tauminus.sidebar")).toBe("1");
+    expect(app.getState().sidebar).toEqual({ form: "tree", width: 256 });
+    expect(layout.saves).toBe(0);
   });
 
-  it("docks the sidebar in a medium window, where toggling saves the choice the user sees", async () => {
-    localStorage.setItem("tauminus.sidebar", "1");
-    const app = shell();
+  it("switches a docked sidebar between the tree and the rail from hosts.toggle, and saves the form", async () => {
+    const layout = fakeLayout();
+    const app = shell(fakeSessions, fakeHosts(), layout);
     app.workspace.newTab(HOME_TERMINAL);
     await render(
       <div style={{ width: 900, height: 600 }}>
@@ -183,16 +202,23 @@ describe("Root", () => {
       </div>,
     );
     await vi.waitFor(() => expect(app.getState().frameMode).toBe("medium"));
-    expect(document.querySelector('aside[aria-label="Hosts"]')).not.toBeNull();
+    expect(dock()).not.toBeNull();
+    expect(rail()).toBeNull();
     app.commands.run("hosts.toggle");
-    await vi.waitFor(() => expect(document.querySelector('aside[aria-label="Hosts"]')).toBeNull());
+    await vi.waitFor(() => expect(dock()).toBeNull());
+    // The sidebar never disappears: the rail takes the tree's place.
+    expect(rail()).not.toBeNull();
     expect(document.querySelector('[aria-label="Sidebar"]')).toBeNull();
-    expect(localStorage.getItem("tauminus.sidebar")).toBe("0");
-    app.commands.run("hosts.importCsv");
-    await vi.waitFor(() =>
-      expect(document.querySelector('aside[aria-label="Hosts"]')).not.toBeNull(),
+    await vi.waitFor(async () =>
+      expect(await layout.sidebar()).toEqual({ form: "rail", width: 256 }),
     );
+    app.commands.run("hosts.importCsv");
+    await vi.waitFor(() => expect(dock()).not.toBeNull());
+    expect(rail()).toBeNull();
     expect(app.getState().navSheet).toBe(false);
+    await vi.waitFor(async () =>
+      expect(await layout.sidebar()).toEqual({ form: "tree", width: 256 }),
+    );
   });
 
   it("keeps an open host editor and its text through every layout change", async () => {
@@ -256,46 +282,172 @@ describe("Root", () => {
     }
   });
 
-  it("keeps an editor open in a hidden sidebar's sheet when the window widens, then hides the sidebar again", async () => {
-    localStorage.setItem("tauminus.sidebar", "0");
-    try {
-      const app = shell();
-      app.workspace.newTab(HOME_TERMINAL);
-      const box = (width: number) => (
-        <div style={{ width, height: 700 }}>
-          <Root shell={app} />
-        </div>
-      );
-      const view = await render(box(1200));
-      await vi.waitFor(() => expect(app.getState().frameMode).toBe("wide"));
-      expect(dock()).toBeNull();
-
-      await view.rerender(box(770));
-      await vi.waitFor(() => expect(app.getState().frameMode).toBe("narrow"));
-      app.setNavSheet(true);
-      await userEvent.click(view.getByRole("button", { name: "Add host" }));
-      await vi.waitFor(() => expect(name()).not.toBeNull());
-      await userEvent.type(view.getByRole("textbox", { name: "Name" }), "db-prod");
-      await userEvent.type(view.getByRole("textbox", { name: "Address" }), "10.0.0.5");
-      const addr = view.getByRole("textbox", { name: "Address" }).element();
-
-      await view.rerender(box(1200));
-      await vi.waitFor(() => expect(app.getState().frameMode).toBe("wide"));
-      // The user hid the sidebar, but the editor has nowhere else to show.
-      await vi.waitFor(() => expect(dock()).not.toBeNull());
-      expect(name()?.value).toBe("db-prod");
-      expect(document.querySelector("dialog:modal")).not.toBeNull();
-      expect(document.activeElement).toBe(addr);
-      await userEvent.keyboard("0");
-      expect(addr instanceof HTMLInputElement && addr.value).toBe("10.0.0.50");
-      expect(name()?.value).toBe("db-prod");
-
-      // Closing the editor returns the sidebar to the hidden state the user chose.
-      await userEvent.keyboard("{Escape}");
-      await vi.waitFor(() => expect(dock()).toBeNull());
-      expect(localStorage.getItem("tauminus.sidebar")).toBe("0");
-    } finally {
-      localStorage.removeItem("tauminus.sidebar");
+  it("keeps a rail flyout open and inside the window as the window turns narrow and back", async () => {
+    const app = shell();
+    app.setSidebar({ form: "rail", width: 256 });
+    app.workspace.newTab(HOME_TERMINAL);
+    const box = (width: number) => (
+      <div style={{ width, height: 700 }}>
+        <Root shell={app} />
+      </div>
+    );
+    const view = await render(box(1200));
+    await vi.waitFor(() => expect(app.getState().frameMode).toBe("wide"));
+    const local = view
+      .getByRole("navigation", { name: "Hosts (collapsed)" })
+      .getByRole("button", { name: "This computer, local" });
+    await userEvent.click(local);
+    const flyout = view.getByRole("dialog", { name: "This computer projects and tabs" });
+    await expect.element(flyout).toBeVisible();
+    const inside = async () => {
+      const el = flyout.element();
+      await Promise.all(el.getAnimations().map((a) => a.finished));
+      const at = el.getBoundingClientRect();
+      expect(at.left).toBeGreaterThanOrEqual(8);
+      expect(at.right).toBeLessThanOrEqual(window.innerWidth - 8 + 0.5);
+    };
+    for (const [width, mode] of [
+      [770, "narrow"],
+      [1200, "wide"],
+    ] as const) {
+      // oxlint-disable-next-line no-await-in-loop -- each resize settles before the next
+      await view.rerender(box(width));
+      // oxlint-disable-next-line no-await-in-loop -- see above
+      await vi.waitFor(() => expect(app.getState().frameMode).toBe(mode));
+      // oxlint-disable-next-line no-await-in-loop -- see above
+      await expect.element(flyout).toBeVisible();
+      // oxlint-disable-next-line no-await-in-loop -- see above
+      await inside();
+      expect(local.element().getAttribute("aria-expanded")).toBe("true");
     }
+    await userEvent.keyboard("{Escape}");
+    await vi.waitFor(() => expect(document.activeElement).toBe(local.element()));
+  });
+
+  it("gives the tree's search the keyboard when Pin on a flyout is pressed by key", async () => {
+    const app = shell();
+    app.setSidebar({ form: "rail", width: 256 });
+    app.workspace.newTab(HOME_TERMINAL);
+    const view = await render(
+      <div style={{ width: 1200, height: 700 }}>
+        <Root shell={app} />
+      </div>,
+    );
+    await vi.waitFor(() => expect(app.getState().frameMode).toBe("wide"));
+    await userEvent.click(
+      view
+        .getByRole("navigation", { name: "Hosts (collapsed)" })
+        .getByRole("button", { name: "This computer, local" }),
+    );
+    const flyout = view.getByRole("dialog", { name: "This computer projects and tabs" });
+    const pin = flyout.getByRole("button", { name: "Pin sidebar open" });
+    pin.element().focus();
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => expect(dock()).not.toBeNull());
+    expect(rail()).toBeNull();
+    await vi.waitFor(() =>
+      expect(document.activeElement?.getAttribute("aria-label")).toBe("Search hosts"),
+    );
+  });
+
+  it("runs hosts.toggle from a key pressed inside a flyout, and the flyout gives way", async () => {
+    const app = shell();
+    app.setSidebar({ form: "rail", width: 256 });
+    app.workspace.newTab(HOME_TERMINAL);
+    const box = (width: number) => (
+      <div style={{ width, height: 700 }}>
+        <Root shell={app} />
+      </div>
+    );
+    const view = await render(box(1200));
+    await vi.waitFor(() => expect(app.getState().frameMode).toBe("wide"));
+    const local = () =>
+      view
+        .getByRole("navigation", { name: "Hosts (collapsed)" })
+        .getByRole("button", { name: "This computer, local" });
+    await userEvent.click(local());
+    await vi.waitFor(() => expect(openFlyout()?.contains(document.activeElement)).toBe(true));
+    await userEvent.keyboard("{Control>}{Shift>}H{/Shift}{/Control}");
+    // The docked sidebar turns into the tree; the rail and its flyout go.
+    await vi.waitFor(() => expect(dock()).not.toBeNull());
+    expect(openFlyout()).toBeNull();
+    expect(app.getState().sidebar.form).toBe("tree");
+
+    // In a narrow window the toggle opens the tree's sheet in the flyout's place.
+    app.setSidebar({ form: "rail", width: 256 });
+    await view.rerender(box(700));
+    await vi.waitFor(() => expect(app.getState().frameMode).toBe("narrow"));
+    await userEvent.click(local());
+    await vi.waitFor(() => expect(openFlyout()?.contains(document.activeElement)).toBe(true));
+    await userEvent.keyboard("{Control>}{Shift>}H{/Shift}{/Control}");
+    await vi.waitFor(() => expect(app.getState().navSheet).toBe(true));
+    await vi.waitFor(() => expect(openFlyout()).toBeNull());
+  });
+
+  it("closes the sheet when the window widens past narrow, and the rail's form holds", async () => {
+    const app = shell();
+    app.setSidebar({ form: "rail", width: 256 });
+    app.workspace.newTab(HOME_TERMINAL);
+    const box = (width: number) => (
+      <div style={{ width, height: 700 }}>
+        <Root shell={app} />
+      </div>
+    );
+    const view = await render(box(500));
+    await vi.waitFor(() => expect(app.getState().frameMode).toBe("narrow"));
+    app.commands.run("hosts.toggle");
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="Sidebar"]')).not.toBeNull());
+    await view.rerender(box(1200));
+    await vi.waitFor(() => expect(app.getState().frameMode).toBe("wide"));
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="Sidebar"]')).toBeNull());
+    expect(app.getState().navSheet).toBe(false);
+    expect(rail()).not.toBeNull();
+    expect(dock()).toBeNull();
+  });
+
+  it("keeps an editor opened from the rail of a narrow window when the window widens, then shows the rail again", async () => {
+    const app = shell();
+    app.setSidebar({ form: "rail", width: 256 });
+    app.workspace.newTab(HOME_TERMINAL);
+    const box = (width: number) => (
+      <div style={{ width, height: 700 }}>
+        <Root shell={app} />
+      </div>
+    );
+    const view = await render(box(1200));
+    await vi.waitFor(() => expect(app.getState().frameMode).toBe("wide"));
+    expect(dock()).toBeNull();
+    expect(rail()).not.toBeNull();
+
+    await view.rerender(box(770));
+    await vi.waitFor(() => expect(app.getState().frameMode).toBe("narrow"));
+    // Add host on the rail opens the tree's sheet and its editor.
+    await userEvent.click(
+      view.getByRole("navigation", { name: "Hosts (collapsed)" }).getByRole("button", {
+        name: "Add host",
+      }),
+    );
+    await vi.waitFor(() => expect(name()).not.toBeNull());
+    expect(document.querySelector('[aria-label="Sidebar"]')).not.toBeNull();
+    await userEvent.type(view.getByRole("textbox", { name: "Name" }), "db-prod");
+    await userEvent.type(view.getByRole("textbox", { name: "Address" }), "10.0.0.5");
+    const addr = view.getByRole("textbox", { name: "Address" }).element();
+
+    await view.rerender(box(1200));
+    await vi.waitFor(() => expect(app.getState().frameMode).toBe("wide"));
+    // The user chose the rail, but the editor has nowhere else to show.
+    await vi.waitFor(() => expect(dock()).not.toBeNull());
+    expect(name()?.value).toBe("db-prod");
+    expect(document.querySelector("dialog:modal")).not.toBeNull();
+    expect(document.activeElement).toBe(addr);
+    await userEvent.keyboard("0");
+    expect(addr instanceof HTMLInputElement && addr.value).toBe("10.0.0.50");
+    expect(name()?.value).toBe("db-prod");
+
+    // Closing the editor returns the sidebar to the rail the user chose.
+    await userEvent.keyboard("{Escape}");
+    await vi.waitFor(() => expect(dock()).toBeNull());
+    expect(rail()).not.toBeNull();
+    expect(app.getState().sidebar.form).toBe("rail");
   });
 });

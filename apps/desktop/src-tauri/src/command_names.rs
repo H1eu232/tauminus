@@ -57,6 +57,8 @@ const COMMANDS: &[&str] = &[
     "workspace_closed",
     "layout_open_branches",
     "layout_save_open_branches",
+    "layout_sidebar",
+    "layout_save_sidebar",
     "trigger_defaults_save",
     "trigger_pattern_check",
     "trigger_prepare",

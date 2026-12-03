@@ -29,6 +29,7 @@ mod serial;
 mod session;
 pub mod settings;
 mod sftp;
+pub mod sidebar;
 mod snippet;
 mod ssh;
 mod telnet;
