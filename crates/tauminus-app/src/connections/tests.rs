@@ -55,6 +55,18 @@ async fn a_closed_connection_or_a_changed_host_logs_in_again() {
 }
 
 #[tokio::test]
+async fn a_shared_connection_ignores_pane_channel_options() {
+    let connector = Arc::new(FakeConnector::default());
+    let connections = registry(&connector);
+    let mut db = login("db", "db.internal");
+    let first = connections.acquire(&db, prompter()).await.unwrap();
+    db.target.session.forward_agent = true;
+    let second = connections.acquire(&db, prompter()).await.unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(connector.logins(), 1);
+}
+
+#[tokio::test]
 async fn acquires_at_once_share_one_login() {
     let connector = Arc::new(FakeConnector {
         delay: Duration::from_millis(50),
@@ -236,7 +248,12 @@ async fn private_authentication_observes_disable_before_admission_and_during_aut
         Err(ConnectError::HostDisabled)
     ));
     connections.set_disabled(&db.host, false);
-    assert!(matches!(queued.await, Err(ConnectError::HostDisabled)));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), queued)
+            .await
+            .expect("disable retires the queued dial before admission"),
+        Err(ConnectError::HostDisabled)
+    ));
     assert!(matches!(
         connections.reserve(&db.host, Some(old_epoch)).await,
         Err(ConnectError::HostDisabled)

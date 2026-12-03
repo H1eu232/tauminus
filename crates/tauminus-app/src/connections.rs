@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::Poll;
 
 use tauminus_domain::{
-    Endpoint, HostId, HostsError, IdentityId, NameError, SavedHost, SecretRef, SecretSlot,
-    SshTarget, UserName,
+    Endpoint, HostId, HostsError, IdentityId, Inventory, NameError, SavedHost, SecretRef,
+    SecretSlot, SshTarget, UserName,
 };
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -148,13 +148,44 @@ impl Login {
         host: &HostId,
         local_user: &UserName,
     ) -> Result<Self, LoginError> {
+        Self::resolve_with(book, vault, host, |book, inventory| {
+            Ok((
+                inventory.resolve(host, local_user)?,
+                book.login_changes(host, local_user),
+            ))
+        })
+        .await
+    }
+
+    /// Resolves just the SSH transport for the shared host link.
+    pub async fn resolve_transport(
+        book: &HostBook,
+        vault: &Vault,
+        host: &HostId,
+        local_user: &UserName,
+    ) -> Result<Self, LoginError> {
+        Self::resolve_with(book, vault, host, |book, inventory| {
+            Ok((
+                inventory.resolve_route(host, local_user)?,
+                book.transport_changes(host, local_user),
+            ))
+        })
+        .await
+    }
+
+    async fn resolve_with(
+        book: &HostBook,
+        vault: &Vault,
+        host: &HostId,
+        resolve: impl FnOnce(
+            &HostBook,
+            &Inventory,
+        ) -> Result<(SshTarget, watch::Receiver<u64>), HostsError>,
+    ) -> Result<Self, LoginError> {
         let (mut target, identity, hosts) = {
             let inventory = book.reading().await;
-            (
-                inventory.resolve(host, local_user)?,
-                inventory.identity(host)?,
-                book.login_changes(host, local_user),
-            )
+            let (target, changes) = resolve(book, &inventory)?;
+            (target, inventory.identity(host)?, changes)
         };
         let vault_revision = identity.is_some().then(|| vault.sign_in_changes());
         let credentials = match &identity {
@@ -186,7 +217,12 @@ struct Live {
 
 impl Live {
     fn serves(&self, login: &Login) -> Option<Arc<dyn SshConnection>> {
-        if self.target != login.target || self.identity != login.identity {
+        if self.target.destination != login.target.destination
+            || self.target.jumps != login.target.jumps
+            || self.target.route != login.target.route
+            || self.target.auth != login.target.auth
+            || self.identity != login.identity
+        {
             return None;
         }
         self.connection.upgrade().filter(|c| c.is_open())

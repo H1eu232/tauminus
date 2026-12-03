@@ -54,14 +54,14 @@ impl LinkSource for Source {
     fn revisions(&self, host: &HostId) -> watch::Receiver<u64> {
         self.saved.as_ref().map_or_else(
             || self.revision.subscribe(),
-            |saved| saved.book.login_changes(host, &saved.user),
+            |saved| saved.book.transport_changes(host, &saved.user),
         )
     }
 
     fn login<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<Login, LinkFailure>> {
         if let Some(saved) = &self.saved {
             return Box::pin(async move {
-                Login::resolve(&saved.book, &saved.vault, host, &saved.user)
+                Login::resolve_transport(&saved.book, &saved.vault, host, &saved.user)
                     .await
                     .map_err(|error| LinkFailure {
                         kind: Failure::SignInRequired,
@@ -626,6 +626,107 @@ async fn a_vault_lock_and_unrelated_save_keep_an_authenticated_link() {
     assert_eq!(rig.targets(), [ADDRESS]);
 }
 
+async fn set_tmux_tabs(book: &HostBook, host: &HostId, enabled: bool) {
+    book.edit(|inventory| {
+        let mut saved = inventory.host(host).unwrap().clone();
+        saved.settings.tmux_tabs = Some(enabled);
+        inventory.put_host(saved)
+    })
+    .await
+    .unwrap();
+}
+
+async fn assert_tmux_tabs_keep_link(rig: &Rig, saved: &SavedFixture, transport: Arc<Transport>) {
+    let original = Arc::downgrade(&transport);
+    let mut probes = transport.probes.subscribe();
+    drop(transport);
+    set_tmux_tabs(&saved.book, &rig.host, true).await;
+    rig.links.wake();
+    timeout(STEP_TIMEOUT, probes.wait_for(|count| *count == 1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(original.upgrade().is_some_and(|lease| lease.is_open()));
+    assert_eq!(*rig.status.borrow(), LinkStatus::Connected);
+    assert_eq!(rig.targets(), [ADDRESS]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn enabling_tmux_tabs_keeps_a_password_authenticated_link() {
+    let (mut rig, saved) = saved_rig(false).await;
+    *rig.connector.reply.lock().unwrap() = DialReply::Password;
+    let (prompter, shown, answer) = password_prompt();
+    rig.links.reconnect(&rig.host, prompter).await;
+    timeout(STEP_TIMEOUT, shown.notified()).await.unwrap();
+    answer
+        .send(Answer::Secret(Secret::new("test password".into())))
+        .unwrap();
+    rig.wait_for(|status| *status == LinkStatus::Connected)
+        .await;
+    let transport = rig.newest();
+    assert_tmux_tabs_keep_link(&rig, &saved, transport).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn enabling_tmux_tabs_keeps_a_live_link_with_the_vault_locked() {
+    let (mut rig, saved) = saved_rig(true).await;
+    let transport = rig.online().await;
+    saved.vault.lock().await;
+    assert!(rig.source.login(&rig.host).await.is_err());
+    assert_tmux_tabs_keep_link(&rig, &saved, transport).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn disabling_tmux_tabs_still_cancels_the_pending_private_sign_in() {
+    let (rig, saved) = saved_rig(false).await;
+    set_tmux_tabs(&saved.book, &rig.host, true).await;
+    let login = Login::resolve(&saved.book, &saved.vault, &rig.host, &saved.user)
+        .await
+        .unwrap();
+    *rig.connector.reply.lock().unwrap() = DialReply::Password;
+    let (prompter, shown, _answer) = password_prompt();
+    let attempt = tokio::spawn({
+        let host = rig.host.clone();
+        let connections = Arc::clone(&rig.connections);
+        async move {
+            connections
+                .reserve_dial(&host)
+                .await
+                .unwrap()
+                .connect(&login, prompter, Arc::clone(&login.credentials), false)
+                .await
+        }
+    });
+    timeout(STEP_TIMEOUT, shown.notified()).await.unwrap();
+    set_tmux_tabs(&saved.book, &rig.host, false).await;
+    assert!(matches!(
+        timeout(STEP_TIMEOUT, attempt).await.unwrap().unwrap(),
+        Err(ConnectError::LoginChanged)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn changing_the_saved_route_replaces_the_transport() {
+    let (mut rig, saved) = saved_rig(false).await;
+    let transport = rig.online().await;
+    let original = Arc::downgrade(&transport);
+    drop(transport);
+    saved
+        .book
+        .edit(|inventory| {
+            let mut host = inventory.host(&rig.host).unwrap().clone();
+            host.address = HostName::parse("new-db.example").unwrap();
+            inventory.put_host(host)
+        })
+        .await
+        .unwrap();
+    rig.wait_for_dials(2).await;
+    rig.wait_for(|status| *status == LinkStatus::Connected)
+        .await;
+    assert_eq!(rig.targets(), [ADDRESS, "new-db.example"]);
+    assert!(original.upgrade().is_none());
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unrelated_save_keeps_the_pending_manual_reconnect_prompt() {
     let (mut rig, saved) = saved_rig(false).await;
@@ -653,7 +754,9 @@ async fn an_unrelated_save_keeps_pending_private_authentication() {
     let attempt = tokio::spawn({
         let connections = Arc::clone(&rig.connections);
         let host = rig.host.clone();
-        let login = rig.source.login(&host).await.unwrap();
+        let login = Login::resolve(&saved.book, &saved.vault, &host, &saved.user)
+            .await
+            .unwrap();
         async move {
             connections
                 .reserve_dial(&host)

@@ -100,7 +100,7 @@ impl SavedSource {
             kind: Failure::MissingPermission,
             reason: "The local SSH user name is unavailable".into(),
         })?;
-        let login = Login::resolve(&self.hosts, &self.vault, host, user)
+        let login = Login::resolve_transport(&self.hosts, &self.vault, host, user)
             .await
             .map_err(|error| match error {
                 LoginError::Vault(VaultError::Locked) => LinkFailure {
@@ -129,7 +129,7 @@ impl LinkSource for SavedSource {
     fn revisions(&self, host: &HostId) -> tokio::sync::watch::Receiver<u64> {
         self.user.as_ref().map_or_else(
             || self.hosts.changes(),
-            |user| self.hosts.login_changes(host, user),
+            |user| self.hosts.transport_changes(host, user),
         )
     }
 
