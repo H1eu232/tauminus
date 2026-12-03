@@ -27,6 +27,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const HELPER: &str = env!("CARGO_BIN_EXE_tauminus-guard");
 const STEM: &str = "0011223344556677-8899aabbccddeeff";
@@ -420,8 +421,26 @@ fn no_allow_is_given_without_its_record_queued_for_the_desktop() {
         .filter(|frame| frame["type"] == "call" && frame["outcome"] == "allowed")
         .count();
     assert_eq!(records, allowed);
+    let spool = broker.spool.clone();
     let (output, _dir) = broker.finish();
     assert_eq!(output.status.code(), Some(1));
+    // The denied call's record never reached the desktop, so the broker
+    // spooled it.
+    let digest = Sha256::digest(command.as_bytes())
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        });
+    let spooled: Vec<Value> = fs::read_to_string(&spool)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(spooled.len(), 1, "{spooled:?}");
+    assert_eq!(spooled[0]["r"], "check-failed");
+    assert_eq!(spooled[0]["d"], digest.as_str());
 }
 
 #[test]

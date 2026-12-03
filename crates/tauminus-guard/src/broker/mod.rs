@@ -41,8 +41,8 @@ use crate::reason::Reason;
 use crate::spool::{Batch, Spool};
 use crate::sys;
 use crate::wire::{
-    self, Choice, DESKTOP_FRAME, FrameError, FromDesktop, HelperId, Key, PROTOCOL, Reply, Request,
-    SOCKET_FRAME, ToDesktop,
+    self, Choice, DESKTOP_FRAME, FrameError, FromDesktop, HelperId, Key, Outcome, PROTOCOL, Reply,
+    Request, SOCKET_FRAME, ToDesktop,
 };
 
 /// Open check connections, held ones included.
@@ -206,7 +206,9 @@ pub(crate) fn run(socket: &Path) -> i32 {
     spawn_stdin(events.clone());
     spawn_stdout(Arc::clone(&outbox), events.clone());
     let jobs = spawn_worker(events.clone());
-    let spool_jobs = spool.map(|spool| spawn_spool(spool, events.clone()));
+    let spool_jobs = spool
+        .clone()
+        .map(|spool| spawn_spool(spool, events.clone()));
 
     let mut runtime = Runtime {
         core: Core::new(started, hello),
@@ -223,6 +225,8 @@ pub(crate) fn run(socket: &Path) -> i32 {
         exe,
         helper,
         link_lost: false,
+        spool,
+        spool_deadline: None,
     };
     runtime.run(&inbox)
 }
@@ -266,6 +270,10 @@ struct Runtime {
     /// A frame to the desktop could not be queued, so the broker is ending
     /// and no `call` record of a later verdict would reach the desktop.
     link_lost: bool,
+    /// Where denials go whose `call` record could not be queued.
+    spool: Option<Spool>,
+    /// The one deadline all those writes share, set at the first.
+    spool_deadline: Option<Instant>,
 }
 
 impl Runtime {
@@ -374,6 +382,7 @@ impl Runtime {
                         if !pushed {
                             self.link_lost = true;
                             self.core.exit(Exit::Error("queue-full"));
+                            self.spool_lost(&frame);
                         }
                     }
                     Output::Reply(conn, reply) => {
@@ -417,6 +426,34 @@ impl Runtime {
                 }
             }
         }
+    }
+
+    /// Writes the denial of a `call` record that could not be queued to the
+    /// spool, which the desktop reads at its next connection. An allowed
+    /// call goes in as `check-failed`, the verdict its client gets once the
+    /// link is lost. The writes share one deadline of 1 s, since the broker
+    /// is ending.
+    fn spool_lost(&mut self, frame: &ToDesktop) {
+        let (
+            ToDesktop::Call {
+                call,
+                outcome,
+                reason,
+            },
+            Some(spool),
+        ) = (frame, &self.spool)
+        else {
+            return;
+        };
+        let reason = match outcome {
+            Outcome::Allowed => Reason::CheckFailed,
+            Outcome::Denied => Reason::from_id(reason).unwrap_or(Reason::CheckFailed),
+        };
+        let deadline = *self
+            .spool_deadline
+            .get_or_insert_with(|| Instant::now() + SPOOL_LOCK);
+        // A failed write loses the record; the verdict stands either way.
+        let _ = spool.append(Some(&call.agent), reason, Some(&call.command), deadline);
     }
 
     fn spool_job(&mut self, job: SpoolJob) {
