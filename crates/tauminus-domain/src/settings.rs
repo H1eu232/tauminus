@@ -675,6 +675,15 @@ mod tests {
     }
 
     #[test]
+    fn the_startup_choice_has_two_options_and_restores_by_default() {
+        let registry = Registry::builtin();
+        let def = registry.get("workspace.onLaunch").unwrap();
+        assert_eq!(def.kind, Kind::Choice(&["restore", "terminal"]));
+        assert_eq!(def.default.value(), Value::Text("restore".into()));
+        assert!(def.device && !def.host);
+    }
+
+    #[test]
     fn the_transfer_queue_settings_are_device_values_with_readers() {
         let r = Registry::builtin();
         let concurrent = r.get("files.concurrent").unwrap();

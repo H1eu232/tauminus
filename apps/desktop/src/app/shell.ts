@@ -24,6 +24,8 @@ import {
 import {
   HOME_PROJECT,
   HOME_TERMINAL,
+  MAX_PANES,
+  MAX_PANES_PER_TAB,
   type Opened,
   type Placement,
   type Tab,
@@ -64,8 +66,10 @@ import type {
   LoadedWorkspaceView,
   LocalShellView,
   PaneLaunchSpec,
+  PaneTreeSpec,
   ProjectView,
   ProjectsClient,
+  RecentsClient,
   SessionClient,
   SessionSpec,
   RecordingsClient,
@@ -91,6 +95,7 @@ import type { FrameMode } from "./frame.ts";
 import { CommandRegistry, registerCommands } from "./commands.ts";
 import { LegacyBridge } from "./legacy-bridge.ts";
 import { SettingsHub } from "@/features/settings-dialog/hub.ts";
+import { StartStore } from "@/features/start/start-store.ts";
 
 /** How long keys typed after a line wait for a prompt to show. */
 const HOLD_MS = 500;
@@ -257,6 +262,10 @@ export class AppShell {
   readonly broadcast = new Broadcast();
   /** Stops saving the open tabs, once restoring started it. */
   #stopSaving: (() => void) | undefined;
+  /** The saved workspace held for Restore session, and the tab launch opened instead. */
+  #heldWorkspace: HeldWorkspace | undefined;
+  /** What launch did with the saved workspace, for Start and the first-launch hint. */
+  readonly start = new StartStore();
   /** Serial ports, when this window can reach them. */
   readonly serial: SerialClient | undefined;
   /** Session recordings, when this window keeps them. */
@@ -309,6 +318,7 @@ export class AppShell {
   readonly #sessions: SessionClient;
   /** The shells This computer offers, read once. */
   #shells: Promise<LocalShellView[]> | undefined;
+  readonly #recents: RecentsClient | undefined;
   readonly platform: Platform;
   readonly #listeners = new Set<() => void>();
   #state: ShellState;
@@ -342,6 +352,8 @@ export class AppShell {
     updates?: UpdatesClient;
     /** The settings store; without it Settings is unavailable and the appearance stays as it is. */
     settings?: SettingsClient;
+    /** The recent projects; without them Start lists none and nothing is noted. */
+    recents?: RecentsClient;
   }) {
     this.platform = detectPlatform(options.userAgent);
     this.#layout = options.layout;
@@ -349,6 +361,7 @@ export class AppShell {
     this.#history = options.history;
     this.#projects = options.projects;
     this.#sessions = options.sessions;
+    this.#recents = options.recents;
     this.hosts = new HostsStore(options.hosts);
     this.projects = new ProjectsStore(options.projects);
     this.avatars = new AvatarStore(options.projects);
@@ -572,8 +585,86 @@ export class AppShell {
         this.#set({ ...this.#state, ...next });
       }
     });
+    // Start gives way to the work it led to: another active tab, or a
+    // picked project or host. The project shown is noted as recent.
+    // O(1) per change, and O(P) to place a newly active tab.
+    let startTab = this.workspace.getSnapshot().activeTabId;
+    this.workspace.subscribe(() => {
+      const active = this.workspace.activeTab;
+      if (active?.id === startTab) return;
+      startTab = active?.id;
+      if (!this.#keepStart) this.closeStart();
+      const project = active ? this.tabPlace(active).project : null;
+      if (project !== null && !this.#openingSaved) this.#noteRecent(project);
+    });
+    let startPicked = [this.#state.pickedProject, this.#state.pickedHost?.id];
+    this.subscribe(() => {
+      const picked = [this.#state.pickedProject, this.#state.pickedHost?.id];
+      if (picked[0] === startPicked[0] && picked[1] === startPicked[1]) return;
+      startPicked = picked;
+      if ((picked[0] !== undefined || picked[1] !== undefined) && !this.#keepStart) {
+        this.closeStart();
+      }
+    });
     registerCommands(this);
   }
+
+  /**
+   * Shows Start in place of the sidebar and the work area, and reads the
+   * recent projects again. The tabs stay open behind it.
+   */
+  openStart(): void {
+    if (this.start.getSnapshot().open) return;
+    if (this.#state.navSheet) this.#set({ ...this.#state, navSheet: false });
+    this.start.setOpen(true);
+    void this.#readRecents();
+  }
+
+  /** Puts Start away and, with `focus`, hands the keyboard to the active pane. */
+  closeStart(focus = true): void {
+    if (!this.start.getSnapshot().open) return;
+    this.start.setOpen(false);
+    if (focus) this.focusActivePane();
+  }
+
+  async #readRecents(): Promise<void> {
+    const client = this.#recents;
+    if (!client) {
+      this.start.setRecents({ kind: "ready", ids: [] });
+      return;
+    }
+    try {
+      // A project noted a moment ago is still on its way to state.db: read
+      // after it, so Start lists it first and not the list from before.
+      await Promise.allSettled(this.#recentWrites);
+      this.start.setRecents({ kind: "ready", ids: await client.projects() });
+    } catch (error) {
+      this.start.setRecents({ kind: "failed", message: messageOf(error) });
+    }
+  }
+
+  /** Saved tabs are opening; each one turns active, which is not a use. */
+  #openingSaved = false;
+  /** The project noted last, so showing it again writes nothing. */
+  #notedRecent: string | undefined;
+
+  /** Puts a project first among the recent ones. Home is not noted. */
+  #noteRecent(project: string): void {
+    if (!this.#recents || project === HOME_PROJECT || project === this.#notedRecent) return;
+    this.#notedRecent = project;
+    const write = this.#recents
+      .noteProject(project)
+      .catch((error: unknown) => {
+        // Shown next time it is noted; Start lists what was kept.
+        if (this.#notedRecent === project) this.#notedRecent = undefined;
+        console.warn("could not note a recent project", error);
+      })
+      .finally(() => this.#recentWrites.delete(write));
+    this.#recentWrites.add(write);
+  }
+
+  /** Notes on their way to state.db; a read of the recents waits for them. */
+  readonly #recentWrites = new Set<Promise<void>>();
 
   readonly #layout: LayoutClient | undefined;
   /** The user changed the sidebar, so a load that finishes later keeps the change. */
@@ -1373,17 +1464,13 @@ export class AppShell {
   }
 
   /**
-   * Opens the tabs the backend kept, then saves the open tabs on every
-   * change. A pane of a saved host opens as the host is saved now; one
-   * whose host is gone, or that cannot be opened again, shows why and
-   * opens nothing, never a local shell in its place. Each tab opens where it
-   * was placed. A pane of that host starts in the tab's project, and a local
-   * pane in a remote tab starts in Home. With nothing kept, or the backend out of
-   * reach, one terminal tab opens in Home. A tab that did not load stays in
-   * the store, which writes it back on every save, so saving goes on. When
-   * other kept tabs did not come back (the load failed, a tab did not read,
-   * or tabs did not fit), nothing is saved, so the store keeps them. With `restore` false
-   * (the person chose a new terminal at launch), only that tab opens.
+   * Reads the workspace the backend kept, then opens it, or with `restore`
+   * false (the person chose a new terminal at launch) opens one terminal in
+   * Home and holds it for Restore session. A held workspace stays in the
+   * store as it was: nothing in this window is saved until Restore session
+   * opens it, so a later launch or Restore session still finds it. With
+   * nothing kept, or the backend out of reach, one terminal tab opens in
+   * Home; see `#openSaved` for how the kept tabs open.
    */
   async restoreWorkspace(client: WorkspacesClient, restore = true): Promise<void> {
     // An empty list while it loads would read every saved host as deleted.
@@ -1391,10 +1478,207 @@ export class AppShell {
     let loaded: LoadedWorkspaceView | undefined;
     let failed: string | undefined;
     try {
-      if (restore) loaded = await client.load();
+      loaded = await client.load();
     } catch (error) {
       failed = messageOf(error);
     }
+    const saved =
+      loaded !== undefined &&
+      (loaded.workspace.tabs.length > 0 ||
+        loaded.failedTabs.length > 0 ||
+        loaded.unreadableTabs.length > 0);
+    const hosts = this.hosts.getSnapshot();
+    // A device that has hosts was used before, even with no tab kept.
+    this.start.setFirstLaunch(
+      failed === undefined && !saved && hosts.status === "ready" && hosts.view.hosts.length === 0,
+    );
+    this.#stopSaving?.();
+    this.#stopSaving = undefined;
+    this.#heldWorkspace = undefined;
+    if (!restore && loaded !== undefined && saved) {
+      let launched: string | undefined;
+      if (this.workspace.getSnapshot().tabs.length === 0) {
+        this.workspace.newTab(HOME_TERMINAL, { kind: "local", project: HOME_PROJECT });
+        launched = this.workspace.getSnapshot().activeTabId;
+      }
+      this.#heldWorkspace = { client, launched };
+      this.start.setRestore({ kind: "held" });
+      return;
+    }
+    this.start.setRestore(
+      failed === undefined
+        ? { kind: saved ? "open" : "none" }
+        : { kind: "failed", message: failed },
+    );
+    const result = this.#openSaved(loaded, failed);
+    // What came of the restore is decided before any save is queued.
+    const usable =
+      saved || failed !== undefined
+        ? this.#settleRestore(client, failed, result, result.fallback)
+        : true;
+    if (usable && result.saving) this.#startSaving(client);
+  }
+
+  /**
+   * Says on Start what the restore left. Everything opened: the workspace is
+   * open. Some tabs did not come back: the rest is open and Start lists
+   * what stayed saved. Nothing usable opened, or the workspace could not be
+   * read: the window keeps a Home terminal, the saved copy stays as it is,
+   * and Restore session stays available to try again. Returns whether
+   * something usable is open.
+   */
+  #settleRestore(
+    client: WorkspacesClient,
+    failed: string | undefined,
+    result: OpenedSaved,
+    launched: string | undefined,
+  ): boolean {
+    if (failed !== undefined) {
+      this.#heldWorkspace = { client, launched };
+      this.start.setRestore({ kind: "failed", message: failed });
+      return false;
+    }
+    if (result.usable.length === 0) {
+      // Placeholders would be all the window shows: they go, and a terminal
+      // takes their place so the window is usable while the snapshot waits.
+      for (const id of result.opened) this.workspace.closeTab(id);
+      let home = launched;
+      if (this.workspace.getSnapshot().tabs.length === 0) {
+        this.workspace.newTab(HOME_TERMINAL, { kind: "local", project: HOME_PROJECT });
+        home = this.workspace.getSnapshot().activeTabId;
+      }
+      this.#heldWorkspace = { client, launched: home };
+      this.start.setRestore({
+        kind: "unusable",
+        message: `Nothing in the last workspace could be opened: ${this.#missingNote(result)}. Tabs in this window are not saved until it opens`,
+      });
+      return false;
+    }
+    this.start.setRestore(
+      result.missing.length === 0
+        ? { kind: "open" }
+        : {
+            kind: "partial",
+            message: `Part of the last workspace is open: ${this.#missingNote(result)}. The rest stays saved`,
+          },
+    );
+    return true;
+  }
+
+  #missingNote(result: OpenedSaved): string {
+    return result.notes.join("; ") || "nothing was kept";
+  }
+
+  /**
+   * Restore session: opens the workspace held at launch next to the tabs
+   * open now, shows its active tab, and from then on saves the open tabs as
+   * a restore at launch does. Does nothing when no workspace is held.
+   */
+  async restoreSession(): Promise<void> {
+    const held = this.#heldWorkspace;
+    if (!held) return;
+    if (this.hosts.getSnapshot().status === "loading") await this.hosts.load();
+    // The workspace is read again: a retry finds what was repaired since.
+    let loaded: LoadedWorkspaceView;
+    try {
+      loaded = await held.client.load();
+    } catch (error) {
+      if (this.#heldWorkspace !== held) return;
+      this.start.setRestore({ kind: "failed", message: messageOf(error) });
+      return;
+    }
+    // A second press while the workspace loaded found it taken already.
+    if (this.#heldWorkspace !== held) return;
+    // Room is checked before either workspace changes: tabs that cannot all
+    // open would leave the saved ones half open, and Start would call them
+    // open with no way to try again once the person closes panes.
+    const free = this.#roomForSaved(held, loaded);
+    if (free !== undefined) {
+      this.#toast(free);
+      return;
+    }
+    this.#heldWorkspace = undefined;
+    // Start stays up while the tabs open, so a restore that opens nothing
+    // usable can say why on the screen the person clicked Restore on.
+    this.#keepStart = true;
+    let usable: boolean;
+    let result: OpenedSaved;
+    try {
+      this.#closeUnusedLaunchTab(held.launched);
+      result = this.#openSaved(loaded, undefined);
+      usable = this.#settleRestore(
+        held.client,
+        undefined,
+        result,
+        result.fallback ?? held.launched,
+      );
+    } finally {
+      this.#keepStart = false;
+    }
+    if (usable) {
+      if (result.saving) this.#startSaving(held.client);
+      this.closeStart();
+    }
+  }
+
+  /** Start stays open while Restore session opens tabs and decides its outcome. */
+  #keepStart = false;
+
+  /**
+   * Why the held workspace cannot open now, or undefined when it can. The
+   * panes it needs are those of every tab that can fit a tab at all, and
+   * the window gives up the launch terminal when Restore session would
+   * close it. A tab over the per-tab limit never fits, so it does not
+   * count: retrying would not help. O(T + P) for T saved tabs, P panes.
+   */
+  #roomForSaved(held: HeldWorkspace, loaded: LoadedWorkspaceView): string | undefined {
+    const need = loaded.workspace.tabs
+      .map((tab) => paneCountOf(tab.tree))
+      .filter((count) => count <= MAX_PANES_PER_TAB)
+      .reduce((sum, count) => sum + count, 0);
+    const tab = this.workspace.getSnapshot().tabs.find((t) => t.id === held.launched);
+    const unused =
+      tab?.root.kind === "pane" &&
+      this.workspace.terminal(tab.root.id)?.used === false &&
+      this.workspace.terminal(tab.root.id)?.spec.kind === "local"
+        ? 1
+        : 0;
+    const left = MAX_PANES - (this.workspace.paneCount - unused);
+    if (need <= left) return undefined;
+    return `The saved workspace needs ${String(need)} panes and ${String(Math.max(left, 0))} ${
+      left === 1 ? "is" : "are"
+    } free. Close some panes, then choose Restore session again`;
+  }
+
+  /**
+   * Closes the terminal launch opened when it is still as launch left it:
+   * one pane in which nothing was typed. Restore session then brings back
+   * the kept tabs in its place, so each launch and restore does not add
+   * one more Home terminal to what is kept. A tab that was split, or a
+   * pane that was used, stays open. O(P) for P panes of that tab.
+   */
+  #closeUnusedLaunchTab(tabId: string | undefined): void {
+    const tab = this.workspace.getSnapshot().tabs.find((t) => t.id === tabId);
+    if (!tab || tab.root.kind !== "pane") return;
+    const terminal = this.workspace.terminal(tab.root.id);
+    if (terminal?.used !== false || terminal.spec.kind !== "local") return;
+    this.workspace.closeTab(tab.id);
+  }
+
+  /**
+   * Opens the tabs the backend kept and reports what came back. It saves
+   * nothing and starts no saver: the caller settles the outcome first, then
+   * calls `#startSaving` only when something usable is open. A pane of a saved host opens as the host is saved now; one
+   * whose host is gone, or that cannot be opened again, shows why and
+   * opens nothing, never a local shell in its place. Each tab opens where it
+   * was placed. A pane of that host starts in the tab's project, and a local
+   * pane in a remote tab starts in Home. With no tab open after that, one terminal
+   * tab opens in Home. A tab that did not load stays in the store, which
+   * writes it back on every save, so saving may go on. When other kept tabs
+   * did not come back (the load failed, a tab did not read, or tabs did not
+   * fit), `saving` is false, so the store keeps them.
+   */
+  #openSaved(loaded: LoadedWorkspaceView | undefined, failed: string | undefined): OpenedSaved {
     const ready = this.hosts.getSnapshot().status === "ready";
     const hosts = this.hosts.getSnapshot().view.hosts;
     const missing = new Set(loaded?.missingHosts ?? []);
@@ -1446,22 +1730,49 @@ export class AppShell {
     };
     let active: string | undefined;
     let skipped = 0;
+    const unreadableIds = new Set(loaded?.unreadableTabs ?? []);
+    const opened: string[] = [];
+    const usable: string[] = [];
+    const notBack: string[] = [];
+    this.#openingSaved = true;
     for (const tab of loaded?.workspace.tabs ?? []) {
       const placement: Placement = { host: tab.hostId, project: tab.projectId, kind: tab.kind };
       const template = templateOf(tab.tree, (launch) => open(launch, placement));
       if (
         this.workspace.openTemplate(template, placement, { name: tab.title, restored: true }).ok
       ) {
-        if (tab.id === loaded?.workspace.activeTab) active = this.workspace.activeTab?.id;
+        const id = this.workspace.activeTab?.id;
+        if (id !== undefined) {
+          opened.push(id);
+          if (unreadableIds.has(tab.id)) notBack.push(tab.id);
+          else usable.push(id);
+        }
+        if (tab.id === loaded?.workspace.activeTab) active = id;
       } else {
         skipped += 1;
+        notBack.push(tab.id);
       }
     }
     if (active) this.workspace.activateTab(active);
+    this.#openingSaved = false;
+    const shown = this.workspace.activeTab;
+    const shownProject = shown ? this.tabPlace(shown).project : null;
+    if (shownProject !== null) this.#noteRecent(shownProject);
+    let fallback: string | undefined;
     if (this.workspace.getSnapshot().tabs.length === 0) {
       this.workspace.newTab(HOME_TERMINAL, { kind: "local", project: HOME_PROJECT });
+      fallback = this.workspace.getSnapshot().activeTabId;
     }
     const failedTabs = loaded?.failedTabs ?? [];
+    notBack.push(...failedTabs.map((f) => f.id));
+    const result = (saving: boolean): OpenedSaved => ({
+      usable,
+      opened,
+      missing: notBack,
+      notes,
+      fallback,
+      saving,
+    });
     const keptTabs = failedTabs.filter((f) => f.kept).length;
     const droppedTabs = failedTabs.length - keptTabs;
     const unreadable = loaded?.unreadableTabs.length ?? 0;
@@ -1492,9 +1803,21 @@ export class AppShell {
       this.hosts.notify(
         `${why}. Tabs in this window are not saved, so the kept ones stay as they are`,
       );
-      return;
+      return result(false);
     }
     if (notes.length > 0) this.hosts.notify(`Restored tabs: ${notes.join("; ")}`);
+    return result(true);
+  }
+
+  /**
+   * Saves the open tabs on every change, from now on. Called once a restore
+   * is settled and only when something usable is open: a snapshot held for
+   * retry (nothing usable opened, or unreadable) is never written over, and
+   * a save is never queued before that is known.
+   */
+  #startSaving(client: WorkspacesClient): void {
+    this.#stopSaving?.();
+    this.#stopSaving = undefined;
     const saver = new WorkspaceSaver(client, () =>
       workspaceSpecOf(this.workspace.getSnapshot(), (pane) => this.workspace.terminal(pane)?.spec),
     );
@@ -1572,6 +1895,7 @@ export class AppShell {
       this.showTab(tab.id);
       return;
     }
+    this.#noteRecent(project.id);
     // Its strip is empty, so no tab of another project stays shown, or
     // takes the keys meant for the shown one.
     this.workspace.deactivate();
@@ -2046,6 +2370,15 @@ export class AppShell {
   }
 
   /**
+   * Opens a shell of This computer in Home, whatever tab is active: the
+   * Start row promises the home folder. At the pane limit it opens nothing
+   * and says why.
+   */
+  openHomeTerminal(): Opened {
+    return this.connect({ kind: "local", project: HOME_PROJECT });
+  }
+
+  /**
    * Opens a shell of This computer in a new terminal tab: in the active
    * tab's project when that tab is on This computer and the project is
    * still in the list, else in Home. A list that cannot be read leaves the
@@ -2285,6 +2618,36 @@ function tabCount(count: number): string {
 }
 
 /** A shell of This computer in `project`'s folder; `shell` for this session only. */
+/** The saved workspace held for Restore session, and the tab launch opened instead. */
+interface HeldWorkspace {
+  readonly client: WorkspacesClient;
+  /** The tab launch opened in place of the workspace, when it is still the one to give up. */
+  readonly launched: string | undefined;
+}
+
+/** What opening the saved tabs left: how many tabs are usable, and what stayed behind. */
+interface OpenedSaved {
+  /** Ids of the tabs opened from the saved ones that are not placeholders. */
+  readonly usable: readonly string[];
+  /** Every tab opened from the saved ones, placeholders included. */
+  readonly opened: readonly string[];
+  /** Saved tab ids that did not come back: unreadable, not loaded, or not fitting. */
+  readonly missing: readonly string[];
+  /** Why each one did not, as the notice words it. */
+  readonly notes: readonly string[];
+  /** The Home terminal opened because no tab did, when that happened. */
+  readonly fallback: string | undefined;
+  /**
+   * Whether this window may save its tabs once the restore is settled. False
+   * when something saved did not come back whole: saving would replace it.
+   */
+  readonly saving: boolean;
+}
+
+function paneCountOf(tree: PaneTreeSpec): number {
+  return tree.kind === "pane" ? 1 : tree.children.reduce((sum, c) => sum + paneCountOf(c), 0);
+}
+
 function localSpec(project: string, shell: string | undefined): SessionSpec {
   return shell === undefined ? { kind: "local", project } : { kind: "local", project, shell };
 }

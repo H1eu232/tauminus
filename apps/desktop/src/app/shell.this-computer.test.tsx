@@ -357,7 +357,7 @@ describe("This computer and the Home project", () => {
     expect(saved[2]?.tree).toBe("not a tree");
   });
 
-  it("a loaded tab whose tree does not read holds a placeholder and turns saving off", async () => {
+  it("a loaded tab whose tree does not read opens no placeholder and turns saving off", async () => {
     localStorage.setItem(
       KEPT,
       JSON.stringify({
@@ -371,7 +371,10 @@ describe("This computer and the Home project", () => {
     const store = fakeWorkspace({ storage: localStorage });
     const app = shell();
     await app.restoreWorkspace(store);
-    expect(focusedSpec(app)).toMatchObject({ kind: "unavailable" });
+    // Nothing usable opened: the placeholder gives way to a terminal, and
+    // Start says the workspace was not opened, with Restore to try again.
+    expect(focusedSpec(app)).toEqual({ kind: "local", project: "home" });
+    expect(app.start.getSnapshot().restore.kind).toBe("unusable");
     expect(app.hosts.getSnapshot().notice).toMatch(
       /^Restored tabs: 1 tab could not be read\. .*not saved/u,
     );

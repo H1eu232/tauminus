@@ -13,6 +13,7 @@ import { HostsPanel } from "@/features/hosts/HostsPanel.tsx";
 import { isProd } from "@/features/hosts/hosts-store.ts";
 import { type Action, displayChord } from "@/features/keymap/keymap.ts";
 import { SettingsMount } from "@/features/settings-dialog/controller.tsx";
+import { StartScreen as Start } from "@/features/start/StartScreen.tsx";
 import { Rail } from "@/features/sidebar/Rail.tsx";
 import type { PaneId } from "@/features/workspace/layout.ts";
 import { PaneTree } from "@/features/workspace/PaneTree.tsx";
@@ -47,6 +48,10 @@ export function Root({ shell }: { shell: AppShell }) {
   const { sidebar, addingHost, navSheet, maximized, pickedProject, pickedHost } =
     useSyncExternalStore(shell.subscribe, shell.getState);
   const projects = useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
+  const startOpen = useSyncExternalStore(
+    shell.start.subscribe,
+    () => shell.start.getSnapshot().open,
+  );
   const picked = projects.projects.find((p) => p.id === pickedProject);
   // Typing and clicking keep an open vault from locking. Capture phase: the
   // terminal handles its keys before they would bubble here.
@@ -129,6 +134,7 @@ export function Root({ shell }: { shell: AppShell }) {
           palette: chord("palette.open"),
         }}
         banner={shell.updates && <UpdateBanner store={shell.updates} />}
+        cover={startOpen ? <Start shell={shell} /> : undefined}
         sidebar={<HostSidebar shell={shell} />}
         rail={
           <Rail
@@ -312,6 +318,7 @@ function ProjectEmpty({
   return (
     <section
       aria-label={message}
+      data-project-empty=""
       className="flex h-full flex-col items-center justify-center gap-1.5 p-6 text-center text-muted"
     >
       <p className="text-[length:var(--tm-fs-md)] font-medium text-foreground">{message}</p>

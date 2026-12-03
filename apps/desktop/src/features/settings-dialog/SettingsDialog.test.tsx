@@ -222,6 +222,20 @@ describe("when a change takes effect", () => {
     expect(document.body.textContent).not.toContain("not applied");
   });
 
+  it("offers two startup choices only, Restore last workspace first", async () => {
+    const screen = await render(
+      <SettingsDialog client={fakeSettings()} hosts={HOSTS} onClose={() => undefined} />,
+    );
+    await screen.getByRole("button", { name: "Workspace & navigation" }).click();
+    await screen.getByRole("button", { name: "On launch" }).click();
+    const options = screen.getByRole("option");
+    await expect.element(options.first()).toBeVisible();
+    expect(options.elements().map((o) => o.textContent?.trim())).toEqual([
+      "Restore last workspace",
+      "New local terminal",
+    ]);
+  });
+
   it("holds an Apply setting, shows Not applied yet and the count, then writes it on Apply", async () => {
     const client = fakeSettings();
     const screen = await render(

@@ -163,9 +163,8 @@ export function registerCommands(shell: AppShell): void {
     "app.startScreen",
     "Open start screen",
     "Navigate",
-    ["start", "home", "restore"],
-    () => {},
-    () => "The Start screen arrives with M2-15",
+    ["start", "home", "restore", "recent"],
+    () => shell.openStart(),
   );
   add(
     "app.settings",

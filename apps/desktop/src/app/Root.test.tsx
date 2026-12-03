@@ -134,7 +134,7 @@ describe("Root", () => {
     await vi.waitFor(() => expect(bar()).toBe("Local shell"));
   });
 
-  it("lists Open start screen with its reason, Settings and Quit in the app menu", async () => {
+  it("lists Open start screen, Settings and Quit in the app menu", async () => {
     const app = shell();
     app.workspace.newTab(HOME_TERMINAL);
     const view = await render(<Root shell={app} />);
@@ -144,10 +144,12 @@ describe("Root", () => {
     await expect.element(items.nth(0)).toBeVisible();
     const text = (n: number) => items.nth(n).element().textContent;
     expect(text(0)).toContain("Open start screen");
-    await expect.element(items.nth(0)).toHaveAttribute("aria-disabled", "true");
-    expect(text(0)).toContain("M2-15");
+    await expect.element(items.nth(0)).not.toHaveAttribute("aria-disabled");
     expect(text(1)).toContain("Settings");
     expect(text(2)).toContain("Quit");
+    // Choosing it shows Start in place of the work area.
+    await userEvent.click(items.nth(0));
+    await expect.element(view.getByRole("main", { name: "Start" })).toBeVisible();
   });
 
   it("opens the palette from the header and lists the legacy dialogs under Host tools", async () => {

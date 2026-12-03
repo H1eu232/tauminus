@@ -64,6 +64,12 @@ export interface FrameProps {
   children: ReactNode;
   /** Shown between the header and the body, such as the update banner. */
   banner?: ReactNode;
+  /**
+   * Shown in place of the body (sidebar, work area and Inspector), such as
+   * Start. The body stays mounted behind it, hidden, so nothing in it
+   * closes or loses its state.
+   */
+  cover?: ReactNode;
   status: StatusHost;
   /** The sidebar's form and the tree's width. A narrow window docks the rail and leaves this alone. */
   sidebarLayout: SidebarLayout;
@@ -97,6 +103,7 @@ export function Frame({
   inspectorReason,
   children,
   banner,
+  cover,
   status,
   sidebarLayout,
   onSidebarLayoutChange,
@@ -152,7 +159,7 @@ export function Frame({
   const [inspectorSheet, setInspectorSheet] = useState(false);
   // A sheet that no longer applies is closed, so growing the window never
   // leaves a scrim behind or brings the sheet back later.
-  const navSheetOpen = navSheet && mode === "narrow";
+  const navSheetOpen = navSheet && mode === "narrow" && !cover;
   const inspectorSheetOpen = inspectorSheet && mode !== "wide";
   // The Inspector docks in wide, which ends its sheet for good: shrinking
   // again must not bring the modal back without a click.
@@ -245,7 +252,8 @@ export function Frame({
           />
         </header>
         {banner}
-        <div ref={body} className="flex min-h-0 flex-1">
+        {cover}
+        <div ref={body} className="flex min-h-0 flex-1" hidden={cover ? true : undefined}>
           {railDocked && (
             <div className="flex min-h-0 shrink-0" style={{ width: RAIL_WIDTH }}>
               {rail}

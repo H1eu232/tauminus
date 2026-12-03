@@ -23,12 +23,14 @@ import {
   Check as PhCheck,
   CheckCircle as PhCheckCircle,
   Circle as PhCircle,
+  ClockCounterClockwise as PhClockCounterClockwise,
   Columns as PhColumns,
   Copy as PhCopy,
   Crosshair as PhCrosshair,
   Cube as PhCube,
   DotsThree as PhDotsThree,
   Folder as PhFolder,
+  FolderOpen as PhFolderOpen,
   FolderPlus as PhFolderPlus,
   GearSix as PhGearSix,
   GithubLogo as PhGithubLogo,
@@ -107,6 +109,9 @@ export const ExpandAll = adapt(PhArrowsOutLineVertical);
 export const Reveal = adapt(PhCrosshair);
 export const Folder = adapt(PhFolder);
 export const FolderPlus = adapt(PhFolderPlus);
+export const FolderOpen = adapt(PhFolderOpen);
+/** A workspace saved earlier, as Restore session. */
+export const History = adapt(PhClockCounterClockwise);
 /** A saved host whose system is not known yet. */
 export const Server = adapt(PhHardDrives);
 /** Tabs that hold tmux panes. */

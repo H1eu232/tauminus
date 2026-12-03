@@ -250,12 +250,11 @@ describe("the shell's commands", () => {
     expect(app.commands.unavailableReason("files.open")).toMatch(/not available/u);
   });
 
-  it("tells the app menu's three entries apart: start screen and settings wait, with reasons", () => {
+  it("tells the app menu's three entries apart, and Open start screen opens Start", () => {
     const app = bare();
-    expect(app.commands.run("app.startScreen")).toEqual({
-      status: "unavailable",
-      reason: expect.stringContaining("M2-15"),
-    });
+    expect(app.commands.get("app.startScreen")?.label).toBe("Open start screen");
+    expect(app.commands.run("app.startScreen")).toEqual({ status: "ran" });
+    expect(app.start.getSnapshot().open).toBe(true);
     expect(app.commands.get("app.settings")?.label).toBe("Settings");
     expect(app.commands.get("app.quit")?.label).toBe("Quit Tauminus");
   });
