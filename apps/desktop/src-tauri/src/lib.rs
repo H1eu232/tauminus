@@ -107,6 +107,8 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         projects::project_check,
         projects::project_forge,
         projects::forge_avatar,
+        projects::project_browse,
+        projects::project_check_path,
         workspaces::workspace_load,
         workspaces::workspace_save,
         workspaces::workspace_import_legacy,

@@ -47,6 +47,8 @@ const COMMANDS: &[&str] = &[
     "project_check",
     "project_forge",
     "forge_avatar",
+    "project_browse",
+    "project_check_path",
     "workspace_load",
     "workspace_save",
     "workspace_import_legacy",

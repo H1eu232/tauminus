@@ -44,6 +44,8 @@
     "allow-project-check",
     "allow-project-forge",
     "allow-forge-avatar",
+    "allow-project-browse",
+    "allow-project-check-path",
     "allow-workspace-load",
     "allow-workspace-save",
     "allow-workspace-import-legacy",

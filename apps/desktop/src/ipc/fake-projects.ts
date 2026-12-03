@@ -8,17 +8,23 @@
 // host. Remove runs nothing, as in the backend (`commandsRun` stays 0).
 
 import {
+  BROWSE_LIMIT,
   MAX_PATH_BYTES,
   MAX_PROJECTS,
   MAX_PROJECTS_PER_HOST,
   type AddedProjectView,
   type ForgeView,
+  type BrowseView,
+  type CheckFor,
+  type FolderView,
   type GitView,
+  type PathCheckView,
   type ProblemKind,
   type ProjectAddInput,
   type ProjectCheck,
   type ProjectMoveTarget,
   type ProjectForge,
+  type ProjectMarkView,
   type ProjectView,
   type ProjectsClient,
 } from "./projects.ts";
@@ -66,6 +72,10 @@ export interface FakeProjectsOptions {
   avatars?: Readonly<Record<string, string | null>>;
   /** Show repository avatars; absent: on. Off, nothing is fetched. */
   avatarsEnabled?: () => boolean;
+  /** Each saved host's home folder; absent: its root. */
+  homes?: Readonly<Record<string, string>>;
+  /** Saved hosts that are not connected: nothing on them can be asked. */
+  unreachable?: readonly string[];
 }
 
 const reserved = /[<>:"|?*]/u;
@@ -195,6 +205,27 @@ function lastName(family: OsFamily, path: string): string {
   return isRoot || last === "" ? path : last;
 }
 
+const sepOf = (family: OsFamily) => (family === "posix" ? "/" : "\\");
+const isRoot = (family: OsFamily, path: string) => lastName(family, path) === path;
+const unreachable = (host: string | null) =>
+  `the host could not be asked: ${host ?? "This computer"} is not connected`;
+const join = (family: OsFamily, dir: string, name: string) =>
+  dir.endsWith(sepOf(family)) ? dir + name : dir + sepOf(family) + name;
+/** The folder above `path`, or `null` at a root. */
+const parentOf = (family: OsFamily, path: string): string | null => {
+  if (isRoot(family, path)) return null;
+  const cut = path.lastIndexOf(sepOf(family));
+  const up = path.slice(0, cut);
+  if (family === "posix") return up === "" ? "/" : up;
+  return /^[A-Za-z]:$/u.test(up) ? `${up}\\` : up;
+};
+
+/** A folder problem as the backend reports it from add and set path. */
+const refuseFolder = (host: string | null, problem: ProblemKind): never =>
+  problem === "unreachable"
+    ? fail("unavailable", unreachable(host))
+    : fail("invalid_argument", `path: ${problemMessage(problem)}`);
+
 interface Stored {
   id: string;
   host: string | null;
@@ -251,6 +282,10 @@ export interface FakeProjects extends ProjectsClient {
    * such project, a project of a saved host, or a folder with a problem.
    */
   readonly shellFolder: (id: string) => string | null;
+  /** The saved host answers again, or stops answering. */
+  readonly setReachable: (host: string, reachable: boolean) => void;
+  /** Listings asked for, in order: `host:path`. */
+  readonly browsed: () => readonly string[];
 }
 
 export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
@@ -261,6 +296,8 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
   // The backend's cache: one fetch per owner, its result kept.
   const fetched = new Map<string, string | null>();
   const requests: string[] = [];
+  const down = new Set(options.unreachable ?? []);
+  const listings: string[] = [];
   const hostsNow = () => options.hosts?.() ?? [];
   const familyOf = (host: string | null): OsFamily =>
     host === null
@@ -333,11 +370,125 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
     );
     if (other) duplicate(other.name);
   };
-  const probe = (host: string | null, path: string): ProblemKind | null => {
-    run += 1;
+  /** A declared folder's state; a folder above a declared one exists too. */
+  const stateOf = (host: string | null, path: string): ProblemKind | null => {
+    if (host !== null && down.has(host)) return "unreachable";
     const family = familyOf(host);
     const found = folders.find((f) => f.host === host && key(family, f.path) === key(family, path));
-    return found === undefined ? "missing" : (found.problem ?? null);
+    if (found !== undefined) return found.problem ?? null;
+    const above =
+      isRoot(family, path) ||
+      folders.some((f) => f.host === host && f.path !== path && within(family, f.path, path));
+    return above ? null : "missing";
+  };
+  const probe = (host: string | null, path: string): ProblemKind | null => {
+    run += 1;
+    return stateOf(host, path);
+  };
+  /** Every project of `host`, Home included, by comparison key. */
+  const marks = (host: string | null): Map<string, ProjectMarkView> => {
+    const family = familyOf(host);
+    const all = [...homeView(), ...stored].filter((p) => p.host === host);
+    return new Map(all.map((p) => [key(family, p.path), { id: p.id, name: p.name }]));
+  };
+  const knownHost = (host: string | null) => {
+    if (host !== null && !hostsNow().includes(host)) fail("not_found", `no saved host ${host}`);
+  };
+  const browse = (host: string | null, asked: string | null): BrowseView => {
+    knownHost(host);
+    if (host !== null && down.has(host)) fail("unavailable", unreachable(host));
+    const family = familyOf(host);
+    const home = host === null ? options.home : options.homes?.[host];
+    const path = normalisePath(family, asked ?? home ?? (family === "posix" ? "/" : "C:\\"));
+    if (host === null && path.startsWith("\\\\")) {
+      fail("invalid_argument", "path: a network share cannot be a project on This computer");
+    }
+    run += 1;
+    listings.push(`${host ?? ""}:${path}`);
+    const problem = stateOf(host, path);
+    if (problem !== null) fail("invalid_argument", `path: ${problemMessage(problem)}`);
+    const projects = marks(host);
+    const found = new Map<string, FolderView>();
+    for (const f of folders) {
+      if (f.host !== host || key(family, f.path) === key(family, path)) continue;
+      if (!within(family, f.path, path)) continue;
+      const rest = f.path.slice(path.length).replace(/^[\\/]/u, "");
+      const name = rest.split(sepOf(family))[0] ?? "";
+      const child = join(family, path, name);
+      const own = key(family, child) === key(family, f.path);
+      if (own && f.problem === "notADirectory") continue;
+      const entry: FolderView = {
+        name,
+        path: child,
+        link: false,
+        denied: own && f.problem === "unreadable" ? "permission denied" : null,
+        project: projects.get(key(family, child)) ?? null,
+      };
+      const known = found.get(key(family, child));
+      if (known === undefined || entry.denied !== null) found.set(key(family, child), entry);
+    }
+    const sorted = [...found.values()].toSorted((a, b) => {
+      const [x, y] = [a.name.toLowerCase(), b.name.toLowerCase()];
+      return x < y ? -1 : x > y ? 1 : a.name < b.name ? -1 : 1;
+    });
+    const crumbs = [];
+    for (let at: string | null = path; at !== null; at = parentOf(family, at)) {
+      crumbs.unshift({ name: lastName(family, at), path: at });
+    }
+    return {
+      family,
+      path,
+      parent: parentOf(family, path),
+      crumbs,
+      project: projects.get(key(family, path)) ?? null,
+      folders: sorted.slice(0, BROWSE_LIMIT),
+      more: Math.max(0, sorted.length - BROWSE_LIMIT),
+      complete: true,
+    };
+  };
+  const checkPath = (target: CheckFor, text: string): PathCheckView => {
+    let host: string | null;
+    let except: string | undefined;
+    if (target.kind === "project") {
+      const project = find(target.id);
+      host = project.host;
+      except = project.id;
+      if (host !== null && !hostsNow().includes(host)) {
+        fail("unavailable", `the saved host ${host} was deleted, so its folders cannot be reached`);
+      }
+    } else {
+      host = target.host ?? null;
+      knownHost(host);
+    }
+    if (host !== null && down.has(host)) {
+      return { kind: "problem", problem: { kind: "unreachable", message: unreachable(host) } };
+    }
+    const family = familyOf(host);
+    let path: string;
+    try {
+      path = normalisePath(family, text);
+    } catch (error) {
+      const message = (error instanceof Error ? error.message : String(error)).replace(
+        /^path: /u,
+        "",
+      );
+      const reason = text === "" ? "empty" : message.includes("absolute") ? "notAbsolute" : "other";
+      return { kind: "invalid", reason, message };
+    }
+    if (host === null && path.startsWith("\\\\")) {
+      return {
+        kind: "invalid",
+        reason: "other",
+        message: "a network share (\\\\server\\share) cannot be a project on This computer",
+      };
+    }
+    const taken = marks(host).get(key(family, path));
+    if (taken !== undefined && taken.id !== except) return { kind: "taken", project: taken };
+    const problem = probe(host, path);
+    if (problem !== null) {
+      return { kind: "problem", problem: { kind: problem, message: problemMessage(problem) } };
+    }
+    return { kind: "ok", path };
   };
   const gitOf = (host: string | null, path: string): GitView | null => {
     run += 1;
@@ -360,6 +511,13 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
   return {
     commandsRun: () => run,
     avatarRequests: () => [...requests],
+    setReachable: (host, reachable) => {
+      if (reachable) down.delete(host);
+      else down.add(host);
+    },
+    browsed: () => listings,
+    browse: async (host, path) => browse(host, path),
+    checkPath: async (target, path) => checkPath(target, path),
     removeFolder: (host, path) => {
       const family = familyOf(host);
       const at = folders.findIndex(
@@ -402,7 +560,7 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
       );
       checkFolder(host, path);
       const problem = probe(host, path);
-      if (problem !== null) fail("invalid_argument", `path: ${problemMessage(problem)}`);
+      if (problem !== null) refuseFolder(host, problem);
       if (stored.length >= MAX_PROJECTS) fail("limit_reached", `at most ${MAX_PROJECTS} projects`);
       if (orderOf(host).length >= MAX_PROJECTS_PER_HOST) {
         fail("limit_reached", `at most ${MAX_PROJECTS_PER_HOST} projects on one host`);
@@ -439,7 +597,7 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
         }
         checkFolder(project.host, normal, id);
         const problem = probe(project.host, normal);
-        if (problem !== null) fail("invalid_argument", `path: ${problemMessage(problem)}`);
+        if (problem !== null) refuseFolder(project.host, problem);
         project.path = normal;
       }
       return list();

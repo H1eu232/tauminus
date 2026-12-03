@@ -173,6 +173,23 @@ export const commands = {
 	 *  webview never contacts the forge.
 	 */
 	forgeAvatar: (owner: string) => typedError<string | null, CommandError>(__TAURI_INVOKE("forge_avatar", { owner })),
+	/**
+	 *  The folders inside `path` on a host (absent: This computer), or inside
+	 *  the account's home folder when `path` is absent. One listing per call; a
+	 *  host that cannot be reached is `unavailable`.
+	 */
+	projectBrowse: (host: string | null, path: string | null) => typedError<BrowseView, CommandError>(__TAURI_INVOKE("project_browse", { host, path })),
+	/**
+	 *  Checks a typed folder without saving anything: valid for the host, not
+	 *  another project's, and a folder the host lists.
+	 */
+	projectCheckPath: (target: CheckFor, path: string) => typedError<PathCheckView, CommandError>(__TAURI_INVOKE("project_check_path", { target, path })),
+	/**
+	 *  Logs in to a saved host for browsing, with any question on `on_prompt`,
+	 *  and keeps the connection for the browse and checks that follow. The
+	 *  webview names the host by id; the login comes from the host book.
+	 */
+	projectConnect: (host: string, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("project_connect", { host, onPrompt })),
 	/**  The current workspace; empty when none was saved. */
 	workspaceLoad: () => typedError<LoadedWorkspaceView, CommandError>(__TAURI_INVOKE("workspace_load")),
 	/**
@@ -642,12 +659,45 @@ export type BookmarkSpec = {
 	comment: string,
 };
 
+/**  One opened folder of the folder browser. */
+export type BrowseView = {
+	family: FamilyView,
+	path: string,
+	/**  `null` at a root. */
+	parent: string | null,
+	/**  From the root down to `path`. */
+	crumbs: CrumbView[],
+	/**  The project that already uses this folder. */
+	project: ProjectMarkView | null,
+	/**  Sorted by name, at most 5 000. */
+	folders: FolderView[],
+	/**  Folders found and not shown. */
+	more: number,
+	/**
+	 *  `false` when the host held too many entries to read them all, so
+	 *  folders may be neither shown nor counted.
+	 */
+	complete: boolean,
+	/**  Links that were not followed, so they are not shown. */
+	linksSkipped: number,
+};
+
 export type ChallengeFieldSpec = {
 	text: string,
 	echo: boolean,
 };
 
 export type ChangeSpec = { kind: "mkdir"; path: string } | { kind: "removeFile"; path: string } | { kind: "removeDir"; path: string } | { kind: "rename"; from: string; to: string } | { kind: "chmod"; path: string; mode: number };
+
+/**  Whose folder a typed path is checked for. */
+export type CheckFor = 
+/**
+ *  A new project of a saved host, or of This computer when `host` is
+ *  absent.
+ */
+{ kind: "host"; host?: string | null } | 
+/**  A new folder for this project, on its own host. Its own folder passes. */
+{ kind: "project"; id: string };
 
 export type ClashView = {
 	record: string,
@@ -723,6 +773,13 @@ export type CloudSkipped = {
 export type CommandError = {
 	code: ErrorCode,
 	message: string,
+};
+
+/**  One step of the path above an opened folder. */
+export type CrumbView = {
+	/**  The folder's own name; the whole root for a root. */
+	name: string,
+	path: string,
 };
 
 /**  Which way an offer's files go. */
@@ -836,7 +893,9 @@ export type ErrorCode = "invalid_argument" | "not_found" | "limit_reached" | "la
  *  The preview is off on this platform until its engine's isolation
  *  checks were run. The message says so.
  */
-"unsupported_platform" | "internal";
+"unsupported_platform" | 
+/**  The host took longer than the limit to answer. Trying again may work. */
+"timed_out" | "internal";
 
 export type ExitFilterSpec = "any" | "success" | "failure";
 
@@ -857,6 +916,8 @@ export type FailedTabView = {
 	 */
 	kept: boolean,
 };
+
+export type FamilyView = "posix" | "windows";
 
 /**  What a pane may offer at a password prompt. */
 export type FillOfferView = {
@@ -884,6 +945,16 @@ export type FlowSpec = "none" |
 "software" | 
 /**  RTS/CTS. */
 "hardware";
+
+export type FolderView = {
+	/**  As the host wrote it. Show it as text only. */
+	name: string,
+	/**  `null` when the name cannot be opened from here; `denied` says why. */
+	path: string | null,
+	link: boolean,
+	denied: string | null,
+	project: ProjectMarkView | null,
+};
 
 /**
  *  The forge of a project's `origin` remote. The remote itself stays in the
@@ -1329,6 +1400,19 @@ export type PaneTreeSpec = { kind: "pane"; launch: PaneLaunchSpec } | { kind: "s
 
 export type ParitySpec = "none" | "odd" | "even";
 
+/**  What the path field shows under a typed folder. */
+export type PathCheckView = 
+/**  The folder can be used; `path` is how the host writes it. */
+{ kind: "ok"; path: string } | 
+/**  The text is not a path for this host. */
+{ kind: "invalid"; reason: PathReason; message: string } | 
+/**  Another project uses the folder. */
+{ kind: "taken"; project: ProjectMarkView } | 
+/**  The host was asked and said no, or did not answer. */
+{ kind: "problem"; problem: ProblemView };
+
+export type PathReason = "empty" | "notAbsolute" | "other";
+
 export type PreparedView = {
 	handle: number,
 	/**
@@ -1393,7 +1477,7 @@ export type PreviewOpenedSpec = {
 	origin: string,
 };
 
-export type ProblemKind = "missing" | "notADirectory" | "unreadable" | "unreachable";
+export type ProblemKind = "missing" | "notADirectory" | "unreadable" | "unreachable" | "timedOut";
 
 /**  Why a project's folder cannot be used now. */
 export type ProblemView = {
@@ -1430,6 +1514,12 @@ export type ProjectForge = {
 	 *  not absent.
 	 */
 	reachable: boolean,
+};
+
+/**  A project named next to a folder it already uses. */
+export type ProjectMarkView = {
+	id: string,
+	name: string,
 };
 
 /**  Outcome of a relative or keyboard project move. */

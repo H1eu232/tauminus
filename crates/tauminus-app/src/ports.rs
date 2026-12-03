@@ -1477,4 +1477,55 @@ pub trait HostFolders: Send + Sync + 'static {
         host: &'a HostRef,
         path: &'a tauminus_domain::HostPath,
     ) -> BoxFuture<'a, Result<(), FolderProblem>>;
+    /// The account's home folder, where browsing starts.
+    fn home<'a>(
+        &'a self,
+        host: &'a HostRef,
+    ) -> BoxFuture<'a, Result<tauminus_domain::HostPath, FolderProblem>>;
+    /// The folders directly inside `path`, one call per opened folder. At
+    /// most [`MAX_SCAN`] entries are read; files are left out.
+    fn list<'a>(
+        &'a self,
+        host: &'a HostRef,
+        path: &'a tauminus_domain::HostPath,
+    ) -> BoxFuture<'a, Result<FolderScan, FolderProblem>>;
+}
+
+/// Entries one [`HostFolders::list`] call reads at most, files included. A
+/// folder with more is reported incomplete. Bounds memory and host time (E5).
+pub const MAX_SCAN: usize = 100_000;
+
+/// The folders found inside one folder, unsorted, as the host named them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FolderScan {
+    pub folders: Vec<SubFolder>,
+    /// `false` when the host held more than [`MAX_SCAN`] entries, or some
+    /// links were not followed, so folders may be missing.
+    pub complete: bool,
+}
+
+/// One folder inside a listed folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubFolder {
+    /// The name as text. Host-written: hostile input (X7).
+    pub name: String,
+    /// `false` when the host's bytes were not valid text and `name` holds a
+    /// replacement character, so joining it would name a different folder.
+    pub exact_name: bool,
+    /// A symbolic link that resolves to a folder.
+    pub link: bool,
+    /// Why the account cannot open it, when the host says so up front.
+    pub denied: Option<String>,
+}
+
+impl SubFolder {
+    #[must_use]
+    pub fn named(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            exact_name: true,
+            link: false,
+            denied: None,
+        }
+    }
 }

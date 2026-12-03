@@ -47,8 +47,8 @@ use crate::connections::{Connections, LiveKey, Login};
 use crate::hosts::HostBook;
 use crate::ports::{
     Answer, BoxFuture, ConnectError, ControlChannel, EntryKind, ExecError, ExecOutput, ExecRequest,
-    FolderProblem, HostExec, HostFolders, Prompt, Prompter, SftpError, SftpPort, SshConnection,
-    TerminalEvent, TerminalStream,
+    FolderProblem, FolderScan, HostExec, HostFolders, Prompt, Prompter, SftpError, SftpPort,
+    SshConnection, SubFolder, TerminalEvent, TerminalStream,
 };
 use crate::vault::Vault;
 use tokio::sync::{Semaphore, oneshot, watch};
@@ -70,6 +70,11 @@ fn same_connection(a: &Arc<dyn SshConnection>, b: &Arc<dyn SshConnection>) -> bo
 
 /// How long a folder check may take in all.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Symbolic links one listing follows (one `stat` each), and how many of
+/// those stats run at once on the SFTP session. Links past it are left out
+/// and the listing is reported incomplete.
+const MAX_LINKS: usize = 256;
+const LINK_STATS: usize = 16;
 
 /// Resolves a saved host to a login. The desktop's implementation reads the
 /// host book and the vault; tests give a fixed one.
@@ -273,6 +278,108 @@ impl SshHosts {
         }
         Ok(())
     }
+}
+
+impl SshHosts {
+    async fn session(&self, host: &HostRef) -> Result<Arc<dyn SftpPort>, FolderProblem> {
+        let unreachable = FolderProblem::Unreachable;
+        let (id, connection) = self.connection(host).await.map_err(unreachable)?;
+        open_sftp(&self.slots(&id, &connection), &connection)
+            .await
+            .map_err(unreachable)
+    }
+
+    async fn home_of(&self, host: &HostRef) -> Result<HostPath, FolderProblem> {
+        let family = self.family(host).await?;
+        let sftp = self.session(host).await?;
+        let home = sftp.canonicalize(".").await.map_err(|e| sftp_problem(&e))?;
+        host_path(family, &home)
+    }
+
+    async fn list_of(&self, host: &HostRef, path: &HostPath) -> Result<FolderScan, FolderProblem> {
+        let sftp = self.session(host).await?;
+        let remote = sftp_path(path);
+        let entry = sftp.stat(&remote).await.map_err(|e| sftp_problem(&e))?;
+        if entry.kind != EntryKind::Dir {
+            return Err(FolderProblem::NotADirectory);
+        }
+        let entries = match sftp.list(&remote).await {
+            Ok(entries) => entries,
+            // Still a folder: it can be chosen, and a path inside it typed.
+            Err(SftpError::TooMany(_)) => return Ok(FolderScan::default()),
+            Err(e) => return Err(sftp_problem(&e)),
+        };
+        let mut scan = FolderScan {
+            folders: Vec::new(),
+            complete: true,
+        };
+        let mut links = Vec::new();
+        for entry in entries {
+            match entry.kind {
+                EntryKind::Dir => scan.folders.push(sub_folder(entry.name, false)),
+                EntryKind::Link if links.len() < MAX_LINKS => links.push(entry.name),
+                EntryKind::Link => scan.complete = false,
+                EntryKind::File | EntryKind::Other => {}
+            }
+        }
+        scan.folders
+            .extend(follow_links(&sftp, &remote, links).await);
+        Ok(scan)
+    }
+}
+
+/// Stats each link (`stat` follows it) at most [`LINK_STATS`] at a time and
+/// keeps those that lead to a folder. A broken link, or one to a file, is
+/// left out. O(links) round trips, [`LINK_STATS`] deep.
+async fn follow_links(sftp: &Arc<dyn SftpPort>, dir: &str, names: Vec<String>) -> Vec<SubFolder> {
+    let mut found = Vec::new();
+    let mut running = tokio::task::JoinSet::new();
+    let mut names = names.into_iter();
+    loop {
+        while running.len() < LINK_STATS {
+            let Some(name) = names.next() else { break };
+            let sftp = Arc::clone(sftp);
+            let target = format!("{}/{name}", dir.trim_end_matches('/'));
+            running.spawn(async move {
+                let is_dir = sftp
+                    .stat(&target)
+                    .await
+                    .is_ok_and(|e| e.kind == EntryKind::Dir);
+                (name, is_dir)
+            });
+        }
+        let Some(done) = running.join_next().await else {
+            break;
+        };
+        if let Ok((name, true)) = done {
+            found.push(sub_folder(name, true));
+        }
+    }
+    found
+}
+
+/// The SFTP client decodes names lossily: a replacement character means the
+/// host's bytes were not text, and the name would open another folder.
+fn sub_folder(name: String, link: bool) -> SubFolder {
+    SubFolder {
+        exact_name: !name.contains('\u{fffd}'),
+        name,
+        link,
+        denied: None,
+    }
+}
+
+/// A path as an SFTP server writes it, read back: `/C:/Users/me` is
+/// `C:\Users\me` on a Windows host.
+fn host_path(family: OsFamily, remote: &str) -> Result<HostPath, FolderProblem> {
+    let text = match family {
+        OsFamily::Posix => remote.to_owned(),
+        OsFamily::Windows => remote
+            .strip_prefix('/')
+            .unwrap_or(remote)
+            .replace('/', "\\"),
+    };
+    HostPath::parse(family, &text).map_err(|e| FolderProblem::Unreadable(e.to_string()))
 }
 
 /// `/C:/Users/me` or `C:/Users/me` is Windows.
@@ -612,6 +719,26 @@ impl HostFolders for SshHosts {
                 .unwrap_or_else(|_| Err(FolderProblem::Unreachable("did not answer".to_owned())))
         })
     }
+
+    fn home<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<HostPath, FolderProblem>> {
+        Box::pin(async move {
+            tokio::time::timeout(PROBE_TIMEOUT, self.home_of(host))
+                .await
+                .unwrap_or_else(|_| Err(FolderProblem::Unreachable("did not answer".to_owned())))
+        })
+    }
+
+    fn list<'a>(
+        &'a self,
+        host: &'a HostRef,
+        path: &'a HostPath,
+    ) -> BoxFuture<'a, Result<FolderScan, FolderProblem>> {
+        Box::pin(async move {
+            tokio::time::timeout(PROBE_TIMEOUT, self.list_of(host, path))
+                .await
+                .unwrap_or_else(|_| Err(FolderProblem::Unreachable("did not answer".to_owned())))
+        })
+    }
 }
 
 /// Sends This computer to `local` and a saved host to `saved`.
@@ -655,6 +782,24 @@ impl<L: HostFolders, S: HostFolders> HostFolders for Routed<L, S> {
         match host {
             HostRef::Local => self.local.probe(host, path),
             HostRef::Saved(_) => self.saved.probe(host, path),
+        }
+    }
+
+    fn home<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<HostPath, FolderProblem>> {
+        match host {
+            HostRef::Local => self.local.home(host),
+            HostRef::Saved(_) => self.saved.home(host),
+        }
+    }
+
+    fn list<'a>(
+        &'a self,
+        host: &'a HostRef,
+        path: &'a HostPath,
+    ) -> BoxFuture<'a, Result<FolderScan, FolderProblem>> {
+        match host {
+            HostRef::Local => self.local.list(host, path),
+            HostRef::Saved(_) => self.saved.list(host, path),
         }
     }
 }

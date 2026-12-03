@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tauminus_domain::{Host, HostName, Inventory, OsFamily};
 
-use crate::ports::{BoxFuture, ExecError, ExecOutput, HostStore};
+use crate::ports::{BoxFuture, ExecError, ExecOutput, HostStore, SubFolder};
 
 use super::*;
 
@@ -95,6 +95,7 @@ impl HostStore for MemoryHosts {
 struct FakeFolders {
     folders: StdMutex<BTreeMap<(HostRef, String), Result<(), FolderProblem>>>,
     windows: StdMutex<Vec<HostRef>>,
+    scans: StdMutex<BTreeMap<(HostRef, String), Result<FolderScan, FolderProblem>>>,
     probes: AtomicUsize,
 }
 
@@ -132,6 +133,32 @@ impl HostFolders for FakeFolders {
         self.probes.fetch_add(1, Ordering::Relaxed);
         let found = self
             .folders
+            .lock()
+            .unwrap()
+            .get(&(host.clone(), path.as_str().to_owned()))
+            .cloned()
+            .unwrap_or(Err(FolderProblem::Missing));
+        Box::pin(async move { found })
+    }
+
+    fn home<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<HostPath, FolderProblem>> {
+        let windows = self.windows.lock().unwrap().contains(host);
+        Box::pin(async move {
+            Ok(if windows {
+                HostPath::parse(OsFamily::Windows, r"C:\Users\me").unwrap()
+            } else {
+                HostPath::parse(OsFamily::Posix, "/home/me").unwrap()
+            })
+        })
+    }
+
+    fn list<'a>(
+        &'a self,
+        host: &'a HostRef,
+        path: &'a HostPath,
+    ) -> BoxFuture<'a, Result<FolderScan, FolderProblem>> {
+        let found = self
+            .scans
             .lock()
             .unwrap()
             .get(&(host.clone(), path.as_str().to_owned()))
@@ -1177,4 +1204,245 @@ async fn a_host_that_does_not_answer_leaves_the_forge_unknown() {
         r.projects.forge_of(&remote.project.id).await.unwrap(),
         ForgeLookup::Found(None)
     );
+}
+
+fn scan(names: &[&str]) -> FolderScan {
+    FolderScan {
+        folders: names.iter().map(|n| SubFolder::named(*n)).collect(),
+        complete: true,
+    }
+}
+
+impl FakeFolders {
+    fn holds(&self, host: &HostRef, path: &str, found: Result<FolderScan, FolderProblem>) {
+        self.scans
+            .lock()
+            .unwrap()
+            .insert((host.clone(), path.to_owned()), found);
+    }
+}
+
+#[tokio::test]
+async fn browsing_starts_at_home_and_marks_folders_that_are_projects() {
+    let r = rig().await;
+    add(&r, &r.web, "/srv/api").await.unwrap();
+    r.folders
+        .holds(&r.web, "/home/me", Ok(scan(&["b", "A", "c"])));
+    let home = r.projects.browse(&r.web, None).await.unwrap();
+    assert_eq!(home.path.as_str(), "/home/me");
+    assert_eq!(
+        home.folders
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        ["A", "b", "c"],
+        "sorted ignoring case"
+    );
+    assert_eq!(home.parent.unwrap().as_str(), "/home");
+    let crumbs: Vec<_> = home.crumbs.iter().map(HostPath::as_str).collect();
+    assert_eq!(crumbs, ["/", "/home", "/home/me"]);
+    r.folders.holds(&r.web, "/srv", Ok(scan(&["api", "web"])));
+    let srv = r.projects.browse(&r.web, Some("/srv/")).await.unwrap();
+    assert_eq!(srv.path.as_str(), "/srv");
+    assert_eq!(srv.folders[0].project.as_ref().unwrap().name, "api");
+    assert_eq!(srv.folders[0].path.as_ref().unwrap().as_str(), "/srv/api");
+    assert_eq!(srv.folders[1].project, None);
+    // Home is a project of This computer only.
+    r.folders.holds(&HostRef::Local, "/home", Ok(scan(&["me"])));
+    let local = r
+        .projects
+        .browse(&HostRef::Local, Some("/home"))
+        .await
+        .unwrap();
+    assert_eq!(local.folders[0].project.as_ref().unwrap().name, "Home");
+    let mine = r.projects.browse(&r.web, Some("/srv/api")).await;
+    assert!(matches!(
+        mine,
+        Err(ProjectsError::Folder(FolderProblem::Missing))
+    ));
+}
+
+#[tokio::test]
+async fn a_hostile_or_undecodable_name_is_shown_denied_and_never_joined() {
+    let r = rig().await;
+    let mut found = scan(&["..", "a/b", "ok", "ctl\u{7}", "rtl\u{202e}"]);
+    found.folders.push(SubFolder {
+        exact_name: false,
+        ..SubFolder::named("bad\u{fffd}")
+    });
+    found.folders.push(SubFolder {
+        denied: Some("permission denied".into()),
+        ..SubFolder::named("root")
+    });
+    r.folders.holds(&r.web, "/srv", Ok(found));
+    let b = r.projects.browse(&r.web, Some("/srv")).await.unwrap();
+    let row = |name: &str| b.folders.iter().find(|f| f.name == name).unwrap();
+    assert_eq!(row("ok").path.as_ref().unwrap().as_str(), "/srv/ok");
+    assert_eq!(row("ok").denied, None);
+    for name in ["..", "a/b", "ctl\u{7}", "rtl\u{202e}", "bad\u{fffd}"] {
+        assert_eq!(row(name).path, None, "{name:?}");
+        assert!(row(name).denied.is_some(), "{name:?}");
+    }
+    assert_eq!(row("root").denied.as_deref(), Some("permission denied"));
+    assert!(
+        row("root").path.is_some(),
+        "a known reason still names the folder"
+    );
+}
+
+#[tokio::test]
+async fn a_huge_folder_returns_its_first_five_thousand_and_counts_the_rest() {
+    let r = rig().await;
+    let names: Vec<String> = (0..BROWSE_LIMIT + 7).map(|i| format!("d{i:05}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut found = scan(&refs);
+    found.complete = false;
+    r.folders.holds(&r.web, "/data", Ok(found));
+    let b = r.projects.browse(&r.web, Some("/data")).await.unwrap();
+    assert_eq!(b.folders.len(), BROWSE_LIMIT);
+    assert_eq!(b.more, 7);
+    assert!(!b.complete);
+    assert_eq!(b.folders[0].name, "d00000");
+}
+
+#[tokio::test]
+async fn browsing_reports_why_a_folder_or_host_cannot_be_read() {
+    let r = rig().await;
+    r.folders.holds(
+        &r.web,
+        "/srv",
+        Err(FolderProblem::Unreachable("not connected".into())),
+    );
+    assert!(matches!(
+        r.projects.browse(&r.web, Some("/srv")).await,
+        Err(ProjectsError::Folder(FolderProblem::Unreachable(_)))
+    ));
+    assert!(matches!(
+        r.projects.browse(&r.web, Some("srv")).await,
+        Err(ProjectsError::Project(ProjectError::Path(
+            PathError::NotAbsolute
+        )))
+    ));
+    assert!(matches!(
+        r.projects
+            .browse(&HostRef::Local, Some(r"\\evil\share"))
+            .await,
+        Err(ProjectsError::Project(ProjectError::Path(_)))
+    ));
+    let gone = HostRef::Saved(HostId::parse("gone").unwrap());
+    assert!(matches!(
+        r.projects.browse(&gone, None).await,
+        Err(ProjectsError::NoSuchHost(_))
+    ));
+}
+
+#[tokio::test]
+async fn windows_folders_browse_from_the_drive_and_compare_ignoring_case() {
+    let r = rig().await;
+    r.folders.windows.lock().unwrap().push(r.web.clone());
+    r.folders.set(&r.web, r"C:\Work\App", Ok(()));
+    add(&r, &r.web, r"C:\Work\App").await.unwrap();
+    r.folders
+        .holds(&r.web, r"C:\Work", Ok(scan(&["APP", "Docs"])));
+    let b = r.projects.browse(&r.web, Some("C:/Work")).await.unwrap();
+    assert_eq!(b.folders[0].project.as_ref().unwrap().name, "App");
+    assert_eq!(b.parent.unwrap().as_str(), r"C:\");
+    let home = r.projects.browse(&r.web, None).await;
+    assert!(matches!(
+        home,
+        Err(ProjectsError::Folder(FolderProblem::Missing))
+    ));
+}
+
+#[tokio::test]
+async fn a_typed_path_is_checked_with_each_cause_apart() {
+    let r = rig().await;
+    let api = add(&r, &r.web, "/srv/api").await.unwrap().project;
+    assert!(matches!(
+        r.projects.check_path(&r.web, "").await,
+        Err(PathRefusal::Invalid(PathError::Empty))
+    ));
+    assert!(matches!(
+        r.projects.check_path(&r.web, "srv/web").await,
+        Err(PathRefusal::Invalid(PathError::NotAbsolute))
+    ));
+    let probes = r.folders.probes.load(Ordering::Relaxed);
+    match r.projects.check_path(&r.web, "/srv/api/").await {
+        Err(PathRefusal::Taken(mark)) => assert_eq!(mark.id, api.id),
+        other => panic!("{other:?}"),
+    }
+    match r.projects.check_path(&HostRef::Local, "/home/me").await {
+        Err(PathRefusal::Taken(mark)) => assert_eq!(mark.name, "Home"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        r.folders.probes.load(Ordering::Relaxed),
+        probes,
+        "refused before asking the host"
+    );
+    assert!(matches!(
+        r.projects.check_path(&r.web, "/srv/nope").await,
+        Err(PathRefusal::Folder(FolderProblem::Missing))
+    ));
+    r.folders.set(
+        &r.web,
+        "/srv/down",
+        Err(FolderProblem::Unreachable("not connected".into())),
+    );
+    assert!(matches!(
+        r.projects.check_path(&r.web, "/srv/down").await,
+        Err(PathRefusal::Folder(FolderProblem::Unreachable(_)))
+    ));
+    assert_eq!(
+        r.projects
+            .check_path(&r.web, "/srv/web")
+            .await
+            .unwrap()
+            .as_str(),
+        "/srv/web"
+    );
+    let gone = HostRef::Saved(HostId::parse("gone").unwrap());
+    assert!(matches!(
+        r.projects.check_path(&gone, "/srv/web").await,
+        Err(PathRefusal::Projects(e)) if matches!(*e, ProjectsError::NoSuchHost(_))
+    ));
+    assert_eq!(
+        r.store.saves.load(Ordering::Relaxed),
+        1,
+        "a check saves nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_new_path_may_keep_the_project_s_own_folder_but_not_take_another() {
+    let r = rig().await;
+    let api = add(&r, &r.web, "/srv/api").await.unwrap().project;
+    let web = add(&r, &r.web, "/srv/web").await.unwrap().project;
+    assert_eq!(
+        r.projects
+            .check_new_path(&api.id, "/srv/api")
+            .await
+            .unwrap()
+            .as_str(),
+        "/srv/api"
+    );
+    match r.projects.check_new_path(&api.id, "/srv/web").await {
+        Err(PathRefusal::Taken(mark)) => assert_eq!(mark.id, web.id),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        r.projects.check_new_path(&ProjectId::home(), "/tmp").await,
+        Err(PathRefusal::Projects(_))
+    ));
+    let HostRef::Saved(id) = r.web.clone() else {
+        unreachable!()
+    };
+    r.hosts
+        .edit(|i| i.remove_host(&id).map(drop))
+        .await
+        .unwrap();
+    assert!(matches!(
+        r.projects.check_new_path(&api.id, "/srv/x").await,
+        Err(PathRefusal::Projects(e)) if matches!(*e, ProjectsError::HostGone(_))
+    ));
 }

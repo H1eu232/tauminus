@@ -11,11 +11,14 @@ use specta::Type;
 use tauminus_app::avatars::Avatars;
 use tauminus_app::ports::{BoxFuture, FolderProblem};
 use tauminus_app::{
-    BookLogins, ForgeLookup, GitInfo, LiveKey, Login, LoginSource, ProjectEntry, Projects,
-    ProjectsError,
+    BookLogins, Browse, BrowsedFolder, ForgeLookup, GitInfo, LiveKey, Login, LoginSource,
+    PathRefusal, ProjectEntry, ProjectMark, Projects, ProjectsError,
 };
 use tauminus_domain::forge::{Forge, GithubOwner};
-use tauminus_domain::{HostId, HostRef, ProjectError, ProjectId, ProjectMoveTarget, ProjectOrigin};
+use tauminus_domain::{
+    HostId, HostPath, HostRef, OsFamily, PathError, ProjectError, ProjectId, ProjectMoveTarget,
+    ProjectOrigin,
+};
 use tauri::State;
 
 use crate::ipc::{CommandError, ErrorCode};
@@ -171,6 +174,99 @@ pub(crate) struct ProjectAddInput {
     pub(crate) origin: Option<AddOrigin>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum FamilyView {
+    Posix,
+    Windows,
+}
+
+/// A project named next to a folder it already uses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectMarkView {
+    pub(crate) id: String,
+    pub(crate) name: String,
+}
+
+/// One step of the path above an opened folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CrumbView {
+    /// The folder's own name; the whole root for a root.
+    pub(crate) name: String,
+    pub(crate) path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FolderView {
+    /// As the host wrote it. Show it as text only.
+    pub(crate) name: String,
+    /// `null` when the name cannot be opened from here; `denied` says why.
+    pub(crate) path: Option<String>,
+    pub(crate) link: bool,
+    pub(crate) denied: Option<String>,
+    pub(crate) project: Option<ProjectMarkView>,
+}
+
+/// One opened folder of the folder browser.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BrowseView {
+    pub(crate) family: FamilyView,
+    pub(crate) path: String,
+    /// `null` at a root.
+    pub(crate) parent: Option<String>,
+    /// From the root down to `path`.
+    pub(crate) crumbs: Vec<CrumbView>,
+    /// The project that already uses this folder.
+    pub(crate) project: Option<ProjectMarkView>,
+    /// Sorted by name, at most 5 000.
+    pub(crate) folders: Vec<FolderView>,
+    /// Folders past the 5 000 shown.
+    pub(crate) more: u32,
+    /// `false` when the host held too many entries to read them all, so
+    /// folders may be neither shown nor counted.
+    pub(crate) complete: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum PathReason {
+    Empty,
+    NotAbsolute,
+    Other,
+}
+
+/// What the path field shows under a typed folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum PathCheckView {
+    /// The folder can be used; `path` is how the host writes it.
+    Ok { path: String },
+    /// The text is not a path for this host.
+    Invalid { reason: PathReason, message: String },
+    /// Another project uses the folder.
+    Taken { project: ProjectMarkView },
+    /// The host was asked and said no, or did not answer.
+    Problem { problem: ProblemView },
+}
+
+/// Whose folder a typed path is checked for.
+#[derive(Debug, Clone, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum CheckFor {
+    /// A new project of a saved host, or of This computer when `host` is
+    /// absent.
+    Host {
+        #[serde(default)]
+        host: Option<String>,
+    },
+    /// A new folder for this project, on its own host. Its own folder passes.
+    Project { id: String },
+}
+
 pub(crate) fn invalid(error: impl std::fmt::Display) -> CommandError {
     CommandError::new(ErrorCode::InvalidArgument, error.to_string())
 }
@@ -247,6 +343,79 @@ fn problem_view(problem: &FolderProblem) -> ProblemView {
     }
 }
 
+fn mark_view(mark: &ProjectMark) -> ProjectMarkView {
+    ProjectMarkView {
+        id: mark.id.to_string(),
+        name: mark.name.clone(),
+    }
+}
+
+fn crumb_view(path: &HostPath) -> CrumbView {
+    CrumbView {
+        name: path.file_name().unwrap_or(path.as_str()).to_owned(),
+        path: path.as_str().to_owned(),
+    }
+}
+
+fn folder_view(folder: &BrowsedFolder) -> FolderView {
+    FolderView {
+        name: folder.name.clone(),
+        path: folder.path.as_ref().map(|p| p.as_str().to_owned()),
+        link: folder.link,
+        denied: folder.denied.clone(),
+        project: folder.project.as_ref().map(mark_view),
+    }
+}
+
+pub(crate) fn browse_view(browse: &Browse) -> BrowseView {
+    BrowseView {
+        family: match browse.path.family() {
+            OsFamily::Posix => FamilyView::Posix,
+            OsFamily::Windows => FamilyView::Windows,
+        },
+        path: browse.path.as_str().to_owned(),
+        parent: browse.parent.as_ref().map(|p| p.as_str().to_owned()),
+        crumbs: browse.crumbs.iter().map(crumb_view).collect(),
+        project: browse.project.as_ref().map(mark_view),
+        folders: browse.folders.iter().map(folder_view).collect(),
+        more: u32::try_from(browse.more).unwrap_or(u32::MAX),
+        complete: browse.complete,
+    }
+}
+
+/// A refusal the field shows is a verdict; the rest are errors.
+pub(crate) fn check_view(
+    checked: Result<HostPath, PathRefusal>,
+) -> Result<PathCheckView, CommandError> {
+    Ok(match checked {
+        Ok(path) => PathCheckView::Ok {
+            path: path.as_str().to_owned(),
+        },
+        Err(PathRefusal::Invalid(error)) => PathCheckView::Invalid {
+            reason: match error {
+                PathError::Empty => PathReason::Empty,
+                PathError::NotAbsolute => PathReason::NotAbsolute,
+                _ => PathReason::Other,
+            },
+            message: error.to_string(),
+        },
+        Err(PathRefusal::Taken(mark)) => PathCheckView::Taken {
+            project: mark_view(&mark),
+        },
+        Err(PathRefusal::Folder(problem)) => PathCheckView::Problem {
+            problem: problem_view(&problem),
+        },
+        Err(PathRefusal::Projects(error)) => return Err((*error).into()),
+    })
+}
+
+fn host_ref(host: Option<String>) -> Result<HostRef, CommandError> {
+    Ok(match host {
+        None => HostRef::Local,
+        Some(id) => HostRef::Saved(HostId::parse(&id).map_err(invalid)?),
+    })
+}
+
 async fn views(projects: &Projects) -> Vec<ProjectView> {
     projects.list().await.iter().map(view).collect()
 }
@@ -273,10 +442,7 @@ pub(crate) async fn project_add(
     input: ProjectAddInput,
 ) -> Result<AddedProjectView, CommandError> {
     let projects = state.projects()?;
-    let host = match input.host {
-        None => HostRef::Local,
-        Some(id) => HostRef::Saved(HostId::parse(&id).map_err(invalid)?),
-    };
+    let host = host_ref(input.host)?;
     let origin = match input.origin.unwrap_or_default() {
         AddOrigin::Manual => ProjectOrigin::Manual,
         AddOrigin::AssignSession => ProjectOrigin::AssignSession,
@@ -486,6 +652,38 @@ pub(crate) async fn forge_avatar(
     let owner = GithubOwner::parse(&owner)
         .ok_or_else(|| CommandError::new(ErrorCode::InvalidArgument, "not a GitHub owner"))?;
     Ok(avatars.avatar(&owner).await.map(|image| image.data_url()))
+}
+
+/// The folders inside `path` on a host (absent: This computer), or inside
+/// the account's home folder when `path` is absent. One listing per call; a
+/// host that cannot be reached is `unavailable`.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn project_browse(
+    state: State<'_, ProjectsState>,
+    host: Option<String>,
+    path: Option<String>,
+) -> Result<BrowseView, CommandError> {
+    let projects = state.projects()?;
+    let browse = projects.browse(&host_ref(host)?, path.as_deref()).await?;
+    Ok(browse_view(&browse))
+}
+
+/// Checks a typed folder without saving anything: valid for the host, not
+/// another project's, and a folder the host lists.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn project_check_path(
+    state: State<'_, ProjectsState>,
+    target: CheckFor,
+    path: String,
+) -> Result<PathCheckView, CommandError> {
+    let projects = state.projects()?;
+    let checked = match target {
+        CheckFor::Host { host } => projects.check_path(&host_ref(host)?, &path).await,
+        CheckFor::Project { id } => projects.check_new_path(&project_id(&id)?, &path).await,
+    };
+    check_view(checked)
 }
 
 #[cfg(test)]

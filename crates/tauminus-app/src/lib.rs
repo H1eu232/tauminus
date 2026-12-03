@@ -60,7 +60,10 @@ pub use preview::{
     PreviewHostError, PreviewId, PreviewListener, PreviewOpened, PreviewStarter, PreviewStatus,
     Previews,
 };
-pub use projects::{AddedProject, ForgeLookup, GitInfo, ProjectEntry, Projects, ProjectsError};
+pub use projects::{
+    AddedProject, BROWSE_LIMIT, Browse, BrowsedFolder, ForgeLookup, GitInfo, PathRefusal,
+    ProjectEntry, ProjectMark, Projects, ProjectsError,
+};
 pub use serial::SerialSessions;
 pub use session::{
     RECENT_OUTPUT, SessionConfig, SessionError, SessionManager, SessionSlot, TapKind,

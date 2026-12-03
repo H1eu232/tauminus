@@ -26,6 +26,7 @@ struct FakeSftp {
     home: StdMutex<String>,
     stats: StdMutex<BTreeMap<String, Stat>>,
     lists: StdMutex<BTreeMap<String, &'static str>>,
+    entries: StdMutex<BTreeMap<String, Vec<(String, EntryKind)>>>,
     stat_calls: StdMutex<Vec<String>>,
     canonicalized: AtomicUsize,
     stall_canonicalize: std::sync::atomic::AtomicBool,
@@ -44,10 +45,19 @@ fn entry(kind: EntryKind) -> RemoteEntry {
 impl SftpPort for FakeSftp {
     fn list<'a>(&'a self, dir: &'a str) -> BoxFuture<'a, Result<Vec<RemoteEntry>, SftpError>> {
         let refused = self.lists.lock().unwrap().get(dir).copied();
+        let found = self.entries.lock().unwrap().get(dir).cloned();
         Box::pin(async move {
             match refused {
+                Some("too many") => Err(SftpError::TooMany(100_000)),
                 Some(why) => Err(SftpError::Server(why.to_owned())),
-                None => Ok(Vec::new()),
+                None => Ok(found
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(name, kind)| RemoteEntry {
+                        name,
+                        ..entry(kind)
+                    })
+                    .collect()),
             }
         })
     }
@@ -685,6 +695,23 @@ impl HostFolders for Tag {
         let tag = self.0;
         Box::pin(async move { Err(FolderProblem::Unreachable(tag.to_owned())) })
     }
+    fn home<'a>(&'a self, _host: &'a HostRef) -> BoxFuture<'a, Result<HostPath, FolderProblem>> {
+        let tag = self.0;
+        Box::pin(async move { Ok(path(OsFamily::Posix, &format!("/{tag}"))) })
+    }
+    fn list<'a>(
+        &'a self,
+        _host: &'a HostRef,
+        _path: &'a HostPath,
+    ) -> BoxFuture<'a, Result<FolderScan, FolderProblem>> {
+        let tag = self.0;
+        Box::pin(async move {
+            Ok(FolderScan {
+                folders: vec![SubFolder::named(tag)],
+                complete: true,
+            })
+        })
+    }
 }
 
 #[tokio::test]
@@ -713,6 +740,181 @@ async fn the_router_sends_each_host_to_its_adapter() {
         routed.probe(&web, &p).await,
         Err(FolderProblem::Unreachable("saved".into()))
     );
+    assert_eq!(routed.home(&web).await, Ok(path(OsFamily::Posix, "/saved")));
+    assert_eq!(
+        routed.home(&HostRef::Local).await,
+        Ok(path(OsFamily::Posix, "/local"))
+    );
+    assert_eq!(
+        routed.list(&web, &p).await.unwrap().folders[0].name,
+        "saved"
+    );
+    assert_eq!(
+        routed.list(&HostRef::Local, &p).await.unwrap().folders[0].name,
+        "local"
+    );
+}
+
+impl Rig {
+    fn entries(&self, dir: &str, entries: &[(&str, EntryKind)]) {
+        self.dir(dir);
+        self.conn.sftp.entries.lock().unwrap().insert(
+            dir.to_owned(),
+            entries.iter().map(|(n, k)| ((*n).to_owned(), *k)).collect(),
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_remote_listing_keeps_folders_and_links_that_lead_to_folders() {
+    let r = rig();
+    r.entries(
+        "/srv",
+        &[
+            ("app", EntryKind::Dir),
+            ("notes.txt", EntryKind::File),
+            ("sock", EntryKind::Other),
+            ("to-dir", EntryKind::Link),
+            ("to-file", EntryKind::Link),
+            ("broken", EntryKind::Link),
+            ("caf\u{fffd}", EntryKind::Dir),
+            ("a'b\\c", EntryKind::Dir),
+        ],
+    );
+    r.dir("/srv/to-dir");
+    r.conn
+        .sftp
+        .stats
+        .lock()
+        .unwrap()
+        .insert("/srv/to-file".into(), Ok(EntryKind::File));
+    let scan = r
+        .hosts
+        .list(&r.web, &path(OsFamily::Posix, "/srv"))
+        .await
+        .unwrap();
+    assert!(scan.complete);
+    let mut got: Vec<_> = scan
+        .folders
+        .iter()
+        .map(|f| (f.name.as_str(), f.exact_name, f.link))
+        .collect();
+    got.sort_unstable();
+    assert_eq!(
+        got,
+        [
+            ("a'b\\c", true, false),
+            ("app", true, false),
+            ("caf\u{fffd}", false, false),
+            ("to-dir", true, true),
+        ]
+    );
+    // Nothing was run: the listing is SFTP only, and no name reached a shell.
+    assert!(r.conn.commands.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_remote_listing_follows_at_most_its_share_of_links() {
+    let r = rig();
+    let names: Vec<String> = (0..MAX_LINKS + 3).map(|i| format!("l{i}")).collect();
+    let entries: Vec<(&str, EntryKind)> = names
+        .iter()
+        .map(|n| (n.as_str(), EntryKind::Link))
+        .collect();
+    r.entries("/", &entries);
+    for n in &names {
+        r.dir(&format!("/{n}"));
+    }
+    let scan = r
+        .hosts
+        .list(&r.web, &path(OsFamily::Posix, "/"))
+        .await
+        .unwrap();
+    assert!(!scan.complete);
+    assert_eq!(scan.folders.len(), MAX_LINKS);
+    // One stat for the folder itself, one per followed link.
+    assert_eq!(r.conn.sftp.stat_calls.lock().unwrap().len(), MAX_LINKS + 1);
+}
+
+#[tokio::test]
+async fn a_remote_listing_reports_each_failure_with_its_cause() {
+    let r = rig();
+    let at = |t: &str| path(OsFamily::Posix, t);
+    assert_eq!(
+        r.hosts.list(&r.web, &at("/nope")).await,
+        Err(FolderProblem::Missing)
+    );
+    r.conn
+        .sftp
+        .stats
+        .lock()
+        .unwrap()
+        .insert("/f".into(), Ok(EntryKind::File));
+    assert_eq!(
+        r.hosts.list(&r.web, &at("/f")).await,
+        Err(FolderProblem::NotADirectory)
+    );
+    r.dir("/root");
+    r.conn
+        .sftp
+        .lists
+        .lock()
+        .unwrap()
+        .insert("/root".into(), "Permission denied");
+    assert!(matches!(
+        r.hosts.list(&r.web, &at("/root")).await,
+        Err(FolderProblem::Unreadable(m)) if m.contains("Permission denied")
+    ));
+    // Too big to list is still a folder: empty and incomplete.
+    r.dir("/huge");
+    r.conn
+        .sftp
+        .lists
+        .lock()
+        .unwrap()
+        .insert("/huge".into(), "too many");
+    assert_eq!(
+        r.hosts.list(&r.web, &at("/huge")).await,
+        Ok(FolderScan::default())
+    );
+    let gone = rig_with(true);
+    assert!(matches!(
+        gone.hosts.list(&gone.web, &at("/")).await,
+        Err(FolderProblem::Unreachable(_))
+    ));
+    assert!(matches!(
+        gone.hosts.home(&gone.web).await,
+        Err(FolderProblem::Unreachable(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_remote_home_is_the_login_folder_in_the_host_s_own_form() {
+    let r = rig();
+    assert_eq!(
+        r.hosts.home(&r.web).await,
+        Ok(path(OsFamily::Posix, "/home/ops"))
+    );
+    let w = rig();
+    *w.conn.sftp.home.lock().unwrap() = "/C:/Users/me".to_owned();
+    assert_eq!(
+        w.hosts.home(&w.web).await,
+        Ok(path(OsFamily::Windows, r"C:\Users\me"))
+    );
+    w.entries("/C:/Users", &[("me", EntryKind::Dir)]);
+    let scan = w
+        .hosts
+        .list(&w.web, &path(OsFamily::Windows, r"C:\Users"))
+        .await
+        .unwrap();
+    assert_eq!(scan.folders, [SubFolder::named("me")]);
+    w.entries("/C:/", &[("Work", EntryKind::Dir)]);
+    let scan = w
+        .hosts
+        .list(&w.web, &path(OsFamily::Windows, r"C:\"))
+        .await
+        .unwrap();
+    assert_eq!(scan.folders, [SubFolder::named("Work")]);
 }
 
 #[derive(Default)]

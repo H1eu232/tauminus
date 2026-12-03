@@ -29,6 +29,8 @@ vi.mock("./bindings.ts", () => {
       projectRemove: record("projectRemove"),
       projectMove: record("projectMove"),
       projectCheck: record("projectCheck"),
+      projectBrowse: record("projectBrowse"),
+      projectCheckPath: record("projectCheckPath"),
     },
   };
 });
@@ -60,6 +62,8 @@ describe("tauriProjects", () => {
     await tauriProjects.remove("p1");
     await tauriProjects.move("p1", 2);
     await tauriProjects.check("p1");
+    await tauriProjects.browse("web", null);
+    await tauriProjects.checkPath({ kind: "project", id: "p1" }, "/srv");
     expect(calls).toEqual([
       ["projectsList", []],
       ["projectAdd", [{ host: "web", path: "/srv/api" }]],
@@ -68,6 +72,8 @@ describe("tauriProjects", () => {
       ["projectRemove", ["p1"]],
       ["projectMove", ["p1", 2]],
       ["projectCheck", ["p1"]],
+      ["projectBrowse", ["web", null]],
+      ["projectCheckPath", [{ kind: "project", id: "p1" }, "/srv"]],
     ]);
   });
 
@@ -438,5 +444,87 @@ describe("fakeProjects after review", () => {
     const checked = await client.check(added.id);
     expect(checked.problem?.kind).toBe("unreachable");
     expect(checked.problem?.message).toContain("web");
+  });
+});
+
+describe("fake folder browsing", () => {
+  const folders = [
+    { host: "web", path: "/srv/api" },
+    { host: "web", path: "/srv/web/public" },
+    { host: "web", path: "/srv/root", problem: "unreadable" as const },
+    { host: "web", path: "/srv/notes.txt", problem: "notADirectory" as const },
+    { host: "win", path: "C:\\Work\\App" },
+  ];
+  const make = () =>
+    fakeProjects({
+      folders,
+      hosts: () => ["web", "win"],
+      windowsHosts: ["win"],
+      homes: { web: "/srv" },
+    });
+
+  it("lists the folders one level down, marks projects and denied ones, and starts at home", async () => {
+    const client = make();
+    await client.add({ host: "web", path: "/srv/api", name: "API" });
+    const view = await client.browse("web", null);
+    expect(view.path).toBe("/srv");
+    expect(view.parent).toBe("/");
+    expect(view.crumbs).toEqual([
+      { name: "/", path: "/" },
+      { name: "srv", path: "/srv" },
+    ]);
+    expect(view.folders.map((f) => [f.name, f.denied, f.project?.name ?? null])).toEqual([
+      ["api", null, "API"],
+      ["root", "permission denied", null],
+      ["web", null, null],
+    ]);
+    expect(client.browsed()).toEqual(["web:/srv"]);
+  });
+
+  it("goes up a Windows drive to its root and refuses a folder it cannot list", async () => {
+    const client = make();
+    const view = await client.browse("win", "C:/Work");
+    expect(view.family).toBe("windows");
+    expect(view.parent).toBe("C:\\");
+    expect(view.folders[0]?.path).toBe("C:\\Work\\App");
+    expect((await failure(client.browse("web", "/srv/root"))).message).toMatch(/^path: /u);
+    expect((await failure(client.browse("web", "/nope"))).message).toMatch(/does not exist/u);
+  });
+
+  it("says a host that is not connected is unavailable until it answers again", async () => {
+    const client = make();
+    client.setReachable("web", false);
+    expect((await failure(client.browse("web", "/srv"))).code).toBe("unavailable");
+    expect(await client.checkPath({ kind: "host", host: "web" }, "/srv/api")).toMatchObject({
+      kind: "problem",
+      problem: { kind: "unreachable" },
+    });
+    expect((await failure(client.add({ host: "web", path: "/srv/api" }))).code).toBe("unavailable");
+    client.setReachable("web", true);
+    expect((await client.browse("web", "/srv")).folders).toHaveLength(3);
+  });
+
+  it("checks a typed path for each cause apart", async () => {
+    const client = make();
+    const added = await client.add({ host: "web", path: "/srv/api" });
+    const web = { kind: "host", host: "web" } as const;
+    expect(await client.checkPath(web, "")).toMatchObject({ kind: "invalid", reason: "empty" });
+    expect(await client.checkPath(web, "srv")).toMatchObject({
+      kind: "invalid",
+      reason: "notAbsolute",
+    });
+    expect(await client.checkPath(web, "/srv/api/")).toEqual({
+      kind: "taken",
+      project: { id: added.added.id, name: "api" },
+    });
+    expect(await client.checkPath({ kind: "project", id: added.added.id }, "/srv/api")).toEqual({
+      kind: "ok",
+      path: "/srv/api",
+    });
+    expect(await client.checkPath(web, "/srv/gone")).toMatchObject({
+      kind: "problem",
+      problem: { kind: "missing" },
+    });
+    expect(await client.checkPath(web, "/srv/web")).toEqual({ kind: "ok", path: "/srv/web" });
   });
 });

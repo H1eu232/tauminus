@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tauminus_app::ports::{
-    BoxFuture, ExecError, ExecOutput, ExecRequest, FolderProblem, HostExec, HostFolders,
+    BoxFuture, ExecError, ExecOutput, ExecRequest, FolderProblem, FolderScan, HostExec,
+    HostFolders, MAX_SCAN, SubFolder,
 };
 use tauminus_domain::{HostPath, HostRef, OsFamily};
 use tokio::io::AsyncReadExt;
@@ -22,6 +23,8 @@ const CONCURRENT: usize = 4;
 /// How long a folder probe may take. A stuck mount keeps its blocking
 /// thread until the system gives up, but the caller is told after this.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long one folder listing may take: up to [`MAX_SCAN`] entries.
+const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 /// After the command exits, how long its output may still be read: a
 /// grandchild that keeps the pipe open must not hold the call.
 const DRAIN: Duration = Duration::from_millis(200);
@@ -244,6 +247,100 @@ impl HostFolders for LocalHost {
             .await
         })
     }
+
+    fn home<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<HostPath, FolderProblem>> {
+        Box::pin(async move {
+            let family = self.family(host).await?;
+            let home = std::env::home_dir()
+                .ok_or_else(|| FolderProblem::Unreadable("no home folder is set".to_owned()))?;
+            let text = home.to_str().ok_or_else(|| {
+                FolderProblem::Unreadable("the home folder name is not valid text".to_owned())
+            })?;
+            HostPath::parse(family, text).map_err(|e| FolderProblem::Unreadable(e.to_string()))
+        })
+    }
+
+    fn list<'a>(
+        &'a self,
+        host: &'a HostRef,
+        path: &'a HostPath,
+    ) -> BoxFuture<'a, Result<FolderScan, FolderProblem>> {
+        Box::pin(async move {
+            if *host != HostRef::Local {
+                return Err(FolderProblem::Unreachable(REMOTE.to_owned()));
+            }
+            if path.is_network() {
+                return Err(FolderProblem::Unreadable(
+                    "a network share is not listed from This computer".to_owned(),
+                ));
+            }
+            let path = std::path::PathBuf::from(path.as_str());
+            bounded_blocking(Arc::clone(&self.slots), LIST_TIMEOUT, move || {
+                list_dir(&path, MAX_SCAN)
+            })
+            .await
+        })
+    }
+}
+
+/// The folders inside `path`, reading at most `cap` entries. A symlink is
+/// followed once, as a shell opening it would; one that leads to a file or
+/// nowhere is left out. O(entries) system calls, bounded by `cap`.
+fn list_dir(path: &std::path::Path, cap: usize) -> Result<FolderScan, FolderProblem> {
+    probe_dir(path)?;
+    let entries = std::fs::read_dir(path).map_err(|e| FolderProblem::Unreadable(e.to_string()))?;
+    let mut scan = FolderScan {
+        folders: Vec::new(),
+        complete: true,
+    };
+    for (seen, entry) in entries.enumerate() {
+        if seen == cap {
+            scan.complete = false;
+            break;
+        }
+        // An entry that vanished or cannot be read is not a folder to offer.
+        let Ok(entry) = entry else { continue };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let link = kind.is_symlink();
+        let full = entry.path();
+        let is_dir = if link {
+            std::fs::metadata(&full).is_ok_and(|m| m.is_dir())
+        } else {
+            kind.is_dir()
+        };
+        if !is_dir {
+            continue;
+        }
+        let (name, exact_name) = match entry.file_name().into_string() {
+            Ok(name) => (name, true),
+            Err(raw) => (raw.to_string_lossy().into_owned(), false),
+        };
+        scan.folders.push(SubFolder {
+            name,
+            exact_name,
+            link,
+            denied: denied(&full),
+        });
+    }
+    Ok(scan)
+}
+
+/// Why the account cannot list and enter `path`, or `None` when it can.
+#[cfg(unix)]
+fn denied(path: &std::path::Path) -> Option<String> {
+    use nix::unistd::AccessFlags;
+    nix::unistd::access(path, AccessFlags::R_OK | AccessFlags::X_OK)
+        .err()
+        .map(|e| format!("permission denied ({e})"))
+}
+
+/// Windows answers access only by opening the folder, which is found when
+/// it is chosen.
+#[cfg(not(unix))]
+fn denied(_path: &std::path::Path) -> Option<String> {
+    None
 }
 
 /// Runs `work` on the blocking pool under one of `slots`, and gives up
@@ -251,11 +348,11 @@ impl HostFolders for LocalHost {
 /// so it is held until the work really ends: a filesystem call stuck on a
 /// dead mount keeps its slot and its thread, and later probes queue (and
 /// time out) instead of piling more threads onto the mount.
-async fn bounded_blocking(
+async fn bounded_blocking<T: Send + 'static>(
     slots: Arc<Semaphore>,
     wait: Duration,
-    work: impl FnOnce() -> Result<(), FolderProblem> + Send + 'static,
-) -> Result<(), FolderProblem> {
+    work: impl FnOnce() -> Result<T, FolderProblem> + Send + 'static,
+) -> Result<T, FolderProblem> {
     let did_not_answer = || FolderProblem::Unreachable("did not answer".to_owned());
     let run = async {
         let permit = slots
@@ -674,5 +771,114 @@ mod tests {
         }
         let freed = tokio::time::timeout(Duration::from_secs(5), slots.acquire_many(4)).await;
         assert!(freed.is_ok(), "the slots never came back");
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("tauminus-pty-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn at(dir: &std::path::Path) -> HostPath {
+        HostPath::parse(OsFamily::Posix, dir.to_str().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_listing_holds_folders_and_links_to_folders_only() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = scratch("list");
+        for name in ["with space", "it's", "back\\slash", "line\nbreak", "-rf"] {
+            std::fs::create_dir(dir.join(name)).unwrap();
+        }
+        std::fs::create_dir(dir.join(std::ffi::OsStr::from_bytes(b"bad\xff"))).unwrap();
+        std::fs::write(dir.join("file"), "x").unwrap();
+        std::os::unix::fs::symlink(dir.join("-rf"), dir.join("to-dir")).unwrap();
+        std::os::unix::fs::symlink(dir.join("file"), dir.join("to-file")).unwrap();
+        std::os::unix::fs::symlink(dir.join("gone"), dir.join("broken")).unwrap();
+        let scan = LocalHost::new()
+            .list(&HostRef::Local, &at(&dir))
+            .await
+            .unwrap();
+        assert!(scan.complete);
+        let mut names: Vec<_> = scan
+            .folders
+            .iter()
+            .map(|f| (f.name.as_str(), f.exact_name, f.link))
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                ("-rf", true, false),
+                ("back\\slash", true, false),
+                ("bad\u{fffd}", false, false),
+                ("it's", true, false),
+                ("line\nbreak", true, false),
+                ("to-dir", true, true),
+                ("with space", true, false),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_listing_stops_at_its_cap_and_says_so() {
+        let dir = scratch("cap");
+        for i in 0..5 {
+            std::fs::create_dir(dir.join(i.to_string())).unwrap();
+        }
+        let scan = list_dir(&dir, 3).unwrap();
+        assert_eq!(scan.folders.len(), 3);
+        assert!(!scan.complete);
+        let scan = list_dir(&dir, 5).unwrap();
+        assert_eq!(scan.folders.len(), 5);
+        assert!(scan.complete);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_locked_folder_is_listed_with_its_reason_and_a_missing_one_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("deny");
+        let locked = dir.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let scan = LocalHost::new()
+            .list(&HostRef::Local, &at(&dir))
+            .await
+            .unwrap();
+        // A root account opens it anyway.
+        if std::fs::read_dir(&locked).is_err() {
+            let reason = scan.folders[0].denied.as_deref().unwrap_or_default();
+            assert!(reason.starts_with("permission denied"), "{reason}");
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let out = LocalHost::new()
+            .list(&HostRef::Local, &at(&dir.join("nope")))
+            .await;
+        assert_eq!(out, Err(FolderProblem::Missing));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn home_and_listing_refuse_a_saved_host_and_a_share() {
+        let host = LocalHost::new();
+        let saved = HostRef::Saved(tauminus_domain::HostId::parse("web").unwrap());
+        assert!(matches!(
+            host.home(&saved).await,
+            Err(FolderProblem::Unreachable(_))
+        ));
+        assert!(matches!(
+            host.list(&saved, &at(std::path::Path::new("/"))).await,
+            Err(FolderProblem::Unreachable(_))
+        ));
+        let home = host.home(&HostRef::Local).await.unwrap();
+        assert_eq!(home.family(), OsFamily::Posix);
+        let share = HostPath::parse(OsFamily::Windows, r"\\evil\share").unwrap();
+        assert!(matches!(
+            host.list(&HostRef::Local, &share).await,
+            Err(FolderProblem::Unreadable(_))
+        ));
     }
 }

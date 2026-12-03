@@ -14,7 +14,8 @@ use tokio::sync::{Mutex, watch};
 
 use crate::hosts::HostBook;
 use crate::ports::{
-    ExecError, ExecRequest, FolderProblem, HostExec, HostFolders, ProjectStore, StoreError,
+    ExecError, ExecRequest, FolderProblem, FolderScan, HostExec, HostFolders, ProjectStore,
+    StoreError,
 };
 
 /// Output cap of the two `git` calls: a path and a branch name.
@@ -23,6 +24,9 @@ const GIT_OUTPUT: usize = 16 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest branch name shown.
 const MAX_BRANCH: usize = 256;
+/// Folders one browse returns; the rest are counted, and reached by typing
+/// a path.
+pub const BROWSE_LIMIT: usize = 5_000;
 
 #[derive(Debug, Error)]
 pub enum ProjectsError {
@@ -91,6 +95,60 @@ pub struct AddedProject {
     /// asked and works either way, so the caller sees a finished add whose
     /// repository details are missing, never a half-added project.
     pub git: Option<GitInfo>,
+}
+
+/// One opened folder of the folder browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Browse {
+    pub path: HostPath,
+    /// `None` at a root.
+    pub parent: Option<HostPath>,
+    /// From the root down to `path`.
+    pub crumbs: Vec<HostPath>,
+    /// The project that already uses `path`, if any.
+    pub project: Option<ProjectMark>,
+    /// Sorted by name, ignoring case; at most [`BROWSE_LIMIT`].
+    pub folders: Vec<BrowsedFolder>,
+    /// Folders found past [`BROWSE_LIMIT`].
+    pub more: usize,
+    /// `false` when the host held more entries than one listing reads, or
+    /// links were left unfollowed: some folders are not shown or counted.
+    pub complete: bool,
+}
+
+/// A project named next to a folder it already uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectMark {
+    pub id: ProjectId,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowsedFolder {
+    /// As the host named it: shown as text, never run.
+    pub name: String,
+    /// `None` when the name cannot name a folder from here; `denied` says
+    /// why.
+    pub path: Option<HostPath>,
+    pub link: bool,
+    /// Why it cannot be opened or chosen, when known before trying.
+    pub denied: Option<String>,
+    pub project: Option<ProjectMark>,
+}
+
+/// Why a typed folder cannot be used, each cause apart so the view can put
+/// it at the right field and offer the right way out.
+#[derive(Debug, Error)]
+pub enum PathRefusal {
+    #[error(transparent)]
+    Invalid(#[from] PathError),
+    /// Another project uses the folder; the view links to it.
+    #[error("{} already uses this folder", .0.name)]
+    Taken(ProjectMark),
+    #[error(transparent)]
+    Folder(FolderProblem),
+    #[error(transparent)]
+    Projects(#[from] Box<ProjectsError>),
 }
 
 /// The projects of every host, and This computer's Home project.
@@ -299,6 +357,170 @@ impl Projects {
             .probe(host, path)
             .await
             .map_err(ProjectsError::Folder)
+    }
+
+    /// Every project of `host`, Home included, by folder. O(n), n ≤ 2 000.
+    fn by_path(&self, host: &HostRef) -> std::collections::HashMap<HostPath, ProjectMark> {
+        let list = self.snapshot();
+        self.home
+            .iter()
+            .chain(list.iter())
+            .filter(|p| p.host == *host)
+            .map(|p| {
+                (
+                    p.path.clone(),
+                    ProjectMark {
+                        id: p.id.clone(),
+                        name: p.name.as_str().to_owned(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// The folders inside `path` on `host`, or inside the account's home
+    /// folder when `path` is `None`. One listing per call. Names the host
+    /// wrote are joined as one path segment each, so none can climb out of
+    /// the folder, and a name that cannot be joined is shown denied.
+    ///
+    /// O(m log m) for the m ≤ [`crate::ports::MAX_SCAN`] folders the host
+    /// returns, plus O(n) for the n projects of the host.
+    ///
+    /// # Errors
+    /// An unknown saved host, a path that is not valid for the host, or a
+    /// folder that cannot be listed (its cause in the problem).
+    pub async fn browse(
+        &self,
+        host: &HostRef,
+        path: Option<&str>,
+    ) -> Result<Browse, ProjectsError> {
+        if let Some(gone) = self.gone_host(host).await {
+            return Err(ProjectsError::NoSuchHost(gone));
+        }
+        let path = match path {
+            Some(text) => {
+                let family = self
+                    .folders
+                    .family(host)
+                    .await
+                    .map_err(ProjectsError::Folder)?;
+                HostPath::parse(family, text).map_err(ProjectError::from)?
+            }
+            None => self
+                .folders
+                .home(host)
+                .await
+                .map_err(ProjectsError::Folder)?,
+        };
+        if *host == HostRef::Local && path.is_network() {
+            return Err(ProjectError::Path(PathError::Network).into());
+        }
+        let scan = self
+            .folders
+            .list(host, &path)
+            .await
+            .map_err(ProjectsError::Folder)?;
+        Ok(self.browsed(host, path, scan))
+    }
+
+    fn browsed(&self, host: &HostRef, path: HostPath, scan: FolderScan) -> Browse {
+        let projects = self.by_path(host);
+        let mut folders: Vec<BrowsedFolder> = scan
+            .folders
+            .into_iter()
+            .map(|found| {
+                let joined = if found.exact_name {
+                    path.join(&found.name).map_err(|e| e.to_string())
+                } else {
+                    Err("the name is not valid text, so it cannot be opened from here".to_owned())
+                };
+                let (path, denied) = match joined {
+                    Ok(p) => (Some(p), found.denied),
+                    Err(why) => (None, Some(why)),
+                };
+                BrowsedFolder {
+                    project: path.as_ref().and_then(|p| projects.get(p).cloned()),
+                    name: found.name,
+                    path,
+                    link: found.link,
+                    denied,
+                }
+            })
+            .collect();
+        folders.sort_by_cached_key(|f| (f.name.to_lowercase(), f.name.clone()));
+        let more = folders.len().saturating_sub(BROWSE_LIMIT);
+        folders.truncate(BROWSE_LIMIT);
+        Browse {
+            parent: path.parent(),
+            crumbs: path.ancestors(),
+            project: projects.get(&path).cloned(),
+            path,
+            folders,
+            more,
+            complete: scan.complete,
+        }
+    }
+
+    /// Checks a typed folder for a new project of `host`: valid for the
+    /// host, not a project yet, and a folder the host lists. Nothing is
+    /// saved. Local refusals come before the round trip to the host.
+    ///
+    /// # Errors
+    /// The refusal, with its cause apart.
+    pub async fn check_path(&self, host: &HostRef, path: &str) -> Result<HostPath, PathRefusal> {
+        if let Some(gone) = self.gone_host(host).await {
+            return Err(Box::new(ProjectsError::NoSuchHost(gone)).into());
+        }
+        let family = self
+            .folders
+            .family(host)
+            .await
+            .map_err(PathRefusal::Folder)?;
+        let path = HostPath::parse(family, path)?;
+        self.check_free(host, &path, None).await?;
+        Ok(path)
+    }
+
+    /// The same check for a new folder of project `id`, which may keep its
+    /// own folder.
+    ///
+    /// # Errors
+    /// The refusal, with its cause apart.
+    pub async fn check_new_path(
+        &self,
+        id: &ProjectId,
+        path: &str,
+    ) -> Result<HostPath, PathRefusal> {
+        let project = self.find(id).map_err(Box::new)?;
+        if id.is_home() {
+            return Err(Box::new(ProjectsError::from(ProjectError::Home)).into());
+        }
+        if let Some(gone) = self.gone_host(&project.host).await {
+            return Err(Box::new(ProjectsError::HostGone(gone)).into());
+        }
+        let path = HostPath::parse(project.path.family(), path)?;
+        self.check_free(&project.host, &path, Some(id)).await?;
+        Ok(path)
+    }
+
+    async fn check_free(
+        &self,
+        host: &HostRef,
+        path: &HostPath,
+        except: Option<&ProjectId>,
+    ) -> Result<(), PathRefusal> {
+        if *host == HostRef::Local && path.is_network() {
+            return Err(PathError::Network.into());
+        }
+        if let Some(taken) = self.by_path(host).remove(path)
+            && except != Some(&taken.id)
+        {
+            return Err(PathRefusal::Taken(taken));
+        }
+        self.folders
+            .probe(host, path)
+            .await
+            .map_err(PathRefusal::Folder)
     }
 
     /// The saved host a project names, when it was deleted.
