@@ -8,10 +8,13 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use tauminus_app::avatars::Avatars;
 use tauminus_app::ports::{BoxFuture, FolderProblem};
 use tauminus_app::{
-    BookLogins, GitInfo, Login, LoginSource, ProjectEntry, Projects, ProjectsError,
+    BookLogins, ForgeLookup, GitInfo, LiveKey, Login, LoginSource, ProjectEntry, Projects,
+    ProjectsError,
 };
+use tauminus_domain::forge::{Forge, GithubOwner};
 use tauminus_domain::{HostId, HostRef, ProjectError, ProjectId, ProjectMoveTarget, ProjectOrigin};
 use tauri::State;
 
@@ -37,6 +40,21 @@ impl LoginSource for GatedLogins {
                 .await
                 .map_err(|error| error.message)?;
             Ok(login)
+        })
+    }
+
+    /// The book's key, which reads no vault, checked as a login is: a live
+    /// connection to a host changed since is not used until it is reviewed.
+    fn live_key<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<LiveKey, String>> {
+        Box::pin(async move {
+            let key = self.logins.live_key(host).await?;
+            let revisions = self.gate.sign_in_changes(host, key.identity.as_ref());
+            let key = key.with_sign_in_sources(revisions);
+            self.gate
+                .check_in(&self.logins.book, host)
+                .await
+                .map_err(|error| error.message)?;
+            Ok(key)
         })
     }
 }
@@ -396,6 +414,80 @@ pub(crate) async fn project_check(
         problem: problem.as_ref().map(problem_view),
         git: git.as_ref().map(git_view),
     })
+}
+
+/// The forge of a project's `origin` remote. The remote itself stays in the
+/// backend: it can hold a token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ForgeView {
+    Github,
+    Gitlab,
+    Bitbucket,
+}
+
+impl From<&Forge> for ForgeView {
+    fn from(forge: &Forge) -> Self {
+        match forge {
+            Forge::GitHub(_) => Self::Github,
+            Forge::GitLab => Self::Gitlab,
+            Forge::Bitbucket => Self::Bitbucket,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectForge {
+    /// `null` for no remote, another forge, or a saved host that is not
+    /// connected.
+    pub(crate) forge: Option<ForgeView>,
+    /// The GitHub owner, lower case, for a `github` forge.
+    pub(crate) owner: Option<String>,
+    /// `false` when a saved host is not connected: `forge` is then unknown,
+    /// not absent.
+    pub(crate) reachable: bool,
+}
+
+/// The forge of the project's `origin` remote, and the owner for GitHub.
+/// On a saved host it asks only over a connection already open. A GitHub
+/// owner is noted, so [`forge_avatar`] serves it.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn project_forge(
+    state: State<'_, ProjectsState>,
+    avatars: State<'_, Arc<Avatars>>,
+    id: String,
+) -> Result<ProjectForge, CommandError> {
+    let found = state.projects()?.forge_of(&project_id(&id)?).await?;
+    let (forge, reachable) = match found {
+        ForgeLookup::Found(forge) => (forge, true),
+        ForgeLookup::Unreachable => (None, false),
+    };
+    let owner = forge.as_ref().and_then(Forge::github_owner);
+    if let Some(owner) = owner {
+        avatars.note(owner);
+    }
+    Ok(ProjectForge {
+        forge: forge.as_ref().map(ForgeView::from),
+        owner: owner.map(ToString::to_string),
+        reachable,
+    })
+}
+
+/// A GitHub owner's avatar as a `data:` URL, fetched and cached by the
+/// backend; `null` for an owner no project's remote named, with Show
+/// repository avatars off, or while a failed fetch is remembered. The
+/// webview never contacts the forge.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn forge_avatar(
+    avatars: State<'_, Arc<Avatars>>,
+    owner: String,
+) -> Result<Option<String>, CommandError> {
+    let owner = GithubOwner::parse(&owner)
+        .ok_or_else(|| CommandError::new(ErrorCode::InvalidArgument, "not a GitHub owner"))?;
+    Ok(avatars.avatar(&owner).await.map(|image| image.data_url()))
 }
 
 #[cfg(test)]

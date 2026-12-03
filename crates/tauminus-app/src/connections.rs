@@ -51,6 +51,24 @@ struct SignInSource {
     stable: bool,
 }
 
+impl SignInSource {
+    fn approval(changes: watch::Receiver<u64>) -> Self {
+        let stable = changes.borrow().is_multiple_of(2);
+        Self { changes, stable }
+    }
+}
+
+fn sign_in_guards(sources: &[SignInSource]) -> Result<Vec<watch::Ref<'_, u64>>, ConnectError> {
+    sources
+        .iter()
+        .map(|source| {
+            let guard = source.changes.borrow();
+            (source.stable && matches!(source.changes.has_changed(), Ok(false))).then_some(guard)
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or(ConnectError::LoginChanged)
+}
+
 impl Login {
     pub fn new(
         host: HostId,
@@ -75,23 +93,12 @@ impl Login {
         sources: impl IntoIterator<Item = watch::Receiver<u64>>,
     ) -> Self {
         self.sign_in_sources
-            .extend(sources.into_iter().map(|changes| {
-                let stable = changes.borrow().is_multiple_of(2);
-                SignInSource { changes, stable }
-            }));
+            .extend(sources.into_iter().map(SignInSource::approval));
         self
     }
 
     fn sign_in_guards(&self) -> Result<Vec<watch::Ref<'_, u64>>, ConnectError> {
-        self.sign_in_sources
-            .iter()
-            .map(|source| {
-                let guard = source.changes.borrow();
-                (source.stable && matches!(source.changes.has_changed(), Ok(false)))
-                    .then_some(guard)
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or(ConnectError::LoginChanged)
+        sign_in_guards(&self.sign_in_sources)
     }
 
     pub(crate) async fn sign_in_changed(&self) {
@@ -209,19 +216,81 @@ impl Login {
     }
 }
 
+/// Finds an open shared connection without resolving vault credentials.
+#[derive(Debug, Clone)]
+pub struct LiveKey {
+    pub host: HostId,
+    pub target: SshTarget,
+    pub identity: Option<IdentityId>,
+    sign_in_sources: Vec<SignInSource>,
+}
+
+impl LiveKey {
+    /// The key a resolved login would be found under.
+    pub fn of(login: &Login) -> Self {
+        Self {
+            host: login.host.clone(),
+            target: login.target.clone(),
+            identity: login.identity.clone(),
+            sign_in_sources: login.sign_in_sources.clone(),
+        }
+    }
+
+    /// Reads the host book only: a lookup that must not count as use of
+    /// the vault (a tree row asking for its forge mark) or must work while
+    /// it is locked.
+    pub async fn resolve(
+        book: &HostBook,
+        host: &HostId,
+        local_user: &UserName,
+    ) -> Result<Self, HostsError> {
+        let inventory = book.reading().await;
+        Ok(Self {
+            host: host.clone(),
+            target: inventory.resolve_route(host, local_user)?,
+            identity: inventory.identity(host)?,
+            sign_in_sources: vec![SignInSource {
+                changes: book.transport_changes(host, local_user),
+                stable: true,
+            }],
+        })
+    }
+
+    /// Remembers the review revisions checked by the caller.
+    #[must_use]
+    pub fn with_sign_in_sources(
+        mut self,
+        sources: impl IntoIterator<Item = watch::Receiver<u64>>,
+    ) -> Self {
+        self.sign_in_sources
+            .extend(sources.into_iter().map(SignInSource::approval));
+        self
+    }
+}
+
 struct Live {
     target: SshTarget,
     identity: Option<IdentityId>,
+    user_from_identity: bool,
     connection: Weak<dyn SshConnection>,
 }
 
 impl Live {
-    fn serves(&self, login: &Login) -> Option<Arc<dyn SshConnection>> {
-        if self.target.destination != login.target.destination
-            || self.target.jumps != login.target.jumps
-            || self.target.route != login.target.route
-            || self.target.auth != login.target.auth
-            || self.identity != login.identity
+    fn serves(
+        &self,
+        target: &SshTarget,
+        identity: Option<&IdentityId>,
+        use_identity_user: bool,
+    ) -> Option<Arc<dyn SshConnection>> {
+        let current = &self.target.destination;
+        let wanted = &target.destination;
+        if current.host != wanted.host
+            || current.port != wanted.port
+            || (!use_identity_user && current.user != wanted.user)
+            || self.target.jumps != target.jumps
+            || self.target.route != target.route
+            || self.target.auth != target.auth
+            || self.identity.as_ref() != identity
         {
             return None;
         }
@@ -505,7 +574,26 @@ impl Connections {
     /// The live connection for `login`, if there is one. It never logs in
     /// and never asks the user anything.
     pub fn live(&self, login: &Login) -> Option<Arc<dyn SshConnection>> {
-        self.find(login)
+        self.find(&login.host, |live| {
+            live.serves(&login.target, login.identity.as_ref(), false)
+        })
+    }
+
+    /// Takes a lease only from the current enabled host epoch and review.
+    pub(crate) fn authorized_live_by(
+        &self,
+        key: &LiveKey,
+        admitted: u64,
+    ) -> Result<Option<Arc<dyn SshConnection>>, ConnectError> {
+        let _authorized = sign_in_guards(&key.sign_in_sources)?;
+        let gate = self.gate(&key.host);
+        let mode = gate.mode.borrow();
+        if *mode != admitted || !admitted.is_multiple_of(2) {
+            return Err(ConnectError::HostDisabled);
+        }
+        Ok(self.find(&key.host, |live| {
+            live.serves(&key.target, key.identity.as_ref(), live.user_from_identity)
+        }))
     }
 
     pub(crate) fn authorized_live(
@@ -519,7 +607,7 @@ impl Connections {
         if *mode != admitted || !admitted.is_multiple_of(2) {
             return Err(ConnectError::HostDisabled);
         }
-        Ok(self.find(login))
+        Ok(self.live(login))
     }
 
     /// Keeps `connection` for reuse; the newest one for a host wins.
@@ -541,6 +629,8 @@ impl Connections {
                 Live {
                     target: login.target.clone(),
                     identity: login.identity.clone(),
+                    user_from_identity: login.identity.is_some()
+                        && login.credentials.user.is_some(),
                     connection: Arc::downgrade(connection),
                 },
             );
@@ -592,16 +682,20 @@ impl Connections {
         self.lock().remove(host);
     }
 
-    fn find(&self, login: &Login) -> Option<Arc<dyn SshConnection>> {
+    fn find(
+        &self,
+        host: &HostId,
+        lookup: impl FnOnce(&Live) -> Option<Arc<dyn SshConnection>>,
+    ) -> Option<Arc<dyn SshConnection>> {
         let mut live = self.lock();
-        let found = live.get(&login.host).and_then(|l| l.serves(login));
+        let found = live.get(host).and_then(lookup);
         if found.is_none() {
             // Gone, closed, or for an older version of the host.
             if live
-                .get(&login.host)
+                .get(host)
                 .is_some_and(|l| l.connection.strong_count() == 0)
             {
-                live.remove(&login.host);
+                live.remove(host);
             }
         }
         found

@@ -517,6 +517,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 
 [[package]]
+name = "byteorder-lite"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
+
+[[package]]
 name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2485,6 +2491,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "image-webp"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
+]
+
+[[package]]
 name = "indexmap"
 version = "1.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4070,6 +4086,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-error"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
+
+[[package]]
 name = "quick-xml"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5579,6 +5601,7 @@ dependencies = [
  "tauminus-cloud",
  "tauminus-domain",
  "tauminus-fido",
+ "tauminus-forge",
  "tauminus-import",
  "tauminus-mosh",
  "tauminus-presence",
@@ -5607,12 +5630,15 @@ version = "0.0.0"
 dependencies = [
  "data-encoding",
  "flate2",
+ "image-webp",
  "md5",
  "memchr",
+ "png",
  "regex",
  "regex-syntax",
  "thiserror 2.0.21",
  "zmodem2",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -5623,6 +5649,19 @@ dependencies = [
  "ctap-hid-fido2",
  "thiserror 2.0.21",
  "zeroize",
+]
+
+[[package]]
+name = "tauminus-forge"
+version = "0.0.0"
+dependencies = [
+ "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
+ "tauminus-app",
+ "tauminus-domain",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -7718,6 +7757,21 @@ dependencies = [
  "bitflags 2.13.2",
  "hex",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "zune-core"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1a65ee146f41cb456b005bc898af3ab1495ded4ee61ac3637103f40ccacac18"
+
+[[package]]
+name = "zune-jpeg"
+version = "0.5.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
+dependencies = [
+ "zune-core",
 ]
 
 [[package]]

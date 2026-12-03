@@ -78,6 +78,15 @@ export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
     device: false,
   },
   {
+    id: "appearance.avatars",
+    group: "appearance",
+    kind: { type: "bool" },
+    default: true,
+    apply: "now",
+    host: false,
+    device: false,
+  },
+  {
     id: "workspace.onLaunch",
     group: "workspace",
     kind: { type: "choice", options: ["restore", "terminal"] },

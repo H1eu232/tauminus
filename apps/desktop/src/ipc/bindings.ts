@@ -163,6 +163,19 @@ export const commands = {
 	projectMoveRelative: (id: string, target: ProjectMoveTargetSpec) => typedError<ProjectMoveResult, CommandError>(__TAURI_INVOKE("project_move_relative", { id, target })),
 	/**  Whether the project's folder works now, and its Git root and branch. */
 	projectCheck: (id: string) => typedError<ProjectCheck, CommandError>(__TAURI_INVOKE("project_check", { id })),
+	/**
+	 *  The forge of the project's `origin` remote, and the owner for GitHub.
+	 *  On a saved host it asks only over a connection already open. A GitHub
+	 *  owner is noted, so [`forge_avatar`] serves it.
+	 */
+	projectForge: (id: string) => typedError<ProjectForge, CommandError>(__TAURI_INVOKE("project_forge", { id })),
+	/**
+	 *  A GitHub owner's avatar as a `data:` URL, fetched and cached by the
+	 *  backend; `null` for an owner no project's remote named, with Show
+	 *  repository avatars off, or while a failed fetch is remembered. The
+	 *  webview never contacts the forge.
+	 */
+	forgeAvatar: (owner: string) => typedError<string | null, CommandError>(__TAURI_INVOKE("forge_avatar", { owner })),
 	/**  The current workspace; empty when none was saved. */
 	workspaceLoad: () => typedError<LoadedWorkspaceView, CommandError>(__TAURI_INVOKE("workspace_load")),
 	/**
@@ -875,6 +888,12 @@ export type FlowSpec = "none" |
 /**  RTS/CTS. */
 "hardware";
 
+/**
+ *  The forge of a project's `origin` remote. The remote itself stays in the
+ *  backend: it can hold a token.
+ */
+export type ForgeView = "github" | "gitlab" | "bitbucket";
+
 /**  Why a rule is not running, or why its last Apply did not take. */
 export type ForwardFailure = {
 	kind: ForwardFailureKind,
@@ -1403,6 +1422,21 @@ export type ProjectAddInput = {
 export type ProjectCheck = {
 	problem: ProblemView | null,
 	git: GitView | null,
+};
+
+export type ProjectForge = {
+	/**
+	 *  `null` for no remote, another forge, or a saved host that is not
+	 *  connected.
+	 */
+	forge: ForgeView | null,
+	/**  The GitHub owner, lower case, for a `github` forge. */
+	owner: string | null,
+	/**
+	 *  `false` when a saved host is not connected: `forge` is then unknown,
+	 *  not absent.
+	 */
+	reachable: boolean,
 };
 
 /**  Outcome of a relative or keyboard project move. */

@@ -14,12 +14,18 @@ publish.workspace = true
 [dependencies]
 data-encoding = "2.11"
 flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
+# Avatar images are decoded before they are kept (issue #121): pure
+# decoders over a byte slice, no I/O. png is already in the tree (tauri).
+image-webp = "0.2.5"
 md5 = "0.8.1"
 memchr.workspace = true
+png = "0.18.1"
 regex.workspace = true
 regex-syntax.workspace = true
 thiserror.workspace = true
 zmodem2.workspace = true
+# No SIMD paths: an avatar is a few KiB.
+zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

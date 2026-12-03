@@ -22,6 +22,7 @@ tauminus-charset = { path = "crates/tauminus-charset" }
 tauminus-cli = { path = "crates/tauminus-cli" }
 tauminus-cloud = { path = "crates/tauminus-cloud" }
 tauminus-fido = { path = "crates/tauminus-fido" }
+tauminus-forge = { path = "crates/tauminus-forge" }
 tauminus-import = { path = "crates/tauminus-import" }
 tauminus-secrets = { path = "crates/tauminus-secrets" }
 tauminus-sync = { path = "crates/tauminus-sync" }
@@ -39,7 +40,7 @@ anyhow = "1.0.104"
 # The OS clipboard, text only; WebKitGTK refuses navigator.clipboard reads.
 arboard = { version = "3.7.0", default-features = false }
 portable-pty = "0.9.0"
-# HTTPS for the S3 sync target and nothing else. No default
+# HTTPS for the S3 sync target and GitHub avatars, nothing else. No default
 # features: no proxy from the environment, no charset guessing, and rustls
 # on ring, which russh already brings, instead of aws-lc.
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }

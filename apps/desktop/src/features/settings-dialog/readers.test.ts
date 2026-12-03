@@ -15,6 +15,7 @@ import {
   readLaunchMode,
   readMinimizeBehavior,
   readRailLabels,
+  readShowAvatars,
 } from "./readers.ts";
 import { searchEntries } from "./search.ts";
 
@@ -27,6 +28,8 @@ describe("readers", () => {
     expect(readAgentsRegion(before)).toBe(true);
     expect(readCloseBehavior(before)).toBe("quit");
     expect(readMinimizeBehavior(before)).toBe("taskbar");
+    expect(readShowAvatars(before)).toBe(true);
+    await client.set("appearance.avatars", false);
     await client.set("workspace.onLaunch", "terminal");
     await client.set("workspace.railLabels", false);
     await client.set("workspace.agentsRegion", false);
@@ -38,6 +41,7 @@ describe("readers", () => {
     expect(readAgentsRegion(after)).toBe(false);
     expect(readCloseBehavior(after)).toBe("tray");
     expect(readMinimizeBehavior(after)).toBe("tray");
+    expect(readShowAvatars(after)).toBe(false);
   });
 
   it("falls back to the defaults when the store holds none of them", () => {
@@ -46,6 +50,7 @@ describe("readers", () => {
     expect(readAgentsRegion([])).toBe(true);
     expect(readCloseBehavior([])).toBe("quit");
     expect(readMinimizeBehavior([])).toBe("taskbar");
+    expect(readShowAvatars([])).toBe(true);
   });
 
   it("Close and Minimize act as they do today until the tray exists", async () => {
@@ -112,6 +117,7 @@ describe("searchEntries", () => {
     ]);
     expect(searchEntries(CATALOG, "typeface").map((e) => e.id)).toEqual(["appearance.uiFont"]);
     expect(searchEntries(CATALOG, "interface zzz")).toEqual([]);
-    expect(searchEntries(CATALOG, "appearance")).toHaveLength(5);
+    expect(searchEntries(CATALOG, "appearance")).toHaveLength(6);
+    expect(searchEntries(CATALOG, "github").map((e) => e.id)).toEqual(["appearance.avatars"]);
   });
 });

@@ -113,6 +113,8 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         projects::project_move,
         projects::project_move_relative,
         projects::project_check,
+        projects::project_forge,
+        projects::forge_avatar,
         workspaces::workspace_load,
         workspaces::workspace_save,
         workspaces::workspace_import_legacy,
@@ -228,10 +230,27 @@ pub(crate) struct Paths {
     /// Data that belongs to this machine and run, such as the preview
     /// webviews' engine files.
     pub(crate) local_data_dir: std::path::PathBuf,
+    /// Files the app can fetch again, such as GitHub owner avatars.
+    pub(crate) cache_dir: std::path::PathBuf,
     pub(crate) home: Option<std::path::PathBuf>,
     /// The user's downloads folder: files a host sends go to `Tauminus`
     /// in it.
     pub(crate) downloads: Option<std::path::PathBuf>,
+}
+
+/// The saved hosts, in `hosts.json`. A damaged file is kept as it is and
+/// reported.
+fn manage_hosts<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::path::Path) {
+    let store = Arc::new(JsonHostStore::new(config_dir.join("hosts.json")));
+    let book = tauri::async_runtime::block_on(HostBook::open(store));
+    app.manage(match book {
+        Ok(book) => hosts::Hosts::Ready(Arc::new(book)),
+        Err(e) => {
+            // Keep the file as it is; saving now would destroy it.
+            tracing::error!(error = %e, "saved hosts unavailable");
+            hosts::Hosts::Unavailable(e.to_string())
+        }
+    });
 }
 
 /// The snippet and highlight libraries, each kept as it is and reported
@@ -308,6 +327,34 @@ fn manage_settings<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::pat
             settings::Settings::Unavailable(error.to_string())
         }
     });
+}
+
+/// Never fetches: the switch when the settings could not be read.
+struct AvatarsOff;
+
+impl tauminus_app::avatars::AvatarSwitch for AvatarsOff {
+    fn enabled(&self) -> bool {
+        false
+    }
+}
+
+/// GitHub owner avatars for the project tree, cached in `avatars` under the
+/// app cache directory. Show repository avatars turns the fetches on and
+/// off; without the settings nothing is fetched.
+fn manage_avatars<R: tauri::Runtime>(app: &tauri::App<R>, cache_dir: &std::path::Path) {
+    use tauminus_app::avatars::{AvatarSwitch, Avatars};
+    let switch: Arc<dyn AvatarSwitch> = match &*app.state::<settings::Settings>() {
+        settings::Settings::Ready(book) => Arc::clone(book) as Arc<dyn AvatarSwitch>,
+        settings::Settings::Unavailable(_) => Arc::new(AvatarsOff),
+    };
+    app.manage(Arc::new(Avatars::new(
+        Arc::new(tauminus_forge::GithubAvatars::new()),
+        Arc::new(tauminus_forge::DiskAvatarCache::new(
+            cache_dir.join("avatars"),
+        )),
+        Arc::new(tauminus_app::ports::SystemClock),
+        switch,
+    )));
 }
 
 /// The current workspace in `state.db`. It reads the saved hosts to tell
@@ -414,6 +461,7 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     let Paths {
         config_dir,
         local_data_dir,
+        cache_dir,
         home,
         downloads,
     } = paths;
@@ -462,18 +510,10 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     let fill_sessions = Arc::clone(&sessions);
     app.manage(sessions);
 
-    let store = Arc::new(JsonHostStore::new(config_dir.join("hosts.json")));
-    let book = tauri::async_runtime::block_on(HostBook::open(store));
-    app.manage(match book {
-        Ok(book) => hosts::Hosts::Ready(Arc::new(book)),
-        Err(e) => {
-            // Keep the file as it is; saving now would destroy it.
-            tracing::error!(error = %e, "saved hosts unavailable");
-            hosts::Hosts::Unavailable(e.to_string())
-        }
-    });
+    manage_hosts(app, &config_dir);
     manage_libraries(app, &config_dir);
     manage_settings(app, &config_dir);
+    manage_avatars(app, &cache_dir);
     if let Ok(book) = app.state::<settings::Settings>().book() {
         files::apply_settings(book, &app.state::<Arc<tauminus_app::Files>>());
     }
@@ -700,6 +740,7 @@ pub fn run() -> anyhow::Result<()> {
             let paths = Paths {
                 config_dir: app.path().app_config_dir()?,
                 local_data_dir: app.path().app_local_data_dir()?,
+                cache_dir: app.path().app_cache_dir()?,
                 home: app.path().home_dir().ok(),
                 downloads: app.path().download_dir().ok(),
             };

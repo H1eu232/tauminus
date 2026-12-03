@@ -31,6 +31,11 @@ export function readRailLabels(views: readonly SettingView[]): boolean {
   return valueOf(views, "workspace.railLabels") !== false;
 }
 
+/** Whether project rows show their GitHub owner's avatar (`appearance.avatars`). */
+export function readShowAvatars(views: readonly SettingView[]): boolean {
+  return valueOf(views, "appearance.avatars") !== false;
+}
+
 /** Whether the sidebar shows the Agents region (`workspace.agentsRegion`). */
 export function readAgentsRegion(views: readonly SettingView[]): boolean {
   return valueOf(views, "workspace.agentsRegion") !== false;

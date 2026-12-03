@@ -41,6 +41,7 @@ tauminus-sync.workspace = true
 tauminus-serial.workspace = true
 tauminus-telnet.workspace = true
 tauminus-mosh.workspace = true
+tauminus-forge.workspace = true
 # unstable: `Window::add_child`, the child webview the preview is (ADR 0046).
 tauri = { workspace = true, features = ["specta", "unstable"] }
 tauri-specta.workspace = true

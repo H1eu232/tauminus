@@ -1408,6 +1408,11 @@ pub struct ExecRequest {
     /// ending in `*`. A host adapter that cannot remove variables (an SSH
     /// exec channel) must refuse a request that needs it or say so.
     pub env_remove: Vec<String>,
+    /// Run only over a connection that is already open: a saved host is
+    /// never logged in to for this request, and fails `Unreachable` instead.
+    /// For lookups nobody asked for, such as a tree row's avatar, so nothing
+    /// happens on a host by itself.
+    pub live_only: bool,
 }
 
 impl ExecRequest {
@@ -1420,6 +1425,7 @@ impl ExecRequest {
             timeout: EXEC_TIMEOUT,
             env: Vec::new(),
             env_remove: Vec::new(),
+            live_only: false,
         }
     }
 

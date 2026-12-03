@@ -1941,14 +1941,18 @@ impl Drop for PrivateTmux {
 async fn explicit_tmux_restore_attaches_only_the_configured_existing_session() {
     use tauminus_app::ports::{BoxFuture, SinkClosed};
     use tauminus_app::{
-        Connections, Login, LoginSource, SessionConfig, SessionManager, SshHosts, TmuxError,
-        TmuxSessions, TopologyEvent, TopologySink,
+        Connections, LiveKey, Login, LoginSource, SessionConfig, SessionManager, SshHosts,
+        TmuxError, TmuxSessions, TopologyEvent, TopologySink,
     };
     use tauminus_domain::{HostId, TmuxSession};
 
     struct NoBackground;
     impl LoginSource for NoBackground {
         fn login<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<Login, String>> {
+            Box::pin(async { Err("the verification must use the private lease".into()) })
+        }
+
+        fn live_key<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<LiveKey, String>> {
             Box::pin(async { Err("the verification must use the private lease".into()) })
         }
     }

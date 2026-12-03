@@ -73,6 +73,12 @@ in its adapter table (`ADAPTERS` in `xtask/src/main.rs`) fails the check, as
 does a table entry with no crate, so a new adapter starts with a change to this
 ADR. Dev-dependencies are not checked.
 
+Amended 2026-12-03: `tauminus-forge` is the forge adapter ADR 0036 names.
+It fetches GitHub owner avatars over HTTPS and caches them on disk (issue
+#121). It depends on the app and domain crates only, so it adds no edge
+between adapters. `deny.toml` lists it as the second crate that may use
+`reqwest`.
+
 ### Frontend tooling
 
 - pnpm 12 workspace, versions pinned exactly.

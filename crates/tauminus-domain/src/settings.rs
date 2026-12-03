@@ -351,6 +351,7 @@ pub const READERS: &[&str] = &[
     "appearance.uiSize",
     "appearance.density",
     "appearance.motion",
+    "appearance.avatars",
     "workspace.onLaunch",
     "workspace.railLabels",
     "workspace.agentsRegion",
@@ -418,6 +419,16 @@ pub const BUILTIN: &[Definition] = &[
         group: "appearance",
         kind: Kind::Choice(&["system", "reduce", "full"]),
         default: DefaultValue::Text("system"),
+        apply: ApplyMode::Now,
+        host: false,
+        device: false,
+    },
+    // Shown in the Appearance group; App scope, so every device follows it.
+    Definition {
+        id: "appearance.avatars",
+        group: "appearance",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(true),
         apply: ApplyMode::Now,
         host: false,
         device: false,
@@ -614,6 +625,16 @@ mod tests {
         for (_, id) in LEGACY_KEYS {
             assert!(r.get(id).is_some(), "{id}");
         }
+    }
+
+    #[test]
+    fn repository_avatars_are_an_app_setting_that_defaults_on() {
+        let r = Registry::builtin();
+        let def = r.get("appearance.avatars").unwrap();
+        assert_eq!(def.kind, Kind::Bool);
+        assert_eq!(def.default.value(), Value::Bool(true));
+        assert!(!def.host && !def.device);
+        assert!(READERS.contains(&def.id));
     }
 
     #[test]

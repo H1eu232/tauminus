@@ -81,7 +81,7 @@ deny = [
   { crate = "vte", wrappers = ["tauminus-agents"], reason = "one place models agent screens; terminal views use xterm.js" },
   { crate = "encoding_rs", wrappers = ["tauminus-charset"], reason = "one place converts character sets" },
   { crate = "serialport", wrappers = ["tauminus-serial"], reason = "only the serial adapter opens ports" },
-  { crate = "reqwest", wrappers = ["tauminus-sync", "tauri", "tauri-plugin-updater"], reason = "only the S3 sync target and the updater make outbound HTTP requests" },
+  { crate = "reqwest", wrappers = ["tauminus-sync", "tauminus-forge", "tauri", "tauri-plugin-updater"], reason = "only the S3 sync target, the forge avatars and the updater make outbound HTTP requests" },
   { crate = "arboard", wrappers = ["tauminus-desktop"], reason = "the OS clipboard belongs to the desktop shell" },
   { crate = "keyring-core", wrappers = ["tauminus-store", "zbus-secret-service-keyring-store", "apple-native-keyring-store", "windows-native-keyring-store"], reason = "only the store adapter talks to the OS keychain" },
   { crate = "tauri", wrappers = ["tauminus-desktop", "tauri-specta", "tauri-plugin-notification", "tauri-plugin-dialog", "tauri-plugin-fs", "tauri-plugin-updater"], reason = "Tauri belongs to the desktop shell; add each tauri-plugin-* crate here by name" },

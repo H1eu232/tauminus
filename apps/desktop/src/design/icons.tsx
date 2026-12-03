@@ -31,6 +31,8 @@ import {
   Folder as PhFolder,
   FolderPlus as PhFolderPlus,
   GearSix as PhGearSix,
+  GithubLogo as PhGithubLogo,
+  GitlabLogo as PhGitlabLogo,
   Globe as PhGlobe,
   GlobeSimple as PhGlobeSimple,
   HardDrives as PhHardDrives,
@@ -118,6 +120,9 @@ export const HerdrMark = adapt(PhCube);
 export const MacMark = adapt(PhAppleLogo);
 export const WindowsMark = adapt(PhWindowsLogo);
 export const LinuxMark = adapt(PhLinuxLogo);
+/** Forge marks of a project's Git remote. */
+export const GithubMark = adapt(PhGithubLogo);
+export const GitlabMark = adapt(PhGitlabLogo);
 /** A panel on the left edge; mirrored for the Inspector on the right. */
 export const PanelLeft = adapt(PhSidebarSimple);
 export function PanelRight(props: IconProps) {

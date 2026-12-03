@@ -12,11 +12,13 @@ import {
   MAX_PROJECTS,
   MAX_PROJECTS_PER_HOST,
   type AddedProjectView,
+  type ForgeView,
   type GitView,
   type ProblemKind,
   type ProjectAddInput,
   type ProjectCheck,
   type ProjectMoveTarget,
+  type ProjectForge,
   type ProjectView,
   type ProjectsClient,
 } from "./projects.ts";
@@ -37,6 +39,10 @@ export interface FakeRepo {
   root: string;
   /** `null` is a detached HEAD. */
   branch: string | null;
+  /** The forge of its `origin` remote; absent: no remote or another forge. */
+  forge?: ForgeView;
+  /** The GitHub owner, for a `github` forge. */
+  owner?: string;
 }
 
 export interface FakeProjectsOptions {
@@ -53,6 +59,13 @@ export interface FakeProjectsOptions {
   localWindows?: boolean;
   /** Optional storage for persisting project order across e2e reloads. */
   storage?: Storage;
+  /**
+   * What the forge would send for an owner: a `data:` URL, or `null` for a
+   * failed fetch. An owner not listed fails too.
+   */
+  avatars?: Readonly<Record<string, string | null>>;
+  /** Show repository avatars; absent: on. Off, nothing is fetched. */
+  avatarsEnabled?: () => boolean;
 }
 
 const reserved = /[<>:"|?*]/u;
@@ -225,6 +238,8 @@ function checkName(name: string): string {
 export interface FakeProjects extends ProjectsClient {
   /** Commands the fake ran on a host: only `add` and `check` ask it. */
   readonly commandsRun: () => number;
+  /** Avatar requests sent to the forge, by owner, as the backend caches them. */
+  readonly avatarRequests: () => readonly string[];
   /** The folder is gone from the host (moved, deleted). */
   readonly removeFolder: (host: string | null, path: string) => void;
   /** The folder exists, or has `problem` (lost its permissions). */
@@ -243,6 +258,9 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
   let stored: Stored[] = [];
   let next = 1;
   let run = 0;
+  // The backend's cache: one fetch per owner, its result kept.
+  const fetched = new Map<string, string | null>();
+  const requests: string[] = [];
   const hostsNow = () => options.hosts?.() ?? [];
   const familyOf = (host: string | null): OsFamily =>
     host === null
@@ -330,8 +348,18 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
       : { root: repo.root, branch: repo.branch, confirmed: within(family, path, repo.root) };
   };
 
+  const avatarOf = (owner: string): string | null => {
+    if (!(options.avatarsEnabled?.() ?? true)) return null;
+    if (!fetched.has(owner)) {
+      requests.push(owner);
+      fetched.set(owner, options.avatars?.[owner] ?? null);
+    }
+    return fetched.get(owner) ?? null;
+  };
+
   return {
     commandsRun: () => run,
+    avatarRequests: () => [...requests],
     removeFolder: (host, path) => {
       const family = familyOf(host);
       const at = folders.findIndex(
@@ -505,5 +533,18 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
       }
       return { problem: null, git: gitOf(project.host, project.path) };
     },
+    forge: async (id): Promise<ProjectForge> => {
+      const home = id === "home" ? homeView()[0] : undefined;
+      const project = home === undefined ? find(id) : { host: null, path: home.path };
+      const family = familyOf(project.host);
+      const repo = options.repos?.find(
+        (r) => r.host === project.host && within(family, project.path, r.root),
+      );
+      // Every saved host here counts as connected.
+      const forge = repo?.forge ?? null;
+      const owner = forge === "github" ? (repo?.owner ?? null) : null;
+      return { forge, owner, reachable: true };
+    },
+    ownerAvatar: async (owner) => avatarOf(owner),
   };
 }

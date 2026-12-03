@@ -11,7 +11,8 @@ import { AppShell } from "@/app/shell.ts";
 import { fakeSessionsOver } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { type FakeLayout, fakeLayout } from "@/ipc/fake-layout.ts";
-import { type FakeProjects, fakeProjects } from "@/ipc/fake-projects.ts";
+import { type FakeProjects, type FakeRepo, fakeProjects } from "@/ipc/fake-projects.ts";
+import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
 import type {
@@ -28,6 +29,9 @@ import { PLACE_LABEL } from "./HostTree.tsx";
 import { HostsPanel, NO_OPEN_TAB } from "./HostsPanel.tsx";
 
 const KEPT = "tauminus.e2e.workspace";
+/** A 1 px PNG. */
+const PNG =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 const shells: AppShell[] = [];
 afterEach(() => {
   for (const made of shells.splice(0)) made.dispose();
@@ -56,6 +60,10 @@ interface Options {
   alpha?: boolean;
   /** Optional sync client for verifying live refresh after sync. */
   sync?: SyncClient;
+  /** Makes /srv/api on web a repository whose origin is `forge`. */
+  repo?: Omit<FakeRepo, "host" | "root" | "branch">;
+  /** What the forge sends for an owner, as the fake's `avatars`. */
+  avatars?: Readonly<Record<string, string | null>>;
 }
 
 /** This computer with Home and one tab, and host web with project api. */
@@ -76,6 +84,10 @@ async function setup(options: Options = {}): Promise<Setup> {
       { host: saved.id, path: "/srv/api" },
     ],
     hosts: () => [saved.id],
+    ...(options.repo && {
+      repos: [{ host: saved.id, root: "/srv/api", branch: "main", ...options.repo }],
+    }),
+    ...(options.avatars && { avatars: options.avatars }),
   });
   const { added: api } = await projects.add({ host: saved.id, path: "/srv/api", name: "api" });
   const layout = options.layout ?? fakeLayout();
@@ -95,8 +107,11 @@ async function setup(options: Options = {}): Promise<Setup> {
     storage: localStorage,
     root: document.documentElement,
     clipboard: undefined,
+    // Show repository avatars is read from the settings, on by default.
+    ...(options.repo && { settings: fakeSettings() }),
   });
   shells.push(app);
+  if (options.repo) await app.settings.load();
   await app.hosts.load();
   if (options.tabs !== false) await app.restoreWorkspace(fakeWorkspace());
   await Promise.all([app.projects.load(), app.tree.load()]);
@@ -335,6 +350,42 @@ describe("HostsPanel", () => {
     expect(projects.commandsRun()).toBe(before);
     const { added } = await projects.add({ host: api.host, path: api.path });
     expect(added.path).toBe(api.path);
+  });
+
+  it("shows a GitHub project's owner avatar and keeps the row's menu", async () => {
+    const { app, projects } = await setup({
+      repo: { forge: "github", owner: "octo" },
+      avatars: { octo: PNG },
+    });
+    await show(app);
+    const row = item("api");
+    await expect.element(row).toBeVisible();
+    await expect
+      .poll(() => row.element().querySelector("[data-avatar]")?.getAttribute("data-avatar"))
+      .toBe("loaded");
+    expect(row.element().querySelector("img")?.getAttribute("src")).toBe(PNG);
+    expect(projects.avatarRequests()).toEqual(["octo"]);
+    await page.getByRole("button", { name: "More actions for api" }).click();
+    await expect
+      .element(page.getByRole("menuitem", { name: "Remove from workspace…" }))
+      .toBeVisible();
+  });
+
+  it("drops a removed project's avatar from the store", async () => {
+    const { app, api } = await setup({
+      repo: { forge: "github", owner: "octo" },
+      avatars: { octo: PNG },
+    });
+    await show(app);
+    const row = item("api");
+    await expect
+      .poll(() => row.element().querySelector("[data-avatar]")?.getAttribute("data-avatar"))
+      .toBe("loaded");
+    const before = app.avatars.held();
+    expect(before.images).toBe(1);
+    await app.projects.remove(api.id);
+    await expect.poll(() => app.avatars.held().images).toBe(0);
+    expect(app.avatars.held().forges).toBe(before.forges - 1);
   });
 
   it("preserves project tabs when removal fails", async () => {

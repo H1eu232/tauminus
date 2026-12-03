@@ -4,6 +4,7 @@
 import {
   type AddOrigin,
   type AddedProjectView,
+  type ForgeView,
   type GitView,
   type ProblemKind,
   type ProblemView,
@@ -11,6 +12,7 @@ import {
   type ProjectCheck,
   type ProjectMoveResult,
   type ProjectMoveTargetSpec as ProjectMoveTarget,
+  type ProjectForge,
   type ProjectOriginView,
   type ProjectView,
   commands,
@@ -20,6 +22,7 @@ import { SessionCommandError } from "./sessions.ts";
 export type {
   AddOrigin,
   AddedProjectView,
+  ForgeView,
   GitView,
   ProblemKind,
   ProblemView,
@@ -27,6 +30,7 @@ export type {
   ProjectCheck,
   ProjectMoveResult,
   ProjectMoveTarget,
+  ProjectForge,
   ProjectOriginView,
   ProjectView,
 };
@@ -57,6 +61,17 @@ export interface ProjectsClient {
   moveRelative(id: string, target: ProjectMoveTarget): Promise<ProjectMoveResult>;
   /** Whether the folder works now (or why not), and its Git root and branch. */
   check(id: string): Promise<ProjectCheck>;
+  /**
+   * The forge of the project's `origin` remote and, for GitHub, its owner.
+   * The remote URL itself stays in the backend.
+   */
+  forge(id: string): Promise<ProjectForge>;
+  /**
+   * A GitHub owner's avatar as a `data:` URL, or `null` when the setting is
+   * off or the fetch failed. The backend fetches and caches the image; the
+   * webview never contacts the forge.
+   */
+  ownerAvatar(owner: string): Promise<string | null>;
 }
 
 /** The form field a failed command belongs to, when its message names one. */
@@ -87,4 +102,6 @@ export const tauriProjects: ProjectsClient = {
   move: (id, position) => unwrap(commands.projectMove(id, position)),
   moveRelative: (id, target) => unwrap(commands.projectMoveRelative(id, target)),
   check: (id) => unwrap(commands.projectCheck(id)),
+  forge: (id) => unwrap(commands.projectForge(id)),
+  ownerAvatar: (owner) => unwrap(commands.forgeAvatar(owner)),
 };

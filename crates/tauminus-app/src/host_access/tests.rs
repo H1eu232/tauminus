@@ -374,6 +374,11 @@ impl LoginSource for FixedLogins {
             Ok(login(&id, "web.internal"))
         })
     }
+
+    /// No vault here: the whole login is the key.
+    fn live_key<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<LiveKey, String>> {
+        Box::pin(async move { self.login(host).await.map(|login| LiveKey::of(&login)) })
+    }
 }
 
 struct Rig {
@@ -791,6 +796,25 @@ async fn dropping_a_tmux_state_read_terminates_the_owned_channel() {
 }
 
 #[tokio::test]
+async fn a_live_only_request_never_logs_in_and_uses_an_open_connection() {
+    let r = rig();
+    r.reply("remote", Reply::Out("git@github.com:o/r.git\n", 0));
+    assert_eq!(
+        r.hosts.run(&r.web, live_only("remote")).await,
+        Err(ExecError::Unreachable("not connected".into()))
+    );
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 0);
+    // Once something else opened the connection, the request runs over it.
+    r.hosts
+        .run(&r.web, ExecRequest::new(vec!["remote".into()]))
+        .await
+        .unwrap();
+    let out = r.hosts.run(&r.web, live_only("remote")).await.unwrap();
+    assert_eq!(out.stdout, b"git@github.com:o/r.git\n");
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn output_is_capped_a_lost_link_reported_and_a_hang_times_out() {
     let r = rig();
     r.reply("big", Reply::Out("0123456789", 0));
@@ -1146,6 +1170,30 @@ async fn a_dead_peer_cannot_grow_the_open_tasks_past_the_cap() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn passive_forge_opens_leave_room_for_the_supervisor_scan() {
+    let r = rig();
+    let id = HostId::parse("web").unwrap();
+    let (_, lease) = r.hosts.connection(&r.web).await.unwrap();
+    r.conn.set_mode(OpenMode::Stall);
+    for _ in 1..OPENS_PER_HOST {
+        let request = live_only("remote").limited(10, Duration::from_secs(1));
+        assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
+    }
+
+    let out = r.hosts.run(&r.web, live_only("remote")).await;
+    assert!(matches!(out, Err(ExecError::Unreachable(message)) if message.contains("too many")));
+    assert_eq!(r.conn.sessions.load(Ordering::SeqCst), OPENS_PER_HOST - 1);
+
+    r.conn.normal_opens.store(1, Ordering::SeqCst);
+    r.reply("list-sessions", Reply::Out("7 100 $2 101\n", 0));
+    let scan = r.hosts.scan_tmux(&id, &lease).await.unwrap();
+    assert!(
+        matches!(scan, crate::host_links::TmuxSessionScan::Sessions(sessions) if sessions.len() == 1)
+    );
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_command_still_being_queued_when_the_caller_leaves_is_not_sent() {
     let r = rig();
     r.reply("queued", Reply::Out("x", 0));
@@ -1247,4 +1295,150 @@ async fn sets_of_dead_connections_are_dropped_on_lookup() {
         1,
         "only the live connection's set"
     );
+}
+
+/// Host `web` whose identity `deploy` (user `deploy`) sits in an unlocked
+/// vault, reached through the book's logins as the desktop wires them.
+struct BookRig {
+    book: Arc<HostBook>,
+    hosts: SshHosts,
+    vault: Arc<Vault>,
+    conn: Arc<FakeConn>,
+    connector: Arc<FakeSsh>,
+    web: HostRef,
+}
+
+async fn book_rig() -> BookRig {
+    use crate::vault::IdentityInput;
+    use crate::vault::tests::{secret, vault};
+    let (_, vault) = vault();
+    vault.create(secret("correct horse")).await.unwrap();
+    let identity = vault
+        .save_identity(IdentityInput {
+            name: "deploy".into(),
+            user: Some("deploy".into()),
+            password: Some(secret("pw")),
+            ..IdentityInput::default()
+        })
+        .await
+        .unwrap();
+    let book = Arc::new(
+        HostBook::open(Arc::new(MemoryHosts::default()))
+            .await
+            .unwrap(),
+    );
+    let mut host = Host::new(
+        HostId::parse("web").unwrap(),
+        Label::parse("web").unwrap(),
+        HostName::parse("web.internal").unwrap(),
+    );
+    host.settings.identity = Some(tauminus_domain::IdentityId::parse(&identity).unwrap());
+    book.edit(|i| i.put_host(host)).await.unwrap();
+    let Rig {
+        conn, connector, ..
+    } = rig();
+    let connections = Arc::new(Connections::new(
+        Arc::clone(&connector) as Arc<dyn SshConnector>
+    ));
+    let logins = Arc::new(BookLogins {
+        book: Arc::clone(&book),
+        vault: Arc::clone(&vault),
+        local_user: Some(UserName::parse("me").unwrap()),
+    });
+    BookRig {
+        book,
+        hosts: SshHosts::new(logins, connections),
+        vault,
+        conn,
+        connector,
+        web: HostRef::Saved(HostId::parse("web").unwrap()),
+    }
+}
+
+fn live_only(word: &str) -> ExecRequest {
+    let mut request = ExecRequest::new(vec![word.into()]);
+    request.live_only = true;
+    request
+}
+
+/// Tree rows ask for their forge mark in the background, every minute
+/// while a host is not connected. That must not keep the vault open.
+#[tokio::test(start_paused = true)]
+async fn live_only_lookups_leave_the_vault_to_lock_when_idle() {
+    let r = book_rig().await;
+    // 4 rows' re-asks over 40 minutes, every 10; the vault locks after 15.
+    for _ in 0..4 {
+        tokio::time::advance(Duration::from_mins(10)).await;
+        assert_eq!(
+            r.hosts.run(&r.web, live_only("remote")).await,
+            Err(ExecError::Unreachable("not connected".into()))
+        );
+    }
+    assert!(
+        !r.vault.status().await.unlocked,
+        "the vault stayed open after 40 idle minutes"
+    );
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_live_only_lookup_finds_an_identity_login_while_the_vault_is_locked() {
+    let r = book_rig().await;
+    r.conn
+        .reply_with("remote", Reply::Out("git@github.com:o/r.git\n", 0));
+    let id = HostId::parse("web").unwrap();
+    let local_user = UserName::parse("me").unwrap();
+    let login = Login::resolve_transport(&r.book, &r.vault, &id, &local_user)
+        .await
+        .unwrap();
+    let _lease = r
+        .hosts
+        .connections
+        .acquire_background(&login)
+        .await
+        .unwrap();
+    r.book
+        .edit(|inventory| {
+            let mut host = inventory.host(&id).unwrap().clone();
+            host.settings.forward_agent = Some(true);
+            inventory.put_host(host)
+        })
+        .await
+        .unwrap();
+    r.vault.lock().await;
+    let out = r.hosts.run(&r.web, live_only("remote")).await.unwrap();
+    assert_eq!(out.stdout, b"git@github.com:o/r.git\n");
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 1);
+    assert!(!r.vault.status().await.unlocked);
+}
+
+#[tokio::test]
+async fn a_live_only_key_is_stale_after_a_host_route_edit() {
+    let r = book_rig().await;
+    let id = HostId::parse("web").unwrap();
+    let local_user = UserName::parse("me").unwrap();
+    let connections = &r.hosts.connections;
+    let admitted = *connections.gate(&id).mode.borrow();
+    let login = Login::resolve_transport(&r.book, &r.vault, &id, &local_user)
+        .await
+        .unwrap();
+    let lease = connections.acquire_background(&login).await.unwrap();
+    let key = LiveKey::resolve(&r.book, &id, &local_user).await.unwrap();
+
+    r.book
+        .edit(|inventory| {
+            let mut host = inventory.host(&id).unwrap().clone();
+            host.address = HostName::parse("new.internal").unwrap();
+            inventory.put_host(host)
+        })
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        connections.authorized_live_by(&key, admitted),
+        Err(ConnectError::LoginChanged)
+    ));
+    assert!(lease.is_open());
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 1);
+    assert!(r.conn.commands.lock().unwrap().is_empty());
 }

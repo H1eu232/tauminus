@@ -168,6 +168,7 @@ fn app_with_real_access(name: &str) -> (App<tauri::test::MockRuntime>, PathBuf) 
         Paths {
             config_dir: dir.join("config"),
             local_data_dir: dir.join("local"),
+            cache_dir: dir.join("cache"),
             home: Some(dir.join("home")),
             downloads: Some(dir.join("downloads")),
         },

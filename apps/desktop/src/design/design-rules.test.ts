@@ -157,6 +157,17 @@ test("fonts come from bundled packages, never from the network", () => {
   expect(html).not.toMatch(/fonts\.googleapis|fonts\.gstatic/u);
 });
 
+test("the webview CSP forbids img-src to remote origins", () => {
+  const conf = JSON.parse(readFileSync(join(src, "..", "src-tauri", "tauri.conf.json"), "utf8"));
+  const csp: Record<string, string> = conf.app.security.csp;
+  // GitHub owner avatars reach the webview as data: URLs the backend made.
+  const sources = (csp["img-src"] ?? "").split(/\s+/u).filter(Boolean);
+  expect(sources.length).toBeGreaterThan(0);
+  for (const source of sources) expect(["'self'", "data:", "blob:"]).toContain(source);
+  // No fallback lets an image through either.
+  expect(csp["default-src"]).toBe("'self'");
+});
+
 test("the host tree draws its marks from bundled icons, never from a URL", () => {
   const tree = files(join(src, "features", "hosts"), /\.tsx$/u).filter(
     (p) => !p.endsWith(".test.tsx"),
@@ -164,8 +175,12 @@ test("the host tree draws its marks from bundled icons, never from a URL", () =>
   expect(tree.length).toBeGreaterThan(0);
   for (const path of tree) {
     const text = readFileSync(path, "utf8");
-    expect({ path, url: /<img\b|https?:\/\//u.test(text) }).toEqual({ path, url: false });
+    // The project icon shows the avatar the backend hands over as a data: URL.
+    const img = !path.endsWith("ProjectIcon.tsx") && /<img\b/u.test(text);
+    expect({ path, url: img || /https?:\/\//u.test(text) }).toEqual({ path, url: false });
   }
+  const icon = readFileSync(join(src, "features", "hosts", "ProjectIcon.tsx"), "utf8");
+  expect(icon).toContain('image.startsWith("data:image/")');
 });
 
 test("every font the app preloads is declared by a bundled package", () => {

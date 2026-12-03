@@ -9,8 +9,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
-import type { HostMoveTarget, HostView, ProjectView } from "@/ipc/index.ts";
+import type { HostMoveTarget, HostView, ProjectForge, ProjectView } from "@/ipc/index.ts";
 
+import { AvatarStore, RECHECK_MS } from "./avatar-store.ts";
 import type { HostNode, TabRef } from "./host-tree.ts";
 import {
   HostTree,
@@ -164,6 +165,12 @@ function expectNameOnly() {
   expect(row.textContent).not.toMatch(/\d/u);
   expect(row.querySelector("[data-status]")).toBeNull();
 }
+
+/** A 1 px PNG. */
+const PNG =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+const rowOf = (name: string) => item(name).element();
 
 const height = (name: string) => item(name).element().getBoundingClientRect().height;
 
@@ -550,6 +557,36 @@ describe("HostTree", () => {
     // The menu's click and keys reach the row through React, not the DOM.
     await expect.element(web).toHaveAttribute("aria-expanded", "true");
     expect(names()).toEqual(["This computer", "Home", "web", "api", "ui", "db", "Add project"]);
+  });
+
+  it("drops a project's avatar when its origin leaves GitHub, and keeps it while offline", async () => {
+    let now = 1_000;
+    let view: ProjectForge = { forge: "github", owner: "octo", reachable: true };
+    const store = new AvatarStore(
+      { forge: async () => view, ownerAvatar: async () => PNG },
+      () => now,
+    );
+    store.setEnabled(true);
+    await show({ avatars: store });
+    const avatar = () => rowOf("api").querySelector("[data-avatar]")?.getAttribute("data-avatar");
+    await expect.poll(avatar).toBe("loaded");
+    // Closing and opening web mounts its rows again, and each asks what went stale.
+    const reopen = async () => {
+      now += RECHECK_MS;
+      await item("web").click();
+      await item("web").click();
+      await expect.element(item("api")).toBeVisible();
+    };
+    // The host is not connected: the row keeps what it knew.
+    view = { forge: null, owner: null, reachable: false };
+    await reopen();
+    await expect.poll(avatar).toBe("loaded");
+    // origin now points at a self-hosted forge: the host answers no forge.
+    view = { forge: null, owner: null, reachable: true };
+    await reopen();
+    await expect.poll(() => rowOf("api").querySelector("[data-avatar]")).toBeNull();
+    expect(rowOf("api").querySelector(`[data-icon="folder"]`)).not.toBeNull();
+    expect(rowOf("api").querySelector("img")).toBeNull();
   });
 
   it("keeps the host open on a click or Enter on its disabled Add project", async () => {

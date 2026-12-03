@@ -12,6 +12,7 @@ import {
   readLaunchMode,
   readMinimizeBehavior,
   readRailLabels,
+  readShowAvatars,
 } from "./readers.ts";
 
 /**
@@ -25,6 +26,8 @@ export class SettingsHub {
   readonly controller = new SettingsController();
   readonly client: SettingsClient | undefined;
   #views: readonly SettingView[] = [];
+  /** Whether the App scope was read; the backend fetches no avatar without it. */
+  #read = false;
   readonly #root: HTMLElement;
   readonly #appearanceChanged: () => void;
   readonly #keymapChanged: (text: string | undefined) => void;
@@ -61,6 +64,8 @@ export class SettingsHub {
       this.take(await this.client.list());
     } catch (error) {
       console.warn("settings could not be read; using the defaults", error);
+      // The readers answer the defaults; what waits on a read hears it.
+      this.#appearanceChanged();
     }
   }
 
@@ -68,6 +73,7 @@ export class SettingsHub {
   take(views: readonly SettingView[], host?: string): void {
     if (host !== undefined) return;
     this.#views = views;
+    this.#read = true;
     applyAppearance(this.#root, readAppearance(views), osPrefersReducedMotion());
     // Terminals re-read their colors from the root element's theme.
     this.#appearanceChanged();
@@ -88,6 +94,10 @@ export class SettingsHub {
   }
   get railLabels() {
     return readRailLabels(this.#views);
+  }
+  /** Off when the settings could not be read, as the backend then fetches none. */
+  get showAvatars() {
+    return this.#read && readShowAvatars(this.#views);
   }
   get agentsRegion() {
     return readAgentsRegion(this.#views);

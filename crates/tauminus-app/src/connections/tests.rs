@@ -272,3 +272,63 @@ async fn private_authentication_observes_disable_before_admission_and_during_aut
     assert!(matches!(attempt.await, Err(ConnectError::HostDisabled)));
     assert_eq!(connector.logins(), 0);
 }
+
+#[tokio::test]
+async fn a_live_key_rejects_a_revoked_approval_without_dialing() {
+    let connector = Arc::new(FakeConnector::default());
+    let connections = registry(&connector);
+    let db = login("db", "db.internal");
+    let live = connections.acquire(&db, prompter()).await.unwrap();
+    let admitted = *connections.gate(&db.host).mode.borrow();
+    let (approval, changed) = watch::channel(0);
+    let key = LiveKey::of(&db).with_sign_in_sources([changed]);
+    assert!(Arc::ptr_eq(
+        &live,
+        &connections
+            .authorized_live_by(&key, admitted)
+            .unwrap()
+            .unwrap()
+    ));
+    approval.send_replace(2);
+    assert!(matches!(
+        connections.authorized_live_by(&key, admitted),
+        Err(ConnectError::LoginChanged)
+    ));
+    assert!(live.is_open());
+    assert_eq!(connector.logins(), 1);
+}
+
+#[tokio::test]
+async fn a_live_key_cannot_cross_disable_or_retirement_to_a_new_lease() {
+    let connector = Arc::new(FakeConnector::default());
+    let connections = registry(&connector);
+    let db = login("db", "db.internal");
+    let key = LiveKey::of(&db);
+    let gate = connections.gate(&db.host);
+    let _first = connections.acquire(&db, prompter()).await.unwrap();
+    let admitted = *gate.mode.borrow();
+    connections.set_disabled(&db.host, true);
+    assert!(matches!(
+        connections.authorized_live_by(&key, admitted),
+        Err(ConnectError::HostDisabled)
+    ));
+    connections.set_disabled(&db.host, false);
+    let _enabled = connections.acquire(&db, prompter()).await.unwrap();
+    assert!(matches!(
+        connections.authorized_live_by(&key, admitted),
+        Err(ConnectError::HostDisabled)
+    ));
+    let before_retirement = *gate.mode.borrow();
+    connections.retire_host(&db.host);
+    let recreated = connections.acquire(&db, prompter()).await.unwrap();
+    assert!(matches!(
+        connections.authorized_live_by(&key, before_retirement),
+        Err(ConnectError::HostDisabled)
+    ));
+    let now = *gate.mode.borrow();
+    assert!(Arc::ptr_eq(
+        &recreated,
+        &connections.authorized_live_by(&key, now).unwrap().unwrap()
+    ));
+    assert_eq!(connector.logins(), 3);
+}

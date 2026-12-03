@@ -9,7 +9,7 @@ use tauminus_domain::{HostRef, RuntimeId, RuntimeInstance, SessionKey, TmuxSessi
 use crate::host_links::{TmuxSessionIdentity, TmuxSessionScan};
 
 use super::{
-    Arc, ExecError, ExecOutput, ExecRequest, HostId, OsFamily, SshConnection, SshHosts,
+    Arc, ExecError, ExecOutput, ExecRequest, HostId, OpenClass, OsFamily, SshConnection, SshHosts,
     family_of_login_dir, open_sftp, remote_command, run_command,
 };
 
@@ -37,7 +37,7 @@ impl SshHosts {
         connection: &Arc<dyn SshConnection>,
     ) -> Result<TmuxSessionScan, ExecError> {
         let slots = self.slots(host, connection);
-        let sftp = open_sftp(&slots, connection)
+        let sftp = open_sftp(&slots, OpenClass::Regular, connection)
             .await
             .map_err(ExecError::Unreachable)?;
         let home = sftp
@@ -50,7 +50,15 @@ impl SshHosts {
             ));
         }
         let command = default_tmux_command(["list-sessions", "-F", IDENTITY_FORMAT]);
-        let output = run_command(&slots, connection, &command, MAX_OUTPUT, SCAN_TIMEOUT).await?;
+        let output = run_command(
+            &slots,
+            OpenClass::Regular,
+            connection,
+            &command,
+            MAX_OUTPUT,
+            SCAN_TIMEOUT,
+        )
+        .await?;
         parse(host, &output)
     }
 
@@ -68,7 +76,14 @@ impl SshHosts {
         let command = default_tmux_command(["list-sessions", "-f", &filter, "-F", IDENTITY_FORMAT]);
         let output = tokio::time::timeout(
             SCAN_TIMEOUT,
-            run_command(&slots, connection, &command, 4096, SCAN_TIMEOUT),
+            run_command(
+                &slots,
+                OpenClass::Regular,
+                connection,
+                &command,
+                4096,
+                SCAN_TIMEOUT,
+            ),
         )
         .await
         .unwrap_or(Err(ExecError::TimedOut))?;

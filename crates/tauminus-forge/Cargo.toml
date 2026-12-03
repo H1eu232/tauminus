@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 Tauminus contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "tauminus-forge"
+description = "Git forge adapters: GitHub owner avatars over HTTPS and their disk cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# HTTPS with the OS's certificates, as tauminus-sync uses them; no new
+# crate enters the tree.
+reqwest.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+tauminus-app.workspace = true
+tauminus-domain.workspace = true
+tokio = { workspace = true, features = ["fs", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+# `net` and `io-util` serve the end-to-end tests a local HTTP server.
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
+
+[lints]
+workspace = true

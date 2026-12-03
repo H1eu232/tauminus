@@ -50,6 +50,7 @@ fn app_with_config(
         Paths {
             config_dir: dir.join("config"),
             local_data_dir: dir.join("local"),
+            cache_dir: dir.join("cache"),
             home: Some(dir.join("home")),
             downloads: Some(dir.join("downloads")),
         },
@@ -532,6 +533,7 @@ fn an_unreadable_host_file_is_reported_and_left_alone() {
         Paths {
             config_dir: dir.join("config"),
             local_data_dir: dir.join("local"),
+            cache_dir: dir.join("cache"),
             home: None,
             downloads: None,
         },
@@ -579,6 +581,7 @@ fn a_host_saved_with_an_ipv6_address_new_input_refuses_lists_and_can_be_correcte
         Paths {
             config_dir: dir.join("config"),
             local_data_dir: dir.join("local"),
+            cache_dir: dir.join("cache"),
             home: None,
             downloads: None,
         },
@@ -1295,6 +1298,7 @@ fn projects_with(
         Paths {
             config_dir: dir.join("config"),
             local_data_dir: dir.join("local"),
+            cache_dir: dir.join("cache"),
             home,
             downloads: None,
         },
@@ -1448,6 +1452,204 @@ fn a_local_project_opens_its_shell_in_its_folder() {
     assert_ne!(id, "home");
     let shell = shell_for(&app, id).unwrap();
     assert_eq!(shell.cwd, Some(work));
+}
+
+/// A local project in a Git repository with `remote` as its origin.
+fn project_with_remote(app: &App<tauri::test::MockRuntime>, dir: &Scratch, remote: &str) -> String {
+    project_in_repo(app, dir, "repo", &[&["remote", "add", "origin", remote]])
+}
+
+/// A local project in a new Git repository `home/<name>`, after the `git`
+/// commands in `setup` ran there.
+fn project_in_repo(
+    app: &App<tauri::test::MockRuntime>,
+    dir: &Scratch,
+    name: &str,
+    setup: &[&[&str]],
+) -> String {
+    let work = dir.0.join("home").join(name);
+    std::fs::create_dir_all(&work).unwrap();
+    for args in std::iter::once(&["init", "-q"][..]).chain(setup.iter().copied()) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&work)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+    let added = call(
+        app,
+        "project_add",
+        json!({"input": {"host": null, "path": work.to_str().unwrap(), "name": name}}),
+    )
+    .unwrap();
+    added["added"]["id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn the_forge_is_read_from_the_first_origin_url_as_fetch_uses_it() {
+    let (app, dir) = app("forge-first-url");
+    let gitlab = "https://gitlab.com/acme/api.git";
+    let github = "https://github.com/octo/api.git";
+    // Fetch uses the first `remote.origin.url`; `config --get` gives the last.
+    for (name, first, second, expected) in [
+        (
+            "gitlab-first",
+            gitlab,
+            github,
+            json!({"forge": "gitlab", "owner": null, "reachable": true}),
+        ),
+        (
+            "github-first",
+            github,
+            gitlab,
+            json!({"forge": "github", "owner": "octo", "reachable": true}),
+        ),
+    ] {
+        let id = project_in_repo(
+            &app,
+            &dir,
+            name,
+            &[
+                &["remote", "add", "origin", first],
+                &["config", "--add", "remote.origin.url", second],
+                // Push goes elsewhere; the forge follows fetch.
+                &[
+                    "config",
+                    "remote.origin.pushurl",
+                    "https://github.com/pusher/api.git",
+                ],
+            ],
+        );
+        let forge = call(&app, "project_forge", json!({"id": id})).unwrap();
+        assert_eq!(forge, expected, "{name}");
+    }
+    // A rewritten URL is the one fetch contacts.
+    let id = project_in_repo(
+        &app,
+        &dir,
+        "rewritten",
+        &[
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://git.example.com/mirror/api.git",
+            ],
+            &[
+                "config",
+                "url.https://github.com/octo/.insteadOf",
+                "https://git.example.com/mirror/",
+            ],
+        ],
+    );
+    let forge = call(&app, "project_forge", json!({"id": id})).unwrap();
+    assert_eq!(
+        forge,
+        json!({"forge": "github", "owner": "octo", "reachable": true})
+    );
+}
+
+#[test]
+fn a_project_names_its_forge_and_the_remote_stays_in_the_backend() {
+    let (app, dir) = app("forge");
+    let id = project_with_remote(&app, &dir, "https://token@gitlab.com/acme/api.git");
+    let forge = call(&app, "project_forge", json!({"id": id})).unwrap();
+    assert_eq!(
+        forge,
+        json!({"forge": "gitlab", "owner": null, "reachable": true})
+    );
+    let home = call(&app, "project_forge", json!({"id": "home"})).unwrap();
+    assert_eq!(
+        home,
+        json!({"forge": null, "owner": null, "reachable": true})
+    );
+}
+
+#[test]
+fn a_github_project_names_its_owner_and_nothing_of_the_remote() {
+    let (app, dir) = app("forge-github");
+    let id = project_with_remote(
+        &app,
+        &dir,
+        "https://x:secret@github.com/KKloudTarus/tauminus.git",
+    );
+    let forge = call(&app, "project_forge", json!({"id": id})).unwrap();
+    assert_eq!(
+        forge,
+        json!({"forge": "github", "owner": "kkloudtarus", "reachable": true})
+    );
+}
+
+#[test]
+fn an_avatar_is_asked_for_a_github_login_only() {
+    let (app, _dir) = app("avatar-owner");
+    for bad in ["", "-x", "a/b", "../etc", "x".repeat(40).as_str()] {
+        let error = call(&app, "forge_avatar", json!({"owner": bad})).unwrap_err();
+        assert_eq!(error["code"], "invalid_argument", "{bad}");
+    }
+}
+
+#[test]
+fn an_owner_no_project_named_is_refused_without_a_fetch() {
+    let (app, dir) = app("avatar-unnamed");
+    // The setting is on; the webview names an owner of its own choosing.
+    let avatar = call(&app, "forge_avatar", json!({"owner": "someone-else"})).unwrap();
+    assert_eq!(avatar, json!(null));
+    assert!(!dir.0.join("cache/avatars").exists());
+}
+
+#[test]
+fn unreadable_settings_turn_avatars_off() {
+    let dir = std::env::temp_dir().join(format!(
+        "tauminus-ipc-avatars-unreadable-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    std::fs::create_dir_all(dir.join("home/.ssh")).unwrap();
+    std::fs::write(dir.join("home/.ssh/config"), "# empty\n").unwrap();
+    std::fs::write(dir.join("config/settings.json"), "{ not json").unwrap();
+    let scratch = Scratch(dir.clone());
+    let app = mock_builder()
+        .invoke_handler(specta_builder().invoke_handler())
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    install(
+        &app,
+        Paths {
+            config_dir: dir.join("config"),
+            local_data_dir: dir.join("local"),
+            cache_dir: dir.join("cache"),
+            home: Some(dir.join("home")),
+            downloads: None,
+        },
+    );
+    assert!(call(&app, "settings_list", json!({})).is_err());
+    let id = project_with_remote(&app, &scratch, "git@github.com:KKloudTarus/tauminus.git");
+    let forge = call(&app, "project_forge", json!({"id": id})).unwrap();
+    assert_eq!(forge["owner"], "kkloudtarus");
+    let avatar = call(&app, "forge_avatar", json!({"owner": "kkloudtarus"})).unwrap();
+    assert_eq!(avatar, json!(null));
+    assert!(!dir.join("cache/avatars").exists());
+}
+
+#[test]
+fn with_the_setting_off_no_avatar_is_fetched() {
+    let (app, dir) = app("avatars-off");
+    // The owner is one a project's remote named, so only the setting stops it.
+    let id = project_with_remote(&app, &dir, "git@github.com:KKloudTarus/tauminus.git");
+    call(&app, "project_forge", json!({"id": id})).unwrap();
+    call(
+        &app,
+        "settings_set",
+        json!({"id": "appearance.avatars", "value": {"bool": false}}),
+    )
+    .unwrap();
+    let avatar = call(&app, "forge_avatar", json!({"owner": "kkloudtarus"})).unwrap();
+    assert_eq!(avatar, json!(null));
+    // No fetch ran: a fetch, failed or not, writes its cache entry.
+    assert!(!dir.0.join("cache/avatars").exists());
 }
 
 #[test]
@@ -1870,4 +2072,59 @@ fn the_open_tree_branches_load_back_from_state_db() {
         call(&app, "layout_open_branches", json!({})).unwrap(),
         saved
     );
+}
+
+/// A tree row asks a host's forge only over a live connection. Finding it
+/// must not read the vault, which would keep the vault from locking.
+#[test]
+fn a_project_finds_a_live_connection_without_the_vault() {
+    use tauminus_app::{BookLogins, LoginSource};
+    let (app, _dir) = app("gated-live-key");
+    call(
+        &app,
+        "vault_create",
+        json!({"password": "vault password 1"}),
+    )
+    .unwrap();
+    let identity = call(
+        &app,
+        "identity_save",
+        json!({"identity": {"name": "deploy", "user": "ops", "password": "pw"}}),
+    )
+    .unwrap();
+    call(
+        &app,
+        "host_save",
+        json!({"host": {"label": "db", "address": "db.internal", "settings": {"identity": identity}}}),
+    )
+    .unwrap();
+    call(&app, "vault_lock", json!({})).unwrap();
+    let hosts = tauri::Manager::state::<crate::hosts::Hosts>(&app);
+    let book = match &*hosts {
+        crate::hosts::Hosts::Ready(book) => Arc::clone(book),
+        crate::hosts::Hosts::Unavailable(why) => panic!("{why}"),
+    };
+    let listed = call(&app, "hosts_list", json!({})).unwrap();
+    let host = tauminus_domain::HostId::parse(listed["hosts"][0]["id"].as_str().unwrap()).unwrap();
+    let gated = crate::projects::GatedLogins {
+        logins: BookLogins {
+            book,
+            vault: Arc::clone(&tauri::Manager::state::<Arc<tauminus_app::vault::Vault>>(
+                &app,
+            )),
+            local_user: Some(tauminus_domain::UserName::parse("me").unwrap()),
+        },
+        gate: tauri::Manager::state::<crate::sync::Gate>(&app)
+            .inner()
+            .clone(),
+    };
+    tauri::async_runtime::block_on(async {
+        // The login needs the identity's secrets; the key does not.
+        assert!(gated.login(&host).await.is_err());
+        let key = gated.live_key(&host).await.unwrap();
+        assert_eq!(
+            key.identity.unwrap().to_string(),
+            identity.as_str().unwrap()
+        );
+    });
 }

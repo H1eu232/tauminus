@@ -83,6 +83,14 @@ export const CATALOG: readonly Entry[] = [
     optionLabels: { system: "System", reduce: "Reduce", full: "Full motion" },
   },
   {
+    id: "appearance.avatars",
+    group: "appearance",
+    label: "Show repository avatars",
+    description:
+      "Shows the GitHub owner's avatar on a project. Tauminus fetches it, so GitHub learns which owners you work with.",
+    keywords: "github avatar owner organisation organization logo privacy",
+  },
+  {
     id: "workspace.onLaunch",
     group: "workspace",
     label: "On launch",

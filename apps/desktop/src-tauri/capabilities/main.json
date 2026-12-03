@@ -43,6 +43,8 @@
     "allow-project-move",
     "allow-project-move-relative",
     "allow-project-check",
+    "allow-project-forge",
+    "allow-forge-avatar",
     "allow-workspace-load",
     "allow-workspace-save",
     "allow-workspace-import-legacy",

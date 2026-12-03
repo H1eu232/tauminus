@@ -153,18 +153,23 @@ const LAYER_RULES: &[(&str, &[&str])] = &[
     // with no I/O, for files a host sends with `sz` (ADR 0025). memchr:
     // the substring search that finds its offer in every output chunk.
     // data-encoding, flate2 (Rust backend) and md5: base64, zlib and the
-    // MD5 check with no I/O, for trzsz's lines (ADR 0031).
+    // MD5 check with no I/O, for trzsz's lines (ADR 0031). png, zune-jpeg
+    // and image-webp: decoders over a byte slice with no I/O, so an avatar
+    // is kept only when it decodes (issue #121).
     (
         "tauminus-domain",
         &[
             "data-encoding",
             "flate2",
+            "image-webp",
             "md5",
             "memchr",
+            "png",
             "regex",
             "regex-syntax",
             "thiserror",
             "zmodem2",
+            "zune-jpeg",
         ],
     ),
     // zeroize: a dependency-free crate that wipes secrets when they drop.
@@ -246,6 +251,7 @@ const ADAPTERS: &[&str] = &[
     "tauminus-cli",
     "tauminus-cloud",
     "tauminus-fido",
+    "tauminus-forge",
     "tauminus-import",
     "tauminus-mosh",
     "tauminus-presence",
@@ -477,9 +483,9 @@ mod tests {
 
     #[test]
     fn an_adapter_missing_from_the_table_must_be_added_to_adr_0003_first() {
-        let found = adapter_violations(&adapters(&[], &["tauminus-forge"]));
+        let found = adapter_violations(&adapters(&[], &["tauminus-test-adapter"]));
         assert_eq!(found.len(), 1);
-        assert!(found[0].starts_with("tauminus-forge is not in the adapter table"));
+        assert!(found[0].starts_with("tauminus-test-adapter is not in the adapter table"));
         assert!(found[0].contains("ADR 0003"));
     }
 
