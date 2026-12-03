@@ -463,13 +463,20 @@ impl Runtime {
     }
 }
 
-/// Removes a leftover socket and binds a new one with mode 0600 from
-/// creation. Called with the lock held, so no other broker uses the name.
+/// Binds the socket with mode 0600 from creation. Called with the lock
+/// held, so no other broker uses the name. The path must be absent or hold
+/// a leftover socket of this user with mode 0600, read without following a
+/// link; anything else stays where it is and the bind fails.
 fn bind(socket: &Path) -> io::Result<UnixListener> {
-    match fs::remove_file(socket) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+    match sys::check_socket(socket, sys::euid()) {
+        Ok(()) => fs::remove_file(socket)?,
+        Err(sys::Unsafe::Missing) => {}
+        Err(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the socket path holds something other than our socket",
+            ));
+        }
     }
     sys::with_umask(0o177, || UnixListener::bind(socket))
 }
@@ -747,6 +754,33 @@ impl Outbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testdir::TestDir;
+
+    #[test]
+    fn bind_leaves_a_file_or_a_link_at_the_socket_path_alone() {
+        let dir = TestDir::new();
+        let socket = dir.path().join("g.sock");
+        fs::write(&socket, b"keep").unwrap();
+        assert!(bind(&socket).is_err());
+        assert_eq!(fs::read(&socket).unwrap(), b"keep");
+        fs::remove_file(&socket).unwrap();
+
+        let target = dir.path().join("target");
+        fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, &socket).unwrap();
+        assert!(bind(&socket).is_err());
+        assert!(fs::symlink_metadata(&socket).unwrap().is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn bind_replaces_a_leftover_socket_of_this_user() {
+        let dir = TestDir::new();
+        let socket = dir.path().join("g.sock");
+        drop(bind(&socket).unwrap());
+        assert!(sys::check_socket(&socket, sys::euid()).is_ok());
+        drop(bind(&socket).unwrap());
+    }
 
     #[test]
     fn after_a_lost_frame_an_allow_becomes_a_deny() {
