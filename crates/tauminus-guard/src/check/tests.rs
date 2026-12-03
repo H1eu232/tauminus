@@ -107,6 +107,7 @@ fn a_stalled_spool_write_delays_the_denial_by_the_write_budget_at_most() {
         &setup.args,
         Cursor::new(input("ls").into_bytes()),
         &env(),
+        lookup,
         move |_, _| {
             // A hung folder: it returns after 4 s, long after the budget.
             let _ = stuck.recv_timeout(Duration::from_secs(4));
@@ -122,6 +123,62 @@ fn a_stalled_spool_write_delays_the_denial_by_the_write_budget_at_most() {
     assert!(waited < Duration::from_secs(2));
 }
 
+/// A lookup on a slow folder that ends with no socket.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a thread that stands in for a slow folder"
+)]
+fn slow_and_missing(_: &Path, _: u32) -> Result<(), Reason> {
+    thread::sleep(Duration::from_millis(1800));
+    Err(Reason::NoBroker)
+}
+
+/// A lookup that does not return within the test.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a thread that stands in for a stuck folder"
+)]
+#[expect(clippy::unnecessary_wraps, reason = "the type of a lookup")]
+fn stuck(_: &Path, _: u32) -> Result<(), Reason> {
+    thread::sleep(Duration::from_secs(6));
+    Ok(())
+}
+
+/// The whole check, input read to exit, with a spool write that never ends.
+fn timed(find: Lookup) -> (Outcome, Duration) {
+    let setup = Setup::new();
+    let (_hold, busy) = mpsc::channel::<()>();
+    let started = Instant::now();
+    let outcome = run_with(
+        &setup.args,
+        Cursor::new(input("ls").into_bytes()),
+        &env(),
+        find,
+        move |_, _| {
+            let _ = busy.recv_timeout(Duration::from_secs(8));
+        },
+    );
+    (outcome, started.elapsed())
+}
+
+#[test]
+fn a_slow_missing_socket_lookup_and_a_busy_spool_still_end_by_two_seconds() {
+    let (outcome, total) = timed(slow_and_missing);
+    assert_eq!(outcome, Outcome::Deny(Reason::NoBroker));
+    // The lookup used 1.8 s; the spool gets the 0.2 s that are left, not a
+    // fresh second.
+    assert!(total >= Duration::from_millis(1800), "{total:?}");
+    assert!(total < CONNECT + Duration::from_millis(300), "{total:?}");
+}
+
+#[test]
+fn a_lookup_that_never_returns_is_cut_at_the_connect_deadline() {
+    let (outcome, total) = timed(stuck);
+    assert_eq!(outcome, Outcome::Deny(Reason::ConnectTimeout));
+    assert!(total >= CONNECT, "{total:?}");
+    assert!(total < CONNECT + Duration::from_millis(300), "{total:?}");
+}
+
 #[test]
 fn a_spool_write_that_finishes_ends_the_wait_at_once() {
     let setup = Setup::new();
@@ -130,6 +187,7 @@ fn a_spool_write_that_finishes_ends_the_wait_at_once() {
         &setup.args,
         Cursor::new(input("ls").into_bytes()),
         &env(),
+        lookup,
         |_, _| {},
     );
     assert_eq!(outcome, Outcome::Deny(Reason::NoBroker));
@@ -242,6 +300,7 @@ fn a_silent_broker_denies_at_the_total_deadline() {
         &request,
         start + CONNECT,
         start + Duration::from_millis(300),
+        lookup,
     );
     assert_eq!(outcome, Err(Reason::NoVerdict));
     assert!(start.elapsed() >= Duration::from_millis(300));

@@ -82,7 +82,7 @@ struct ToolInput {
 
 /// Runs the check. A deny the broker never recorded goes to the spool.
 pub(crate) fn run(args: &Args, stdin: impl Read + Send + 'static, env: &Env) -> Outcome {
-    run_with(args, stdin, env, |spool, record| {
+    run_with(args, stdin, env, lookup, |spool, record| {
         // A failed write loses the record; the denial stands either way.
         let _ = spool.append(
             record.agent.as_ref(),
@@ -103,26 +103,38 @@ pub(crate) struct Record {
     pub(crate) deadline: Instant,
 }
 
-/// [`run`] with the spool write passed in, so a test can stall it. The write
-/// runs in a thread and the check waits for it until `SPOOL_WRITE` after the
-/// deny decision: a hung home folder can stall `fsync` or a rename for as
-/// long as it likes, and the denial must still be printed in time. A write
-/// left behind dies with the process.
+/// How the check finds the socket: the folder and the socket in it. A test
+/// passes a slow one.
+type Lookup = fn(&Path, u32) -> Result<(), Reason>;
+
+/// [`run`] with the socket lookup and the spool write passed in, so a test
+/// can stall them. The write runs in a thread and the check waits for it
+/// until `SPOOL_WRITE` after the deny decision: a hung home folder can stall
+/// `fsync` or a rename for as long as it likes, and the denial must still be
+/// printed in time. A denial made before the verdict was awaited also stops
+/// waiting at the one `CONNECT` deadline that started when the input was
+/// read, so a slow lookup leaves the spool only what is left of the 2 s. A
+/// write left behind dies with the process.
 fn run_with(
     args: &Args,
     stdin: impl Read + Send + 'static,
     env: &Env,
+    find: Lookup,
     write: impl FnOnce(Spool, Record) + Send + 'static,
 ) -> Outcome {
     let start = Instant::now();
     let agent = env.agent.as_deref().and_then(Key::new);
-    let (outcome, command) = decide(args, stdin, env, start);
+    let mut budget = None;
+    let (outcome, command) = decide(args, stdin, env, start, &mut budget, find);
     if let Outcome::Deny(reason) = outcome
         && !args.probe
         && spooled(reason)
         && let Some(spool) = Spool::new(&args.spool)
     {
-        let deadline = Instant::now() + SPOOL_WRITE;
+        let deadline = budget.map_or_else(
+            || Instant::now() + SPOOL_WRITE,
+            |budget| (Instant::now() + SPOOL_WRITE).min(budget),
+        );
         let (finished, done) = mpsc::sync_channel::<()>(1);
         let record = Record {
             agent,
@@ -145,16 +157,23 @@ fn spooled(reason: Reason) -> bool {
     !reason.broker_sends() || matches!(reason, Reason::BrokerFull | Reason::BadRequest)
 }
 
+/// Decides the outcome. `budget` is set to the end of the `CONNECT` window
+/// once the input is read, and cleared again when the outcome comes from a
+/// verdict wait, which has its own `TOTAL`.
 fn decide(
     args: &Args,
     stdin: impl Read + Send + 'static,
     env: &Env,
     start: Instant,
+    budget: &mut Option<Instant>,
+    find: Lookup,
 ) -> (Outcome, Option<String>) {
     let total = start + TOTAL;
     let Some(input) = read_input(stdin, total) else {
         return (Outcome::Deny(Reason::BadInput), None);
     };
+    let connect = Instant::now() + CONNECT;
+    *budget = Some(connect);
     let call = if args.probe {
         None
     } else {
@@ -202,10 +221,14 @@ fn decide(
             session,
         },
     };
-    let outcome = match ask(&args.socket, &request, Instant::now() + CONNECT, total) {
+    let outcome = match ask(&args.socket, &request, connect, total, find) {
         Ok(outcome) => outcome,
         Err(reason) => Outcome::Deny(reason),
     };
+    // A denial that came after the verdict wait is not bound by the window.
+    if !matches!(outcome, Outcome::Deny(reason) if reason != Reason::NoVerdict) {
+        *budget = None;
+    }
     (outcome, command)
 }
 
@@ -230,16 +253,8 @@ fn read_input(stdin: impl Read + Send + 'static, deadline: Instant) -> Option<Ve
         .flatten()
 }
 
-/// Sends `request` and reads the verdict. The folder and socket checks, the
-/// connect and the write share the `connect` deadline; the verdict read
-/// ends at `total`.
-fn ask(
-    socket: &Path,
-    request: &Request,
-    connect: Instant,
-    total: Instant,
-) -> Result<Outcome, Reason> {
-    let uid = sys::euid();
+/// The folder and socket rules of the check, on `uid`'s behalf.
+fn lookup(socket: &Path, uid: u32) -> Result<(), Reason> {
     let folder = socket
         .parent()
         .filter(|_| socket.is_absolute())
@@ -252,8 +267,20 @@ fn ask(
     sys::check_socket(socket, uid).map_err(|error| match error {
         Unsafe::Missing => Reason::NoBroker,
         Unsafe::WrongType | Unsafe::WrongOwner | Unsafe::WrongMode => Reason::WrongSocketOwner,
-    })?;
-    let stream = connect_by(socket, connect)?;
+    })
+}
+
+/// Sends `request` and reads the verdict. The lookup, the connect and the
+/// write share the `connect` deadline; the verdict read ends at `total`.
+fn ask(
+    socket: &Path,
+    request: &Request,
+    connect: Instant,
+    total: Instant,
+    find: Lookup,
+) -> Result<Outcome, Reason> {
+    let uid = sys::euid();
+    let stream = connect_by(socket, uid, connect, find)?;
     // Who listens, as opposed to who owns the path: nothing is written to a
     // peer of another user.
     match sys::peer_uid(&stream) {
@@ -290,20 +317,32 @@ fn ask(
     }
 }
 
-/// Connects in a thread, since a blocking `connect` to a full backlog has no
-/// timeout of its own.
-fn connect_by(socket: &Path, deadline: Instant) -> Result<UnixStream, Reason> {
+/// Looks the socket up and connects in a thread. A blocking `connect` to a
+/// full backlog has no timeout of its own, and a lookup on a slow folder has
+/// none either, so one deadline covers both.
+fn connect_by(
+    socket: &Path,
+    uid: u32,
+    deadline: Instant,
+    find: Lookup,
+) -> Result<UnixStream, Reason> {
     let (send, receive) = mpsc::sync_channel(1);
     let path = socket.to_path_buf();
     thread::spawn(move || {
-        let _ = send.send(UnixStream::connect(path));
+        let found = find(&path, uid).and_then(|()| {
+            UnixStream::connect(&path).map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    Reason::NoBroker
+                } else {
+                    Reason::BrokerGone
+                }
+            })
+        });
+        let _ = send.send(found);
     });
-    match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(Ok(stream)) => Ok(stream),
-        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => Err(Reason::NoBroker),
-        Ok(Err(_)) => Err(Reason::BrokerGone),
-        Err(_) => Err(Reason::ConnectTimeout),
-    }
+    receive
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or(Err(Reason::ConnectTimeout))
 }
 
 /// Reads and writes on a stream that give up at one deadline for the whole
