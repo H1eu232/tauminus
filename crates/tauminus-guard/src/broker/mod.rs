@@ -84,6 +84,8 @@ enum Event {
     },
     Drained(Option<Batch>),
     Acknowledged(Option<bool>),
+    /// The helper binary is still the one the broker started from.
+    HelperChecked,
     /// The helper binary is no longer the one the broker started from.
     HelperChanged,
     WriteFailed,
@@ -364,6 +366,7 @@ impl Runtime {
                 .evaluated(now, id, revision, result.as_ref().map_err(|f| *f)),
             Event::Drained(batch) => self.core.drained(batch),
             Event::Acknowledged(remaining) => self.core.acknowledged(remaining),
+            Event::HelperChecked => self.core.helper_checked(),
             Event::HelperChanged => self.core.exit(Exit::Error("helper-changed")),
         }
     }
@@ -635,9 +638,10 @@ fn lost_writer(deadline: Instant, mut write: impl FnMut(Lost) + Send + 'static) 
 }
 
 /// Starts the thread that compares the helper binary with the one the broker
-/// started from, each time it is asked. The `stat` runs here, so a slow
-/// folder cannot stop the broker's loop. Inode and modification time are
-/// those of ADR 0045, case (b).
+/// started from, each time it is asked, and reports each comparison. The
+/// `stat` runs here, so a slow folder cannot stop the broker's loop; the core
+/// ends the broker when a comparison does not report in `HELPER_CHECK`. Inode
+/// and modification time are those of ADR 0045, case (b).
 fn spawn_helper_watch(exe: PathBuf, helper: HelperId, events: SyncSender<Event>) -> SyncSender<()> {
     let (checks, receive) = mpsc::sync_channel::<()>(1);
     thread::spawn(move || {
@@ -647,6 +651,11 @@ fn spawn_helper_watch(exe: PathBuf, helper: HelperId, events: SyncSender<Event>)
             });
             if !same {
                 let _ = events.send(Event::HelperChanged);
+                return;
+            }
+            // The loop waits for this: a comparison that never reports ends
+            // the broker.
+            if events.send(Event::HelperChecked).is_err() {
                 return;
             }
         }
@@ -962,15 +971,17 @@ mod tests {
     }
 
     #[test]
-    fn the_helper_watch_stays_quiet_while_the_binary_is_the_same() {
+    fn the_helper_watch_reports_each_comparison_of_an_unchanged_binary() {
         let dir = TestDir::new();
         let (exe, id) = watched(&dir);
         let (events, inbox) = mpsc::sync_channel::<Event>(4);
         let checks = spawn_helper_watch(exe, id, events);
         for _ in 0..3 {
             checks.send(()).unwrap();
+            let event = inbox.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(event, Event::HelperChecked));
         }
-        assert!(inbox.recv_timeout(Duration::from_millis(300)).is_err());
+        assert!(inbox.recv_timeout(Duration::from_millis(200)).is_err());
     }
 
     #[test]

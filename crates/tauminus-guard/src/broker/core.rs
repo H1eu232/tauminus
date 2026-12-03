@@ -31,6 +31,10 @@ use crate::wire::{
 /// No frame from the desktop for this long ends the broker.
 pub(crate) const LOSS: Duration = Duration::from_secs(15);
 /// From the request read to the verdict sent or the `held` frame written.
+/// How long a comparison of the helper binary may run before the broker
+/// ends: a stalled folder must not leave the broker vouching for a binary it
+/// cannot read.
+pub(crate) const HELPER_CHECK: Duration = Duration::from_secs(5);
 pub(crate) const EVALUATION: Duration = Duration::from_secs(3);
 /// From the `held` frame written to the answer.
 pub(crate) const HOLD: Duration = Duration::from_secs(300);
@@ -128,6 +132,9 @@ pub(crate) struct Core {
     held: usize,
     next_id: u64,
     last_frame: Instant,
+    /// When the comparison of the helper binary that is still running was
+    /// asked for.
+    helper_pending: Option<Instant>,
     heartbeats: u64,
     draining: bool,
     /// The `spooled` frame that waits for its `spool-ack`.
@@ -155,6 +162,7 @@ impl Core {
             held: 0,
             next_id: 1,
             last_frame: now,
+            helper_pending: None,
             heartbeats: 0,
             draining: false,
             spool_sent: None,
@@ -177,7 +185,10 @@ impl Core {
             State::New | State::Queued | State::Evaluating => call.read_at + EVALUATION,
             State::Held { since } => since + HOLD,
         });
-        calls.fold(self.last_frame + LOSS, Instant::min)
+        let helper = self.helper_pending.map(|since| since + HELPER_CHECK);
+        calls
+            .chain(helper)
+            .fold(self.last_frame + LOSS, Instant::min)
     }
 
     /// A frame from the desktop, read at `now`.
@@ -217,7 +228,7 @@ impl Core {
                 }
                 self.out
                     .push(Output::Desktop(ToDesktop::Heartbeat { seq: seq.0 }));
-                self.out.push(Output::CheckHelper);
+                self.ask_helper_check(now);
                 self.heartbeats += 1;
                 if self.heartbeats.is_multiple_of(DRAIN_EVERY) {
                     self.drain();
@@ -441,6 +452,20 @@ impl Core {
         }
     }
 
+    /// One comparison of the helper binary at a time: a heartbeat asks for
+    /// the next one when the last has finished.
+    fn ask_helper_check(&mut self, now: Instant) {
+        if self.helper_pending.is_none() {
+            self.helper_pending = Some(now);
+            self.out.push(Output::CheckHelper);
+        }
+    }
+
+    /// The comparison of the helper binary finished and found it unchanged.
+    pub(crate) fn helper_checked(&mut self) {
+        self.helper_pending = None;
+    }
+
     /// The worker's result for call `id`, made with snapshot `revision`.
     pub(crate) fn evaluated(
         &mut self,
@@ -519,6 +544,12 @@ impl Core {
         }
         if now.saturating_duration_since(self.last_frame) >= LOSS {
             self.exit(Exit::Error("heartbeat-lost"));
+            return;
+        }
+        if let Some(since) = self.helper_pending
+            && now.saturating_duration_since(since) >= HELPER_CHECK
+        {
+            self.exit(Exit::Error("helper-changed"));
             return;
         }
         let expired: Vec<(u64, Reason)> = self

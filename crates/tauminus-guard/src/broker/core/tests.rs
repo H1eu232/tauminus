@@ -61,6 +61,9 @@ struct Rig {
     core: Core,
     now: Instant,
     next_conn: ConnId,
+    /// The helper watch never reports a comparison. Off by default: the
+    /// watch answers each request at once.
+    helper_stalled: bool,
 }
 
 impl Rig {
@@ -70,6 +73,7 @@ impl Rig {
             core: Core::new(now, hello()),
             now,
             next_conn: 1,
+            helper_stalled: false,
         };
         rig.desktop(FromDesktop::Hello { protocol: Num(1) });
         rig.desktop(policy(1));
@@ -80,7 +84,11 @@ impl Rig {
 
     fn desktop(&mut self, frame: FromDesktop) -> Vec<Output> {
         self.core.desktop(self.now, frame);
-        self.core.take()
+        let outputs = self.core.take();
+        if !self.helper_stalled && asks_for_a_helper_check(&outputs) > 0 {
+            self.core.helper_checked();
+        }
+        outputs
     }
 
     fn advance(&mut self, by: Duration) -> Vec<Output> {
@@ -448,6 +456,66 @@ fn a_probe_at_the_loss_deadline_gives_no_allow() {
         session: None,
     });
     assert_eq!(exit(&outputs), Some(Exit::Error("heartbeat-lost")));
+    assert_eq!(reply(&outputs, conn), None);
+}
+
+fn asks_for_a_helper_check(outputs: &[Output]) -> usize {
+    outputs
+        .iter()
+        .filter(|output| matches!(output, Output::CheckHelper))
+        .count()
+}
+
+fn beat(rig: &mut Rig, seq: u64) -> Vec<Output> {
+    rig.desktop(FromDesktop::Heartbeat {
+        seq: Num(seq),
+        revision: Num(1),
+    })
+}
+
+#[test]
+fn a_helper_comparison_that_never_finishes_ends_the_broker() {
+    let mut rig = Rig::new();
+    rig.helper_stalled = true;
+    let (held_conn, _) = rig.hold();
+    assert_eq!(asks_for_a_helper_check(&beat(&mut rig, 1)), 1);
+    // The desktop keeps sending heartbeats, so only the comparison is late.
+    let step = Duration::from_secs(1);
+    for second in 2..6 {
+        rig.now += step;
+        assert_eq!(asks_for_a_helper_check(&beat(&mut rig, second)), 0);
+        assert!(rig.advance(Duration::ZERO).is_empty());
+    }
+    rig.now += step.checked_sub(Duration::from_millis(1)).unwrap();
+    assert!(rig.advance(Duration::ZERO).is_empty());
+    let outputs = rig.advance(Duration::from_millis(1));
+    assert_eq!(exit(&outputs), Some(Exit::Error("helper-changed")));
+    assert_eq!(reply(&outputs, held_conn), None);
+    assert!(rig.core.exited());
+}
+
+#[test]
+fn a_finished_helper_comparison_clears_the_deadline_and_the_next_heartbeat_asks_again() {
+    let mut rig = Rig::new();
+    rig.helper_stalled = true;
+    assert_eq!(asks_for_a_helper_check(&beat(&mut rig, 1)), 1);
+    rig.core.helper_checked();
+    rig.now += HELPER_CHECK;
+    assert!(rig.advance(Duration::ZERO).is_empty());
+    assert_eq!(asks_for_a_helper_check(&beat(&mut rig, 2)), 1);
+}
+
+#[test]
+fn a_clean_verdict_at_the_helper_deadline_gives_no_allow() {
+    let mut rig = Rig::new();
+    rig.helper_stalled = true;
+    let (conn, outputs) = rig.request(check(&key(1), CLEAN));
+    let (id, revision, verdict) = evaluate(outputs);
+    assert_eq!(asks_for_a_helper_check(&beat(&mut rig, 1)), 1);
+    rig.now += HELPER_CHECK;
+    rig.core.evaluated(rig.now, id, revision, Ok(&verdict));
+    let outputs = rig.core.take();
+    assert_eq!(exit(&outputs), Some(Exit::Error("helper-changed")));
     assert_eq!(reply(&outputs, conn), None);
 }
 
