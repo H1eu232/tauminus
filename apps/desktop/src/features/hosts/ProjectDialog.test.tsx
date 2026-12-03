@@ -296,11 +296,30 @@ describe("ProjectDialog", () => {
     held.get("/home/me/code")?.();
     await expect.element(folders("/home/me/code")).toBeVisible();
     await expect.element(pathField()).toHaveValue("/home/me/code/web");
-    // Opening a folder with nothing typed since still fills the field.
-    await option("app").dblClick();
+    // Focus stays where the user typed, past the frame a row would take it.
+    await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 50)));
+    await expect.element(pathField()).toHaveFocus();
+    // Opening from the keyboard with focus still in the list keeps it there.
+    option("app").element().focus();
+    await userEvent.keyboard("{Enter}");
     await expect.poll(() => held.has("/home/me/code/app")).toBe(true);
     held.get("/home/me/code/app")?.();
+    await expect.element(folders("/home/me/code/app")).toBeVisible();
+    await expect.element(option("This folder")).toHaveFocus();
     await expect.element(pathField()).toHaveValue("/home/me/code/app");
+  });
+
+  it("names the project that uses the opened folder on its This folder row", async () => {
+    const { app, web } = await setup();
+    await open(app, { kind: "add", host: web });
+    await option("api").dblClick();
+    await expect.element(folders("/srv/api")).toBeVisible();
+    await expect
+      .element(option("This folder"))
+      .toHaveAccessibleDescription("/srv/api (Project api)");
+    await page.getByRole("button", { name: "Up one folder" }).click();
+    await expect.element(folders("/srv")).toBeVisible();
+    await expect.element(option("This folder")).toHaveAccessibleDescription("/srv");
   });
 
   it("shows hidden characters in a folder name as text", async () => {

@@ -548,6 +548,8 @@ function FolderBrowser({
     list.current?.querySelector<HTMLElement>(`[data-row="${index}"]`)?.focus();
   };
 
+  const inList = () => list.current?.contains(document.activeElement) ?? false;
+
   const go = (path: string | null, navigated: boolean) => {
     setListing({ kind: "loading", at: path, ...(view && { view }) });
     load(path, navigated, false);
@@ -556,14 +558,21 @@ function FolderBrowser({
   function load(path: string | null, navigated: boolean, fallback: boolean): void {
     const ask = ++asked.current;
     const edits = typed();
-    const refocus = list.current?.contains(document.activeElement) ?? false;
+    // Focus follows the listing only while it stays in the list: a user who
+    // moved to the path field and types there keeps the caret.
+    const refocus = inList();
     store.browse(host, path).then(
       (next) => {
         if (ask !== asked.current) return;
         setListing({ kind: "ready", view: next });
         setActive(0);
         onListed(next, navigated && typed() === edits);
-        if (refocus) requestAnimationFrame(() => focusRow(0));
+        if (refocus && inList()) {
+          requestAnimationFrame(() => {
+            // The row that held focus may be gone with the old rows.
+            if (inList() || document.activeElement === document.body) focusRow(0);
+          });
+        }
       },
       (failure: unknown) => {
         if (ask !== asked.current) return;
@@ -772,7 +781,11 @@ function FolderBrowser({
             active={active === 0}
             selected={selected === view.path}
             name="This folder"
-            note={displayName(view.path)}
+            note={
+              view.project
+                ? `${displayName(view.path)} (Project ${displayName(view.project.name)})`
+                : displayName(view.path)
+            }
           />
         )}
         {folders.map((folder, i) => {
@@ -786,7 +799,10 @@ function FolderBrowser({
               selected={path !== null && selected === path}
               denied={denied}
               name={displayName(folder.name)}
-              note={denied ?? (folder.project ? `Project ${folder.project.name}` : undefined)}
+              note={
+                denied ??
+                (folder.project ? `Project ${displayName(folder.project.name)}` : undefined)
+              }
               opens={path !== null}
             />
           );
