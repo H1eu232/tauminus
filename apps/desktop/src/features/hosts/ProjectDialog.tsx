@@ -4,12 +4,16 @@
 // Add project, Change path and Rename. A project is a folder on a host: the
 // dialog lists the host's folders one opened folder at a time, and checks a
 // typed path with the backend before anything is saved. The webview sends
-// only a host id and a path; the backend lists and checks over SFTP or the
-// local file system and never builds a command from them.
+// only a host id and a path; the backend lists over SFTP or the local file
+// system, and runs no command the webview wrote.
 
 import {
+  type FocusEvent,
   type FormEvent,
   type KeyboardEvent,
+  memo,
+  type MouseEvent,
+  type SyntheticEvent,
   useEffect,
   useEffectEvent,
   useId,
@@ -25,13 +29,16 @@ import { Dialog } from "@/design/Dialog.tsx";
 import { Field, TextInput } from "@/design/Field.tsx";
 import { ArrowUp, ChevronRight, Folder, Locked, Offline } from "@/design/icons.tsx";
 import { Select, type SelectOption } from "@/design/Select.tsx";
+import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
 import {
+  type AnswerSpec,
   type BrowseView,
   type CheckFor,
   type FamilyView,
   type FolderView,
   type PathCheckView,
   type ProjectView,
+  type PromptKind,
   SessionCommandError,
   errorField,
 } from "@/ipc/index.ts";
@@ -43,10 +50,12 @@ import {
   CHECK_DELAY_MS,
   type FieldWords,
   checkWords,
+  displayName,
   examplePath,
   familyOfText,
   parentOf,
   projectNameFrom,
+  skippedLinksWords,
 } from "./project-dialog.ts";
 import { hostKey } from "./tree-state.ts";
 
@@ -159,6 +168,8 @@ function RenameDialog({
 interface Verdict {
   readonly host: string | null;
   readonly text: string;
+  /** The logins made in the dialog before it was asked. */
+  readonly round: number;
   readonly answer: { readonly view: PathCheckView } | { readonly failed: string };
 }
 
@@ -186,6 +197,18 @@ function FolderDialog({
   const [errors, setErrors] = useState<{ path?: string; name?: string; form?: string }>({});
   const formId = useId();
   const hostLabelId = useId();
+  // Edits typed in the path field: a listing that lands after one leaves
+  // the typed path alone.
+  const typing = useRef(0);
+  // Logins made with Reconnect: a check from before one is stale.
+  const [connected, setConnected] = useState(0);
+  const [prompt, setPrompt] = useState<
+    { readonly prompt: PromptKind; readonly answer: (answer: AnswerSpec) => void } | undefined
+  >();
+  // A login question left open when the dialog closes is declined, so the
+  // login ends instead of waiting for its timeout.
+  const promptOpen = useRef<((answer: AnswerSpec) => void) | undefined>(undefined);
+  useEffect(() => () => promptOpen.current?.({ kind: "cancel" }), []);
 
   const saved = hosts.find((h) => h.id === host);
   const hostLabel = host === null ? THIS_COMPUTER : (saved?.label ?? host);
@@ -207,10 +230,12 @@ function FolderDialog({
     const timer = setTimeout(() => {
       store.checkPath(target, text).then(
         (view) => {
-          if (ask === asked.current) setVerdict({ host, text, answer: { view } });
+          if (ask === asked.current) setVerdict({ host, text, round: connected, answer: { view } });
         },
         (failure: unknown) => {
-          if (ask === asked.current) setVerdict({ host, text, answer: { failed: bare(failure) } });
+          if (ask === asked.current) {
+            setVerdict({ host, text, round: connected, answer: { failed: bare(failure) } });
+          }
         },
       );
     }, CHECK_DELAY_MS);
@@ -218,10 +243,10 @@ function FolderDialog({
       clearTimeout(timer);
       asked.current += 1;
     };
-  }, [changingId, host, text, telnet, store]);
+  }, [changingId, host, text, telnet, store, connected]);
 
   const answer = text.trim()
-    ? verdict?.host === host && verdict.text === text
+    ? verdict?.host === host && verdict.text === text && verdict.round === connected
       ? verdict.answer
       : undefined
     : ({ view: { kind: "invalid", reason: "empty", message: "" } } as const);
@@ -261,6 +286,32 @@ function FolderDialog({
     setText(path);
     setTouched(true);
     setErrors({});
+  };
+
+  // Logs in to `to` with its questions shown here; a browse never asks.
+  const connect = async (to: string): Promise<void> => {
+    try {
+      await store.connect(
+        to,
+        (question, withdrawn) =>
+          new Promise<AnswerSpec>((resolve) => {
+            const respond = (reply: AnswerSpec) => {
+              promptOpen.current = undefined;
+              setPrompt(undefined);
+              resolve(reply);
+            };
+            promptOpen.current = respond;
+            withdrawn?.addEventListener("abort", () => respond({ kind: "cancel" }), {
+              once: true,
+            });
+            setPrompt({ prompt: question, answer: respond });
+          }),
+      );
+      setConnected((n) => n + 1);
+    } finally {
+      promptOpen.current = undefined;
+      setPrompt(undefined);
+    }
   };
 
   const openProject = (id: string) => {
@@ -332,103 +383,112 @@ function FolderDialog({
         </>
       }
     >
-      <form id={formId} className="flex flex-col gap-3" onSubmit={(e) => void submit(e)}>
-        {!changing && (
-          <div className="tm-field">
-            <span id={hostLabelId} className="tm-field-label">
-              Host
-            </span>
-            <Select
-              aria-labelledby={hostLabelId}
-              value={host ?? LOCAL}
-              options={options}
-              onChange={(value) => {
-                setHost(value === LOCAL ? null : value);
-                setListed(undefined);
-                setText("");
-                setTouched(false);
-                setTypedName(undefined);
-                setErrors({});
+      <div className="relative">
+        <form id={formId} className="flex flex-col gap-3" onSubmit={(e) => void submit(e)}>
+          {!changing && (
+            <div className="tm-field">
+              <span id={hostLabelId} className="tm-field-label">
+                Host
+              </span>
+              <Select
+                aria-labelledby={hostLabelId}
+                value={host ?? LOCAL}
+                options={options}
+                onChange={(value) => {
+                  setHost(value === LOCAL ? null : value);
+                  setListed(undefined);
+                  setText("");
+                  setTouched(false);
+                  setTypedName(undefined);
+                  setErrors({});
+                }}
+              />
+            </div>
+          )}
+          {telnet ? null : (
+            <FolderBrowser
+              key={host ?? LOCAL}
+              store={store}
+              host={host}
+              hostLabel={hostLabel}
+              start={changing ? changing.path : null}
+              selected={okPath ?? text}
+              typed={() => typing.current}
+              connect={host === null ? null : connect}
+              onListed={(view, navigated) => {
+                setListed(view.family);
+                if (navigated) pick(view.path);
               }}
-            />
-          </div>
-        )}
-        {telnet ? null : (
-          <FolderBrowser
-            key={host ?? LOCAL}
-            store={store}
-            host={host}
-            hostLabel={hostLabel}
-            start={changing ? changing.path : null}
-            selected={okPath ?? text}
-            onListed={(view, navigated) => {
-              setListed(view.family);
-              if (navigated) pick(view.path);
-            }}
-            onPick={pick}
-          />
-        )}
-        <Field
-          label="Folder"
-          error={
-            pathError &&
-            (takenBy && !errors.path ? (
-              <>
-                {pathError}.{" "}
-                <button
-                  type="button"
-                  className="underline underline-offset-2"
-                  onClick={() => openProject(takenBy)}
-                >
-                  Open it
-                </button>
-              </>
-            ) : (
-              pathError
-            ))
-          }
-          hint={
-            !pathError && current?.words.kind === "ok"
-              ? current.words.hint
-              : !pathError && text.trim() && !current
-                ? "Checking…"
-                : undefined
-          }
-        >
-          {(control) => (
-            <TextInput
-              {...control}
-              data-autofocus
-              className="font-mono"
-              spellCheck={false}
-              autoComplete="off"
-              value={text}
-              placeholder={examplePath(family)}
-              onChange={(e) => pick(e.target.value)}
+              onPick={pick}
             />
           )}
-        </Field>
-        {!changing && (
-          <Field label="Name" error={errors.name}>
+          <Field
+            label="Folder"
+            error={
+              pathError &&
+              (takenBy && !errors.path ? (
+                <>
+                  {pathError}.{" "}
+                  <button
+                    type="button"
+                    className="underline underline-offset-2"
+                    onClick={() => openProject(takenBy)}
+                  >
+                    Open it
+                  </button>
+                </>
+              ) : (
+                pathError
+              ))
+            }
+            hint={
+              !pathError && current?.words.kind === "ok"
+                ? current.words.hint
+                : !pathError && text.trim() && !current
+                  ? "Checking…"
+                  : undefined
+            }
+          >
             {(control) => (
               <TextInput
                 {...control}
-                value={name}
-                placeholder="Folder name"
+                data-autofocus
+                className="font-mono"
+                spellCheck={false}
+                autoComplete="off"
+                value={text}
+                placeholder={examplePath(family)}
                 onChange={(e) => {
-                  setTypedName(e.target.value);
-                  setErrors({});
+                  typing.current += 1;
+                  pick(e.target.value);
                 }}
               />
             )}
           </Field>
-        )}
-        {errors.form && (
-          <p role="alert" className="text-error">
-            {errors.form}
-          </p>
-        )}
-      </form>
+          {!changing && (
+            <Field label="Name" error={errors.name}>
+              {(control) => (
+                <TextInput
+                  {...control}
+                  value={name}
+                  placeholder="Folder name"
+                  onChange={(e) => {
+                    setTypedName(e.target.value);
+                    setErrors({});
+                  }}
+                />
+              )}
+            </Field>
+          )}
+          {errors.form && (
+            <p role="alert" className="text-error">
+              {errors.form}
+            </p>
+          )}
+        </form>
+        {/* Outside the form: the prompt has a form of its own. */}
+        {prompt && <PromptDialog prompt={prompt.prompt} onAnswer={prompt.answer} />}
+      </div>
     </Dialog>
   );
 }
@@ -436,14 +496,20 @@ function FolderDialog({
 type Listing =
   | { readonly kind: "loading"; readonly view?: BrowseView; readonly at: string | null }
   | { readonly kind: "ready"; readonly view: BrowseView; readonly note?: string }
-  | { readonly kind: "offline"; readonly at: string | null; readonly message: string }
+  | {
+      readonly kind: "offline";
+      readonly at: string | null;
+      readonly message: string;
+      readonly connecting?: boolean;
+    }
   | { readonly kind: "failed"; readonly at: string | null; readonly message: string };
 
 /**
  * The folders of one opened folder, as a listbox. Up and Down move, Home
  * and End jump, a click or Space picks a folder, a double click or Enter
  * opens it, Backspace goes up. One listing is asked at a time; only the
- * last one asked lands.
+ * last one asked lands. A listing that lands after the path was typed in
+ * does not replace it.
  */
 function FolderBrowser({
   store,
@@ -451,6 +517,8 @@ function FolderBrowser({
   hostLabel,
   start,
   selected,
+  typed,
+  connect,
   onListed,
   onPick,
 }: {
@@ -460,6 +528,11 @@ function FolderBrowser({
   /** The project's own path for Change path (its parent opens); `null` for the host's home. */
   start: string | null;
   selected: string;
+  /** How many edits the path field has had. */
+  typed: () => number;
+  /** Logs in to the saved host, asking what it needs; `null` on This computer. */
+  connect: ((host: string) => Promise<void>) | null;
+  /** `navigated`: the user opened this folder and typed nothing since. */
   onListed: (view: BrowseView, navigated: boolean) => void;
   onPick: (path: string) => void;
 }) {
@@ -482,25 +555,30 @@ function FolderBrowser({
 
   function load(path: string | null, navigated: boolean, fallback: boolean): void {
     const ask = ++asked.current;
+    const edits = typed();
     const refocus = list.current?.contains(document.activeElement) ?? false;
     store.browse(host, path).then(
       (next) => {
         if (ask !== asked.current) return;
         setListing({ kind: "ready", view: next });
         setActive(0);
-        onListed(next, navigated);
+        onListed(next, navigated && typed() === edits);
         if (refocus) requestAnimationFrame(() => focusRow(0));
       },
       (failure: unknown) => {
         if (ask !== asked.current) return;
         const message = bare(failure);
-        if (failure instanceof SessionCommandError && failure.code === "unavailable") {
+        const code = failure instanceof SessionCommandError ? failure.code : undefined;
+        if (code === "unavailable" && host !== null) {
           setListing({ kind: "offline", at: path, message });
+        } else if (code === "timed_out") {
+          // Slow, not gone: the same listing may work when tried again.
+          setListing({ kind: "failed", at: path, message });
         } else if (fallback) {
           load(null, false, false);
         } else if (view && path !== null) {
           setRefused((was) => new Map(was).set(path, message));
-          setListing({ kind: "ready", view, note: `Cannot open ${path}: ${message}` });
+          setListing({ kind: "ready", view, note: `Cannot open ${displayName(path)}: ${message}` });
         } else {
           setListing({ kind: "failed", at: path, message });
         }
@@ -522,14 +600,32 @@ function FolderBrowser({
     };
   }, []);
 
+  // Logs in with the questions shown, then lists again. Browsing alone
+  // never asks, so a host that needs a password stays offline until this.
+  const reconnect = (at: string | null) => {
+    if (host === null || connect === null) return;
+    const ask = asked.current;
+    setListing({ kind: "offline", at, message: "", connecting: true });
+    connect(host).then(
+      () => {
+        if (ask === asked.current) go(at, false);
+      },
+      (failure: unknown) => {
+        if (ask === asked.current) setListing({ kind: "offline", at, message: bare(failure) });
+      },
+    );
+  };
+
   if (listing.kind === "offline") {
     return (
       <div className="flex items-center gap-2 rounded-lg border border-line bg-surface-2 p-3 text-muted">
         <Offline className="shrink-0" />
         <p role="alert" className="flex-1">
-          Cannot browse folders on {hostLabel}: {listing.message}
+          {listing.connecting
+            ? `Connecting to ${hostLabel}…`
+            : `Cannot browse folders on ${hostLabel}: ${listing.message}`}
         </p>
-        <Button size="sm" onClick={() => go(listing.at, false)}>
+        <Button size="sm" busy={listing.connecting ?? false} onClick={() => reconnect(listing.at)}>
           Reconnect
         </Button>
       </div>
@@ -558,6 +654,35 @@ function FolderBrowser({
   const keys = uniqueKeys(folders.map((folder) => folder.name));
   const count = folders.length + (view ? 1 : 0);
 
+  // The path a row picks or opens, or null for a denied row.
+  const usableAt = (index: number): string | null => {
+    if (!view) return null;
+    if (index === 0) return view.path;
+    const folder = folders[index - 1];
+    return folder && deniedOf(folder) === null ? folder.path : null;
+  };
+  // The rows take no handlers of their own: the listbox handles each event
+  // for the row it came from (rowOf), so a keystroke re-renders only the
+  // rows whose state changed, not all 5 001.
+  const onClick = (event: MouseEvent<HTMLDivElement>) => {
+    const index = rowOf(event);
+    if (index === null) return;
+    const path = usableAt(index);
+    if (path === null) return;
+    if (index > 0 && event.target instanceof Element && event.target.closest("[data-open]")) {
+      go(path, true);
+    } else onPick(path);
+  };
+  const onDoubleClick = (event: MouseEvent<HTMLDivElement>) => {
+    const index = rowOf(event);
+    const path = index === null || index === 0 ? null : usableAt(index);
+    if (path !== null) go(path, true);
+  };
+  const onFocus = (event: FocusEvent<HTMLDivElement>) => {
+    const index = rowOf(event);
+    if (index !== null) setActive(index);
+  };
+
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (!view || event.altKey || event.ctrlKey || event.metaKey) return;
     const move = (to: number) => {
@@ -566,8 +691,7 @@ function FolderBrowser({
       setActive(next);
       focusRow(next);
     };
-    const folder = active > 0 ? folders[active - 1] : undefined;
-    const usable = folder && deniedOf(folder) === null ? folder.path : null;
+    const usable = active > 0 ? usableAt(active) : null;
     switch (event.key) {
       case "ArrowDown":
         return move(active + 1);
@@ -623,7 +747,7 @@ function FolderBrowser({
                 {...(i === all.length - 1 && { "aria-current": "location" as const })}
                 onClick={() => go(crumb.path, true)}
               >
-                {crumb.name}
+                {displayName(crumb.name)}
               </button>
             </span>
           ))}
@@ -634,21 +758,21 @@ function FolderBrowser({
         // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- a <select> cannot show a folder's reason and note
         role="listbox"
         tabIndex={-1}
-        aria-label={view ? `Folders in ${view.path}` : "Folders"}
+        aria-label={view ? `Folders in ${displayName(view.path)}` : "Folders"}
         aria-busy={loading || undefined}
         className="h-[220px] overflow-y-auto p-1 outline-none"
+        onClick={onClick}
+        onDoubleClick={onDoubleClick}
+        onFocus={onFocus}
+        onKeyDown={onKeyDown}
       >
         {view && (
           <Row
             index={0}
             active={active === 0}
             selected={selected === view.path}
-            icon={<Folder />}
             name="This folder"
-            note={view.path}
-            onFocus={() => setActive(0)}
-            onClick={() => onPick(view.path)}
-            onKeyDown={onKeyDown}
+            note={displayName(view.path)}
           />
         )}
         {folders.map((folder, i) => {
@@ -661,13 +785,9 @@ function FolderBrowser({
               active={active === i + 1}
               selected={path !== null && selected === path}
               denied={denied}
-              icon={denied === null ? <Folder /> : <Locked />}
-              name={folder.name}
+              name={displayName(folder.name)}
               note={denied ?? (folder.project ? `Project ${folder.project.name}` : undefined)}
-              onFocus={() => setActive(i + 1)}
-              onClick={() => path !== null && onPick(path)}
-              onKeyDown={onKeyDown}
-              onOpen={path === null ? undefined : () => go(path, true)}
+              opens={path !== null}
             />
           );
         })}
@@ -689,6 +809,7 @@ function FolderBrowser({
         {view && !view.complete && (
           <p>This folder holds too many entries to list them all. Type the path to use one.</p>
         )}
+        {view && view.linksSkipped > 0 && <p>{skippedLinksWords(view.linksSkipped)}</p>}
         {note && (
           <p role="alert" className="text-error">
             {note}
@@ -699,30 +820,30 @@ function FolderBrowser({
   );
 }
 
-function Row({
+/** The index of the row an event came from, or `null` outside the rows. */
+function rowOf(event: SyntheticEvent): number | null {
+  const row = event.target instanceof Element ? event.target.closest("[data-row]") : null;
+  return row ? Number(row.getAttribute("data-row")) : null;
+}
+
+/** One option of the folder list. Props are plain values, so a row
+ * re-renders only when its own state changes. */
+const Row = memo(function Row({
   index,
   active,
   selected,
   denied = null,
-  icon,
   name,
   note,
-  onFocus,
-  onClick,
-  onKeyDown,
-  onOpen,
+  opens = false,
 }: {
   index: number;
   active: boolean;
   selected: boolean;
   denied?: string | null;
-  icon: React.ReactNode;
   name: string;
   note?: string | undefined;
-  onFocus: () => void;
-  onClick: () => void;
-  onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
-  onOpen?: (() => void) | undefined;
+  opens?: boolean;
 }) {
   const noteId = useId();
   return (
@@ -740,32 +861,25 @@ function Row({
         selected ? "bg-select text-foreground" : "text-text-2",
         denied !== null && "text-faint",
       )}
-      onFocus={onFocus}
-      onClick={onClick}
-      onKeyDown={onKeyDown}
-      onDoubleClick={onOpen}
     >
-      <span className="shrink-0 text-muted">{icon}</span>
+      <span className="shrink-0 text-muted">{denied === null ? <Folder /> : <Locked />}</span>
       <span className="min-w-0 flex-1 truncate whitespace-pre">{name}</span>
       {note && (
         <small id={noteId} className="max-w-[50%] shrink-0 truncate text-xs text-faint">
           {note}
         </small>
       )}
-      {onOpen && (
+      {opens && (
         // For the pointer only: Enter opens the row from the keyboard.
         <span
           aria-hidden="true"
+          data-open=""
           data-tip={`Open ${name}`}
           className="grid size-[22px] shrink-0 place-items-center rounded text-faint hover:bg-hover hover:text-foreground"
-          onClick={(e) => {
-            e.stopPropagation();
-            onOpen();
-          }}
         >
           <ChevronRight className="size-3" />
         </span>
       )}
     </div>
   );
-}
+});

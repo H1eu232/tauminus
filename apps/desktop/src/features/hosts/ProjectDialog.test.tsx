@@ -13,8 +13,9 @@ import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeLayout } from "@/ipc/fake-layout.ts";
 import { type FakeFolder, type FakeProjects, fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
+import { paneIds } from "@/features/workspace/layout.ts";
 import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
-import type { ProjectView, ProjectsClient } from "@/ipc/index.ts";
+import { type ProjectView, type ProjectsClient, SessionCommandError } from "@/ipc/index.ts";
 
 import { HostsPanel } from "./HostsPanel.tsx";
 import { ProjectDialog, type ProjectDialogMode, TELNET_NO_FOLDERS } from "./ProjectDialog.tsx";
@@ -33,6 +34,10 @@ interface Options {
   windows?: boolean;
   /** web cannot be reached. */
   down?: boolean;
+  /** web's login asks for a password. */
+  password?: boolean;
+  /** Collects the folder each local shell starts in. */
+  started?: (string | null)[];
   /** Wraps the projects client, such as to hold its answers. */
   wrap?: (client: ProjectsClient) => ProjectsClient;
   /** Counts each session close. */
@@ -70,13 +75,24 @@ async function setup(options: Options = {}): Promise<Setup> {
     homes: { [web]: root },
     ...(options.windows && { windowsHosts: [web] }),
   });
+  const started = options.started;
   const { added: api } = await projects.add({
     host: web,
     path: options.windows ? "C:\\Srv\\api" : "/srv/api",
     name: "api",
   });
   if (options.down) projects.setReachable(web, false);
-  const sessions = fakeSessionsOver(projects);
+  if (options.password) projects.requirePassword(web);
+  const over = fakeSessionsOver(projects);
+  const sessions: typeof over = started
+    ? {
+        ...over,
+        async open(spec, size, events) {
+          if (spec.kind === "local") started.push(projects.shellFolder(spec.project));
+          return over.open(spec, size, events);
+        },
+      }
+    : over;
   const closes = options.closes;
   const app = new AppShell({
     sessions: closes
@@ -187,6 +203,123 @@ describe("ProjectDialog", () => {
     await reconnect.click();
     await expect.element(folders("/srv")).toBeVisible();
     await expect.element(option("app")).toBeVisible();
+  });
+
+  it("reconnects a host whose login asks for a password, then lists and checks again", async () => {
+    const { app, web, projects } = await setup({ password: true });
+    await open(app, { kind: "add", host: web });
+    await expect
+      .element(page.getByText(/^Cannot browse folders on web: /u))
+      .toHaveAttribute("role", "alert");
+    await pathField().fill("/srv/app");
+    await expect
+      .element(pathField())
+      .toHaveAccessibleDescription(/^Cannot check the folder: web is not connected/u);
+    // Browsing and checking never asked: only Reconnect does.
+    expect(projects.prompts()).toHaveLength(0);
+
+    await page.getByRole("button", { name: "Reconnect" }).click();
+    const password = page.getByLabelText("Password", { exact: true });
+    await expect.element(password).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    await expect
+      .element(page.getByText("Cannot browse folders on web: the login was cancelled"))
+      .toBeVisible();
+    await expect.element(page.getByRole("dialog", { name: "Add project" })).toBeVisible();
+
+    await page.getByRole("button", { name: "Reconnect" }).click();
+    await password.fill("secret");
+    await userEvent.keyboard("{Enter}");
+    await expect.element(folders("/srv")).toBeVisible();
+    await expect.element(option("app")).toBeVisible();
+    expect(projects.prompts()).toEqual([
+      { kind: "password", endpoint: `ops@${web}` },
+      { kind: "password", endpoint: `ops@${web}` },
+    ]);
+    await expect
+      .element(pathField())
+      .toHaveAccessibleDescription("Folder found on web and readable");
+  });
+
+  it("calls a slow host slow, offers Try again, and never Reconnect", async () => {
+    const { app, web, projects } = await setup();
+    projects.setSlow(web, true);
+    await open(app, { kind: "add", host: web });
+    await expect
+      .element(page.getByText("Cannot list folders on web: the host did not answer in time"))
+      .toHaveAttribute("role", "alert");
+    await expect.element(page.getByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
+    await pathField().fill("/srv/app");
+    await expect
+      .element(pathField())
+      .toHaveAccessibleDescription(
+        "Cannot check the folder: web did not answer in time. Edit the path to try again",
+      );
+    projects.setSlow(web, false);
+    await page.getByRole("button", { name: "Try again" }).click();
+    await expect.element(folders("/srv")).toBeVisible();
+  });
+
+  it("offers Try again, not Reconnect, when This computer cannot be listed", async () => {
+    const { app } = await setup({
+      wrap: (client) => ({
+        ...client,
+        browse: async () => {
+          throw new SessionCommandError({ code: "unavailable", message: "no file system" });
+        },
+      }),
+    });
+    await open(app, { kind: "add", host: null });
+    await expect
+      .element(page.getByText("Cannot list folders on This computer: no file system"))
+      .toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Try again" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
+  });
+
+  it("keeps a path typed while a folder was still opening", async () => {
+    const held = new Map<string, () => void>();
+    const { app } = await setup({
+      wrap: (client) => ({
+        ...client,
+        browse: async (host, path) => {
+          const view = await client.browse(host, path);
+          if (path === null) return view;
+          return new Promise<typeof view>((resolve) => held.set(path, () => resolve(view)));
+        },
+      }),
+    });
+    await open(app, { kind: "add", host: null });
+    await option("code").dblClick();
+    await expect.poll(() => held.size).toBe(1);
+    await pathField().fill("/home/me/code/web");
+    held.get("/home/me/code")?.();
+    await expect.element(folders("/home/me/code")).toBeVisible();
+    await expect.element(pathField()).toHaveValue("/home/me/code/web");
+    // Opening a folder with nothing typed since still fills the field.
+    await option("app").dblClick();
+    await expect.poll(() => held.has("/home/me/code/app")).toBe(true);
+    held.get("/home/me/code/app")?.();
+    await expect.element(pathField()).toHaveValue("/home/me/code/app");
+  });
+
+  it("shows hidden characters in a folder name as text", async () => {
+    const { app } = await setup({
+      folders: () => [{ host: null, path: "/home/me/invoice\u202Etxt.exe" }],
+    });
+    await open(app, { kind: "add", host: null });
+    const row = option("invoice\\u{202E}txt.exe");
+    await expect.element(row).toBeVisible();
+    expect(row.element().textContent).not.toContain("\u202E");
+  });
+
+  it("counts the links a listing did not follow", async () => {
+    const { app, projects } = await setup();
+    projects.setLinksSkipped(null, "/home/me", 3);
+    await open(app, { kind: "add", host: null });
+    await expect
+      .element(page.getByText("3 links were not followed. Type the path to use one."))
+      .toBeVisible();
   });
 
   it("picks on click or Space, opens on double click or Enter, and goes up on Backspace", async () => {
@@ -385,6 +518,42 @@ describe("ProjectDialog", () => {
     expect(moved?.path).toBe("/srv/app");
     expect(app.workspace.getSnapshot().tabs.map((t) => t.id)).toEqual(tabs);
     expect(closes.count).toBe(0);
+  });
+
+  it("changes the path of a project with a shell open, which stays in its folder", async () => {
+    const started: (string | null)[] = [];
+    const closes = { count: 0 };
+    const { app } = await setup({ started, closes });
+    const { added: local } = await app.projects.add({
+      host: null,
+      path: "/home/me/code/app",
+      name: "app",
+    });
+    const project = app.projects.getSnapshot().projects.find((p) => p.id === local.id);
+    if (!project) throw new Error("no project");
+    expect(app.newTerminalIn(project).ok).toBe(true);
+    const tab = app.workspace.getSnapshot().tabs.find((t) => t.project === local.id);
+    if (!tab) throw new Error("no tab");
+    const terminal = app.workspace.terminal(paneIds(tab.root)[0] ?? "");
+    if (!terminal) throw new Error("no terminal");
+    const host = document.createElement("div");
+    document.body.append(host);
+    terminal.attach(host);
+    await expect.poll(() => terminal.getStatus().kind).toBe("running");
+    expect(started).toEqual(["/home/me/code/app"]);
+    await open(app, { kind: "path", project });
+    await option("web").click();
+    await page.getByRole("button", { name: "Save" }).click();
+    expect(app.projects.getSnapshot().projects.find((p) => p.id === local.id)?.path).toBe(
+      "/home/me/code/web",
+    );
+    // The shell was not started again in the new folder: it runs where it began.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(started).toEqual(["/home/me/code/app"]);
+    expect(closes.count).toBe(0);
+    expect(terminal.getStatus().kind).toBe("running");
+    expect(app.workspace.getSnapshot().tabs.find((t) => t.project === local.id)?.id).toBe(tab.id);
+    host.remove();
   });
 
   it("renames a project", async () => {
