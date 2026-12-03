@@ -13,15 +13,13 @@ const screen = (page: Page) => frame(page).focusedScreen;
 test("a dropped connection comes back by itself", async ({ page }) => {
   await page.goto("/");
   await expect(screen(page)).toContainText("$");
-  await sidebar(page).getByRole("button", { name: "New host" }).click();
+  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
   const editor = dialogs(page).named("New host");
   await editor.getByLabel("Name").fill("router");
   await editor.getByLabel("Address").fill("10.0.0.1");
   await editor.getByLabel("Protocol").selectOption("telnet");
   await editor.getByRole("button", { name: "Save" }).click();
-  await sidebar(page)
-    .getByRole("button", { name: /^router/ })
-    .click();
+  await frame(page).connectHost("router");
   await expect(screen(page)).toContainText("Connected to router over Telnet");
   await page.keyboard.type("echo before");
   await page.keyboard.press("Enter");

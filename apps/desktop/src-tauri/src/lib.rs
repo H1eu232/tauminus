@@ -17,6 +17,7 @@ mod host_opens;
 mod hosts;
 mod import;
 mod ipc;
+mod layout;
 mod links;
 mod mosh;
 mod notices;
@@ -113,6 +114,8 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         workspaces::workspace_import_legacy,
         workspaces::workspace_on_close,
         workspaces::workspace_closed,
+        layout::layout_open_branches,
+        layout::layout_save_open_branches,
         triggers::trigger_defaults_save,
         triggers::trigger_pattern_check,
         triggers::trigger_prepare,
@@ -319,6 +322,18 @@ fn manage_workspaces<R: tauri::Runtime>(app: &tauri::App<R>) {
     app.manage(workspaces::CloseGate::default());
 }
 
+/// The device layout in `state.db`: the open branches of the sidebar tree.
+fn manage_layouts<R: tauri::Runtime>(app: &tauri::App<R>) {
+    let store = app.state::<settings::StateDb>().store.clone();
+    app.manage(match store {
+        Ok(state) => layout::LayoutsState::Ready(tauminus_app::layout::DeviceLayouts::new(
+            state,
+            Arc::new(tauminus_store::JsonLayouts),
+        )),
+        Err(why) => layout::LayoutsState::Unavailable(why),
+    });
+}
+
 /// The projects, in `projects.json`. They need the saved hosts to tell a
 /// project whose host is gone, so a damaged `hosts.json` leaves them
 /// unavailable too. A damaged `projects.json` is kept as it is.
@@ -448,6 +463,7 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
         files::apply_settings(book, &app.state::<Arc<tauminus_app::Files>>());
     }
     manage_workspaces(app);
+    manage_layouts(app);
     let vault = open_vault(app, &config_dir);
     manage_projects(
         app,

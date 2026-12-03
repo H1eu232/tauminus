@@ -343,7 +343,10 @@ the guard.
   path A of ADR 0044, and from the process only on path B, where the terminal
   gives no evidence. On path B its activity is therefore Unknown while it
   runs, and Explain status says why. Its guard stays the approval policy of
-  ADR 0038.
+  ADR 0038. Amended 2026-12-02 by
+  [ADR 0045](0045-guard-helper.md#disagreements-with-other-documents): the
+  approval policy alone never runs `Policy`, so Codex is unavailable on a
+  guarded host until a route reaches the guard check (`M6-07`).
 - On another host the flag is passed only after the user's yes for that host
   and project folder. The question lists the hook files of the user and
   project layers with a digest of each. A changed digest or a new file asks

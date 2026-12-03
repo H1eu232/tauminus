@@ -7,7 +7,6 @@
 import { type Page, expect, test } from "@playwright/test";
 import { dialogs, frame } from "./pages/index.ts";
 
-const sidebar = (page: Page) => frame(page).sidebar;
 const vault = (page: Page) => dialogs(page).named("Vault");
 const history = (page: Page) => dialogs(page).named("Command history");
 const screen = (page: Page) => frame(page).focusedScreen;
@@ -40,7 +39,7 @@ async function openHistoryWith(page: Page, command: string) {
 }
 
 async function createVault(page: Page) {
-  await sidebar(page).getByRole("button", { name: "Vault", exact: true }).click();
+  await frame(page).sidebarAction("Vault");
   await vault(page).getByLabel("Master password").fill("correct horse");
   await vault(page).getByLabel("Repeat it").fill("correct horse");
   await vault(page).getByRole("button", { name: "Create vault" }).click();
@@ -78,7 +77,7 @@ test("finds commands by their output, filters by exit, and inserts one", async (
 });
 
 test("a locked vault records but asks to unlock to search", async ({ page }) => {
-  await sidebar(page).getByRole("button", { name: "Vault", exact: true }).click();
+  await frame(page).sidebarAction("Vault");
   await vault(page).getByLabel("Master password").fill("correct horse");
   await vault(page).getByLabel("Repeat it").fill("correct horse");
   await vault(page).getByRole("button", { name: "Create vault" }).click();

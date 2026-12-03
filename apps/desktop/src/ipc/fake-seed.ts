@@ -7,7 +7,7 @@
 // empty start every spec had before.
 
 import type { HostInput, GroupInput } from "./hosts.ts";
-import type { ProjectsClient } from "./projects.ts";
+import type { FakeProjects } from "./fake-projects.ts";
 
 export interface SeedProject {
   /** A seeded host's id, or `null` for This computer. */
@@ -36,17 +36,31 @@ export function readSeed(): Seed | undefined {
 
 /**
  * Projects for the e2e build: This computer's home and, with a seed, its
- * projects. Each seeded folder is declared to exist; `add` runs the same
- * checks as a user's. O(P) for P seeded projects.
+ * projects. The home folder and each seeded folder are declared to exist;
+ * `add` runs the same checks as a user's. One list per seed, shared by
+ * the projects client and the fake sessions. O(P) for P seeded projects.
  */
-export async function fakeSeededProjects(): Promise<ProjectsClient> {
-  const { fakeProjects } = await import("./fake-projects.ts");
+export function fakeSeededProjects(): Promise<FakeProjects> {
   const seed = readSeed();
-  if (!seed) return fakeProjects({ home: "/home/me" });
+  if (seeded === undefined || seeded.seed !== seed) {
+    seeded = { seed, projects: seedProjects(seed) };
+  }
+  return seeded.projects;
+}
+
+/** The list made for the current seed. */
+let seeded: { seed: Seed | undefined; projects: Promise<FakeProjects> } | undefined;
+
+async function seedProjects(seed: Seed | undefined): Promise<FakeProjects> {
+  const { fakeProjects } = await import("./fake-projects.ts");
+  const home = seed?.home ?? "/home/me";
+  const homeFolder = { host: null, path: home };
+  if (!seed) return fakeProjects({ home, folders: [homeFolder] });
   const hostIds = seed.hosts.map((h) => h.id);
   const client = fakeProjects({
-    ...(seed.home === undefined ? { home: "/home/me" } : { home: seed.home, localWindows: true }),
-    folders: seed.projects.map((p) => ({ host: p.host, path: p.path })),
+    home,
+    ...(seed.home === undefined ? {} : { localWindows: true }),
+    folders: [homeFolder, ...seed.projects.map((p) => ({ host: p.host, path: p.path }))],
     hosts: () => hostIds,
   });
   for (const project of seed.projects) {

@@ -9,10 +9,13 @@ import { invoke as __TAURI_INVOKE, Channel } from "@tauri-apps/api/core";
 /** Commands */
 export const commands = {
 	/**
-	 *  Opens a local shell. Output arrives on `on_output`, and `on_exit` fires once
-	 *  when the shell ends.
+	 *  Opens a local shell in the folder of `project`, a project of This
+	 *  computer (`home` for Home). A folder that is gone refuses the shell; it
+	 *  never opens somewhere else. Output arrives on `on_output`, and `on_exit`
+	 *  fires once when the shell ends. Home opens the default shell when the
+	 *  projects cannot be read or no home folder is known.
 	 */
-	sessionOpen: (size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("session_open", { size, onOutput, onExit })),
+	sessionOpen: (project: string, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("session_open", { project, size, onOutput, onExit })),
 	/**  Sends text input: keystrokes, paste, or terminal replies. */
 	sessionWrite: (id: SessionHandle, data: string) => typedError<null, CommandError>(__TAURI_INVOKE("session_write", { id, data })),
 	/**
@@ -164,6 +167,16 @@ export const commands = {
 	workspaceOnClose: (onClose: Channel<null>) => __TAURI_INVOKE<void>("workspace_on_close", { onClose }),
 	/**  The view sent its last change: write it now, and let the window close. */
 	workspaceClosed: () => typedError<null, CommandError>(__TAURI_INVOKE("workspace_closed")),
+	/**
+	 *  The open branches of the sidebar tree on this device. Hosts open and
+	 *  tab lists closed when nothing was saved or the save cannot be read.
+	 */
+	layoutOpenBranches: () => typedError<OpenBranchesSpec, CommandError>(__TAURI_INVOKE("layout_open_branches")),
+	/**
+	 *  Saves the open branches of the sidebar tree on this device. At most 512
+	 *  nodes in `flipped`, none twice.
+	 */
+	layoutSaveOpenBranches: (branches: OpenBranchesSpec) => typedError<null, CommandError>(__TAURI_INVOKE("layout_save_open_branches", { branches })),
 	/**  The sets every session gets, in precedence order. */
 	triggerDefaultsSave: (ids: string[]) => typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_defaults_save", { ids })),
 	/**
@@ -788,6 +801,16 @@ export type ExposedView = {
 	value: string,
 };
 
+export type FailedTabView = {
+	id: string,
+	why: string,
+	/**
+	 *  `true` when saves write the tab back as stored; `false` when the
+	 *  store would refuse it, so the next save drops it.
+	 */
+	kept: boolean,
+};
+
 /**  What a pane may offer at a password prompt. */
 export type FillOfferView = {
 	/**  The identity's name; `null` while the vault is locked. */
@@ -1192,6 +1215,23 @@ export type LoadedWorkspaceView = {
 	missingHosts: string[],
 	/**  Tabs whose saved panes did not read; each holds one unavailable pane. */
 	unreadableTabs: string[],
+	/**
+	 *  Saved tabs that did not load, left out of `workspace`, each with the
+	 *  reason: a tab without a project or a kind, or with one that is not
+	 *  valid. Every save after the load writes the kept ones back as they
+	 *  are and drops the others.
+	 */
+	failedTabs: FailedTabView[],
+};
+
+/**
+ *  Which branches are open: hosts follow `hostsOpen` and tab lists follow
+ *  `projectsOpen`, except the nodes in `flipped`, which take the opposite.
+ */
+export type OpenBranchesSpec = {
+	hostsOpen: boolean,
+	projectsOpen: boolean,
+	flipped: TreeNodeSpec[],
 };
 
 /**
@@ -1431,11 +1471,16 @@ export type S3Input = {
 
 export type SavedTabSpec = {
 	id: string,
+	/**
+	 *  The name the user gave the tab; empty while it is named by what
+	 *  runs in it.
+	 */
 	title: string,
-	/**  The saved host the tab is about, if any. */
-	hostId?: string | null,
-	/**  The project the tab belongs to; absent for a tab of none. */
-	projectId?: string | null,
+	/**  The saved host the tab belongs to; `null` for This computer. */
+	hostId: string | null,
+	/**  The project the tab belongs to; `home` is This computer's Home. */
+	projectId: string,
+	kind: TabKindSpec,
 	folder?: string | null,
 	tree: PaneTreeSpec,
 };
@@ -1682,6 +1727,9 @@ export type SyncStatusView = {
 	last: ReportView | null,
 };
 
+/**  What a tab shows. */
+export type TabKindSpec = "terminal" | "agent" | "preview" | "diff";
+
 export type TabWindowView = {
 	window: number,
 	pane: number,
@@ -1753,6 +1801,9 @@ export type TransferView = {
 };
 
 export type TransportSpec = "ssh" | "telnet" | "mosh" | "tmux";
+
+/**  A branch of the sidebar tree. A host with no id is This computer. */
+export type TreeNodeSpec = { kind: "host"; id: string | null } | { kind: "project"; id: string };
 
 export type TriggerSetInput = {
 	/**  Absent for a new set. */

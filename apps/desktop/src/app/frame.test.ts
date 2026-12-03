@@ -41,7 +41,7 @@ describe("frameMode", () => {
 describe("the status bar text", () => {
   it("says Local shell for This computer", () => {
     expect(statusText(statusHostOf(undefined))).toBe("Local shell");
-    expect(statusText(statusHostOf({ kind: "local" }))).toBe("Local shell");
+    expect(statusText(statusHostOf({ kind: "local", project: "home" }))).toBe("Local shell");
   });
 
   it("names the selected host otherwise", () => {

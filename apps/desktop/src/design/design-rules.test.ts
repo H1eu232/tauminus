@@ -135,6 +135,9 @@ test("the Tauri CSP keeps fonts and styles local", () => {
   expect(csp["default-src"]).toBe("'self'");
   expect(csp["font-src"]).toBe("'self' data:");
   expect(csp["style-src"]).toBe("'self' 'unsafe-inline'");
+  // Icons, OS marks and forge marks are inline SVG or bundled files: an
+  // image from the network is refused.
+  expect(csp["img-src"]).toBe("'self' data: blob:");
   for (const [directive, value] of Object.entries(csp)) {
     // The one remote-looking origin is the IPC bridge.
     expect(`${directive}: ${value.replace("http://ipc.localhost", "")}`).not.toMatch(/https?:|\*/u);
@@ -152,6 +155,17 @@ test("fonts come from bundled packages, never from the network", () => {
   }
   const html = readFileSync(join(src, "..", "index.html"), "utf8");
   expect(html).not.toMatch(/fonts\.googleapis|fonts\.gstatic/u);
+});
+
+test("the host tree draws its marks from bundled icons, never from a URL", () => {
+  const tree = files(join(src, "features", "hosts"), /\.tsx$/u).filter(
+    (p) => !p.endsWith(".test.tsx"),
+  );
+  expect(tree.length).toBeGreaterThan(0);
+  for (const path of tree) {
+    const text = readFileSync(path, "utf8");
+    expect({ path, url: /<img\b|https?:\/\//u.test(text) }).toEqual({ path, url: false });
+  }
 });
 
 test("every font the app preloads is declared by a bundled package", () => {

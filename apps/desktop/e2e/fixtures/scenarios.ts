@@ -5,12 +5,12 @@ import { type Page, expect } from "@playwright/test";
 
 import type { Seed } from "../../src/ipc/fake-seed.ts";
 import { frame, palette } from "../pages/index.ts";
-import { GROUPS, LOCAL_ONLY, TEN_HOSTS } from "./data.ts";
+import { HOSTS, LOCAL_ONLY, TEN_HOSTS } from "./data.ts";
 
 /**
  * A named starting state. `seed` fills the in-memory hosts and projects
  * before the app loads; `setup` then drives the app with the page objects to
- * a state no seed can express (open panes, collapsed groups); `check` asserts
+ * a state no seed can express (open panes, a collapsed tree); `check` asserts
  * the state is there. The names mirror the reference's DEMOS list
  * (src/routes/index.tsx line 71) where the app has the matching feature.
  */
@@ -21,11 +21,11 @@ export interface Scenario {
   readonly check: (page: Page) => Promise<void>;
 }
 
-/** The sidebar's group headers of the reference's four groups, each a button that carries `aria-expanded`. */
-const groupHeaders = (page: Page) =>
-  frame(page).sidebar.getByRole("button", {
-    name: new RegExp(`^(${GROUPS.map((group) => group.name).join("|")})$`, "u"),
-  });
+/** The host rows of the tree: This computer and the saved hosts. */
+const hostRows = (page: Page) => frame(page).hostTree.locator('[role="treeitem"][aria-level="1"]');
+/** The project rows of the tree. */
+const projectRows = (page: Page) =>
+  frame(page).hostTree.locator('[role="treeitem"][aria-level="2"]');
 
 /**
  * Runs `look` with the sidebar showing. A narrow window shows it as a sheet,
@@ -72,41 +72,39 @@ export const SCENARIOS: Record<ScenarioName, Scenario> = {
     seed: LOCAL_ONLY,
     check: async (page) => {
       await withSidebar(page, async () => {
-        await expect(groupHeaders(page)).toHaveCount(0);
+        await expect(hostRows(page)).toHaveCount(1);
+        await expect(frame(page).host("This computer")).toBeVisible();
+        await expect(frame(page).project("Home")).toBeVisible();
       });
       await expect(frame(page).statusBar).toContainText("Local shell");
     },
   },
   "ten-hosts": {
-    label: "Ten hosts: This computer and the reference's nine saved hosts in four groups",
+    label: "Ten hosts: This computer and the reference's nine saved hosts with their projects",
     seed: TEN_HOSTS,
     check: async (page) => {
       await withSidebar(page, async () => {
-        await expect(groupHeaders(page)).toHaveCount(4);
-        await expect(frame(page).sidebar.getByRole("button", { name: /^dev-box / })).toBeVisible();
-        await expect(frame(page).sidebar.getByRole("button", { name: /^staging / })).toBeVisible();
+        await expect(hostRows(page)).toHaveCount(HOSTS.length + 1);
+        await expect(frame(page).host("dev-box")).toBeVisible();
+        await expect(frame(page).host("staging")).toBeVisible();
       });
     },
   },
   "tree-collapsed": {
-    label: "Tree collapsed: the ten hosts with every group closed",
+    label: "Tree collapsed: the ten hosts with every host closed",
     seed: TEN_HOSTS,
     setup: async (page) => {
       await withSidebar(page, async () => {
-        for (const header of await groupHeaders(page).all()) {
-          // oxlint-disable-next-line no-await-in-loop -- one click at a time keeps the list stable
-          if ((await header.getAttribute("aria-expanded")) === "true") await header.click();
-        }
+        await frame(page)
+          .sidebar.getByRole("button", { name: "Collapse all hosts and projects" })
+          .click();
       });
     },
     check: async (page) => {
       await withSidebar(page, async () => {
-        await expect(groupHeaders(page)).toHaveCount(4);
-        for (const header of await groupHeaders(page).all()) {
-          // oxlint-disable-next-line no-await-in-loop -- few headers
-          await expect(header).toHaveAttribute("aria-expanded", "false");
-        }
-        await expect(frame(page).sidebar.getByRole("button", { name: /^dev-box / })).toHaveCount(0);
+        await expect(hostRows(page)).toHaveCount(HOSTS.length + 1);
+        await expect(hostRows(page).and(page.locator('[aria-expanded="true"]'))).toHaveCount(0);
+        await expect(projectRows(page)).toHaveCount(0);
       });
     },
   },

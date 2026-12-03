@@ -573,13 +573,15 @@ describe("TerminalController with TerminalView", () => {
     });
   });
 
-  it("does not reconnect a local shell", async () => {
-    const { sessions, controller } = setup();
+  it("This computer has no reconnect: a lost shell of a project ends", async () => {
+    const { sessions, controller } = setup({ spec: { kind: "local", project: "api" } });
     await mount(controller);
     sessions.resolveOpen();
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
     sessions.events.onExit(null, true);
     expect(controller.status).toEqual({ kind: "exited", code: null });
+    controller.reconnectNow();
+    expect(sessions.opened).toHaveLength(1);
   });
 
   it("types a snippet as keys on a host without a guard", async () => {

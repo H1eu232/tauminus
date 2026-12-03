@@ -83,6 +83,7 @@ fn tab(id: &str, workspace_id: &str) -> TabRecord {
         position: 0,
         host_id: Some("h".into()),
         project_id: None,
+        kind: Some("terminal".into()),
         folder: None,
         title: id.into(),
         session_id: None,
@@ -1634,6 +1635,7 @@ fn max_replacement() -> (WorkspaceRecord, Vec<TabRecord>, Vec<(String, String)>)
             position: u32::try_from(i).unwrap(),
             host_id: Some("h".repeat(256)),
             project_id: Some("p".repeat(256)),
+            kind: Some("k".repeat(256)),
             folder: Some("f".repeat(4096)),
             title: "t".repeat(1024),
             session_id: Some("s".repeat(256)),
@@ -2379,5 +2381,125 @@ fn a_version_1_file_moves_to_version_2_with_its_workspaces() {
     drop(store);
     let conn = Connection::open(dir.db()).unwrap();
     assert_eq!(schema::version(&conn).unwrap(), schema::latest());
-    assert_eq!(schema::latest(), 2);
+    assert_eq!(schema::latest(), 4);
+}
+
+#[test]
+fn a_version_2_file_puts_its_tabs_in_home_on_this_computer_as_terminals() {
+    let dir = Dir::new("v2-to-v3");
+    fs::create_dir_all(&dir.0).unwrap();
+    {
+        let mut conn = Connection::open(dir.db()).unwrap();
+        schema::migrate(&mut conn, &schema::MIGRATIONS[..2]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces (id, name, position) VALUES ('w1', 'Main', 0);
+             INSERT INTO tabs (id, workspace_id, position, host_id, title)
+                 VALUES ('local', 'w1', 0, NULL, 'Shell'), ('ssh', 'w1', 1, 'h1', 'web');
+             INSERT INTO tabs (id, workspace_id, position, host_id, project_id, title)
+                 VALUES ('placed', 'w1', 2, 'h1', 'api', 'api');",
+        )
+        .unwrap();
+    }
+    let store = open(&dir).store;
+    let tabs = futures_block(store.tabs("w1".into())).unwrap();
+    assert_eq!(tabs.len(), 3);
+    for tab in &tabs[..2] {
+        assert_eq!(tab.host_id, None, "{}", tab.id);
+        assert_eq!(tab.project_id.as_deref(), Some("home"), "{}", tab.id);
+        assert_eq!(tab.kind.as_deref(), Some("terminal"), "{}", tab.id);
+    }
+    // A tab that had a project keeps it and its host, and becomes a terminal.
+    let placed = &tabs[2];
+    assert_eq!(placed.id, "placed");
+    assert_eq!(placed.host_id.as_deref(), Some("h1"));
+    assert_eq!(placed.project_id.as_deref(), Some("api"));
+    assert_eq!(placed.kind.as_deref(), Some("terminal"));
+}
+
+#[test]
+fn a_version_2_file_without_tabs_moves_to_version_3() {
+    let dir = Dir::new("v2-empty");
+    fs::create_dir_all(&dir.0).unwrap();
+    {
+        let mut conn = Connection::open(dir.db()).unwrap();
+        schema::migrate(&mut conn, &schema::MIGRATIONS[..2]).unwrap();
+        conn.execute_batch("INSERT INTO workspaces (id, name, position) VALUES ('w1', 'Main', 0);")
+            .unwrap();
+    }
+    let store = open(&dir).store;
+    assert_eq!(futures_block(store.tabs("w1".into())).unwrap(), Vec::new());
+    let conn = Connection::open(dir.db()).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, schema::latest());
+}
+
+#[test]
+fn a_version_3_file_forgets_the_titles_it_saved_as_no_tab_was_renamed() {
+    let dir = Dir::new("v3-to-v4");
+    fs::create_dir_all(&dir.0).unwrap();
+    {
+        // As a version 3 build saved them: each title the label of what ran
+        // in the tab's focused pane, never a name the user gave.
+        let mut conn = Connection::open(dir.db()).unwrap();
+        schema::migrate(&mut conn, &schema::MIGRATIONS[..3]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces (id, name, position) VALUES ('w1', 'Main', 0);
+             INSERT INTO tabs (id, workspace_id, position, host_id, project_id, kind, title)
+                 VALUES ('local', 'w1', 0, NULL, 'home', 'terminal', 'Terminal'),
+                        ('host', 'w1', 1, 'h1', 'api', 'terminal', 'web (old label)'),
+                        ('typed', 'w1', 2, NULL, 'home', 'terminal',
+                            'SSH connection typed in by hand'),
+                        ('saved', 'w1', 3, NULL, 'home', 'terminal', 'Saved host');",
+        )
+        .unwrap();
+    }
+    let store = open(&dir).store;
+    let tabs = futures_block(store.tabs("w1".into())).unwrap();
+    assert_eq!(
+        tabs.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        ["local", "host", "typed", "saved"]
+    );
+    assert!(tabs.iter().all(|tab| tab.title.is_empty()), "{tabs:?}");
+    drop(store);
+
+    // Once: a name given after the step stays across a reopen.
+    let conn = Connection::open(dir.db()).unwrap();
+    conn.execute("UPDATE tabs SET title = 'build' WHERE id = 'local'", [])
+        .unwrap();
+    drop(conn);
+    let store = open(&dir).store;
+    let tabs = futures_block(store.tabs("w1".into())).unwrap();
+    assert_eq!(tabs[0].title, "build");
+}
+
+#[test]
+fn the_open_tree_branches_survive_a_restart() {
+    use tauminus_app::layout::DeviceLayouts;
+    use tauminus_app::state::DeviceClass;
+    use tauminus_domain::tree::{OpenBranches, TreeNode};
+    use tauminus_domain::{HostRef, ProjectId};
+
+    let dir = Dir::new("tree-restart");
+    let saved = OpenBranches::new(
+        false,
+        false,
+        vec![
+            TreeNode::Host(HostRef::Local),
+            TreeNode::Project(ProjectId::parse("api").unwrap()),
+        ],
+    )
+    .unwrap();
+    {
+        let opened = open(&dir);
+        let layouts = DeviceLayouts::new(Arc::new(opened.store), Arc::new(crate::JsonLayouts));
+        futures_block(layouts.save_open_branches(DeviceClass::Desktop, &saved)).unwrap();
+    }
+    let opened = open(&dir);
+    let layouts = DeviceLayouts::new(Arc::new(opened.store), Arc::new(crate::JsonLayouts));
+    assert_eq!(
+        futures_block(layouts.open_branches(DeviceClass::Desktop)).unwrap(),
+        saved
+    );
 }

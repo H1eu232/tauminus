@@ -129,7 +129,7 @@ pub(crate) struct ProjectAddInput {
     pub(crate) origin: Option<AddOrigin>,
 }
 
-fn invalid(error: impl std::fmt::Display) -> CommandError {
+pub(crate) fn invalid(error: impl std::fmt::Display) -> CommandError {
     CommandError::new(ErrorCode::InvalidArgument, error.to_string())
 }
 
@@ -142,7 +142,8 @@ impl From<ProjectsError> for CommandError {
             ProjectsError::Project(ProjectError::TooMany | ProjectError::TooManyOnHost) => {
                 ErrorCode::LimitReached
             }
-            ProjectsError::Project(ProjectError::Home) => ErrorCode::NotAllowed,
+            ProjectsError::Project(ProjectError::Home | ProjectError::HomeRemove)
+            | ProjectsError::NotLocal(_) => ErrorCode::NotAllowed,
             ProjectsError::Folder(FolderProblem::Unreachable(_)) | ProjectsError::HostGone(_) => {
                 ErrorCode::Unavailable
             }

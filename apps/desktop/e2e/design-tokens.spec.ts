@@ -10,7 +10,7 @@ import { dialogs, frame } from "./pages/index.ts";
 const sidebar = (page: Page) => frame(page).sidebar;
 
 async function openDialog(page: Page) {
-  await sidebar(page).getByRole("button", { name: "New host" }).click();
+  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
   const dialog = dialogs(page).named("New host");
   await expect(dialog).toBeVisible();
   return dialog;

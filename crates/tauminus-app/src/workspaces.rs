@@ -14,7 +14,11 @@
 //! whose saved host is gone stays a pane of that host: the view shows it in
 //! an error state from [`LoadedWorkspace::missing_hosts`] and never opens a
 //! local shell in its place. A tab whose tree cannot be read becomes one
-//! placeholder pane and is listed, so the rest of the workspace loads.
+//! placeholder pane and is listed, so the rest of the workspace loads. A tab
+//! stored without a project or a kind, or with a host, project or kind that
+//! does not parse, does not load: it is listed with the reason in
+//! [`LoadedWorkspace::failed_tabs`]. Its rows stay as they are: every
+//! save after that load writes them back after the view's tabs.
 //!
 //! The import reads the old key's text once, commits every valid workspace
 //! and an import marker (the import's id, its time and a digest of that
@@ -23,6 +27,7 @@
 //! again deletes the key and adds nothing; different text was written after
 //! the import and stays where it is, reported.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -30,9 +35,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 use tauminus_domain::workspace::{
     Direction, MAX_PANES, MAX_SPLIT_DEPTH, PaneLaunch, PaneTree, ProjectSelection, SavedTab,
-    Transport, UnavailableReason, WorkspaceDoc, WorkspaceError,
+    TabKind, Transport, UnavailableReason, WorkspaceDoc, WorkspaceError,
 };
-use tauminus_domain::{HostId, SerialSettings};
+use tauminus_domain::{HostId, HostRef, ProjectId, SerialSettings};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
@@ -80,6 +85,19 @@ pub struct LoadedWorkspace {
     pub missing_hosts: Vec<String>,
     /// Tabs whose pane tree could not be read; each holds one placeholder.
     pub unreadable_tabs: Vec<String>,
+    /// Stored tabs left out of `doc`, each with the reason.
+    pub failed_tabs: Vec<FailedTab>,
+}
+
+/// A stored tab that did not load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedTab {
+    pub id: String,
+    pub why: String,
+    /// Whether every save after the load writes the tab back as stored.
+    /// `false` when the store would refuse its row or its tree: the next
+    /// save drops it.
+    pub kept: bool,
 }
 
 /// A pane as the webview's old saved workspaces held it.
@@ -153,12 +171,21 @@ struct Saver {
     running: bool,
 }
 
+/// A stored tab that did not load, as read, so a save keeps it.
+#[derive(Debug, Clone)]
+struct KeptTab {
+    record: TabRecord,
+    tree: Option<String>,
+}
+
 struct Inner {
     state: Arc<dyn StateStore>,
     codec: Arc<dyn PaneTreeCodec>,
     hosts: Option<Arc<HostBook>>,
     delay: Duration,
     saver: StdMutex<Saver>,
+    /// The tabs the last load left out. Saves write them back.
+    kept: StdMutex<Vec<KeptTab>>,
     /// Held across taking the pending copy and writing it, so an older copy
     /// never lands after a newer one.
     writer: Mutex<()>,
@@ -206,6 +233,7 @@ impl Workspaces {
                     pending: None,
                     running: false,
                 }),
+                kept: StdMutex::new(Vec::new()),
                 writer: Mutex::new(()),
             }),
         }
@@ -221,7 +249,8 @@ impl Workspaces {
     /// A workspace over a bound or with a field that is not valid; nothing
     /// is kept then.
     pub fn save(&self, doc: WorkspaceDoc) -> Result<(), WorkspacesError> {
-        let set = self.set_of(doc.check(MAX_PANES)?);
+        let mut set = self.set_of(doc.check(MAX_PANES)?);
+        self.add_kept(&mut set);
         crate::state::check_set(&set)?;
         let start = {
             let mut saver = self.inner.saver();
@@ -261,38 +290,79 @@ impl Workspaces {
             .into_iter()
             .find(|w| w.id == CURRENT_WORKSPACE)
         else {
+            self.inner.kept().clear();
             return Ok(LoadedWorkspace::default());
         };
         let tabs = state.tabs(CURRENT_WORKSPACE.to_owned()).await?;
         let mut unreadable_tabs = Vec::new();
+        let mut failed_tabs = Vec::new();
+        let mut kept = Vec::new();
         let mut saved = Vec::with_capacity(tabs.len());
         for tab in tabs {
             let text = state.pane_tree(tab.id.clone()).await?;
+            let (host, project, kind) = match placement(&tab) {
+                Ok(placement) => placement,
+                Err(why) => {
+                    tracing::warn!(tab = %tab.id, %why, "a saved tab did not load");
+                    let id = tab.id.clone();
+                    let kept_back = keep(&mut kept, tab, text);
+                    failed_tabs.push(FailedTab {
+                        id,
+                        why,
+                        kept: kept_back,
+                    });
+                    continue;
+                }
+            };
+            let record = tab.clone();
             let tree = text
+                .clone()
                 .ok_or_else(|| "it has no pane tree".to_owned())
                 .and_then(|t| self.inner.codec.decode(&t))
                 .and_then(|t| t.check().map_err(|e| e.to_string()));
+            let readable = tree.is_ok();
             let tree = tree.unwrap_or_else(|why| {
                 tracing::warn!(tab = %tab.id, %why, "a saved tab could not be read");
-                unreadable_tabs.push(tab.id.clone());
                 PaneTree::Pane(PaneLaunch::Unavailable {
                     label: UNREADABLE_TAB.to_owned(),
                     reason: UnavailableReason::NotRestorable,
                 })
             });
-            saved.push(SavedTab {
+            let tab = SavedTab {
                 id: tab.id,
                 title: tab.title,
-                host: tab.host_id,
-                project: tab.project_id,
+                host,
+                project,
+                kind,
                 folder: tab.folder,
                 tree,
-            });
+            };
+            match tab.check_fields() {
+                Ok(()) => {
+                    // Only a placeholder that enters the workspace counts:
+                    // a tab that failed is kept as stored, tree and all.
+                    if !readable {
+                        unreadable_tabs.push(tab.id.clone());
+                    }
+                    saved.push(tab);
+                }
+                Err(why) => {
+                    let kept_back = keep(&mut kept, record, text);
+                    failed_tabs.push(FailedTab {
+                        id: tab.id,
+                        why: why.to_string(),
+                        kept: kept_back,
+                    });
+                }
+            }
         }
+        // A selection goes with its tab when the tab did not load. O(s + f).
+        let failed: HashSet<&str> = failed_tabs.iter().map(|f| f.id.as_str()).collect();
         let selections = state
             .project_selections(CURRENT_WORKSPACE.to_owned())
             .await?
             .into_iter()
+            .filter(|s| !failed.contains(s.tab_id.as_str()))
             .map(|s| ProjectSelection {
                 project: s.project_id,
                 tab: s.tab_id,
@@ -305,10 +375,12 @@ impl Workspaces {
         }
         .check(MAX_PANES)?;
         let missing_hosts = self.missing_hosts(&doc).await;
+        *self.inner.kept() = kept;
         Ok(LoadedWorkspace {
             doc,
             missing_hosts,
             unreadable_tabs,
+            failed_tabs,
         })
     }
 
@@ -343,6 +415,9 @@ impl Workspaces {
         Ok(Some(report))
     }
 
+    /// The rows of the view's tabs in the current workspace. O(t) for t
+    /// tabs. It reads nothing the last load kept, so an import may build
+    /// its workspaces with it.
     fn set_of(&self, doc: WorkspaceDoc) -> WorkspaceSet {
         let mut tabs = Vec::with_capacity(doc.tabs.len());
         let mut pane_trees = Vec::with_capacity(doc.tabs.len());
@@ -352,8 +427,12 @@ impl Workspaces {
                 id: tab.id,
                 workspace_id: CURRENT_WORKSPACE.to_owned(),
                 position: u32::try_from(position).unwrap_or(u32::MAX),
-                host_id: tab.host,
-                project_id: tab.project,
+                host_id: match tab.host {
+                    HostRef::Local => None,
+                    HostRef::Saved(id) => Some(id.to_string()),
+                },
+                project_id: Some(tab.project.to_string()),
+                kind: Some(tab.kind.as_str().to_owned()),
                 folder: tab.folder,
                 title: tab.title,
                 session_id: None,
@@ -376,6 +455,34 @@ impl Workspaces {
                     tab_id: s.tab,
                 })
                 .collect(),
+        }
+    }
+
+    /// Appends the tabs the last load left out to a save of the current
+    /// workspace. A kept tab whose id the view now uses for another tab gets
+    /// a free `kept-N` id. O(t + k) for t tabs and k kept ones, plus the
+    /// probes for free ids, at most k + t.
+    fn add_kept(&self, set: &mut WorkspaceSet) {
+        let kept = self.inner.kept().clone();
+        let views: HashSet<String> = set.tabs.iter().map(|t| t.id.clone()).collect();
+        let mut used = views.clone();
+        used.extend(kept.iter().map(|k| k.record.id.clone()));
+        let mut next = 0_usize;
+        for KeptTab { mut record, tree } in kept {
+            if views.contains(&record.id) {
+                record.id = loop {
+                    next += 1;
+                    let id = format!("kept-{next}");
+                    if used.insert(id.clone()) {
+                        break id;
+                    }
+                };
+            }
+            record.position = u32::try_from(set.tabs.len()).unwrap_or(u32::MAX);
+            if let Some(tree) = tree {
+                set.pane_trees.push((record.id.clone(), tree));
+            }
+            set.tabs.push(record);
         }
     }
 
@@ -525,6 +632,49 @@ impl Workspaces {
     }
 }
 
+/// Keeps a stored tab that did not load so a save writes it back, unless the
+/// store would refuse its row or its tree: written back, it would make every
+/// save fail. Such a tab is reported as failed and left out. Returns whether
+/// the tab is kept.
+fn keep(kept: &mut Vec<KeptTab>, record: TabRecord, tree: Option<String>) -> bool {
+    let tree_fits = tree
+        .as_deref()
+        .is_none_or(|t| crate::state::check_pane_tree(t).is_ok());
+    match record.check() {
+        Ok(()) if tree_fits => {
+            kept.push(KeptTab { record, tree });
+            true
+        }
+        Ok(()) => {
+            tracing::warn!(tab = %record.id, "a saved tab's pane tree is not valid; it is left out");
+            false
+        }
+        Err(error) => {
+            tracing::warn!(tab = %record.id, %error, "a saved tab is not valid; it is left out");
+            false
+        }
+    }
+}
+
+/// The host, project and kind a stored tab names, or why it names none.
+fn placement(tab: &TabRecord) -> Result<(HostRef, ProjectId, TabKind), String> {
+    let project = tab
+        .project_id
+        .as_deref()
+        .ok_or_else(|| "it has no project".to_owned())?;
+    let project = ProjectId::parse(project).map_err(|e| e.to_string())?;
+    let kind = tab
+        .kind
+        .as_deref()
+        .ok_or_else(|| "it has no kind".to_owned())?;
+    let kind = TabKind::parse(kind).ok_or_else(|| format!("its kind {kind:?} is not known"))?;
+    let host = match tab.host_id.as_deref() {
+        None => HostRef::Local,
+        Some(id) => HostRef::Saved(HostId::parse(id).map_err(|e| e.to_string())?),
+    };
+    Ok((host, project, kind))
+}
+
 /// What an import does when one ran before: the same text may go; other
 /// text stays.
 fn repeat_report(marker: &str, digest: &str) -> LegacyReport {
@@ -575,12 +725,15 @@ fn convert(
     let mut tabs = Vec::with_capacity(legacy.tabs.len());
     for (index, tab) in legacy.tabs.iter().enumerate() {
         let tree = tree_of(tab, &mut endpoints, 0)?;
-        let first = tree.launches().first().copied().cloned();
+        // These tabs were opened outside any project, so they belong to the
+        // Home project on This computer, as a tab opened so now does.
         tabs.push(SavedTab {
             id: format!("{workspace_id}-{index}"),
-            title: title_of(first.as_ref()),
-            host: first.as_ref().and_then(PaneLaunch::host).map(str::to_owned),
-            project: None,
+            // Named by what runs in it until the user renames it.
+            title: String::new(),
+            host: HostRef::Local,
+            project: ProjectId::home(),
+            kind: TabKind::Terminal,
             folder: None,
             tree,
         });
@@ -634,15 +787,6 @@ fn tree_of(
     })
 }
 
-fn title_of(first: Option<&PaneLaunch>) -> String {
-    match first {
-        Some(PaneLaunch::Serial(port)) => port.describe(),
-        Some(PaneLaunch::Unavailable { label, .. }) => label.clone(),
-        Some(PaneLaunch::Host { .. }) => "Saved host".to_owned(),
-        Some(PaneLaunch::Local { .. }) | None => "Terminal".to_owned(),
-    }
-}
-
 fn digest(raw: &str) -> String {
     Sha256::digest(raw.as_bytes())
         .iter()
@@ -666,6 +810,10 @@ fn now_ms() -> u128 {
 impl Inner {
     fn saver(&self) -> std::sync::MutexGuard<'_, Saver> {
         self.saver.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn kept(&self) -> std::sync::MutexGuard<'_, Vec<KeptTab>> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Writes the newest copy once per delay until none is left.

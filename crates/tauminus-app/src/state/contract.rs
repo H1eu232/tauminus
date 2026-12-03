@@ -81,6 +81,7 @@ fn tab(id: &str, workspace_id: &str, position: u32) -> TabRecord {
         position,
         host_id: Some("host-1".into()),
         project_id: Some("project-1".into()),
+        kind: Some("terminal".into()),
         folder: Some("/srv/app".into()),
         title: format!("Tab {id}"),
         session_id: None,

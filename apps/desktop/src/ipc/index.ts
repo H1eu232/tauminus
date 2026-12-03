@@ -11,6 +11,7 @@ import type { FakeRule } from "./fake-preview.ts";
 import type { SerialClient } from "./serial.ts";
 import type { ProjectsClient } from "./projects.ts";
 import type { WorkspacesClient } from "./workspaces.ts";
+import type { LayoutClient } from "./layout.ts";
 import type { SnippetsClient } from "./snippets.ts";
 import type { TriggersClient } from "./triggers.ts";
 import type { HistoryClient } from "./history.ts";
@@ -128,6 +129,13 @@ export {
   tauriWorkspaces,
 } from "./workspaces.ts";
 export {
+  type LayoutClient,
+  type OpenBranchesSpec,
+  type TreeNodeSpec,
+  MAX_FLIPPED,
+  tauriLayout,
+} from "./layout.ts";
+export {
   type SkippedView,
   type SnippetInput,
   type SnippetView,
@@ -219,7 +227,11 @@ export {
  */
 export async function sessionClient(): Promise<SessionClient> {
   if (import.meta.env.MODE === "e2e") {
-    return (await import("./fake.ts")).fakeSessions;
+    const [{ fakeSessionsOver }, { fakeSeededProjects }] = await Promise.all([
+      import("./fake.ts"),
+      import("./fake-seed.ts"),
+    ]);
+    return fakeSessionsOver(await fakeSeededProjects());
   }
   globalThis.addEventListener?.("online", wakeHostLinks);
   return (await import("./sessions.ts")).tauriSessions;
@@ -361,6 +373,17 @@ export async function workspacesClient(): Promise<WorkspacesClient> {
     return (await import("./fake-workspace.ts")).fakeWorkspace({ storage: sessionStorage });
   }
   return (await import("./workspaces.ts")).tauriWorkspaces;
+}
+
+/**
+ * The device layout; the `e2e` build keeps it in session storage, so a
+ * reload finds the open tree branches as a restart does.
+ */
+export async function layoutClient(): Promise<LayoutClient> {
+  if (import.meta.env.MODE === "e2e") {
+    return (await import("./fake-layout.ts")).fakeLayout({ storage: sessionStorage });
+  }
+  return (await import("./layout.ts")).tauriLayout;
 }
 
 /**

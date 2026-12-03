@@ -141,9 +141,14 @@ pub struct TabRecord {
     pub id: String,
     pub workspace_id: String,
     pub position: u32,
+    /// A saved host's id; `None` for This computer.
     pub host_id: Option<String>,
+    /// Every tab the app writes has a project and a kind. A row without
+    /// them, or with values the app does not know, fails to load.
     pub project_id: Option<String>,
+    pub kind: Option<String>,
     pub folder: Option<String>,
+    /// The name the user gave the tab; empty while it has none.
     pub title: String,
     pub session_id: Option<String>,
 }
@@ -421,6 +426,7 @@ impl TabRecord {
         id("workspace id", &self.workspace_id)?;
         opt_id("host id", self.host_id.as_deref())?;
         opt_id("project id", self.project_id.as_deref())?;
+        opt_id("tab kind", self.kind.as_deref())?;
         opt_id("session id", self.session_id.as_deref())?;
         if let Some(folder) = &self.folder {
             text("folder", folder, MAX_PATH_BYTES)?;

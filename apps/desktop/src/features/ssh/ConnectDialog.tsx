@@ -49,9 +49,7 @@ function ConnectForm({ shell }: { shell: AppShell }) {
       jumps: hops.value,
       route: { kind: "direct" as const },
     };
-    if (!shell.connect({ kind: "ssh", target })) {
-      console.warn("pane limit reached; not connecting");
-    }
+    shell.connect({ kind: "ssh", target });
   };
 
   return (

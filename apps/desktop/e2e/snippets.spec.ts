@@ -65,7 +65,7 @@ test("one without placeholders runs at once, and edits and deletes stick", async
 
 test("a host types its startup snippets into each new shell", async ({ page }) => {
   await newSnippet(page, "hello", "echo started on {{where:prompt}}");
-  await sidebar(page).getByRole("button", { name: "New host" }).click();
+  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
   const editor = dialogs(page).named("New host");
   await editor.getByLabel("Name").fill("db");
   await editor.getByLabel("Address").fill("prompt.test");
@@ -75,9 +75,7 @@ test("a host types its startup snippets into each new shell", async ({ page }) =
   await editor.getByRole("button", { name: "Save" }).click();
   await expect(editor).toHaveCount(0);
 
-  await sidebar(page)
-    .getByRole("button", { name: /^db ops@prompt\.test/ })
-    .click();
+  await frame(page).connectHost("db");
   await dialogs(page).trustOnce.click();
   const password = dialogs(page).named("Password for ops@prompt.test");
   await password.getByLabel("Password", { exact: true }).fill("secret");
@@ -90,7 +88,7 @@ test("a host that joins tmux types no startup snippets, and keeps its session na
   page,
 }) => {
   await newSnippet(page, "hello", "echo started on {{where:prompt}}");
-  await sidebar(page).getByRole("button", { name: "New host" }).click();
+  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
   const editor = dialogs(page).named("New host");
   await editor.getByLabel("Name").fill("db");
   await editor.getByLabel("Address").fill("prompt.test");
@@ -101,9 +99,7 @@ test("a host that joins tmux types no startup snippets, and keeps its session na
   await editor.getByRole("button", { name: "Save" }).click();
   await expect(editor).toHaveCount(0);
 
-  await sidebar(page)
-    .getByRole("button", { name: /^db ops@prompt\.test/ })
-    .click();
+  await frame(page).connectHost("db");
   await dialogs(page).trustOnce.click();
   const password = dialogs(page).named("Password for ops@prompt.test");
   await password.getByLabel("Password", { exact: true }).fill("secret");
@@ -113,7 +109,7 @@ test("a host that joins tmux types no startup snippets, and keeps its session na
   await page.waitForTimeout(500);
   await expect(focusedScreen(page)).not.toContainText("started on");
 
-  await sidebar(page).getByRole("button", { name: "Edit db" }).click();
+  await frame(page).hostAction("db", "Edit host");
   const again = dialogs(page).named("Edit db");
   await again.getByText("Session").click();
   await expect(again.getByLabel(/tmux to join/)).toHaveValue("work");

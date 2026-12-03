@@ -1,13 +1,46 @@
 # Prod guard
 
-Hosts tagged `prod` get a red frame, a `PROD` badge on their tab, and a red
-status bar. Before Enter sends a line to such a host, Tauminus checks it and
-asks when it looks dangerous. A paste of more than one line always asks.
-The dialog shows the host and the exact text, with control and
-bidirectional characters made visible. Cancel has focus, so a reflexive
-Enter cancels.
+Before Enter sends a line to a guarded host, Tauminus checks it and asks
+when it looks dangerous. A paste of more than one line always asks. The
+dialog shows the host and the exact text, with control and bidirectional
+characters made visible. Cancel has focus, so a reflexive Enter cancels. On
+a host tagged `prod`, a dangerous line asks for the host's name to be typed.
 
-Why it works this way is in [ADR 0006](adr/0006-prod-guard.md).
+Why it works this way is in [ADR 0006](adr/0006-prod-guard.md) and its
+amendment of 2026-12-02.
+
+## The production cue
+
+A host tagged `prod` shows:
+
+- the `prod` tag on its row in the host list,
+- a **Production** pill in every dialog about it,
+- a 2 px line in the production colour along the top of the work area while
+  one of its tabs is shown.
+
+No pane gets a coloured frame. Adding or removing the tag changes the cue
+from the next render and guards the next Enter. Until issue #164 ships, the
+build still shows the red frame, the `PROD` badge on the tab and the red
+status bar.
+
+## The typed host name
+
+On a host tagged `prod`, a line with at least one finding from the table
+below opens **Run on production?**. It shows the exact command, the host and
+the project folder, and a field "Type `<host>` to confirm". **Run** stays
+disabled until the field holds the host's name exactly as the host list
+shows it: every character and its case. A space before or after the name
+does not match.
+Cancel sends nothing and leaves the line as typed. A line that is too large
+to read (`unreadable`), a command name only the shell can resolve (`opaque`)
+and a check that failed (`unchecked`) count as findings here.
+
+A host guarded by the **On** setting without the `prod` tag keeps the
+confirm dialog with Cancel focused. A paste of more than one line with no
+finding also gets that dialog.
+
+Until issue #164 ships, the build shows the confirm dialog with Cancel
+focused on every guarded host, and no dialog asks for the host's name.
 
 ## Turning it on and off
 
@@ -31,6 +64,7 @@ settings.
 | `disk-write` | `dd of=/dev/...`, `> /dev/sd*` and other block devices, `tee`, `cp`, or `shred` onto one |
 | `open-permissions` | `chmod`, `chown`, or `chgrp` with `-R` on `/` or a top-level directory |
 | `pipe-to-shell` | `curl ... \| sh`, `bash <(curl ...)`, `source <(...)`, `xargs sh -c`, `... \| at now` |
+| `guard-tamper` | a command that names the guard helper's folders (`~/.local/share/tauminus`, `~/.local/state/tauminus`, `$XDG_RUNTIME_DIR/tauminus`) or an agent's settings (`.claude/settings.json`, `.claude/settings.local.json`, the `.claude` folder), by any path that resolves to them, reads included. It asks in a pane as every rule does. It does not follow `cd`. |
 | `opaque` | a command name only the shell can resolve: `$CMD`, `$(echo rm)`, `/bin/r?`, `!!`, `^old^new` |
 | `unreadable` | lines over 64 KiB, nesting deeper than 8 levels, more than 4096 commands, more work than 8 × 64 KiB of text, or a host whose groups give it more than 400 patterns |
 | `denied` | a deny pattern of the host or one of its groups |
@@ -85,6 +119,23 @@ Patterns from the host and every group above it add up, at most 100 of each
 kind per host or group. Removing a group whose patterns would push a member
 past 100 is refused. A host that gathers more than 400 in all asks before
 every line, since checking them all could take too long.
+
+## Agent tool calls
+
+On a guarded host an agent runs only in its supervised mode, and each shell
+command its tool calls would run goes through the same rules on the host. A
+flagged call waits for the user in Tauminus, with the typed host name on a
+`prod` host. The pane and the agent differ when the check itself fails: the
+pane asks, the agent's call is denied. A call made while Tauminus is not
+connected to the host is denied too. No agent CLI starts on a guarded host
+until its route blocks the call on every failure of the check: Claude Code
+waits on three items its documentation does not yet cover, and Codex on a
+route to the check. [ADR 0045](adr/0045-guard-helper.md) lists every case,
+and the cases the check cannot see.
+
+Until M6 ships, the build checks no agent tool call and has no
+`guard-tamper` rule. An agent started in a pane is guarded only on the line
+that starts it.
 
 ## Limits
 

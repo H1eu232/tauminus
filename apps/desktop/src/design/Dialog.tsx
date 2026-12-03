@@ -93,9 +93,9 @@ export function Dialog({
     } else {
       const back = resume.current;
       const root = ref.current;
-      (back?.isConnected ? back : root ? initialFocusTarget(root) : null)?.focus();
+      (back?.isConnected ? back : root ? initialFocusTarget(root, destructive) : null)?.focus();
     }
-  }, [asking]);
+  }, [asking, destructive]);
 
   return createPortal(
     <div

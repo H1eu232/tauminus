@@ -4,28 +4,37 @@
 //! IPC commands. Each one decodes its arguments, calls one use case, and maps
 //! the result. No session logic lives here.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use tauminus_app::{LocalShells, SessionManager};
-use tauminus_domain::{LocalShell, TerminalSize};
+use tauminus_app::{LocalShells, ProjectsError, SessionManager};
+use tauminus_domain::{LocalShell, ProjectError, ProjectId, TerminalSize};
 use tauri::State;
 use tauri::ipc::Channel;
 
 use crate::ipc::{
     ChannelSink, CommandError, ErrorCode, GridSize, OutputChunk, SessionExit, SessionHandle,
 };
+use crate::projects::{ProjectsState, invalid};
 
-/// Opens a local shell. Output arrives on `on_output`, and `on_exit` fires once
-/// when the shell ends.
+/// Opens a local shell in the folder of `project`, a project of This
+/// computer (`home` for Home). A folder that is gone refuses the shell; it
+/// never opens somewhere else. Output arrives on `on_output`, and `on_exit`
+/// fires once when the shell ends. Home opens the default shell when the
+/// projects cannot be read or no home folder is known.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn session_open(
     shells: State<'_, LocalShells>,
+    projects: State<'_, ProjectsState>,
+    project: String,
     size: GridSize,
     on_output: Channel<OutputChunk>,
     on_exit: Channel<SessionExit>,
 ) -> Result<SessionHandle, CommandError> {
     let size = TerminalSize::try_from(size)?;
+    let project = ProjectId::parse(&project).map_err(invalid)?;
+    let shell = local_shell(&projects, &project).await?;
     let shells = shells.inner().clone();
     let sink = ChannelSink {
         output: on_output,
@@ -33,12 +42,35 @@ pub(crate) async fn session_open(
     };
     // Spawning a process blocks for a fork and exec; keep it off the async
     // worker threads.
-    let id = tauri::async_runtime::spawn_blocking(move || {
-        shells.open(&LocalShell::default(), size, sink)
-    })
-    .await
-    .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))??;
+    let id = tauri::async_runtime::spawn_blocking(move || shells.open(&shell, size, sink))
+        .await
+        .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))??;
     SessionHandle::try_from(id)
+}
+
+/// The shell for `project`: started in its folder. Home opens even when
+/// the projects cannot be read or the home folder is not known: the shell
+/// then starts where a shell starts by default, which is the same folder.
+/// Every other project needs the store and its folder.
+pub(crate) async fn local_shell(
+    projects: &ProjectsState,
+    project: &ProjectId,
+) -> Result<LocalShell, CommandError> {
+    let ready = match projects.projects() {
+        Ok(ready) => ready,
+        Err(_) if project.is_home() => return Ok(LocalShell::default()),
+        Err(e) => return Err(e),
+    };
+    match ready.shell_folder(project).await {
+        Ok(folder) => Ok(LocalShell {
+            cwd: Some(PathBuf::from(folder.as_str())),
+            ..LocalShell::default()
+        }),
+        Err(ProjectsError::Project(ProjectError::NoSuch(_))) if project.is_home() => {
+            Ok(LocalShell::default())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Sends text input: keystrokes, paste, or terminal replies.

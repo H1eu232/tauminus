@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// The open tabs as the backend keeps them (ADR 0042), and back. A pane is
-// kept by how it was launched: a saved host by id, a serial port by its
+// The open tabs as the backend keeps them (ADR 0042), and back. A tab is
+// kept with its host, project and kind. A pane is kept by how it was launched: a saved host by id, a serial port by its
 // settings, a local shell. A connection typed in by hand is kept as an
 // unavailable pane with a fixed label: its endpoint, jump hosts and proxy
 // command are never written, so nothing read back can connect anywhere.
@@ -60,10 +60,6 @@ function treeOf(root: LayoutNode, specOf: (pane: PaneId) => SessionSpec | undefi
   };
 }
 
-function launchHost(launch: PaneLaunchSpec): string | undefined {
-  return launch.kind === "host" ? launch.hostId : undefined;
-}
-
 /** A tab that is one window of a tmux session shown as tabs. */
 function isTmuxWindow(root: LayoutNode, specOf: (pane: PaneId) => SessionSpec | undefined) {
   if (root.kind !== "pane") return false;
@@ -72,27 +68,26 @@ function isTmuxWindow(root: LayoutNode, specOf: (pane: PaneId) => SessionSpec | 
 }
 
 /**
- * The open tabs as the backend keeps them. Tabs belong to no project
- * yet, so no project's selection is kept. O(P) for P panes.
+ * The open tabs as the backend keeps them, each with its placement. No
+ * project's selection is kept yet. O(P) for P panes.
  */
 export function workspaceSpecOf(
   snapshot: WorkspaceSnapshot,
   specOf: (pane: PaneId) => SessionSpec | undefined,
-  titleOf: (pane: PaneId) => string,
 ): WorkspaceSpec {
   const tabs = snapshot.tabs.filter((tab) => !isTmuxWindow(tab.root, specOf));
   return {
     tabs: tabs.map((tab) => {
-      const tree = treeOf(tab.root, specOf);
-      const first = tree.kind === "pane" ? launchHost(tree.launch) : undefined;
       return {
         id: tab.id,
-        // A typed-in connection's title is its endpoint: not kept either.
-        title: specOf(tab.focused)?.kind === "ssh" ? NOT_SAVED_LABEL : titleOf(tab.focused),
-        hostId: first ?? null,
-        projectId: null,
+        // Only a name the user gave is kept. A tab without one is named by
+        // what runs in it, which for a typed-in connection is its endpoint.
+        title: tab.name ?? "",
+        hostId: tab.host,
+        projectId: tab.project,
+        kind: tab.kind,
         folder: null,
-        tree,
+        tree: treeOf(tab.root, specOf),
       };
     }),
     activeTab: tabs.some((t) => t.id === snapshot.activeTabId)

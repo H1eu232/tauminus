@@ -930,3 +930,134 @@ fn state_db_exists_after_launch_and_each_json_file_after_its_first_write() {
     let head = std::fs::read(config.join("state.db")).unwrap();
     assert!(head.starts_with(b"SQLite format 3\0"), "state.db header");
 }
+
+/// What `install` made of the projects in `dir`, with `home`.
+fn projects_with(
+    dir: &std::path::Path,
+    home: Option<std::path::PathBuf>,
+) -> App<tauri::test::MockRuntime> {
+    let app = mock_builder()
+        .invoke_handler(specta_builder().invoke_handler())
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    install(
+        &app,
+        Paths {
+            config_dir: dir.join("config"),
+            local_data_dir: dir.join("local"),
+            home,
+            downloads: None,
+        },
+    );
+    app
+}
+
+fn shell_for(
+    app: &App<tauri::test::MockRuntime>,
+    project: &str,
+) -> Result<tauminus_domain::LocalShell, crate::ipc::CommandError> {
+    let state = tauri::Manager::state::<crate::projects::ProjectsState>(app);
+    let project = tauminus_domain::ProjectId::parse(project).unwrap();
+    tauri::async_runtime::block_on(crate::commands::local_shell(&state, &project))
+}
+
+#[test]
+fn home_opens_a_shell_when_the_projects_cannot_be_read() {
+    let dir = std::env::temp_dir().join(format!("tauminus-ipc-noprojects-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    std::fs::write(dir.join("config/projects.json"), "{ not json").unwrap();
+    let _cleanup = Scratch(dir.clone());
+    let app = projects_with(&dir, Some(dir.join("home")));
+    assert!(matches!(
+        &*tauri::Manager::state::<crate::projects::ProjectsState>(&app),
+        crate::projects::ProjectsState::Unavailable(_)
+    ));
+    assert_eq!(
+        shell_for(&app, "home").unwrap(),
+        tauminus_domain::LocalShell::default()
+    );
+    // Any other project needs the store.
+    let error = shell_for(&app, "api").unwrap_err();
+    assert_eq!(error.code, crate::ipc::ErrorCode::StoreFailed);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("config/projects.json")).unwrap(),
+        "{ not json"
+    );
+}
+
+#[test]
+fn home_opens_a_shell_when_no_home_folder_is_known() {
+    let dir = std::env::temp_dir().join(format!("tauminus-ipc-nohome-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _cleanup = Scratch(dir.clone());
+    let app = projects_with(&dir, None);
+    assert!(matches!(
+        &*tauri::Manager::state::<crate::projects::ProjectsState>(&app),
+        crate::projects::ProjectsState::Ready(_)
+    ));
+    assert_eq!(
+        shell_for(&app, "home").unwrap(),
+        tauminus_domain::LocalShell::default()
+    );
+    let error = shell_for(&app, "api").unwrap_err();
+    assert_eq!(error.code, crate::ipc::ErrorCode::NotFound);
+}
+
+#[test]
+fn home_opens_its_shell_in_the_home_folder() {
+    let (app, dir) = app("homeshell");
+    let shell = shell_for(&app, "home").unwrap();
+    assert_eq!(shell.cwd, Some(dir.0.join("home")));
+}
+
+#[test]
+fn a_local_project_opens_its_shell_in_its_folder() {
+    let (app, dir) = app("projectshell");
+    let work = dir.0.join("home/work");
+    std::fs::create_dir_all(&work).unwrap();
+    let added = call(
+        &app,
+        "project_add",
+        json!({"input": {"host": null, "path": work.to_str().unwrap(), "name": "Work"}}),
+    )
+    .unwrap();
+    let id = added["added"]["id"].as_str().unwrap();
+    assert_ne!(id, "home");
+    let shell = shell_for(&app, id).unwrap();
+    assert_eq!(shell.cwd, Some(work));
+}
+
+#[test]
+fn the_open_tree_branches_load_back_from_state_db() {
+    let (app, _dir) = app("tree-layout");
+    // Nothing saved: hosts open, tab lists closed.
+    assert_eq!(
+        call(&app, "layout_open_branches", json!({})).unwrap(),
+        json!({"hostsOpen": true, "projectsOpen": false, "flipped": []})
+    );
+    let saved = json!({
+        "hostsOpen": false,
+        "projectsOpen": false,
+        "flipped": [{"kind": "host", "id": null}, {"kind": "project", "id": "api"}],
+    });
+    call(
+        &app,
+        "layout_save_open_branches",
+        json!({"branches": saved}),
+    )
+    .unwrap();
+    let refused = call(
+        &app,
+        "layout_save_open_branches",
+        json!({"branches": {"hostsOpen": true, "projectsOpen": false, "flipped": [
+            {"kind": "project", "id": "api"}, {"kind": "project", "id": "api"}
+        ]}}),
+    )
+    .unwrap_err();
+    assert_eq!(refused["code"], "invalid_argument", "{refused}");
+    assert_eq!(
+        call(&app, "layout_open_branches", json!({})).unwrap(),
+        saved
+    );
+}

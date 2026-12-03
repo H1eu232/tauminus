@@ -16,12 +16,12 @@ const local = (page: Page) => view(page).getByRole("list", { name: "This compute
 test.beforeEach(async ({ page }) => {
   await page.goto("/");
   await expect(focusedScreen(page)).toContainText("$");
-  await sidebar(page).getByRole("button", { name: "New host" }).click();
+  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
   const dialog = dialogs(page).named("New host");
   await dialog.getByLabel("Name").fill("db");
   await dialog.getByLabel("Address").fill("db.internal");
   await dialog.getByRole("button", { name: "Save" }).click();
-  await sidebar(page).getByRole("button", { name: "Files on db" }).click();
+  await frame(page).hostAction("db", "Files");
   await expect(remote(page)).toContainText("app.log");
   await expect(local(page)).toContainText("notes.txt");
 });

@@ -7,7 +7,6 @@
 import { type Page, expect, test } from "@playwright/test";
 import { dialogs, frame, palette as palettePage } from "./pages/index.ts";
 
-const sidebar = (page: Page) => frame(page).sidebar;
 const vault = (page: Page) => dialogs(page).named("Vault");
 const recordings = (page: Page) => dialogs(page).named("Recordings");
 const screen = (page: Page) => frame(page).focusedScreen;
@@ -25,7 +24,7 @@ async function run(page: Page, command: string) {
 }
 
 async function createVault(page: Page) {
-  await sidebar(page).getByRole("button", { name: "Vault", exact: true }).click();
+  await frame(page).sidebarAction("Vault");
   await vault(page).getByLabel("Master password").fill("correct horse");
   await vault(page).getByLabel("Repeat it").fill("correct horse");
   await vault(page).getByRole("button", { name: "Create vault" }).click();

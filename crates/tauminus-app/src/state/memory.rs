@@ -97,6 +97,12 @@ impl MemoryStateStore {
         self.lock().fail_settings_reads = fail;
     }
 
+    /// Stores `tab` without checking it, as a row an older build or a
+    /// damaged file left would read back.
+    pub fn put_tab_unchecked(&self, tab: TabRecord) {
+        self.lock().tabs.insert(tab.id.clone(), tab);
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }

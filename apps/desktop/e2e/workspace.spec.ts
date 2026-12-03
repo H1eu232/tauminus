@@ -25,7 +25,9 @@ test("runs commands in the first terminal", async ({ page }) => {
   await expect(screenOf(focusedPane(page))).toContainText("hello from e2e");
 });
 
-test("opens, cycles and closes tabs with shortcuts", async ({ page }) => {
+test("opens, cycles and closes tabs with shortcuts, asking before a shell ends", async ({
+  page,
+}) => {
   await page.keyboard.press("Control+Shift+T");
   await expect(tabs(page)).toHaveCount(2);
   await expect(tabs(page).nth(1)).toHaveAttribute("aria-selected", "true");
@@ -34,6 +36,10 @@ test("opens, cycles and closes tabs with shortcuts", async ({ page }) => {
   await expect(tabs(page).nth(0)).toHaveAttribute("aria-selected", "true");
 
   await page.keyboard.press("Control+Shift+W");
+  const ask = frame(page).closeTabDialog;
+  await expect(ask).toContainText("This is a local shell. Closing the tab ends its process.");
+  await expect(ask.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await ask.getByRole("button", { name: "End process" }).click();
   await expect(tabs(page)).toHaveCount(1);
 });
 
@@ -82,7 +88,13 @@ test("an ended pane stays ended when a neighbour closes", async ({ page }) => {
   const ended = await frame(page).focusedPaneId();
   await page.keyboard.press("Control+Shift+D");
   await expect(panes(page)).toHaveCount(2);
+  // The new pane's shell runs, so closing it asks first.
   await page.keyboard.press("Control+Shift+X");
+  const asked = page.getByRole("dialog", { name: /^Close the .+ pane\?$/u });
+  await expect(
+    asked.getByText("This is a local shell. Closing the pane ends its process."),
+  ).toBeVisible();
+  await asked.getByRole("button", { name: "End process" }).click();
   await expect(panes(page)).toHaveCount(1);
   // The remount must not start a new shell under the old screen.
   const screen = frame(page).screenOf(frame(page).pane(ended));
@@ -132,7 +144,32 @@ test("restores the open tabs and their splits after a reload", async ({ page }) 
   await expect(screenOf(focusedPane(page))).toContainText("$");
 });
 
-test("reorders tabs by dragging", async ({ page }) => {
+test("numbers tabs of one name and keeps a renamed tab's name after a reload", async ({ page }) => {
+  await frame(page).newTabButton.click();
+  await frame(page).newTabButton.click();
+  await expect(tabs(page)).toHaveCount(3);
+  const [first] = await tabs(page).evaluateAll((all) =>
+    all.map((t) => t.getAttribute("aria-label")),
+  );
+  expect(
+    await tabs(page).evaluateAll((all) => all.map((t) => t.getAttribute("aria-label"))),
+  ).toEqual([first, `${first} (2)`, `${first} (3)`]);
+
+  await tabs(page).nth(1).dblclick();
+  const field = page.getByRole("textbox", { name: "Tab name" });
+  await expect(field).toBeFocused();
+  await field.fill("build");
+  await field.press("Enter");
+  await expect(tabs(page).nth(1)).toHaveAccessibleName("build");
+  // The third is numbered again once the second has a name of its own.
+  await expect(tabs(page).nth(2)).toHaveAccessibleName(`${first} (2)`);
+
+  await page.reload();
+  await expect(tabs(page)).toHaveCount(3);
+  await expect(tabs(page).nth(1)).toHaveAccessibleName("build");
+});
+
+test("reorders tabs by dragging, and keeps the order after a reload", async ({ page }) => {
   await typeIn(page, "title alpha");
   await page.keyboard.press("Control+Shift+T");
   await focusedPane(page).click();
@@ -141,6 +178,117 @@ test("reorders tabs by dragging", async ({ page }) => {
 
   await tabs(page).nth(1).dragTo(tabs(page).nth(0));
   await expect(tabs(page)).toHaveText([/beta/, /alpha/]);
+
+  // A title set by a program is not kept; a name the user gave is.
+  await tabs(page).nth(0).dblclick();
+  await page.getByRole("textbox", { name: "Tab name" }).fill("second");
+  await page.keyboard.press("Enter");
+  await expect(tabs(page).nth(0)).toHaveAccessibleName("second");
+  await page.reload();
+  await expect(tabs(page)).toHaveCount(2);
+  await expect(tabs(page).nth(0)).toHaveAccessibleName("second");
+});
+
+test("asks before a middle click closes a tab, and Cancel keeps it", async ({ page }) => {
+  await frame(page).newTabButton.click();
+  await expect(tabs(page)).toHaveCount(2);
+  await tabs(page).nth(0).click({ button: "middle" });
+  const ask = frame(page).closeTabDialog;
+  await expect(ask.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await expect(ask.getByRole("button", { name: "End process" })).toHaveClass(/tm-btn-danger/u);
+  await ask.getByRole("button", { name: "Cancel" }).click();
+  await expect(ask).toBeHidden();
+  await expect(tabs(page)).toHaveCount(2);
+
+  // The Close button asks the same question.
+  await frame(page)
+    .tabList.getByRole("button", { name: /^Close /u })
+    .first()
+    .click();
+  await ask.getByRole("button", { name: "End process" }).click();
+  await expect(tabs(page)).toHaveCount(1);
+});
+
+test("marks a hidden tab with new output by a named shape, until it is shown", async ({ page }) => {
+  const first = tabs(page).first();
+  await typeIn(page, "later built");
+  await frame(page).newTabButton.click();
+  await expect(tabs(page)).toHaveCount(2);
+  const mark = first.getByRole("img", { name: "New output" });
+  await expect(mark).toBeVisible();
+  await expect(first).toHaveAccessibleDescription("New output");
+  await expect(tabs(page).nth(1).getByRole("img")).toHaveCount(0);
+
+  await first.click();
+  await expect(mark).toHaveCount(0);
+});
+
+test("marks a tab from a pane split after it opened", async ({ page }) => {
+  await page.keyboard.press("Control+Shift+D");
+  await expect(panes(page)).toHaveCount(2);
+  await expect(screenOf(focusedPane(page))).toContainText("$");
+  await typeIn(page, "later done");
+  await frame(page).newTabButton.click();
+  await expect(tabs(page).first().getByRole("img", { name: "New output" })).toBeVisible();
+});
+
+test("opens the tab menu from the keyboard, with Share session disabled and why", async ({
+  page,
+}) => {
+  await tabs(page).first().focus();
+  await page.keyboard.press("Shift+F10");
+  const menu = page.getByRole("menu", { name: /^Actions for /u });
+  await expect(menu).toBeVisible();
+  await expect(menu.getByRole("menuitem")).toHaveText([
+    /Maximise pane/u,
+    /Close pane/u,
+    /Share session…/u,
+    /Session info/u,
+    /Rename tab/u,
+    /Close tab…/u,
+  ]);
+  const share = menu.getByRole("menuitem", { name: /Share session/u });
+  await expect(share).toHaveAttribute("aria-disabled", "true");
+  await expect(share).toHaveAccessibleDescription(
+    "Sharing needs a relay, which this build does not have",
+  );
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(tabs(page).first()).toBeFocused();
+});
+
+test("maximises a pane from the tab menu and restores the panes", async ({ page }) => {
+  await page.keyboard.press("Control+Shift+D");
+  await expect(panes(page)).toHaveCount(2);
+  await frame(page)
+    .tabList.getByRole("button", { name: /^More actions for /u })
+    .click();
+  await page.getByRole("menuitem", { name: /Maximise pane/u }).click();
+  await expect(panes(page)).toHaveCount(1);
+  await frame(page)
+    .tabList.getByRole("button", { name: /^More actions for /u })
+    .click();
+  await page.getByRole("menuitem", { name: /Restore panes/u }).click();
+  await expect(panes(page)).toHaveCount(2);
+});
+
+test("scrolls the strip sideways under a vertical wheel, and never the page", async ({ page }) => {
+  await page.setViewportSize({ width: 700, height: 600 });
+  for (let i = 0; i < 12; i += 1) {
+    // oxlint-disable-next-line no-await-in-loop -- one tab after another
+    await frame(page).newTabButton.click();
+  }
+  await expect(tabs(page)).toHaveCount(13);
+  // The last tab opened is selected and in view.
+  await expect(tabs(page).last()).toBeInViewport();
+  await tabs(page).first().click();
+  await expect(tabs(page).first()).toBeInViewport();
+  const strip = frame(page).tabList;
+  const before = await strip.evaluate((el) => el.scrollLeft);
+  await strip.hover();
+  await page.mouse.wheel(0, 300);
+  await expect.poll(() => strip.evaluate((el) => el.scrollLeft)).toBeGreaterThan(before);
+  expect(await frame(page).sideOverflow()).toBeLessThanOrEqual(0);
 });
 
 test("leaves plain Ctrl+K to the shell", async ({ page }) => {

@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 use crate::SerialSettings;
+use crate::project::{HostRef, ProjectId};
 
 /// Panes in one tab: more stop being readable on one screen.
 pub const MAX_PANES_PER_TAB: usize = 16;
@@ -106,17 +107,71 @@ pub enum PaneTree {
     },
 }
 
-/// A tab as saved.
+/// What a tab shows. A pane's transport is a separate fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabKind {
+    Terminal,
+    Agent,
+    Preview,
+    Diff,
+}
+
+impl TabKind {
+    /// The name `state.db` stores.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Terminal => "terminal",
+            Self::Agent => "agent",
+            Self::Preview => "preview",
+            Self::Diff => "diff",
+        }
+    }
+
+    /// The kind a stored name stands for; `None` for a name it does not know.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        [Self::Terminal, Self::Agent, Self::Preview, Self::Diff]
+            .into_iter()
+            .find(|kind| kind.as_str() == text)
+    }
+}
+
+/// A tab as saved. It belongs to one host and one project, and has a kind.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SavedTab {
     pub id: String,
+    /// The name the user gave the tab; empty while it is named by what
+    /// runs in it.
     pub title: String,
-    /// The saved host the tab belongs to; `None` for This computer.
-    pub host: Option<String>,
-    /// The project the tab belongs to, once tabs carry one.
-    pub project: Option<String>,
+    pub host: HostRef,
+    pub project: ProjectId,
+    pub kind: TabKind,
     pub folder: Option<String>,
     pub tree: PaneTree,
+}
+
+impl SavedTab {
+    /// Checks every field but the tree: the id, the title and folder
+    /// bounds, and that a tab of the Home project is on This computer,
+    /// the only host that has Home. O(length of the fields).
+    ///
+    /// # Errors
+    /// The first field out of bounds, or a Home tab on a saved host.
+    pub fn check_fields(&self) -> Result<(), WorkspaceError> {
+        id("tab id", &self.id)?;
+        bytes("tab title", &self.title, MAX_LABEL_BYTES)?;
+        if let Some(folder) = &self.folder {
+            bytes("folder", folder, MAX_FOLDER_BYTES)?;
+        }
+        if self.project.is_home() && self.host != HostRef::Local {
+            return Err(WorkspaceError::Invalid {
+                what: "tab",
+                why: "the Home project is on This computer only",
+            });
+        }
+        Ok(())
+    }
 }
 
 /// The tab selected in one project.
@@ -294,17 +349,7 @@ impl WorkspaceDoc {
         let mut panes = 0usize;
         let mut tabs = Vec::with_capacity(self.tabs.len());
         for tab in self.tabs {
-            id("tab id", &tab.id)?;
-            bytes("tab title", &tab.title, MAX_LABEL_BYTES)?;
-            if let Some(host) = &tab.host {
-                id("host id", host)?;
-            }
-            if let Some(project) = &tab.project {
-                id("project id", project)?;
-            }
-            if let Some(folder) = &tab.folder {
-                bytes("folder", folder, MAX_FOLDER_BYTES)?;
-            }
+            tab.check_fields()?;
             if !seen.insert(tab.id.clone()) {
                 return Err(WorkspaceError::Invalid {
                     what: "tab id",
@@ -324,9 +369,9 @@ impl WorkspaceDoc {
         if let Some(active) = &self.active_tab {
             id("active tab id", active)?;
         }
-        let project_of: HashMap<&str, Option<&str>> = tabs
+        let project_of: HashMap<&str, &str> = tabs
             .iter()
-            .map(|t| (t.id.as_str(), t.project.as_deref()))
+            .map(|t| (t.id.as_str(), t.project.as_str()))
             .collect();
         let mut projects = HashSet::with_capacity(self.selections.len());
         for selection in &self.selections {
@@ -343,7 +388,7 @@ impl WorkspaceDoc {
                     why: "it names a tab this workspace does not have",
                 });
             };
-            if *project != Some(selection.project.as_str()) {
+            if *project != selection.project.as_str() {
                 return Err(WorkspaceError::Invalid {
                     what: "project selection",
                     why: "its tab belongs to another project",

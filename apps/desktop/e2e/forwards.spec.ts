@@ -17,7 +17,7 @@ async function palette(page: Page, command: string) {
 test.beforeEach(async ({ page }) => {
   await page.goto("/");
   await expect(focusedScreen(page)).toContainText("$");
-  await sidebar(page).getByRole("button", { name: "New host" }).click();
+  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
   const dialog = dialogs(page).named("New host");
   await dialog.getByLabel("Name").fill("db");
   await dialog.getByLabel("Address").fill("db.internal");
@@ -67,7 +67,7 @@ test("a rule that cannot start says why", async ({ page }) => {
 });
 
 test("the editor keeps rules and warns about a listener open to the network", async ({ page }) => {
-  await sidebar(page).getByRole("button", { name: "Edit db" }).click();
+  await frame(page).hostAction("db", "Edit host");
   const dialog = dialogs(page).named("Edit db");
   const postgres = dialog.getByRole("group", { name: "postgres" });
   await expect(postgres.getByLabel("Listen port")).toHaveValue("15432");

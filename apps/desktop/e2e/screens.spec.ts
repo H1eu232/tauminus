@@ -63,7 +63,7 @@ export const SCREENS: readonly Screen[] = [
     scenario: "ten-hosts",
     open: async (page) => {
       await showSidebar(page);
-      await frame(page).sidebar.getByRole("button", { name: "New host" }).click();
+      await frame(page).sidebar.getByRole("button", { name: "Add host", exact: true }).click();
       await expect(dialogs(page).hostEditor).toBeVisible();
     },
   },

@@ -47,6 +47,8 @@
     "allow-workspace-import-legacy",
     "allow-workspace-on-close",
     "allow-workspace-closed",
+    "allow-layout-open-branches",
+    "allow-layout-save-open-branches",
     "allow-trigger-defaults-save",
     "allow-trigger-pattern-check",
     "allow-trigger-prepare",

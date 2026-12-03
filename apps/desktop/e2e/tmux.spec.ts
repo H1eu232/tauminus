@@ -9,11 +9,11 @@ import { type Page, expect, test } from "@playwright/test";
 import { dialogs, frame, palette as palettePage } from "./pages/index.ts";
 
 const sidebar = (page: Page) => frame(page).sidebar;
-const tabs = (page: Page) => frame(page).tabsInList;
+const tabs = (page: Page) => frame(page).tabs;
 const screen = (page: Page) => frame(page).focusedScreen;
 
 async function tmuxHost(page: Page, name: string, address: string) {
-  await sidebar(page).getByRole("button", { name: "New host" }).click();
+  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
   const editor = dialogs(page).named("New host");
   await editor.getByLabel("Name").fill(name);
   await editor.getByLabel("Address").fill(address);
@@ -35,28 +35,25 @@ test.beforeEach(async ({ page }) => {
 
 test("opens each tmux window as a tab, the first in front", async ({ page }) => {
   await tmuxHost(page, "work box", "tmux.test");
-  await sidebar(page)
-    .getByRole("button", { name: /^work box/u })
-    .click();
-  await expect(tabs(page)).toHaveCount(3);
-  await expect(tabs(page).nth(1)).toContainText("work box");
-  await expect(tabs(page).nth(2)).toContainText("work box: logs");
+  await frame(page).connectHost("work box");
+  // The strip shows the host's tabs; Home's tab stays in its own.
+  await expect(tabs(page)).toHaveCount(2);
+  await expect(tabs(page).nth(0)).toContainText("work box");
+  await expect(tabs(page).nth(1)).toContainText("work box: logs");
   await expect(screen(page)).toContainText("tmux pane %1");
-  await tabs(page).nth(2).click();
+  await tabs(page).nth(1).click();
   await expect(screen(page)).toContainText("tmux pane %2");
   // A new window comes back from tmux as a tab of its own.
   await frame(page).terminalInput.focus();
   await palette(page, "New tmux window");
-  await expect(tabs(page)).toHaveCount(4);
-  await expect(tabs(page).nth(3)).toContainText("work box: new");
+  await expect(tabs(page)).toHaveCount(3);
+  await expect(tabs(page).nth(2)).toContainText("work box: new");
 });
 
 test("a host whose tmux cannot show tabs joins as one terminal, and says why", async ({ page }) => {
   await tmuxHost(page, "old box", "old.test");
-  await sidebar(page)
-    .getByRole("button", { name: /^old box/u })
-    .click();
-  await expect(tabs(page)).toHaveCount(2);
+  await frame(page).connectHost("old box");
+  await expect(tabs(page)).toHaveCount(1);
   await expect(screen(page)).toContainText("Connected to old box, in tmux");
   await expect(page.getByText(/too old to show its windows as tabs/u)).toBeVisible();
 });

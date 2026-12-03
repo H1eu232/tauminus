@@ -57,13 +57,13 @@ exist only in the `e2e` build.
 | `first-launch`   | Nothing saved. This computer only, with the first-run prompt in the sidebar.                                                             |
 | `local-only`     | No saved hosts, This computer's Windows home folder as the Home project.                                                                 |
 | `ten-hosts`      | This computer and the reference's nine saved hosts in four groups (Development, Production, Edge, Home lab), plus its 16 other projects. |
-| `tree-collapsed` | The ten hosts with every group closed.                                                                                                   |
+| `tree-collapsed` | The ten hosts with every host closed.                                                                                                    |
 | `many-panes`     | Four panes in one tab.                                                                                                                   |
 
 ```ts
 import { bootScenario } from "./fixtures/index.ts";
 
-test("lists the groups", async ({ page }) => {
+test("lists the hosts", async ({ page }) => {
   await bootScenario(page, "ten-hosts");
   // ...
 });

@@ -294,6 +294,14 @@ describe("fakeProjects", () => {
     expect((await client.list())[0]?.id).toBe("home");
   });
 
+  it("project_remove on Home is refused with the reason 'Home holds This computer's shells'", async () => {
+    const { client } = rig();
+    const error = await failure(client.remove("home"));
+    expect(error.code).toBe("not_allowed");
+    expect(error.message).toBe("Home holds This computer's shells");
+    expect((await client.list())[0]?.id).toBe("home");
+  });
+
   it("checks names and keeps origin apart from anything a tab runs", async () => {
     const { client } = rig();
     const error = await failure(client.add({ host: "web", path: "/srv/api", name: "a\nb" }));

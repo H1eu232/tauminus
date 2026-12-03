@@ -428,6 +428,7 @@ fn tab_bytes(tab: &TabRecord) -> usize {
         + len(&tab.workspace_id)
         + opt(tab.host_id.as_deref())
         + opt(tab.project_id.as_deref())
+        + opt(tab.kind.as_deref())
         + opt(tab.folder.as_deref())
         + opt(tab.session_id.as_deref())
         + len(&tab.title)
@@ -645,6 +646,14 @@ fn connect_with(path: &Path, steps: &[&str]) -> Result<Connection, Failure> {
             "the file holds tables this store did not create".into(),
         ));
     }
+    let at = usize::try_from(version).unwrap_or(usize::MAX);
+    if version > 0 && at < steps.len() {
+        match schema::verify_before(&conn, steps, at) {
+            Ok(None) => {}
+            Ok(Some(problem)) => return Err(Failure::Corrupt(problem)),
+            Err(e) => return Err(setup_failure(&e)),
+        }
+    }
     if let Err(error) = schema::migrate(&mut conn, steps) {
         return Err(judge_migration(&conn, &error));
     }
@@ -777,7 +786,7 @@ fn capped<T>(
 }
 
 const TAB_COLUMNS: &str =
-    "id, workspace_id, position, host_id, project_id, folder, title, session_id";
+    "id, workspace_id, position, host_id, project_id, folder, title, session_id, kind";
 
 fn tab_over() -> String {
     over(&[
@@ -788,17 +797,19 @@ fn tab_over() -> String {
         ("session_id", MAX_ID_BYTES),
         ("folder", MAX_PATH_BYTES),
         ("title", MAX_NAME_BYTES),
+        ("kind", MAX_ID_BYTES),
     ])
 }
 
 fn tab_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<TabRecord> {
-    check_over(row, 8)?;
+    check_over(row, 9)?;
     Ok(TabRecord {
         id: row.get(0)?,
         workspace_id: row.get(1)?,
         position: position(row.get(2)?),
         host_id: row.get(3)?,
         project_id: row.get(4)?,
+        kind: row.get(8)?,
         folder: row.get(5)?,
         title: row.get(6)?,
         session_id: row.get(7)?,
@@ -891,8 +902,8 @@ fn delete_by_key(conn: &Connection, sql: &str, key: &str) -> Result<bool, StateE
 
 fn upsert_tab(tx: &Transaction<'_>, tab: &TabRecord) -> Result<(), StateError> {
     db(tx.execute(
-        "INSERT INTO tabs (id, workspace_id, position, host_id, project_id, folder, title, session_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "INSERT INTO tabs (id, workspace_id, position, host_id, project_id, folder, title, session_id, kind)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT (id) DO UPDATE SET
             workspace_id = excluded.workspace_id,
             position = excluded.position,
@@ -900,7 +911,8 @@ fn upsert_tab(tx: &Transaction<'_>, tab: &TabRecord) -> Result<(), StateError> {
             project_id = excluded.project_id,
             folder = excluded.folder,
             title = excluded.title,
-            session_id = excluded.session_id",
+            session_id = excluded.session_id,
+            kind = excluded.kind",
         params![
             tab.id,
             tab.workspace_id,
@@ -909,7 +921,8 @@ fn upsert_tab(tx: &Transaction<'_>, tab: &TabRecord) -> Result<(), StateError> {
             tab.project_id,
             tab.folder,
             tab.title,
-            tab.session_id
+            tab.session_id,
+            tab.kind
         ],
     ))?;
     Ok(())

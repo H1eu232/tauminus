@@ -1,6 +1,8 @@
 # ADR 0006: The prod guard reads the screen and over-approximates the shell
 
-- Status: accepted
+- Status: accepted, amended 2026-12-02 (high impact and the typed host name;
+  a failed pane check asks, a failed agent check denies; the production line;
+  the `guard-tamper` rule)
 - Date: 2026-10-22
 
 ## Context
@@ -114,3 +116,106 @@ pattern and never the other commands on the line.
   `rm -f -- "$f"` does not ask.
 - A host whose `prod` tag is added while a terminal is open is guarded from
   the next Enter; the frame and status bar follow the host list.
+
+## Amendment: high impact and the typed host name
+
+Amended 2026-12-02 for plan decisions D30, D31 and D34
+([plan 2.1](../plan/epic.md#21-spec-against-itself-and-against-the-ui-reference),
+[plan 2.2](../plan/epic.md#22-spec-against-adrs-and-missing-designs)) and
+[spec 25](../spec.md#25-rules-that-apply-everywhere) rule 4. Rule 4 asks for
+the typed host name on "a command with a large impact on a production host"
+and no document defined large impact.
+
+### What high impact is
+
+A command has high impact when both hold:
+
+- the host carries the `prod` tag, and
+- the verdict holds at least one finding. An unread part (rule
+  `unreadable`) and an opaque part (rule `opaque`) are findings for this
+  purpose, as `Policy::check` already reports them.
+
+The pane adds findings of its own: `edit-and-run`, `comment-and-run`,
+`control-characters` and `unchecked`. They count the same way. A check that
+failed or took more than 3 s gives `unchecked`, which is an unread line, so
+on a `prod` host it asks for the typed host name.
+
+The definition is the same for a command a person types and for a shell
+command an agent's tool call would run ([ADR 0045](0045-guard-helper.md)).
+
+### What each case asks
+
+| Host | Verdict | Question |
+|---|---|---|
+| `prod` tag, guard on | at least one finding | **Run on production?** with the exact command, the host, the project path and the field "Type `<host>` to confirm". The run button stays disabled until the field equals the host's name exactly: every character, case included, nothing trimmed. |
+| `prod` tag, guard on | no finding | nothing; the line runs |
+| guarded by the **On** setting, no `prod` tag | at least one finding | the confirm dialog of this ADR, with Cancel focused |
+| any guarded host | a paste of more than one line, no finding | the confirm dialog, with Cancel focused |
+| `prod` tag, guard set **Off** | no check runs | nothing |
+
+The host's name is the name of the saved host as the host list shows it. A
+held agent call follows the same table, with these exceptions
+([ADR 0045](0045-guard-helper.md), `M6-10`):
+
+- Its dialog has Deny focused where a pane's has Cancel.
+- Its dialog shows the command with control and bidirectional characters
+  made visible, as the pane's dialog does.
+- A command over 64 KiB is denied with `too-long` before it is checked. A
+  pane flags such a line `unreadable` and asks.
+- A verdict with `incomplete` set is denied with `incomplete`. A pane keeps
+  an incomplete line and checks it again with the next line.
+- The row for a paste of more than one line does not apply. An agent's
+  command is checked whole, as a script, and with no finding it runs.
+- The pane's own findings `edit-and-run`, `comment-and-run`,
+  `control-characters` and `unchecked` come from the pane and do not arise
+  for an agent. A failed agent check denies (below).
+
+### A failed pane check asks; a failed agent check denies
+
+The two rules stay apart and are tested apart (D34, `M6-02`):
+
+- Pane: "Rules live in the backend; the view only asks" above stands. A check
+  that fails or passes 3 s asks the user, as a finding does. A person is at
+  the keyboard and sees the dialog before Enter reaches the host.
+- Agent: a check that is missing, fails, passes its deadline or cannot verify
+  the current policy revision denies the call (27-R5). No person stands
+  between the agent and the host at that moment. A denial costs the agent one
+  retry; an allowed mistake can cost the host. ADR 0045 lists each failure.
+
+A test that turns a pane failure into a denial, or an agent failure into a
+question, fails.
+
+### The production cue
+
+D30 replaces the cue of "Consequences" above. A `prod` host shows the `prod`
+tag on its host row, a Production pill in its dialogs and a 2 px line in the
+production colour along the top of the work area. No pane gets a frame. The
+cue follows the host list from the next render, as the frame did.
+
+### The `guard-tamper` rule
+
+Added 2026-12-02 for case (c) of
+[ADR 0045](0045-guard-helper.md#what-the-helper-does-not-deny): an agent's
+shell command can remove its own hook or replace the guard helper. The rule
+is built in (`M6-02`) and flags a command with a word or a redirect target
+that names one of these places:
+
+- `.local/share/tauminus`, where the helper is installed;
+- `.local/state/tauminus`, which holds the journal of ADR 0037, the spool and
+  the broker's folder when `XDG_RUNTIME_DIR` is unset;
+- `XDG_RUNTIME_DIR` followed by `/tauminus`, and `/run/user/<digits>/tauminus`,
+  the broker's folder;
+- `.claude/settings.json`, `.claude/settings.local.json`, and a word whose
+  last part is `.claude`, the settings that can remove the hook.
+
+Matching runs on each word after quotes and escapes are removed and `.` and
+`..` are resolved as for allow patterns. The name may appear anywhere in the
+word, so `~/`, `$HOME/`, `"$HOME"/`, `/home/<user>/` and a relative path all
+match. A read matches as a write does, since the rule cannot tell them apart
+in general. The rule tracks no `cd`, so `cd ~/.local && rm -rf share/tauminus`
+is not flagged; ADR 0045 lists this and the other evasions under case (c).
+
+The rule is part of `Policy::check`, so it asks in a pane too, as any finding
+does: the confirm dialog with Cancel focused, or **Run on production?** with
+the typed host name on a `prod` host. On the agent path the call is held for
+the user.

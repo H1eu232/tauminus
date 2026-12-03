@@ -7,7 +7,6 @@
 import { type Page, expect, test } from "@playwright/test";
 import { dialogs, frame } from "./pages/index.ts";
 
-const sidebar = (page: Page) => frame(page).sidebar;
 const vault = (page: Page) => dialogs(page).named("Vault");
 const sync = (page: Page) => dialogs(page).named("Sync");
 
@@ -17,14 +16,14 @@ test.beforeEach(async ({ page }) => {
 });
 
 test("asks for the vault, joins another device, and reviews its host", async ({ page }) => {
-  await sidebar(page).getByRole("button", { name: "Sync", exact: true }).click();
+  await frame(page).sidebarAction("Sync");
   await sync(page).getByRole("button", { name: "Open the vault" }).click();
   await vault(page).getByLabel("Master password").fill("correct horse");
   await vault(page).getByLabel("Repeat it").fill("correct horse");
   await vault(page).getByRole("button", { name: "Create vault" }).click();
   await vault(page).getByRole("button", { name: "Close" }).click();
 
-  await sidebar(page).getByRole("button", { name: "Sync", exact: true }).click();
+  await frame(page).sidebarAction("Sync");
   await sync(page).getByRole("button", { name: "Choose…" }).click();
   await sync(page)
     .getByRole("radio", { name: /Joins one/ })

@@ -5,6 +5,7 @@
 // the `e2e` build mode loads this module; production bundles do not contain it.
 
 import type { CommandError, ZmodemView } from "./bindings.ts";
+import type { FakeProjects } from "./fake-projects.ts";
 import type { ZmodemClient } from "./zmodem.ts";
 import {
   type GridSize,
@@ -460,6 +461,7 @@ export const fakeTmux: TmuxClient = {
   },
 };
 
+/** Fake sessions that open a local shell in any project. */
 export const fakeSessions: SessionClient = {
   async open(spec, size, events) {
     if (spec.kind === "unavailable") {
@@ -490,3 +492,17 @@ export const fakeSessions: SessionClient = {
     return shell;
   },
 };
+
+/**
+ * Fake sessions that open a local shell only where the backend would: in
+ * Home, or in a project of This computer whose folder is there now. Any
+ * other is refused with the backend's error.
+ */
+export function fakeSessionsOver(projects: FakeProjects): SessionClient {
+  return {
+    async open(spec, size, events) {
+      if (spec.kind === "local") projects.shellFolder(spec.project);
+      return fakeSessions.open(spec, size, events);
+    },
+  };
+}

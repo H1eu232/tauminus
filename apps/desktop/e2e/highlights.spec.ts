@@ -84,7 +84,7 @@ test("a group's set colours its hosts' panes and no other", async ({ page }) => 
   await newSet(page, "Errors", "ERROR");
   await dialog(page).getByRole("button", { name: "Close" }).click();
   await sidebar(page).getByRole("button", { name: "Import 3 hosts from ~/.ssh/config" }).click();
-  await sidebar(page).getByRole("button", { name: "Edit group SSH config" }).click();
+  await frame(page).hostAction("prompt", "Edit group");
   const group = dialogs(page).named("Edit group SSH config");
   await group.getByText("Highlight sets", { exact: true }).click();
   await group.getByLabel("Add a highlight set").selectOption({ label: "Errors" });
@@ -97,9 +97,7 @@ test("a group's set colours its hosts' panes and no other", async ({ page }) => 
   await run(page, "echo local ERROR");
   await expect(screen(page)).toContainText("local ERROR");
 
-  await sidebar(page)
-    .getByRole("button", { name: /^prompt alice@prompt\.test/ })
-    .click();
+  await frame(page).connectHost("prompt");
   await dialogs(page).trustOnce.click();
   const password = dialogs(page).named("Password for alice@prompt.test");
   await password.getByLabel("Password", { exact: true }).fill("secret");
@@ -108,7 +106,8 @@ test("a group's set colours its hosts' panes and no other", async ({ page }) => 
   await run(page, "echo remote ERROR");
   await expect(coloured(page)).toHaveCount(2 * "ERROR".length);
 
-  await frame(page).tabs.first().click();
+  // Home's tab is in Home's strip.
+  await frame(page).project("Home").click();
   await expect(screen(page)).toContainText("local ERROR");
   // Give a scan time to run, then check it found nothing to colour.
   await page.waitForTimeout(500);

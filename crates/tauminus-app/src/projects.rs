@@ -30,6 +30,9 @@ pub enum ProjectsError {
     Folder(FolderProblem),
     #[error("no saved host {0}")]
     NoSuchHost(HostId),
+    /// A local shell asked for a project of a saved host.
+    #[error("project {0} is not on This computer")]
+    NotLocal(ProjectId),
     /// The project's saved host was deleted. The project is kept for when a
     /// host of that id comes back.
     #[error("the saved host {0} was deleted, so its folders cannot be reached")]
@@ -328,6 +331,24 @@ impl Projects {
             ))));
         }
         Ok(self.folders.probe(&project.host, &project.path).await.err())
+    }
+
+    /// The folder a local shell of project `id` starts in, checked now: a
+    /// shell never starts somewhere else in place of a folder that is gone.
+    ///
+    /// # Errors
+    /// No such project, a project of a saved host, or a folder that is
+    /// missing or cannot be listed.
+    pub async fn shell_folder(&self, id: &ProjectId) -> Result<HostPath, ProjectsError> {
+        let project = self.find(id)?;
+        if project.host != HostRef::Local {
+            return Err(ProjectsError::NotLocal(id.clone()));
+        }
+        self.folders
+            .probe(&project.host, &project.path)
+            .await
+            .map_err(ProjectsError::Folder)?;
+        Ok(project.path)
     }
 
     /// The Git root and branch of a project's folder. `None` for a folder

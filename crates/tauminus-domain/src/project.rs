@@ -57,8 +57,11 @@ pub enum ProjectError {
     DuplicateId(ProjectId),
     #[error("no project {0}")]
     NoSuch(ProjectId),
-    #[error("the Home project cannot be renamed, moved, removed or reordered")]
+    #[error("the Home project cannot be renamed, moved or reordered")]
     Home,
+    /// Removing Home: This computer's shells open in it.
+    #[error("Home holds This computer's shells")]
+    HomeRemove,
     #[error("project {0} is of This computer, which sync never carries")]
     LocalNotSynced(ProjectId),
     #[error("position {position} is past the {len} projects on the host")]
@@ -388,7 +391,13 @@ impl ProjectList {
 
     /// Removes a project from the list. Nothing else changes, and the
     /// caller touches nothing on the host.
+    ///
+    /// # Errors
+    /// [`ProjectError::HomeRemove`] for Home, or no such project.
     pub fn remove(&mut self, id: &ProjectId) -> Result<Project, ProjectError> {
+        if id.is_home() {
+            return Err(ProjectError::HomeRemove);
+        }
         let i = self.index(id)?;
         let removed = self.projects.remove(i);
         self.renumber();

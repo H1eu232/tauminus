@@ -16,6 +16,7 @@ pub mod history;
 mod history_backend;
 pub mod interchange;
 mod keychain;
+mod layout;
 mod projects;
 mod recordings;
 mod sealed_stream;
@@ -30,6 +31,7 @@ mod workspaces;
 
 pub use history_backend::FileHistoryBackend;
 pub use keychain::OsKeychain;
+pub use layout::JsonLayouts;
 pub use recordings::FileRecordingStore;
 pub use settings::JsonSettingsStore;
 pub use vault_backend::{FileVaultBackend, KeyStore};

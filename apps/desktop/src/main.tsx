@@ -15,7 +15,9 @@ import {
   forwardsClient,
   historyClient,
   hostsClient,
+  layoutClient,
   linkOpener,
+  projectsClient,
   zmodemClient,
   recordingsClient,
   serialClient,
@@ -59,6 +61,8 @@ const shell = new AppShell({
   hosts: await hostsClient(),
   vault: await vaultClient(),
   history: await historyClient(),
+  projects: await projectsClient(),
+  layout: await layoutClient(),
   forwards: await forwardsClient((host, rule) => ruleLabel(host, rule), {
     list: (host) => shell.hosts.getSnapshot().view.hosts.find((h) => h.id === host)?.forwards ?? [],
     save: (host, forwards) => saveRules(host, forwards),
@@ -94,6 +98,8 @@ void importLegacyWorkspaces(safeLocalStorage(), workspaces).then((notice) => {
   if (notice) shell.hosts.notify(notice);
 });
 await shell.restoreWorkspace(workspaces, shell.settings.launchMode === "restore");
+// The host tree opens as it was left, with its projects in.
+await Promise.all([shell.projects.load(), shell.tree.load()]);
 void shell.snippets?.load();
 void shell.sync?.listen().catch((error: unknown) => console.warn("sync listen failed", error));
 void shell.triggers?.load();

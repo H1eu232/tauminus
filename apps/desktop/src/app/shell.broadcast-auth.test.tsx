@@ -4,6 +4,7 @@
 // no getter is mocked, so each test proves one rule of ADR 0012 on its own.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
+import { HOME_TERMINAL } from "@/features/workspace/workspace.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
 import { PaneTree } from "@/features/workspace/PaneTree.tsx";
 import { fakeSessions } from "@/ipc/fake.ts";
@@ -30,7 +31,7 @@ async function twoPanes() {
     clipboard: undefined,
   });
   shells.push(app);
-  app.workspace.newTab();
+  app.workspace.newTab(HOME_TERMINAL);
   app.commands.run("pane.splitRight");
   const [left, right] = paneIds(app.workspace.activeTab!.root);
   await render(

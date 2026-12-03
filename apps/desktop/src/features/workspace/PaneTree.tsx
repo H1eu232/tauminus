@@ -17,12 +17,39 @@ interface PaneTreeProps {
   tab: Tab;
   /** The panes that type together; without it none are marked. */
   broadcast?: Broadcast | undefined;
+  /**
+   * Only the focused pane shows, filling the tab. The layout and its sizes
+   * are kept, and every terminal keeps its session and screen.
+   */
+  maximized?: boolean;
   onUnlockVault?: ((retry: () => void) => void) | undefined;
   onReview?: ((retry: () => void, host: string | undefined) => void) | undefined;
 }
 
 /** Renders one tab's layout: nested resizable groups with a terminal in each leaf. */
-export function PaneTree({ workspace, tab, broadcast, onUnlockVault, onReview }: PaneTreeProps) {
+export function PaneTree({
+  workspace,
+  tab,
+  broadcast,
+  maximized = false,
+  onUnlockVault,
+  onReview,
+}: PaneTreeProps) {
+  if (maximized && tab.root.kind === "split") {
+    return (
+      <div className="h-full w-full" data-maximized="true">
+        <TerminalPane
+          workspace={workspace}
+          paneId={tab.focused}
+          focused
+          split={false}
+          broadcast={broadcast}
+          onUnlockVault={onUnlockVault}
+          onReview={onReview}
+        />
+      </div>
+    );
+  }
   return (
     <Node
       workspace={workspace}

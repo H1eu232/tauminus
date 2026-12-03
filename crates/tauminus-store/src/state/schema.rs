@@ -7,7 +7,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 /// One entry per schema version. `user_version` holds how many have run.
 /// Migrations only append: an entry is never edited once shipped.
-pub(super) const MIGRATIONS: &[&str] = &[V1, V2];
+pub(super) const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
 
 const V1: &str = "
 CREATE TABLE workspaces (
@@ -91,6 +91,27 @@ CREATE TABLE project_selections (
 CREATE INDEX project_selections_by_tab ON project_selections (tab_id);
 ";
 
+/// What a tab shows: terminal, agent, preview or diff. Every tab before
+/// this step was a terminal. One opened outside any project now belongs to
+/// the Home project on This computer, where the app places such a tab; one
+/// with a project keeps it and its host. A row written later without a
+/// project or a kind fails to load.
+const V3: &str = "
+ALTER TABLE tabs ADD COLUMN kind TEXT;
+UPDATE tabs SET kind = 'terminal', project_id = 'home', host_id = NULL
+    WHERE project_id IS NULL;
+UPDATE tabs SET kind = 'terminal' WHERE kind IS NULL;
+";
+
+/// A tab's title is now the name the user gave it, empty while it has none.
+/// Before this step no tab could be renamed: every title was the label of
+/// what ran in the tab when it was saved ("Terminal", a host's label then, a
+/// serial port, "Saved host"), so none is a name the user gave. Kept, such a
+/// label would pin the tab's name and hide the titles its programs set.
+const V4: &str = "
+UPDATE tabs SET title = '';
+";
+
 /// The largest file the store lets SQLite grow to. The bounds of ADR 0042 and
 /// this port put the worst case near 250 MiB (2 000 tabs of 64 KiB pane trees
 /// and their fields, 64 MiB of inventory cache, settings, sessions, marks);
@@ -144,16 +165,19 @@ pub(super) fn objects(conn: &Connection) -> rusqlite::Result<Vec<Object>> {
     rows.collect()
 }
 
-/// The objects the migrations create, built once on an in-memory database.
+/// The objects `steps` create, built on an in-memory database.
+fn built(steps: &[&str]) -> Vec<Object> {
+    let built = Connection::open_in_memory().and_then(|mut conn| {
+        migrate(&mut conn, steps)?;
+        objects(&conn)
+    });
+    built.unwrap_or_default()
+}
+
+/// The objects the migrations create, built once.
 fn expected() -> &'static [Object] {
     static EXPECTED: std::sync::OnceLock<Vec<Object>> = std::sync::OnceLock::new();
-    EXPECTED.get_or_init(|| {
-        let built = Connection::open_in_memory().and_then(|mut conn| {
-            migrate(&mut conn, MIGRATIONS)?;
-            objects(&conn)
-        });
-        built.unwrap_or_default()
-    })
+    EXPECTED.get_or_init(|| built(MIGRATIONS))
 }
 
 /// A file at the latest version must hold exactly the objects the migrations
@@ -161,18 +185,34 @@ fn expected() -> &'static [Object] {
 /// A file from an attacker or another program fails here. Returns what
 /// differs, or `None`. O(objects).
 pub(super) fn verify(conn: &Connection) -> rusqlite::Result<Option<String>> {
-    let found = objects(conn)?;
-    let expected = expected();
+    Ok(differs(&objects(conn)?, expected()))
+}
+
+/// A file at an older version must hold exactly what the first `version` of
+/// `steps` create before the rest run on it: a step that changes a table
+/// would otherwise fail on a file that lacks it, and report a failed
+/// migration where the file is foreign. Builds that schema once per
+/// upgrade. O(objects + size of the steps).
+pub(super) fn verify_before(
+    conn: &Connection,
+    steps: &[&str],
+    version: usize,
+) -> rusqlite::Result<Option<String>> {
+    let expected = built(&steps[..version.min(steps.len())]);
+    Ok(differs(&objects(conn)?, &expected))
+}
+
+fn differs(found: &[Object], expected: &[Object]) -> Option<String> {
     if found == expected {
-        return Ok(None);
+        return None;
     }
     let unknown = found.iter().find(|object| !expected.contains(object));
     let missing = expected.iter().find(|object| !found.contains(object));
-    Ok(Some(match (unknown, missing) {
+    Some(match (unknown, missing) {
         (Some((kind, name, _)), _) => format!("unexpected {kind} {name} in the schema"),
         (None, Some((kind, name, _))) => format!("the schema lacks {kind} {name}"),
         (None, None) => "the schema differs".to_string(),
-    }))
+    })
 }
 
 /// A file at version 0 that already holds objects was not made by this

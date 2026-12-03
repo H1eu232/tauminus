@@ -34,9 +34,7 @@ test.describe("on a phone", () => {
   test("stacks a host key prompt that sits in half a phone", async ({ page }) => {
     await hostsButton(page).click();
     await importConfig(page);
-    await sidebar(page)
-      .getByRole("button", { name: /^prompt alice@prompt\.test/ })
-      .click();
+    await frame(page).connectHost("prompt");
     await dialogs(page).trustOnce.click();
     const password = dialogs(page).named("Password for alice@prompt.test");
     await password.getByLabel("Password", { exact: true }).fill("secret");
@@ -103,7 +101,7 @@ test.describe("on a phone", () => {
     await hostsButton(page).click();
     await importConfig(page);
 
-    await sidebar(page).getByRole("button", { name: "New host" }).click();
+    await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
     const editor = dialogs(page).named("New host");
     await expect(editor).toBeVisible();
     await page.keyboard.press("Escape");
@@ -119,16 +117,14 @@ test.describe("on a phone", () => {
     await expect(sidebar(page)).toHaveCount(0);
 
     await hostsButton(page).click();
-    await sidebar(page)
-      .getByRole("button", { name: /^prompt alice@prompt\.test/ })
-      .click();
+    await frame(page).connectHost("prompt");
     await expect(sidebar(page)).toHaveCount(0);
     await expect(dialogs(page).trustOnce).toBeVisible();
   });
 
   test("shows dialogs as sheets along the bottom edge", async ({ page }) => {
     await hostsButton(page).click();
-    await sidebar(page).getByRole("button", { name: "New host" }).click();
+    await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
     const editor = dialogs(page).named("New host");
     // Measure the resting sheet, not its opening animation.
     await page.waitForFunction(() => document.getAnimations().length === 0);
@@ -155,9 +151,7 @@ test("keeps the saved host-list choice through a narrow window", async ({ page }
   await expect(sidebar(page)).toHaveCount(0);
   await hostsButton(page).click();
   await importConfig(page);
-  await sidebar(page)
-    .getByRole("button", { name: /^prompt alice@prompt\.test/ })
-    .click();
+  await frame(page).connectHost("prompt");
   await expect(sidebar(page)).toHaveCount(0);
   // Quit while narrow, start again wide: the list is open, as last chosen there.
   await page.reload();
@@ -165,7 +159,7 @@ test("keeps the saved host-list choice through a narrow window", async ({ page }
   await expect(sidebar(page)).toBeVisible();
 });
 
-test("names groups as written, whatever their typeface", async ({ page }) => {
+test("names hosts as written, whatever their typeface", async ({ page }) => {
   await page.goto("/");
   await importConfig(page);
   // The engine's own accessibility tree, which applies text-transform; the
@@ -174,10 +168,10 @@ test("names groups as written, whatever their typeface", async ({ page }) => {
   const { nodes } = (await cdp.send("Accessibility.getFullAXTree")) as {
     nodes: { role?: { value?: string }; name?: { value?: string } }[];
   };
-  const buttons = nodes.filter((node) => node.role?.value === "button");
-  const names = buttons.map((node) => node.name?.value);
-  expect(names).toContain("SSH config");
-  expect(names).not.toContain("SSH CONFIG");
+  const rows = nodes.filter((node) => node.role?.value === "treeitem");
+  const names = rows.map((node) => node.name?.value);
+  expect(names).toEqual(expect.arrayContaining(["This computer", "prompt", "kbd", "changed"]));
+  expect(names).not.toContain("THIS COMPUTER");
 });
 
 test("marks the focused pane only once a tab is split", async ({ page }) => {
@@ -202,9 +196,14 @@ test.describe("on a touch screen", () => {
       "Hide sidebar",
       "New tab",
       "Search commands",
-      "Edit prompt",
-      "Files on prompt",
-      "Edit group SSH config",
+      "Collapse all hosts and projects",
+      "More host actions",
+      "Show tabs in Home",
+      "Add project on prompt",
+      "More actions for prompt",
+      "Add host",
+      "Import hosts",
+      "More sidebar actions",
       "Dismiss",
     ];
     const boxes = await Promise.all(
@@ -251,9 +250,7 @@ test("switches the theme in Settings, terminal included", async ({ page }) => {
 test("shows code as typed, without ligatures", async ({ page }) => {
   await page.goto("/");
   await sidebar(page).getByRole("button", { name: "Import 3 hosts from ~/.ssh/config" }).click();
-  await sidebar(page)
-    .getByRole("button", { name: /^prompt alice@prompt\.test/ })
-    .click();
+  await frame(page).connectHost("prompt");
   const fingerprint = dialogs(page).fingerprint;
   await expect(fingerprint).toBeVisible();
   const ligatures = (locator: typeof fingerprint) =>
@@ -375,7 +372,7 @@ test.describe("frame modes", () => {
     await page.setViewportSize({ width: 1300, height: 760 });
     await page.goto("/");
     await frame(page).ready();
-    await sidebar(page).getByRole("button", { name: "New host" }).click();
+    await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
     const editor = dialogs(page).hostEditor;
     await editor.getByLabel("Name").fill("draft-host");
     await editor.getByLabel("Address").fill("draft.test");
@@ -391,7 +388,7 @@ test.describe("frame modes", () => {
     }
     await editor.getByRole("button", { name: "Save" }).click();
     await expect(editor).toHaveCount(0);
-    await expect(sidebar(page).getByRole("button", { name: /^draft-host / })).toBeVisible();
+    await expect(frame(page).host("draft-host")).toBeVisible();
   });
 
   test("keeps the sheet when Escape closes the editor inside it", async ({ page }) => {
@@ -399,7 +396,7 @@ test.describe("frame modes", () => {
     await page.goto("/");
     await frame(page).ready();
     await hostsButton(page).click();
-    await sidebar(page).getByRole("button", { name: "New host" }).click();
+    await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
     await expect(dialogs(page).hostEditor).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(dialogs(page).hostEditor).toHaveCount(0);

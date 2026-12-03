@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { type ReactNode, useState } from "react";
+import { type ReactNode, StrictMode, useState } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
@@ -466,5 +466,14 @@ describe("destructive Dialog", () => {
     await userEvent.keyboard("{Enter}");
     await expect.element(screen.getByRole("dialog")).not.toBeInTheDocument();
     expect(log).toEqual([]);
+  });
+
+  it("keeps Cancel focused when StrictMode runs its effects again", async () => {
+    await render(
+      <StrictMode>
+        <Danger log={[]} />
+      </StrictMode>,
+    );
+    expect(active()?.textContent).toBe("Cancel");
   });
 });

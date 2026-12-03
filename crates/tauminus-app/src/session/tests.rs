@@ -398,6 +398,15 @@ async fn operations_on_unknown_session_return_not_found() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_sixty_fifth_session_is_refused_with_a_reason() {
+    let h = Harness::new(SessionConfig::default());
+    let remotes: Vec<_> = (0..64).map(|_| h.open_ok()).collect();
+    let refused = h.open().expect_err("the 65th open is refused");
+    assert_eq!(refused.to_string(), "cannot open more than 64 sessions");
+    drop(remotes);
+}
+
+#[tokio::test(start_paused = true)]
 async fn session_limit_is_enforced_until_a_session_ends() {
     let h = Harness::new(SessionConfig {
         max_sessions: 1,

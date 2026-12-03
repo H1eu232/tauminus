@@ -21,19 +21,17 @@ async function run(page: Page, command: string) {
 
 /** A vault, and a saved host on `vault.test`, connected. */
 async function connected(page: Page) {
-  await sidebar(page).getByRole("button", { name: "Vault", exact: true }).click();
+  await frame(page).sidebarAction("Vault");
   await vault(page).getByLabel("Master password").fill("correct horse");
   await vault(page).getByLabel("Repeat it").fill("correct horse");
   await vault(page).getByRole("button", { name: "Create vault" }).click();
   await vault(page).getByRole("button", { name: "Close" }).click();
-  await sidebar(page).getByRole("button", { name: "New host" }).click();
+  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
   const editor = dialogs(page).named("New host");
   await editor.getByLabel("Name").fill("vaulted");
   await editor.getByLabel("Address").fill("vault.test");
   await editor.getByRole("button", { name: "Save" }).click();
-  await sidebar(page)
-    .getByRole("button", { name: /^vaulted/ })
-    .click();
+  await frame(page).connectHost("vaulted");
   await expect(screen(page)).toContainText("signed in from the vault");
 }
 

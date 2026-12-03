@@ -7,6 +7,7 @@
 //! session. It depends on no runtime, driver, or framework, so every rule here is
 //! testable without I/O.
 
+pub mod agent_status;
 mod flow;
 mod forward;
 mod guard;
@@ -14,6 +15,7 @@ mod history;
 mod hosts;
 mod keys;
 mod mosh;
+pub mod osc_status;
 mod output;
 mod password_prompt;
 mod placement;
@@ -33,6 +35,7 @@ mod telnet;
 mod terminal;
 mod tmux_control;
 mod transfer;
+pub mod tree;
 mod trigger;
 pub mod trzsz;
 pub mod workspace;

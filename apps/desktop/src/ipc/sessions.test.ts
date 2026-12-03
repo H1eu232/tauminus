@@ -29,6 +29,7 @@ const commands = vi.hoisted(() => ({
     .fn<typeof wireCommands.sessionClose>()
     .mockResolvedValue({ status: "ok", data: null }),
 }));
+const shells = vi.hoisted(() => [] as string[]);
 
 vi.mock("@tauri-apps/api/core", () => ({
   Channel: class {
@@ -42,6 +43,10 @@ vi.mock("./bindings.ts", () => ({
     sshPromptReply: (id: number, answer: AnswerSpec) => {
       replies.push([id, answer]);
       return Promise.resolve(true);
+    },
+    sessionOpen: (project: string) => {
+      shells.push(project);
+      return Promise.resolve({ status: "ok", data: 1 });
     },
   },
 }));
@@ -285,5 +290,16 @@ describe("promptChannel", () => {
     channel.onmessage({ id: 1, prompt: { kind: "withdrawn" } });
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(replies).toHaveLength(2);
+  });
+});
+
+describe("tauriSessions", () => {
+  it("opens a shell of This computer in its project's folder", async () => {
+    shells.length = 0;
+    const events = { onOutput: () => {}, onExit: () => {} };
+    const size = { cols: 80, rows: 24 };
+    await tauriSessions.open({ kind: "local", project: "api" }, size, events);
+    await tauriSessions.open({ kind: "local", project: "home" }, size, events);
+    expect(shells).toEqual(["api", "home"]);
   });
 });

@@ -1,7 +1,7 @@
 # ADR 0042: Device state lives in a local database; projects and settings sync as documents
 
 - Status: accepted, amended 2026-12-01 (install runs; editor save cleanup
-  records)
+  records) and 2026-12-02 (guard helper records)
 - Date: 2026-12-01
 
 ## Context
@@ -223,3 +223,21 @@ same change). The list of what `state.db` holds gains one row type.
 - A record holds paths and times and no file contents or secret, so the file
   needs no cipher. It is device state: it never syncs, and deleting a host
   deletes its records without touching the host.
+
+## Amendment: guard helper records
+
+Amended 2026-12-02 for [ADR 0045](0045-guard-helper.md).
+
+- An `install_runs` row of the guard helper has `runtime` `guard-helper`. Its
+  run uploads over SFTP and has no shell argv, so `argv` holds the step list
+  the dialog shows: `mkdir <folder>`, `put <partial> <size> sha256:<digest>`,
+  `rename <partial> <path>` and `<path> version`. `argv_digest` is the
+  SHA-256 of that list, as for any other row. The file's digest is in the
+  `put` step, so the row names the exact binary.
+- A session record of an agent launched on a guarded host holds the agent's
+  probe state: `pending` with the launch time, `seen` or `missing`. A restart
+  reads it, so a hook seen before the restart is not reported missing. The
+  probe is a health signal and never marks an agent guarded.
+- Per host, `state.db` keeps the highest spool sequence number recorded for
+  each of the 4 most recent spool epochs. A record at or below it is a
+  duplicate. Deleting the host removes these marks.

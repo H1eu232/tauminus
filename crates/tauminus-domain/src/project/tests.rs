@@ -259,7 +259,7 @@ fn the_home_project_is_never_stored_or_changed() {
     );
     let home = ProjectId::home();
     assert!(home.is_home());
-    assert_eq!(list.remove(&home).unwrap_err(), ProjectError::Home);
+    assert_eq!(list.remove(&home).unwrap_err(), ProjectError::HomeRemove);
     assert_eq!(list.move_to(&home, 0).unwrap_err(), ProjectError::Home);
     assert_eq!(
         list.rename(&home, Label::parse("x").unwrap()).unwrap_err(),
@@ -269,6 +269,13 @@ fn the_home_project_is_never_stored_or_changed() {
         list.set_path(&home, posix("/x").unwrap()).unwrap_err(),
         ProjectError::Home
     );
+}
+
+#[test]
+fn removing_home_is_refused_because_it_holds_this_computers_shells() {
+    let mut list = ProjectList::default();
+    let err = list.remove(&ProjectId::home()).unwrap_err();
+    assert_eq!(err.to_string(), "Home holds This computer's shells");
 }
 
 #[test]

@@ -161,20 +161,21 @@ export function registerCommands(shell: AppShell): void {
 
   add(
     "tab.new",
-    "New tab",
+    "New local terminal",
     "Tabs",
-    ["terminal", "shell", "local"],
-    refocus(() => void w.newTab()),
+    ["tab", "terminal", "shell", "local"],
+    refocus(() => void shell.newLocalTerminal()),
   );
   add(
     "tab.close",
     "Close tab",
     "Tabs",
     [],
-    refocus(() => {
+    // Asks first when that ends what runs in the tab; the answer refocuses.
+    () => {
       const tab = w.activeTab;
-      if (tab) w.closeTab(tab.id);
-    }),
+      if (tab) shell.requestCloseTab(tab.id);
+    },
     needTab,
   );
   add(
@@ -221,7 +222,7 @@ export function registerCommands(shell: AppShell): void {
     "Split pane right",
     "Panes",
     ["vertical"],
-    refocus(() => void w.split("row")),
+    refocus(() => void shell.splitPane("row")),
     noSplit,
   );
   add(
@@ -229,7 +230,7 @@ export function registerCommands(shell: AppShell): void {
     "Split pane down",
     "Panes",
     ["horizontal"],
-    refocus(() => void w.split("column")),
+    refocus(() => void shell.splitPane("column")),
     noSplit,
   );
   add(
@@ -237,7 +238,8 @@ export function registerCommands(shell: AppShell): void {
     "Close pane",
     "Panes",
     [],
-    refocus(() => w.closePane()),
+    // Asks first when that ends what runs in the pane; the answer refocuses.
+    () => shell.requestClosePane(),
     needTab,
   );
   for (const [id, label, side] of [

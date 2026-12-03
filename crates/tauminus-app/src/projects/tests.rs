@@ -533,11 +533,50 @@ async fn remove_runs_nothing_on_the_host_and_deletes_only_the_entry() {
 }
 
 #[tokio::test]
+async fn project_remove_on_home_is_refused_because_it_holds_this_computers_shells() {
+    let r = rig().await;
+    let refused = r.projects.remove(&ProjectId::home()).await.unwrap_err();
+    assert_eq!(refused.to_string(), "Home holds This computer's shells");
+    assert_eq!(r.store.saves.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn a_local_shell_starts_in_its_projects_folder_on_this_computer_only() {
+    let r = rig().await;
+    let home = r.projects.shell_folder(&ProjectId::home()).await.unwrap();
+    assert_eq!(home.as_str(), "/home/me");
+    let local = add(&r, &HostRef::Local, "/srv/api").await.unwrap().project;
+    let folder = r.projects.shell_folder(&local.id).await.unwrap();
+    assert_eq!(folder.as_str(), "/srv/api");
+    let remote = add(&r, &r.web, "/srv/web").await.unwrap().project;
+    assert!(matches!(
+        r.projects.shell_folder(&remote.id).await,
+        Err(ProjectsError::NotLocal(id)) if id == remote.id
+    ));
+    // A folder that is gone refuses the shell; it never opens elsewhere.
+    r.folders.remove(&HostRef::Local, "/srv/api");
+    assert!(matches!(
+        r.projects.shell_folder(&local.id).await,
+        Err(ProjectsError::Folder(FolderProblem::Missing))
+    ));
+    assert!(matches!(
+        r.projects
+            .shell_folder(&ProjectId::parse("gone").unwrap())
+            .await,
+        Err(ProjectsError::Project(ProjectError::NoSuch(_)))
+    ));
+}
+
+#[tokio::test]
 async fn home_cannot_be_removed_renamed_moved_or_repointed() {
     let r = rig().await;
     let home = ProjectId::home();
+    let removed = r.projects.remove(&home).await;
+    assert!(matches!(
+        removed,
+        Err(ProjectsError::Project(ProjectError::HomeRemove))
+    ));
     for result in [
-        r.projects.remove(&home).await,
         r.projects.rename(&home, "x").await,
         r.projects.move_to(&home, 0).await,
         r.projects.set_path(&home, "/tmp").await.map(drop),

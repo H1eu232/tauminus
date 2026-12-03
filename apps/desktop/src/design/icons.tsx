@@ -8,27 +8,46 @@
 // accessible name.
 
 import {
+  AppleLogo as PhAppleLogo,
   ArrowLeft as PhArrowLeft,
+  ArrowsIn as PhArrowsIn,
+  ArrowsOut as PhArrowsOut,
+  ArrowsInLineVertical as PhArrowsInLineVertical,
+  ArrowsOutLineVertical as PhArrowsOutLineVertical,
   ArrowsClockwise as PhArrowsClockwise,
   CaretDown as PhCaretDown,
   CaretRight as PhCaretRight,
+  ChatCircleDots as PhChatCircleDots,
   Check as PhCheck,
   CheckCircle as PhCheckCircle,
+  Circle as PhCircle,
+  Columns as PhColumns,
   Copy as PhCopy,
+  Crosshair as PhCrosshair,
+  Cube as PhCube,
   DotsThree as PhDotsThree,
+  Folder as PhFolder,
+  FolderPlus as PhFolderPlus,
   GearSix as PhGearSix,
+  GlobeSimple as PhGlobeSimple,
+  HardDrives as PhHardDrives,
   Info as PhInfo,
   Layout as PhLayout,
+  LinuxLogo as PhLinuxLogo,
   MagnifyingGlass as PhMagnifyingGlass,
   Minus as PhMinus,
   Pencil as PhPencil,
+  Plug as PhPlug,
   Plus as PhPlus,
   Power as PhPower,
+  ShareNetwork as PhShareNetwork,
   SidebarSimple as PhSidebarSimple,
+  Stack as PhStack,
   Terminal as PhTerminal,
   Trash as PhTrash,
   Warning as PhWarning,
   WarningCircle as PhWarningCircle,
+  WindowsLogo as PhWindowsLogo,
   X as PhX,
   type Icon as PhosphorIcon,
   type IconProps,
@@ -59,11 +78,36 @@ export const Trash = adapt(PhTrash);
 export const Warning = adapt(PhWarning);
 export const WarningCircle = adapt(PhWarningCircle);
 export const Close = adapt(PhX);
+export const Maximize = adapt(PhArrowsOut);
+export const Restore = adapt(PhArrowsIn);
+export const Share = adapt(PhShareNetwork);
+export const SplitPane = adapt(PhColumns);
+/** Activity marks: each has its own shape, so none is told apart by color alone. */
+export const Dot = adapt(PhCircle);
+export const AsksInput = adapt(PhChatCircleDots);
 export const Search = adapt(PhMagnifyingGlass);
 export const Settings = adapt(PhGearSix);
 export const Power = adapt(PhPower);
 export const StartScreen = adapt(PhLayout);
 export const TerminalMark = adapt(PhTerminal);
+export const CollapseAll = adapt(PhArrowsInLineVertical);
+export const ExpandAll = adapt(PhArrowsOutLineVertical);
+export const Reveal = adapt(PhCrosshair);
+export const Folder = adapt(PhFolder);
+export const FolderPlus = adapt(PhFolderPlus);
+/** A saved host whose system is not known yet. */
+export const Server = adapt(PhHardDrives);
+/** Tabs that hold tmux panes. */
+export const Layers = adapt(PhStack);
+/** A serial port, as a tab's origin. */
+export const SerialMark = adapt(PhPlug);
+/** A connection to another machine, as a tab's origin. */
+export const RemoteMark = adapt(PhGlobeSimple);
+/** A project that came from Herdr. */
+export const HerdrMark = adapt(PhCube);
+export const MacMark = adapt(PhAppleLogo);
+export const WindowsMark = adapt(PhWindowsLogo);
+export const LinuxMark = adapt(PhLinuxLogo);
 /** A panel on the left edge; mirrored for the Inspector on the right. */
 export const PanelLeft = adapt(PhSidebarSimple);
 export function PanelRight(props: IconProps) {

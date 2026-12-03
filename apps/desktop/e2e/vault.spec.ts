@@ -10,7 +10,7 @@ const sidebar = (page: Page) => frame(page).sidebar;
 const vault = (page: Page) => dialogs(page).named("Vault");
 
 async function createVault(page: Page) {
-  await sidebar(page).getByRole("button", { name: "Vault", exact: true }).click();
+  await frame(page).sidebarAction("Vault");
   await vault(page).getByLabel("Master password").fill("correct horse");
   await vault(page).getByLabel("Repeat it").fill("correct horse");
   await vault(page).getByRole("button", { name: "Create vault" }).click();
@@ -23,7 +23,7 @@ test.beforeEach(async ({ page }) => {
 });
 
 test("refuses a short or mistyped master password", async ({ page }) => {
-  await sidebar(page).getByRole("button", { name: "Vault", exact: true }).click();
+  await frame(page).sidebarAction("Vault");
   await vault(page).getByLabel("Master password").fill("correct horse");
   await vault(page).getByLabel("Repeat it").fill("correct hose");
   await vault(page).getByRole("button", { name: "Create vault" }).click();
@@ -68,7 +68,7 @@ test("a host picks an identity, and keeps it while the vault is locked", async (
   await vault(page).getByRole("button", { name: "Save" }).click();
   await vault(page).getByRole("button", { name: "Close" }).click();
 
-  await sidebar(page).getByRole("button", { name: "New host" }).click();
+  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
   const editor = dialogs(page).named("New host");
   await editor.getByLabel("Name").fill("web");
   await editor.getByLabel("Address").fill("web.test");
@@ -79,7 +79,7 @@ test("a host picks an identity, and keeps it while the vault is locked", async (
   await page.keyboard.press("Control+Shift+P");
   await page.keyboard.type("lock the vault");
   await page.keyboard.press("Enter");
-  await sidebar(page).getByRole("button", { name: "Edit web", exact: true }).click();
+  await frame(page).hostAction("web", "Edit host");
   await expect(dialogs(page).named("Edit web").getByLabel("Identity from the vault")).toHaveValue(
     "identity1",
   );
@@ -89,14 +89,12 @@ test("a host that needs the vault unlocks it and connects", async ({ page }) => 
   await createVault(page);
   await vault(page).getByRole("button", { name: "Lock now" }).click();
   await vault(page).getByRole("button", { name: "Close" }).click();
-  await sidebar(page).getByRole("button", { name: "New host" }).click();
+  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
   const editor = dialogs(page).named("New host");
   await editor.getByLabel("Name").fill("vaulted");
   await editor.getByLabel("Address").fill("vault.test");
   await editor.getByRole("button", { name: "Save" }).click();
-  await sidebar(page)
-    .getByRole("button", { name: /^vaulted/ })
-    .click();
+  await frame(page).connectHost("vaulted");
   const pane = frame(page).focusedPane;
   await expect(pane.getByRole("alert")).toContainText("Unlock the vault to sign in to vaulted");
   await pane.getByRole("button", { name: "Unlock the vault" }).click();
@@ -142,7 +140,7 @@ test("a password change clears the error of a failed one", async ({ page }) => {
 });
 
 test("generates a key, shows its public half, and installs it on a host", async ({ page }) => {
-  await sidebar(page).getByRole("button", { name: "New host" }).click();
+  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
   const editor = dialogs(page).named("New host");
   await editor.getByLabel("Name").fill("web");
   await editor.getByLabel("Address").fill("web.test");

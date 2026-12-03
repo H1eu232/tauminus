@@ -1,0 +1,412 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import "@/app/styles.css";
+
+import { afterEach, describe, expect, it } from "vitest";
+import { page, userEvent } from "vitest/browser";
+import { render } from "vitest-browser-react";
+
+import { AppShell } from "@/app/shell.ts";
+import { fakeSessionsOver } from "@/ipc/fake.ts";
+import { fakeHosts } from "@/ipc/fake-hosts.ts";
+import { type FakeLayout, fakeLayout } from "@/ipc/fake-layout.ts";
+import { fakeProjects } from "@/ipc/fake-projects.ts";
+import { fakeVault } from "@/ipc/fake-vault.ts";
+import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
+import type { HostView, ProjectView, ProjectsClient, SessionClient } from "@/ipc/index.ts";
+import { paneIds } from "@/features/workspace/layout.ts";
+
+import { PLACE_LABEL } from "./HostTree.tsx";
+import { HostsPanel, NO_OPEN_TAB } from "./HostsPanel.tsx";
+
+const KEPT = "tauminus.e2e.workspace";
+const shells: AppShell[] = [];
+afterEach(() => {
+  for (const made of shells.splice(0)) made.dispose();
+  localStorage.removeItem(KEPT);
+});
+
+interface Setup {
+  app: AppShell;
+  layout: FakeLayout;
+  api: ProjectView;
+  web: HostView;
+}
+
+interface Options {
+  layout?: FakeLayout;
+  tabs?: boolean;
+  /** Tags `prod` on web, which turns its guard on. */
+  prod?: boolean;
+  /** Replaces the projects list, such as with one that fails. */
+  list?: ProjectsClient["list"];
+  /** Wraps the sessions, such as to count the closes. */
+  sessions?: (client: SessionClient) => SessionClient;
+  /** Saves alpha too, which sorts before web. */
+  alpha?: boolean;
+}
+
+/** This computer with Home and one tab, and host web with project api. */
+async function setup(options: Options = {}): Promise<Setup> {
+  const hosts = fakeHosts();
+  await hosts.saveHost({
+    label: "web",
+    address: "web.test",
+    tags: options.prod ? ["prod"] : [],
+  });
+  const [saved] = await hosts.list().then((list) => list.hosts);
+  if (!saved) throw new Error("no host");
+  if (options.alpha) await hosts.saveHost({ label: "alpha", address: "alpha.test", tags: [] });
+  const projects = fakeProjects({
+    home: "/home/me",
+    folders: [
+      { host: null, path: "/home/me" },
+      { host: saved.id, path: "/srv/api" },
+    ],
+    hosts: () => [saved.id],
+  });
+  const { added: api } = await projects.add({ host: saved.id, path: "/srv/api", name: "api" });
+  const layout = options.layout ?? fakeLayout();
+  const sessions = fakeSessionsOver(projects);
+  const app = new AppShell({
+    sessions: options.sessions ? options.sessions(sessions) : sessions,
+    projects: options.list ? { ...projects, list: options.list } : projects,
+    hosts,
+    layout,
+    vault: fakeVault(),
+    userAgent: "test",
+    storage: localStorage,
+    root: document.documentElement,
+    clipboard: undefined,
+  });
+  shells.push(app);
+  await app.hosts.load();
+  if (options.tabs !== false) await app.restoreWorkspace(fakeWorkspace());
+  await Promise.all([app.projects.load(), app.tree.load()]);
+  const web = app.hosts.getSnapshot().view.hosts.find((host) => host.label === "web");
+  if (!web) throw new Error("no host");
+  return { app, layout, api, web };
+}
+
+async function show(app: AppShell, connected: HostView[] = []) {
+  return render(
+    <div style={{ width: 280, height: 700, display: "flex", flexDirection: "column" }}>
+      <HostsPanel shell={app} onConnect={(host) => connected.push(host)} />
+    </div>,
+  );
+}
+
+const item = (name: string) => page.getByRole("treeitem", { name, exact: true });
+const names = () =>
+  page
+    .getByRole("treeitem")
+    .elements()
+    .map((el) => el.getAttribute("aria-label"));
+
+describe("HostsPanel", () => {
+  it("collapses everything from the header and closes no tab", async () => {
+    const { app } = await setup();
+    await show(app);
+    const before = app.workspace.getSnapshot().tabs.map((t) => t.id);
+    await page.getByRole("button", { name: "Show tabs in Home" }).click();
+    expect(names()).toEqual(["This computer", "Home", "Terminal", "web", "api"]);
+    await page.getByRole("button", { name: "Collapse all hosts and projects" }).click();
+    expect(names()).toEqual(["This computer", "web"]);
+    expect(app.workspace.getSnapshot().tabs.map((t) => t.id)).toEqual(before);
+    expect(app.workspace.activeTab?.id).toBe(before[0]);
+  });
+
+  it("expands everything from the header menu", async () => {
+    const { app } = await setup();
+    await show(app);
+    await page.getByRole("button", { name: "More host actions" }).click();
+    await page.getByRole("menuitem", { name: "Expand all" }).click();
+    expect(names()).toEqual(["This computer", "Home", "Terminal", "web", "api", "New terminal"]);
+  });
+
+  it("reveals exactly the active tab's host and project", async () => {
+    const { app, api } = await setup();
+    // A project of This computer that stays closed.
+    expect(app.newTerminalIn(api).ok).toBe(true);
+    await show(app);
+    await page.getByRole("button", { name: "Collapse all hosts and projects" }).click();
+    await page.getByRole("button", { name: "More host actions" }).click();
+    await page.getByRole("menuitem", { name: "Reveal active tab" }).click();
+    expect(names()).toEqual(["This computer", "web", "api", expect.any(String)]);
+    await expect.element(item("api")).toHaveAttribute("aria-expanded", "true");
+    await expect.element(item("This computer")).toHaveAttribute("aria-expanded", "false");
+    const row = page.getByRole("treeitem").last();
+    await expect.element(row).toHaveAttribute("aria-current", "page");
+  });
+
+  it("says why Reveal active tab is unavailable with no tab open", async () => {
+    const { app } = await setup({ tabs: false });
+    await show(app);
+    await page.getByRole("button", { name: "More host actions" }).click();
+    const reveal = page.getByRole("menuitem", { name: /Reveal active tab/u });
+    await expect.element(reveal).toHaveAttribute("aria-disabled", "true");
+    await expect.element(reveal).toHaveAccessibleDescription(NO_OPEN_TAB);
+  });
+
+  it("opens the tree as it was left on this device", async () => {
+    const layout = fakeLayout();
+    const first = await setup({ layout });
+    const view = await show(first.app);
+    await item("This computer").click();
+    await page.getByRole("button", { name: "Show tabs in api" }).click();
+    await first.app.tree.settled();
+    await view.unmount();
+    const second = await setup({ layout });
+    await show(second.app);
+    expect(names()).toEqual(["This computer", "web", "api", "New terminal"]);
+  });
+
+  it("selects a project: its last tab, else marks it picked", async () => {
+    const { app, api } = await setup();
+    await show(app);
+    const home = app.workspace.activeTab?.id;
+    await item("api").click();
+    expect(app.getState().pickedProject).toBe(api.id);
+    // Its strip is empty: no other project's tab stays shown.
+    expect(app.workspace.activeTab).toBeUndefined();
+    expect(app.workspace.getSnapshot().tabs.map((t) => t.id)).toContain(home);
+    await expect.element(item("api")).toHaveAttribute("aria-selected", "true");
+    await expect.element(item("Home")).toHaveAttribute("aria-selected", "false");
+    // A New terminal opens in the project, on its host.
+    await page.getByRole("button", { name: "Show tabs in api" }).click();
+    await item("New terminal").click();
+    expect(app.workspace.activeTab).toMatchObject({ host: api.host, project: api.id });
+    const apiTab = app.workspace.activeTab?.id;
+    // Home again shows its tab; api again shows the tab it showed last.
+    await item("Home").click();
+    expect(app.workspace.activeTab?.id).toBe(home);
+    await item("api").click();
+    expect(app.workspace.activeTab?.id).toBe(apiTab);
+  });
+
+  it("drops a picked empty project for the project of the tab already shown", async () => {
+    const { app, api } = await setup();
+    await show(app);
+    const home = app.workspace.activeTab?.id;
+    await item("api").click();
+    expect(app.getState().pickedProject).toBe(api.id);
+    // Home holds the active tab; selecting it changes no tab but ends the pick.
+    await item("Home").click();
+    expect(app.workspace.activeTab?.id).toBe(home);
+    expect(app.getState().pickedProject).toBeUndefined();
+    await expect.element(item("Home")).toHaveAttribute("aria-selected", "true");
+    await expect.element(item("api")).toHaveAttribute("aria-selected", "false");
+    // The same holds for a click on the shown tab's own row.
+    await item("api").click();
+    await page.getByRole("button", { name: "Show tabs in Home" }).click();
+    await item("Terminal").click();
+    expect(app.getState().pickedProject).toBeUndefined();
+    await expect.element(item("Home")).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("selects Home over a connection the tree lists under its saved host", async () => {
+    const { app, web } = await setup();
+    const home = app.workspace.activeTab?.id;
+    app.connectHost(web);
+    const ssh = app.workspace.activeTab?.id;
+    expect(ssh).not.toBe(home);
+    await show(app);
+    await item("Home").click();
+    expect(app.workspace.activeTab?.id).toBe(home);
+    await expect.element(item("Home")).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("marks Home picked without showing a connection when Home has no tab of its own", async () => {
+    const { app, web } = await setup({ tabs: false });
+    app.connectHost(web);
+    const ssh = app.workspace.activeTab?.id;
+    expect(app.workspace.activeTab).toMatchObject({ host: null, project: "home" });
+    await show(app);
+    await item("Home").click();
+    expect(app.workspace.activeTab).toBeUndefined();
+    expect(app.workspace.getSnapshot().tabs.map((t) => t.id)).toEqual([ssh]);
+    expect(app.getState().pickedProject).toBe("home");
+    await expect.element(item("Home")).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("narrows the hosts by search and connects the best match on Enter", async () => {
+    const { app, web } = await setup();
+    const connected: HostView[] = [];
+    await show(app, connected);
+    await userEvent.type(page.getByRole("searchbox", { name: "Search hosts" }), "web");
+    await expect.poll(names).toEqual(["web", "api"]);
+    await userEvent.keyboard("{Enter}");
+    expect(connected.map((h) => h.id)).toEqual([web.id]);
+    await userEvent.keyboard("{Escape}");
+    await expect.poll(names).toEqual(["This computer", "Home", "web", "api"]);
+  });
+
+  it("connects on Enter the match of what the search holds, before the list narrows", async () => {
+    const { app, web } = await setup({ alpha: true });
+    const connected: HostView[] = [];
+    await show(app, connected);
+    const search = page.getByRole("searchbox", { name: "Search hosts" }).element();
+    if (!(search instanceof HTMLInputElement)) throw new Error("no search box");
+    /** Types `text` and presses Enter before the deferred search renders. */
+    const typeAndEnter = async (text: string) => {
+      search.focus();
+      // The prototype's setter, so React sees the change as typing.
+      Reflect.set(HTMLInputElement.prototype, "value", text, search);
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+      // The urgent render runs in a microtask; the deferred one waits for a task.
+      await Promise.resolve();
+      expect(names()).toContain("alpha");
+      search.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    };
+    await typeAndEnter("web");
+    expect(connected.map((h) => h.label)).toEqual(["web"]);
+    expect(connected[0]?.id).toBe(web.id);
+    // Nothing matches: Enter connects nothing, not the first host by name.
+    await typeAndEnter("zzz");
+    expect(connected.map((h) => h.label)).toEqual(["web"]);
+    await expect.element(page.getByText("No host matches.")).toBeVisible();
+  });
+
+  it("edits and deletes a group that holds no host from the sidebar menu", async () => {
+    const { app } = await setup();
+    await app.hosts.saveGroup({ name: "staging", parent: null, settings: {} });
+    await show(app);
+    // The tree has no group heading, and no host leads to the group.
+    expect(names()).not.toContain("staging");
+    await page.getByRole("button", { name: "More sidebar actions" }).click();
+    await page.getByRole("menuitem", { name: "Edit group staging" }).click();
+    await expect.element(page.getByRole("textbox", { name: "Name" })).toHaveValue("staging");
+    await page.getByRole("button", { name: "Delete" }).click();
+    await page.getByRole("button", { name: "Confirm delete" }).click();
+    await expect.poll(() => app.hosts.getSnapshot().view.groups).toEqual([]);
+    await page.getByRole("button", { name: "More sidebar actions" }).click();
+    await expect.element(page.getByRole("menuitem", { name: "New group" })).toBeVisible();
+    await expect
+      .element(page.getByRole("menuitem", { name: "Edit group staging" }))
+      .not.toBeInTheDocument();
+  });
+
+  it("connects and edits a host from its menu", async () => {
+    const { app, web } = await setup();
+    const connected: HostView[] = [];
+    await show(app, connected);
+    await page.getByRole("button", { name: "More actions for web" }).click();
+    await page.getByRole("menuitem", { name: "Connect" }).click();
+    expect(connected.map((h) => h.id)).toEqual([web.id]);
+    await page.getByRole("button", { name: "More actions for web" }).click();
+    await page.getByRole("menuitem", { name: "Edit host" }).click();
+    await expect.element(page.getByRole("textbox", { name: "Name" })).toHaveValue("web");
+  });
+  it("says when the projects cannot be read, offers Retry and hides Add project", async () => {
+    let fail = true;
+    const projects = fakeProjects({ home: "/home/me" });
+    const { app, api } = await setup({
+      list: () => (fail ? Promise.reject(new Error("state.db is locked")) : projects.list()),
+    });
+    // A tab in web's project api, which the failed list does not hold.
+    expect(app.newTerminalIn(api).ok).toBe(true);
+    await show(app);
+    await expect
+      .element(page.getByRole("alert"))
+      .toHaveTextContent("Projects are unavailable: state.db is locked");
+    expect(names()).not.toContain("Add project");
+    // No host row offers it either, also with its buttons shown.
+    await item("web").first().hover();
+    await expect
+      .element(page.getByRole("button", { name: "Add project on web" }))
+      .not.toBeInTheDocument();
+    // The tab stays in reach under its host, with why.
+    const missing = item(PLACE_LABEL.missing);
+    await expect.element(missing).toHaveAccessibleDescription(/state\.db is locked/u);
+    expect(names().slice(names().indexOf("web"))).toEqual([
+      "web",
+      PLACE_LABEL.missing,
+      expect.any(String),
+    ]);
+    fail = false;
+    await page.getByRole("button", { name: "Retry" }).click();
+    await expect.element(page.getByRole("alert")).not.toBeInTheDocument();
+    expect(app.projects.getSnapshot().status).toBe("ready");
+    await expect
+      .element(page.getByRole("button", { name: "Add project on web" }))
+      .toBeInTheDocument();
+  });
+
+  it("shows a connection to a saved host under that host, with its prod tag", async () => {
+    const { app, web } = await setup({ prod: true });
+    app.connectHost(web);
+    const tab = app.workspace.activeTab;
+    // The tab model needs a project; Home keeps it until web has projects.
+    expect(tab).toMatchObject({ host: null, project: "home" });
+    await show(app);
+    await page.getByRole("button", { name: "Show tabs in Home" }).click();
+    expect(names()).toEqual([
+      "This computer",
+      "Home",
+      "Terminal",
+      "web",
+      "api",
+      PLACE_LABEL.none,
+      expect.any(String),
+    ]);
+    const row = page.getByRole("treeitem").last();
+    await expect.element(row).toHaveAttribute("aria-current", "page");
+    await expect.element(item("web").getByText("prod", { exact: true })).toBeVisible();
+    // Home is not the selected project: the active tab is not in it.
+    await expect.element(item("Home")).toHaveAttribute("aria-selected", "false");
+
+    await page.getByRole("button", { name: "Collapse all hosts and projects" }).click();
+    await page.getByRole("button", { name: "More host actions" }).click();
+    await page.getByRole("menuitem", { name: "Reveal active tab" }).click();
+    expect(names()).toEqual(["This computer", "web", "api", PLACE_LABEL.none, expect.any(String)]);
+    await expect.element(item("This computer")).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("clears the search to reveal a tab on a host it hides", async () => {
+    const { app } = await setup();
+    await show(app);
+    const search = page.getByRole("searchbox", { name: "Search hosts" });
+    await userEvent.type(search, "web");
+    await expect.poll(names).toEqual(["web", "api"]);
+    await page.getByRole("button", { name: "More host actions" }).click();
+    await page.getByRole("menuitem", { name: "Reveal active tab" }).click();
+    await expect.element(search).toHaveValue("");
+    expect(names()).toEqual(["This computer", "Home", "Terminal", "web", "api"]);
+    await expect.element(item("Terminal")).toBeInViewport();
+  });
+
+  it("closes no session when a host, a project or everything collapses", async () => {
+    let closes = 0;
+    const { app } = await setup({
+      sessions: (client) => ({
+        async open(spec, size, events) {
+          const session = await client.open(spec, size, events);
+          const close = session.close.bind(session);
+          session.close = async () => {
+            closes += 1;
+            await close();
+          };
+          return session;
+        },
+      }),
+    });
+    const tab = app.workspace.activeTab;
+    if (!tab) throw new Error("no tab");
+    const terminal = app.workspace.terminal(paneIds(tab.root)[0] ?? "");
+    if (!terminal) throw new Error("no terminal");
+    const host = document.createElement("div");
+    document.body.append(host);
+    terminal.attach(host);
+    await expect.poll(() => terminal.getStatus().kind).toBe("running");
+    await show(app);
+    await page.getByRole("button", { name: "Show tabs in Home" }).click();
+    await page.getByRole("button", { name: "Hide tabs in Home" }).click();
+    await item("This computer").click();
+    await page.getByRole("button", { name: "Collapse all hosts and projects" }).click();
+    expect(closes).toBe(0);
+    expect(terminal.getStatus().kind).toBe("running");
+    expect(app.workspace.getSnapshot().tabs.map((t) => t.id)).toEqual([tab.id]);
+    host.remove();
+  });
+});

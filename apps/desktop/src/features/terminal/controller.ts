@@ -224,7 +224,8 @@ function reconnectKey(spec: SessionSpec): string {
 function jittered(ms: number): number {
   return Math.round(ms * (0.75 + Math.random() * 0.5));
 }
-const LOCAL: SessionSpec = { kind: "local" };
+/** A shell of This computer in Home. */
+const LOCAL: SessionSpec = { kind: "local", project: "home" };
 
 type Listener = () => void;
 
