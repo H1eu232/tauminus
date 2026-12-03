@@ -444,23 +444,39 @@ fn no_allow_is_given_without_its_record_queued_for_the_desktop() {
     assert_eq!(spooled[0]["d"], digest.as_str());
 }
 
+/// Takes the spool's `flock` and keeps it. The broker drains the spool at
+/// bind and may still hold the lock, so this retries until `LOCK_WAIT`.
+fn hold_spool_lock(spool: &Path) -> Flock<fs::File> {
+    const LOCK_WAIT: Duration = Duration::from_secs(10);
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(spool.with_extension("lock"))
+            .unwrap();
+        match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+            Ok(lock) => return lock,
+            Err((_, error)) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the spool lock stayed busy: {error}"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
 #[test]
 fn a_busy_spool_delays_neither_the_denial_nor_the_socket_removal() {
     let broker = Broker::start(1);
     broker.beat();
     // Another process holds the spool's lock for the whole test, as a slow
     // home folder would hold the broker's write.
-    let lock_path = broker.spool.with_extension("lock");
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .unwrap();
-    let _lock = Flock::lock(file, FlockArg::LockExclusiveNonblock)
-        .map_err(|(_, e)| e)
-        .unwrap();
+    let _lock = hold_spool_lock(&broker.spool);
     broker.paused.store(true, Ordering::Release);
     thread::sleep(Duration::from_millis(1500));
     broker.stop_beating();
