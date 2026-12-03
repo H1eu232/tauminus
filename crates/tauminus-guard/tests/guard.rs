@@ -139,7 +139,9 @@ impl Broker {
             paused,
         };
         broker.send(&json!({"type": "hello", "protocol": 1}));
-        let hello = broker.expect("hello");
+        // A debug broker hashes its own 45 MB binary before it says hello,
+        // which takes seconds on a loaded machine; a release one takes ms.
+        let hello = broker.expect_within("hello", Duration::from_secs(60));
         assert_eq!(hello["protocol"], 1);
         assert_eq!(hello["spool"], broker.spool.to_str().unwrap());
         assert_eq!(hello["helper"]["sha256"].as_str().unwrap().len(), 64);
@@ -445,6 +447,19 @@ fn an_answer_for_an_older_revision_is_rejected() {
     broker.finish();
 }
 
+/// The child's output, or a failed test if it runs past `within`.
+fn output_within(mut child: Child, within: Duration) -> Output {
+    let deadline = Instant::now() + within;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("the check still ran after {within:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
+}
+
 #[test]
 fn the_17th_concurrent_held_call_is_denied() {
     let broker = Broker::start(17);
@@ -453,7 +468,9 @@ fn the_17th_concurrent_held_call_is_denied() {
     let ids: Vec<Value> = (0..16)
         .map(|_| broker.expect("held")["id"].clone())
         .collect();
-    let output = broker.check(17, FLAGGED).wait_with_output().unwrap();
+    // Bounded, so a broker that holds the 17th fails here instead of after
+    // the 300 s hold.
+    let output = output_within(broker.check(17, FLAGGED), Duration::from_secs(20));
     assert_eq!(output.status.code(), Some(2));
     assert!(
         stderr(&output).starts_with("too-many-held: "),

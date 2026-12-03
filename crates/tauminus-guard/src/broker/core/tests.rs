@@ -269,6 +269,26 @@ fn a_flagged_command_waits_for_an_answer_with_its_id_and_revision() {
 }
 
 #[test]
+fn an_answer_for_one_held_call_leaves_the_other_held() {
+    let mut rig = Rig::new();
+    let (first, first_id) = rig.hold();
+    let (second, second_id) = rig.hold();
+    let outputs = rig.desktop(FromDesktop::Answer {
+        id: Num(second_id),
+        revision: Num(1),
+        decision: Choice::Allow,
+    });
+    assert_eq!(reply(&outputs, second), Some(Reply::allow()));
+    assert_eq!(reply(&outputs, first), None);
+    let outputs = rig.desktop(FromDesktop::Answer {
+        id: Num(first_id),
+        revision: Num(1),
+        decision: Choice::Deny,
+    });
+    assert_eq!(reply(&outputs, first), denied(Reason::DeniedByUser));
+}
+
+#[test]
 fn the_held_frame_carries_the_findings() {
     let mut rig = Rig::new();
     let (_, outputs) = rig.call(FLAGGED);
