@@ -637,3 +637,72 @@ fn move_relative_steps_up_and_down_against_current_host_order() {
         [("a".into(), 0), ("b".into(), 1), ("c".into(), 2)]
     );
 }
+
+#[test]
+fn a_parent_is_lexical_and_a_root_has_none() {
+    let up = |r: Result<HostPath, PathError>| r.unwrap().parent().map(|p| p.to_string());
+    assert_eq!(up(posix("/srv/app")), Some("/srv".into()));
+    assert_eq!(up(posix("/srv")), Some("/".into()));
+    assert_eq!(up(posix("/")), None);
+    assert_eq!(up(posix("/srv/a\\b")), Some("/srv".into()));
+    assert_eq!(up(win(r"C:\Work\App")), Some(r"C:\Work".into()));
+    assert_eq!(up(win(r"C:\Work")), Some(r"C:\".into()));
+    assert_eq!(up(win(r"C:\")), None);
+    assert_eq!(up(win(r"\\srv\share\a")), Some(r"\\srv\share".into()));
+    assert_eq!(up(win(r"\\srv\share")), None);
+}
+
+#[test]
+fn join_takes_one_name_and_keeps_every_path_check() {
+    let root = posix("/").unwrap();
+    assert_eq!(root.join("srv").unwrap().as_str(), "/srv");
+    let srv = posix("/srv").unwrap();
+    for name in [
+        "with space",
+        "it's",
+        "back\\slash",
+        "caf\u{e9}",
+        ".hidden",
+        "-rf",
+    ] {
+        let joined = srv.join(name).unwrap();
+        assert_eq!(joined.file_name(), Some(name));
+        assert_eq!(joined.parent(), Some(srv.clone()));
+    }
+    for name in ["", ".", "..", "a/b"] {
+        assert_eq!(srv.join(name), Err(PathError::NotAName(name.into())));
+    }
+    assert_eq!(srv.join("line\nbreak"), Err(PathError::Control));
+    assert_eq!(srv.join("rtl\u{202e}"), Err(PathError::Control));
+    let drive = win(r"C:\").unwrap();
+    assert_eq!(drive.join("Work").unwrap().as_str(), r"C:\Work");
+    assert!(matches!(drive.join(r"a\b"), Err(PathError::NotAName(_))));
+    assert!(matches!(drive.join("a/b"), Err(PathError::NotAName(_))));
+    assert!(matches!(drive.join("CON"), Err(PathError::Name(_))));
+    assert!(matches!(drive.join("x:y"), Err(PathError::Name(_))));
+    let share = win(r"\\srv\share").unwrap();
+    assert_eq!(share.join("a").unwrap().as_str(), r"\\srv\share\a");
+    let long = posix(&format!("/{}", "a".repeat(MAX_PATH - 2))).unwrap();
+    assert_eq!(long.join("bb"), Err(PathError::TooLong));
+}
+
+#[test]
+fn ancestors_run_from_the_root_down() {
+    let names = |r: Result<HostPath, PathError>| -> Vec<String> {
+        r.unwrap()
+            .ancestors()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    };
+    assert_eq!(names(posix("/srv/app")), ["/", "/srv", "/srv/app"]);
+    assert_eq!(names(posix("/")), ["/"]);
+    assert_eq!(
+        names(win(r"C:\Work\App")),
+        [r"C:\", r"C:\Work", r"C:\Work\App"]
+    );
+    assert_eq!(
+        names(win(r"\\srv\share\a")),
+        [r"\\srv\share", r"\\srv\share\a"]
+    );
+}
