@@ -21,9 +21,12 @@ import type { ZmodemClient, ZmodemView } from "@/ipc/zmodem.ts";
 // them a pane takes its size from the terminal inside it.
 import "@/app/styles.css";
 
+import { ENTER_GUARD_MS } from "@/design/focus.ts";
+
 import { ACK_THRESHOLD_BYTES } from "./ack-batcher.ts";
 import { TerminalController, mostUrgent } from "./controller.ts";
 import { OutputScheduler } from "./output-scheduler.ts";
+import type { RecordedCommand } from "./recorder.ts";
 import { ZmodemHub, SETTLE } from "./zmodem.ts";
 import { TerminalView } from "./TerminalView.tsx";
 
@@ -800,6 +803,14 @@ function screenText(controller: TerminalController): string {
   return controller.terminal.buffer.active.getLine(0)?.translateToString(true) ?? "";
 }
 
+/** Types `line` and presses Enter, which the guard holds for its question. */
+async function submit(controller: TerminalController, line: string) {
+  controller.focus();
+  await userEvent.keyboard(line);
+  await expect.poll(() => screenText(controller).endsWith(line)).toBe(true);
+  await userEvent.keyboard("{Enter}");
+}
+
 describe("TerminalController with the prod guard", () => {
   const HOST: SessionSpec = {
     kind: "host",
@@ -811,11 +822,17 @@ describe("TerminalController with the prod guard", () => {
     },
   };
 
-  function guarded() {
+  /** A guarded pane on `HOST`; `prod` gives the host the prod tag. */
+  function guarded({
+    prod = false,
+    record,
+  }: { prod?: boolean; record?: (entry: RecordedCommand) => void } = {}) {
     const checked: string[] = [];
     let listener: (() => void) | undefined;
     const source = {
       on: true,
+      prod: () => prod,
+      name: () => "db-prod",
       active: () => source.on,
       subscribe: (next: () => void) => {
         listener = next;
@@ -831,14 +848,19 @@ describe("TerminalController with the prod guard", () => {
             ? [{ rule: "recursive-delete", reason: "deletes files recursively", command: line }]
             : [],
           incomplete: false,
-        };
+          class: line ? (prod ? "highImpact" : "ask") : "clean",
+        } as const;
       },
       toggle: (on: boolean) => {
         source.on = on;
         listener?.();
       },
     };
-    const { sessions, controller } = setup({ spec: HOST, guard: source });
+    const { sessions, controller } = setup({
+      spec: HOST,
+      guard: source,
+      ...(record ? { record } : {}),
+    });
     // The shell echoes what it is sent, as a remote one does.
     sessions.session.write.mockImplementation(async (data) => {
       controller.terminal.write(data === "\r" ? "\r\n$ " : data);
@@ -863,7 +885,10 @@ describe("TerminalController with the prod guard", () => {
     expect(checked).toEqual(["rm -rf /srv"]);
     expect(sessions.session.write.mock.calls.map(([data]) => data)).not.toContain("\r");
 
-    // A reflexive Enter lands on Cancel.
+    // The Enter that opened it confirms nothing; a later Enter lands on Cancel.
+    await userEvent.keyboard("{Enter}");
+    await expect.element(dialog).toBeVisible();
+    await new Promise((resolve) => setTimeout(resolve, ENTER_GUARD_MS + 60));
     await userEvent.keyboard("{Enter}");
     await expect.element(dialog).not.toBeInTheDocument();
     expect(sessions.session.write.mock.calls.map(([data]) => data)).not.toContain("\r");
@@ -886,7 +911,7 @@ describe("TerminalController with the prod guard", () => {
     await userEvent.keyboard("rm -rf /srv");
     await userEvent.keyboard("{Enter}");
     await expect.element(view.getByTestId("guard-dialog")).toBeVisible();
-    await userEvent.keyboard("{Enter}");
+    await view.getByRole("button", { name: "Cancel" }).click();
     await expect.element(view.getByTestId("guard-dialog")).not.toBeInTheDocument();
     controller.focus();
     // Ctrl+U clears the line the guard kept: the shell still waits.
@@ -894,14 +919,11 @@ describe("TerminalController with the prod guard", () => {
     await vi.waitFor(() => expect(controller.canInsertCommand).toBe(true));
   });
 
-  it("shows the prod frame while the host is guarded", async () => {
-    const { controller, source } = guarded();
+  it("draws nothing in the terminal area to mark a guarded host", async () => {
+    const { controller } = guarded({ prod: true });
     const view = await mount(controller);
-    await expect
-      .poll(() => view.getByTestId("prod-status").query()?.textContent)
-      .toBe("PROD · db-prod · commands are checked before they run");
-    source.toggle(false);
-    await expect.element(view.getByTestId("prod-status")).not.toBeInTheDocument();
+    expect(view.getByTestId("prod-status").query()).toBeNull();
+    expect(view.container.textContent).not.toContain("PROD");
   });
 
   it("asks before a multi-line paste", async () => {
@@ -971,6 +993,157 @@ describe("TerminalController with the prod guard", () => {
     await expect.poll(() => controller.getGuardRequest()).toBeDefined();
     controller.dispose();
     expect(controller.getGuardRequest()).toBeUndefined();
+  });
+
+  /** A guarded pane, connected, with a view. */
+  async function connected(options: Parameters<typeof guarded>[0] = {}) {
+    const pane = guarded(options);
+    const view = await mount(pane.controller);
+    pane.sessions.resolveOpen();
+    await vi.waitFor(() => expect(pane.controller.status.kind).toBe("running"));
+    const writes = () => pane.sessions.session.write.mock.calls.map(([data]) => data);
+    return { ...pane, view, writes };
+  }
+
+  it("runs on a prod host only once the field holds the host name exactly", async () => {
+    const { controller, view, writes } = await connected({ prod: true });
+    await submit(controller, "rm -rf /srv");
+
+    await expect
+      .element(view.getByRole("dialog", { name: "Confirm production command" }))
+      .toBeVisible();
+    await expect.element(view.getByText("Production", { exact: true })).toBeVisible();
+    await expect.element(view.getByRole("heading", { name: "Run on production?" })).toBeVisible();
+    await expect.element(view.getByTestId("guard-text")).toHaveTextContent("rm -rf /srv");
+    const field = view.getByRole("textbox", { name: "Type the host name to confirm" });
+    const run = view.getByRole("button", { name: "Run on db-prod" });
+    await expect.element(field).toHaveFocus();
+    await expect.element(run).toHaveAttribute("aria-disabled", "true");
+
+    const near = [
+      "db-pro",
+      "DB-PROD",
+      "Db-prod",
+      " db-prod",
+      "db-prod ",
+      "db\u2010prod", // a hyphen that is not U+002D
+      "db-pr\u043Ed", // a Cyrillic o
+      "db-prod\u200B", // a zero-width space
+    ];
+    // One after another: each name is typed into the same field.
+    await near.reduce(async (before, wrong) => {
+      await before;
+      await field.fill(wrong);
+      await expect.element(run).toHaveAttribute("aria-disabled", "true");
+      await run.click({ force: true });
+      await userEvent.keyboard("{Enter}");
+    }, Promise.resolve());
+    expect(writes()).not.toContain("\r");
+    await expect.element(view.getByTestId("guard-dialog")).toBeVisible();
+
+    await field.fill("db-prod");
+    await expect.element(run).not.toHaveAttribute("aria-disabled", "true");
+    await run.click();
+    await expect.poll(writes).toContain("\r");
+    await expect.element(view.getByTestId("guard-dialog")).not.toBeInTheDocument();
+  });
+
+  it("sends nothing on Cancel and leaves the command on the line", async () => {
+    const { controller, view, writes } = await connected({ prod: true });
+    await submit(controller, "rm -rf /srv");
+    await view.getByRole("textbox", { name: "Type the host name to confirm" }).fill("db-prod");
+    await view.getByRole("button", { name: "Cancel" }).click();
+    await expect.element(view.getByTestId("guard-dialog")).not.toBeInTheDocument();
+    expect(writes()).not.toContain("\r");
+    expect(screenText(controller)).toBe("rm -rf /srv");
+  });
+
+  it("asks before Escape throws away a typed host name", async () => {
+    const { controller, view, writes } = await connected({ prod: true });
+    await submit(controller, "rm -rf /srv");
+    const field = view.getByRole("textbox", { name: "Type the host name to confirm" });
+    await field.fill("db");
+
+    await userEvent.keyboard("{Escape}");
+    await expect
+      .element(view.getByRole("heading", { name: "Discard unsaved input?" }))
+      .toBeVisible();
+    await view.getByRole("button", { name: "Keep editing" }).click();
+    await expect.element(field).toHaveValue("db");
+
+    await userEvent.keyboard("{Escape}");
+    await view.getByRole("button", { name: "Discard" }).click();
+    await expect.element(view.getByTestId("guard-dialog")).not.toBeInTheDocument();
+    expect(writes()).not.toContain("\r");
+    expect(screenText(controller)).toBe("rm -rf /srv");
+
+    // An empty field has nothing to lose: Escape closes at once.
+    controller.focus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(field).toHaveFocus();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(view.getByTestId("guard-dialog")).not.toBeInTheDocument();
+    expect(writes()).not.toContain("\r");
+  });
+
+  it("shows every line of a long multi-line paste on a prod host", async () => {
+    const { controller, view, writes } = await connected({ prod: true });
+    const lines = Array.from({ length: 400 }, (_, i) => `echo line-${String(i).padStart(3, "0")}`);
+    lines.push("rm -rf /srv/last");
+    controller.terminal.paste(`${lines.join("\n")}\n`);
+
+    await expect
+      .element(view.getByRole("dialog", { name: "Confirm production command" }))
+      .toBeVisible();
+    const shown = view.getByTestId("guard-text").element().textContent ?? "";
+    expect(shown.length).toBeGreaterThan(4000);
+    for (const line of lines) expect(shown).toContain(line);
+    expect(shown).not.toContain("more characters");
+    await expect.element(view.getByRole("button", { name: "Paste into db-prod" })).toBeVisible();
+    expect(writes()).toEqual([]);
+  });
+
+  it("confirms a multi-line paste without findings on a prod host, every line shown", async () => {
+    const { controller, view, writes } = await connected({ prod: true });
+    const lines = Array.from({ length: 400 }, (_, i) => `echo line-${String(i).padStart(3, "0")}`);
+    controller.terminal.paste(`${lines.join("\n")}\n`);
+
+    await expect
+      .poll(() => view.getByRole("heading").query()?.textContent)
+      .toBe("Paste 400 lines into db-prod?");
+    await expect.element(view.getByRole("button", { name: "Cancel" })).toHaveFocus();
+    const shown = view.getByTestId("guard-text").element().textContent ?? "";
+    for (const line of lines) expect(shown).toContain(line);
+    await view.getByRole("button", { name: "Cancel" }).click();
+    expect(writes()).toEqual([]);
+  });
+
+  it("shows the command as text with its control characters made visible", async () => {
+    const { controller, view } = await connected();
+    controller.type("rm -rf /tmp/\u001b[2Kx\u202Ey <b>z</b>\u0007\r");
+    const text = view.getByTestId("guard-text");
+    await expect.element(text).toBeVisible();
+    expect(text.element().textContent).toBe("rm -rf /tmp/^[[2Kx<U+202E>y <b>z</b>^G\n");
+    expect(text.element().querySelector("b")).toBeNull();
+  });
+
+  it("writes a refused command to no history, and a confirmed one once", async () => {
+    const recorded: RecordedCommand[] = [];
+    const { controller, view, writes } = await connected({
+      record: (entry) => recorded.push(entry),
+    });
+    controller.terminal.write("$ ");
+    await submit(controller, "rm -rf /srv");
+    await new Promise((resolve) => setTimeout(resolve, ENTER_GUARD_MS + 60));
+    await view.getByRole("button", { name: "Cancel" }).click();
+    await expect.element(view.getByTestId("guard-dialog")).not.toBeInTheDocument();
+    controller.focus();
+    await userEvent.keyboard("{Enter}");
+    await view.getByRole("button", { name: "Run" }).click();
+    await expect.poll(writes).toContain("\r");
+    await expect.poll(() => screenText(controller)).toBe("$ rm -rf /srv");
+    controller.dispose();
+    expect(recorded.map((entry) => entry.command)).toEqual(["rm -rf /srv"]);
   });
 });
 

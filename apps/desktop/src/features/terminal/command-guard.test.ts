@@ -6,6 +6,8 @@ import { describe, expect, it, vi } from "vitest";
 import type { GuardFinding, GuardVerdict } from "@/ipc/index.ts";
 
 import {
+  classOf,
+  errorKind,
   isPasswordPrompt,
   CHECK_TIMEOUT_MS,
   CommandGuard,
@@ -95,11 +97,22 @@ const DANGER: GuardFinding = { rule: "recursive-delete", reason: "deletes", comm
  */
 class FakeSource implements GuardSource {
   on = true;
+  /** The host carries the `prod` tag. */
+  tagged = false;
+  label = "db";
   checked: string[] = [];
   fail = false;
 
   active(): boolean {
     return this.on;
+  }
+
+  prod(): boolean {
+    return this.tagged;
+  }
+
+  name(): string {
+    return this.label;
   }
 
   subscribe(): () => void {
@@ -113,6 +126,7 @@ class FakeSource implements GuardSource {
     return {
       findings: danger ? [DANGER] : [],
       incomplete: lines[0]?.endsWith("\\") ?? false,
+      class: danger ? (this.tagged ? "highImpact" : "ask") : "clean",
     };
   }
 }
@@ -237,7 +251,9 @@ describe("CommandGuard", () => {
   it("holds back Enter on a dangerous line until the user confirms", async () => {
     const declined = setup(false);
     await declined.type(...keys("rm -rf /"), "\r");
-    expect(declined.asked).toEqual([{ kind: "command", text: "rm -rf /", findings: [DANGER] }]);
+    expect(declined.asked).toEqual([
+      { kind: "command", text: "rm -rf /", findings: [DANGER], host: "db", typed: false },
+    ]);
     expect(declined.sent.join("")).toBe("rm -rf /");
 
     const confirmed = setup(true);
@@ -280,7 +296,9 @@ describe("CommandGuard", () => {
   it("asks before any multi-line paste, with what it would run", async () => {
     const { sent, asked, type } = setup(false);
     await type("\u001b[200~echo a\rrm -rf /\r\u001b[201~");
-    expect(asked).toEqual([{ kind: "paste", text: "echo a\nrm -rf /\n", findings: [DANGER] }]);
+    expect(asked).toEqual([
+      { kind: "paste", text: "echo a\nrm -rf /\n", findings: [DANGER], host: "db", typed: false },
+    ]);
     expect(sent).toEqual([]);
 
     const ok = setup(true);
@@ -294,6 +312,90 @@ describe("CommandGuard", () => {
     source.fail = true;
     await type(...keys("ls"), "\r");
     expect(asked[0]?.findings[0]?.rule).toBe("unchecked");
+  });
+
+  it("asks for the typed host name on a prod host when a finding comes back", async () => {
+    const { source, sent, asked, type } = setup(false);
+    source.tagged = true;
+    source.label = "db-prod";
+    await type(...keys("rm -rf /"), "\r");
+    expect(asked).toEqual([
+      { kind: "command", text: "rm -rf /", findings: [DANGER], host: "db-prod", typed: true },
+    ]);
+    expect(sent.join("")).toBe("rm -rf /");
+  });
+
+  it("runs a clean line on a prod host without asking", async () => {
+    const { source, sent, asked, type } = setup(false);
+    source.tagged = true;
+    await type(...keys("ls"), "\r");
+    expect(asked).toEqual([]);
+    expect(sent.join("")).toBe("ls\r");
+  });
+
+  it("asks for the typed host name on a prod host even when the backend says ask", async () => {
+    const { source, asked, type } = setup(false);
+    source.tagged = true;
+    const check = source.check.bind(source);
+    // A tag added after the check left: the live tag raises the class.
+    source.check = async (lines) => ({ ...(await check(lines)), class: "ask" });
+    await type(...keys("rm -rf /"), "\r");
+    expect(asked[0]?.typed).toBe(true);
+  });
+
+  it("keeps the backend's high impact class when the pane knows no prod tag", async () => {
+    const { source, asked, type } = setup(false);
+    const check = source.check.bind(source);
+    source.check = async (lines) => ({ ...(await check(lines)), class: "highImpact" });
+    await type(...keys("rm -rf /"), "\r");
+    expect(asked[0]?.typed).toBe(true);
+  });
+
+  it("asks for the typed host name on a prod host when the check fails", async () => {
+    const { source, sent, asked, type } = setup(true);
+    source.tagged = true;
+    source.fail = true;
+    await type(...keys("ls"), "\r");
+    expect(asked[0]?.findings[0]?.rule).toBe("unchecked");
+    expect(asked[0]?.typed).toBe(true);
+    expect(sent.join("")).toBe("ls\r");
+  });
+
+  it("asks for the typed host name on a prod host for a paste with a finding", async () => {
+    const { source, sent, asked, type } = setup(false);
+    source.tagged = true;
+    await type("\u001b[200~echo a\rrm -rf /\r\u001b[201~");
+    expect(asked[0]).toMatchObject({ kind: "paste", text: "echo a\nrm -rf /\n", typed: true });
+    expect(sent).toEqual([]);
+  });
+
+  it("confirms a multi-line paste without findings on a prod host with Cancel focused", async () => {
+    const { source, asked, type } = setup(false);
+    source.tagged = true;
+    await type("\u001b[200~echo a\recho b\r\u001b[201~");
+    expect(asked[0]).toMatchObject({ kind: "paste", findings: [], typed: false });
+  });
+
+  it("never logs the checked line when a check fails", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const first = setup(false);
+      first.source.check = async (lines) => {
+        throw Object.assign(new Error(`cannot check ${lines.join(" ")}`), { code: "io" });
+      };
+      await first.type(...keys("export TOKEN=s3cr3t-7f3a"), "\r");
+      const second = setup(false);
+      second.source.check = async (lines) => {
+        throw new TypeError(`bad ${lines.join(" ")}`);
+      };
+      await second.type(...keys("echo s3cr3t-7f3a"), "\r");
+      expect(errors).toHaveBeenCalledTimes(2);
+      const logged = JSON.stringify(errors.mock.calls);
+      expect(logged).not.toContain("s3cr3t-7f3a");
+      expect(errors.mock.calls.map((call) => call[1])).toEqual(["io", "TypeError"]);
+    } finally {
+      errors.mockRestore();
+    }
   });
 
   it("passes input straight through when the host is not guarded", async () => {
@@ -342,7 +444,15 @@ describe("CommandGuard", () => {
     screen.echo("user@db:~$ ");
     await type(...keys("rm -rf /srv "));
     await type("echo done\r");
-    expect(asked).toEqual([{ kind: "paste", text: "rm -rf /srv echo done\n", findings: [DANGER] }]);
+    expect(asked).toEqual([
+      {
+        kind: "paste",
+        text: "rm -rf /srv echo done\n",
+        findings: [DANGER],
+        host: "db",
+        typed: false,
+      },
+    ]);
     expect(sent.join("")).toBe("rm -rf /srv ");
 
     // A paste that leaves the line open waits for Enter, which reads it all.
@@ -539,6 +649,24 @@ describe("CommandGuard", () => {
     }
   });
 
+  it("asks for the typed host name on a prod host when a check times out", async () => {
+    vi.useFakeTimers();
+    try {
+      const { source, asked, sent, guard } = setup(true);
+      source.tagged = true;
+      source.check = () => new Promise(() => {});
+      for (const key of keys("ls")) guard.input(key);
+      guard.input("\r");
+      await vi.advanceTimersByTimeAsync(CHECK_TIMEOUT_MS - 10);
+      expect(asked).toEqual([]);
+      expect(sent.join("")).toBe("ls");
+      await vi.advanceTimersByTimeAsync(ECHO_WAIT_MS + 20);
+      expect(asked[0]).toMatchObject({ typed: true, host: "db" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("sends Ctrl+C at once and drops what waited behind a check", async () => {
     const { sent, guard, source } = setup(true);
     let release: (() => void) | undefined;
@@ -646,5 +774,30 @@ describe("isPasswordPrompt", () => {
     ]) {
       expect([line, isPasswordPrompt(line)]).toEqual([line, false]);
     }
+  });
+});
+
+describe("classOf", () => {
+  const unread: GuardFinding = { rule: "unreadable", reason: "cannot be read", command: "" };
+  const unchecked: GuardFinding = { rule: "unchecked", reason: "x", command: "" };
+
+  it("gives the domain's class for findings and the prod tag", () => {
+    expect(classOf([], false)).toBe("clean");
+    expect(classOf([], true)).toBe("clean");
+    expect(classOf([DANGER], false)).toBe("ask");
+    expect(classOf([unread], false)).toBe("unread");
+    expect(classOf([DANGER, unchecked], false)).toBe("unread");
+    expect(classOf([DANGER], true)).toBe("highImpact");
+    expect(classOf([unread], true)).toBe("highImpact");
+  });
+});
+
+describe("errorKind", () => {
+  it("names an error by its code or class, never by its message", () => {
+    expect(errorKind(Object.assign(new Error("rm -rf /"), { code: "timeout" }))).toBe("timeout");
+    expect(errorKind(new RangeError("rm -rf /"))).toBe("RangeError");
+    expect(errorKind("rm -rf /")).toBe("string");
+    expect(errorKind({ message: "rm -rf /" })).toBe("object");
+    expect(errorKind(undefined)).toBe("undefined");
   });
 });

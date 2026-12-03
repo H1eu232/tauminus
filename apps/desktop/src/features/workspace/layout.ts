@@ -164,6 +164,27 @@ export function paneReceivingSpace(root: LayoutNode, target: PaneId): PaneId | u
   return undefined;
 }
 
+/** The narrowest a pane gets beside another, in CSS px. */
+export const MIN_PANE_WIDTH = 260;
+/** The lowest a pane gets above or below another, in CSS px. */
+export const MIN_PANE_HEIGHT = 120;
+/** Width of the line between two panes, in CSS px. */
+export const SEPARATOR_PX = 1;
+
+/**
+ * The least space `node` needs along `direction` (`row` measures width,
+ * `column` height): a pane needs its minimum, a split along the same
+ * direction the sum of its children and their lines, a split across it its
+ * largest child. A split nested in another keeps every pane in it at or
+ * above the minimum. O(n).
+ */
+export function minSpan(node: LayoutNode, direction: Direction): number {
+  if (node.kind === "pane") return direction === "row" ? MIN_PANE_WIDTH : MIN_PANE_HEIGHT;
+  const spans = node.children.map((child) => minSpan(child, direction));
+  if (node.direction !== direction) return Math.max(...spans);
+  return spans.reduce((a, b) => a + b, 0) + SEPARATOR_PX * (node.children.length - 1);
+}
+
 /** Each pane's rectangle in unit coordinates: the root covers [0,1] x [0,1]. O(n). */
 export function paneRects(root: LayoutNode): Map<PaneId, Rect> {
   const rects = new Map<PaneId, Rect>();

@@ -673,6 +673,60 @@
   }
 }
 
+/*
+ * Split panes: one rounded container per tab, square panes joined by 1 px
+ * lines. A pane without focus shows its terminal at 62%; the focused pane
+ * has no frame.
+ */
+.terminal-host {
+  transition: opacity var(--tm-dur) var(--tm-ease);
+}
+.pane-dim .terminal-host {
+  opacity: 0.62;
+}
+.pane-sep {
+  position: relative;
+  z-index: 5;
+  flex-shrink: 0;
+  background: var(--tm-line);
+  outline: none;
+  transition: background-color var(--tm-dur) var(--tm-ease);
+}
+.pane-sep[aria-orientation="vertical"] {
+  width: 1px;
+  cursor: col-resize;
+}
+.pane-sep[aria-orientation="horizontal"] {
+  height: 1px;
+  cursor: row-resize;
+}
+/* The line is 1 px; the pointer finds it 3 px either side. */
+.pane-sep::before {
+  content: "";
+  position: absolute;
+  inset: -3px;
+}
+.pane-sep:is([data-separator="hover"], [data-separator="active"], [data-separator="focus"]) {
+  background: var(--tm-accent);
+}
+.pane-sep[data-separator="disabled"] {
+  pointer-events: none;
+}
+.pane-size {
+  opacity: 0;
+  transition: opacity var(--tm-dur) var(--tm-ease);
+}
+.pane-size[data-shown="true"] {
+  opacity: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  .terminal-host,
+  .pane-sep,
+  .pane-size {
+    transition: none;
+  }
+}
+
 @keyframes panel-in {
   from {
     opacity: 0;

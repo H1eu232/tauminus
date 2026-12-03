@@ -96,7 +96,7 @@ the recordings key (ADR 0019), written even while the vault is locked.
 
 ## Consequences
 
-- The claim is testable: the 322 dangerous lines in the guard corpus go
+- The claim is testable: the 389 dangerous lines in the guard corpus go
   through each supported agent's hook, in supervised mode and in full access
   where allowed, and none runs without a confirmation. The same harness can run
   against other agent workspaces for comparison.

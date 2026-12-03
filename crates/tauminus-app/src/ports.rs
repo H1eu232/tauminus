@@ -725,13 +725,24 @@ pub trait MoshClient: Send + Sync + 'static {
 
 /// Keeps the saved hosts. `save` replaces everything at once, so a crash
 /// leaves either the old list or the new one, never a mix.
+///
+/// The caller keeps the version a load or save gives with the list it
+/// holds, and saves against it: the store keeps no baseline of its own, so
+/// a load the caller read but did not take in cannot let its next save
+/// replace what that load found.
 pub trait HostStore: Send + Sync + 'static {
-    /// An empty inventory when nothing was saved yet.
-    fn load(&self) -> BoxFuture<'_, Result<tauminus_domain::Inventory, StoreError>>;
+    /// An empty inventory when nothing was saved yet, and the version read.
+    fn load(&self)
+    -> BoxFuture<'_, Result<(tauminus_domain::Inventory, StoreVersion), StoreError>>;
+    /// Saves `inventory` if the store still holds version `read`, and
+    /// returns the version written; [`StoreError::Conflict`] when another
+    /// window saved since. A failed save leaves `read` current for the
+    /// caller.
     fn save<'a>(
         &'a self,
         inventory: &'a tauminus_domain::Inventory,
-    ) -> BoxFuture<'a, Result<(), StoreError>>;
+        read: StoreVersion,
+    ) -> BoxFuture<'a, Result<StoreVersion, StoreError>>;
     /// A fresh, unguessable id for a new host or group.
     fn new_id(&self) -> String;
 }

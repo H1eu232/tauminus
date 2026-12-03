@@ -81,10 +81,13 @@ async function setup(extra: { settings?: SettingsClient } = {}): Promise<Setup> 
   return { app, home, api };
 }
 
-/** The app at the page's width, as the window holds it. */
-async function show(app: AppShell) {
+/** Room for two panes side by side at their minimum width. */
+const WIDE = 1200;
+
+/** The app at the page's width, as the window holds it, or at `width`. */
+async function show(app: AppShell, width?: number) {
   return render(
-    <div style={{ height: 600 }}>
+    <div style={{ height: 600, ...(width === undefined ? {} : { width }) }}>
       <Root shell={app} />
     </div>,
   );
@@ -286,7 +289,7 @@ describe("TabStrip", () => {
     expect(app.workspace.activeTab).toBeUndefined();
     expect(app.getState().pickedProject).toBe(home.id);
     await expect.poll(tabNames).toEqual([]);
-    await expect.element(page.getByText("No open tabs in Home.")).toBeVisible();
+    await expect.element(page.getByText("No open tabs in Home")).toBeVisible();
     await page.getByRole("button", { name: "Open terminal" }).click();
     expect(app.workspace.activeTab).toMatchObject({ project: home.id });
   });
@@ -350,17 +353,23 @@ describe("TabStrip", () => {
   it("maximises the focused pane from the menu and restores the panes", async () => {
     const { app, home } = await setup();
     open(app, home, 1);
-    await show(app);
+    await show(app, WIDE);
     app.splitPane("row");
     await expect.poll(() => document.querySelectorAll("[data-pane-id]").length).toBe(2);
     await strip().getByRole("button", { name: "More actions for Terminal" }).click();
     await page.getByRole("menuitem", { name: /Maximise pane/u }).click();
-    await expect.poll(() => document.querySelectorAll("[data-pane-id]").length).toBe(1);
-    expect(document.querySelector('[data-maximized="true"]')).not.toBeNull();
+    // The other pane stays mounted, inert and hidden.
+    await expect
+      .poll(() => document.querySelectorAll("[data-pane-id]:not([inert])").length)
+      .toBe(1);
+    expect(document.querySelectorAll("[data-pane-id]")).toHaveLength(2);
+    expect(document.querySelector('[data-pane-id][data-maximized="true"]')).not.toBeNull();
     expect(app.workspace.getSnapshot().tabs[0]?.root.kind).toBe("split");
     await strip().getByRole("button", { name: "More actions for Terminal" }).click();
     await page.getByRole("menuitem", { name: /Restore panes/u }).click();
-    await expect.poll(() => document.querySelectorAll("[data-pane-id]").length).toBe(2);
+    await expect
+      .poll(() => document.querySelectorAll("[data-pane-id]:not([inert])").length)
+      .toBe(2);
   });
 
   it("shows Session info from the menu", async () => {
@@ -485,7 +494,7 @@ describe("TabStrip", () => {
   it("asks before Close pane ends a live local shell, naming the pane", async () => {
     const { app, home } = await setup();
     const [a] = open(app, home, 1);
-    await show(app);
+    await show(app, WIDE);
     app.splitPane("row");
     await expect.poll(() => document.querySelectorAll("[data-pane-id]").length).toBe(2);
     const tab = () => app.workspace.getSnapshot().tabs[0]!;
@@ -518,7 +527,7 @@ describe("TabStrip", () => {
   it("closes a pane whose shell ended without asking", async () => {
     const { app, home } = await setup();
     open(app, home, 1);
-    await show(app);
+    await show(app, WIDE);
     app.splitPane("row");
     const tab = () => app.workspace.getSnapshot().tabs[0]!;
     const terminal = app.workspace.terminal(tab().focused)!;
@@ -705,7 +714,7 @@ describe("TabStrip", () => {
     expect(app.workspace.activeTab).toBeUndefined();
     expect(app.getState().pickedHost).toMatchObject({ label: "web" });
     await expect.poll(tabNames).toEqual([]);
-    await expect.element(page.getByText("No open tabs on web.")).toBeVisible();
+    await expect.element(page.getByText("No open tabs on web")).toBeVisible();
     expect(page.getByText("No open terminals.").query()).toBeNull();
 
     await page.getByRole("button", { name: "New tab" }).click();

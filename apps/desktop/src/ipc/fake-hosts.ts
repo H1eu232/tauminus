@@ -6,6 +6,7 @@
 // full rules and its tests cover them.
 
 import type {
+  GuardClass,
   GuardFinding,
   GuardVerdict,
   GroupInput,
@@ -203,13 +204,16 @@ export function fakeHosts(): HostsClient {
     checkCommand: async (hostId, lines) => {
       const host = hosts.find((h) => h.id === hostId);
       if (!host) throw new Error(`no host ${hostId}`);
-      if (!guarded(host)) return { findings: [], incomplete: false };
+      if (!guarded(host)) return { findings: [], incomplete: false, class: "clean" };
       const verdicts = lines.map(fakeVerdict);
       const findings = verdicts.flatMap((v) => v.findings);
       const unique = findings.filter(
         (f, at) => findings.findIndex((g) => g.rule === f.rule && g.command === f.command) === at,
       );
-      return { findings: unique, incomplete: verdicts[0]?.incomplete ?? false };
+      // As the domain classes a verdict: any finding on a prod host is high impact.
+      const level: GuardClass =
+        unique.length === 0 ? "clean" : host.tags.includes("prod") ? "highImpact" : "ask";
+      return { findings: unique, incomplete: verdicts[0]?.incomplete ?? false, class: level };
     },
     importFrom: async (kind) => {
       const name = IMPORT_GROUPS[kind];
@@ -314,7 +318,7 @@ export function fakeHosts(): HostsClient {
  * `rm -r…`, `reboot`, and `drop table`; a trailing `\` or an odd number of
  * single quotes makes the line incomplete.
  */
-function fakeVerdict(line: string): GuardVerdict {
+function fakeVerdict(line: string): Omit<GuardVerdict, "class"> {
   const joined = line.replaceAll("\\\n", "");
   const findings: GuardFinding[] = [];
   const rm = /\brm\s+-\w*r\w*(\s+\S+)*/.exec(joined);

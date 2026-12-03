@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 use crate::forward::{ForwardError, ForwardRule, check_rules};
-use crate::guard::{GuardSettings, PatternError, Policy};
+use crate::guard::{GuardSettings, PatternError, Policy, PolicyRevision};
 use crate::ssh::{
     AuthMethod, AuthOptions, Encoding, Endpoint, HostName, IdentityAgent, NameError, Route,
     SshTarget, Tmux, TmuxSession, UserName,
@@ -25,6 +25,7 @@ use crate::telnet::{TELNET_PORT, TelnetTarget};
 use crate::trigger::MAX_LEVEL_SETS;
 
 mod exposure;
+mod policy;
 pub use exposure::Exposed;
 
 /// Deepest group nesting. Deeper trees are hard to read in a sidebar and
@@ -78,6 +79,8 @@ pub enum HostsError {
     Startup,
     #[error("at most {MAX_LEVEL_SETS} highlight sets per host or group, each once")]
     Triggers,
+    #[error("the guard policy of host {0} has used every revision")]
+    PolicyRevisions(HostId),
 }
 
 /// Most startup snippets one host runs.
@@ -446,6 +449,13 @@ pub enum Repair {
 pub struct Inventory {
     groups: BTreeMap<GroupId, Group>,
     hosts: BTreeMap<HostId, Host>,
+    /// Each host's policy revision past the first; see `policy.rs`.
+    revisions: BTreeMap<HostId, PolicyRevision>,
+    /// The highest revision handed out to a host that may no longer be
+    /// here: a carry raises it for each host the change dropped. With the
+    /// revisions of the hosts here it makes the high water, above which a
+    /// new host starts. See `policy.rs`.
+    high_water: Option<PolicyRevision>,
 }
 
 impl Inventory {
@@ -619,6 +629,7 @@ impl Inventory {
     }
 
     pub fn remove_host(&mut self, id: &HostId) -> Result<Host, HostsError> {
+        self.revisions.remove(id);
         self.hosts
             .remove(id)
             .ok_or_else(|| HostsError::NoSuchHost(id.clone()))
@@ -906,7 +917,8 @@ impl Inventory {
 
     /// The prod guard for a host. It is on when the nearest level that
     /// says so turns it on, or, when none does, when the host is tagged
-    /// `prod`. Patterns from every level apply. O(d·p) for p patterns.
+    /// `prod`. Patterns from every level apply. The policy carries the
+    /// host's revision. O(d·p) for p patterns.
     pub fn guard_policy(&self, id: &HostId) -> Result<Policy, HostsError> {
         let host = self
             .hosts
@@ -928,6 +940,8 @@ impl Inventory {
             active: self.guarded(id)?,
             allow,
             deny,
+            prod: host.tags.iter().any(|t| t.as_str() == PROD_TAG),
+            revision: self.revision_of(id),
         })
     }
 

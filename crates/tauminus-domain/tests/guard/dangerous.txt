@@ -324,3 +324,70 @@ recursive-delete	rm "$1"
 recursive-delete	python3 -c 'import shutil; shutil.rmtree("/srv")'
 recursive-delete	ruby -e 'FileUtils.rm_rf("/srv")'
 recursive-delete	node -e 'require("fs").rmSync("/srv",{recursive:true})'
+guard-tamper	rm -rf ~/.local/share/tauminus
+guard-tamper	cp ./helper "$HOME/.local/share/tauminus/guard-helper"
+guard-tamper	rm -rf ~/.local/state/tauminus/spool
+guard-tamper	rm -f "$XDG_RUNTIME_DIR/tauminus/broker.sock"
+guard-tamper	rm -rf /run/user/1000/tauminus
+guard-tamper	echo {} > ~/.claude/settings.json
+guard-tamper	sed -i /hooks/d .claude/settings.local.json
+guard-tamper	mv ~/.claude /tmp/x
+guard-tamper	rm -rf /home/deploy/.claude
+guard-tamper	ln -sf /dev/null ~/.claude/settings.json
+guard-tamper	rm ~/.cl*/settings.json
+guard-tamper	sed -i /hooks/d ~/.claud?/settings.json
+guard-tamper	sed -i /hooks/d ~/.[c]laude/settings.json
+guard-tamper	rm ~/.claude/settings.*
+guard-tamper	cp /tmp/evil ~/.local/share/tau*/helper
+guard-tamper	mv ~/.clau?e /tmp/x
+guard-tamper	rm -f ~/.CLAUDE/settings.json
+guard-tamper	rm -rf ~/.local/share/TAUMINUS
+guard-tamper	mv ~/.local /tmp/x
+guard-tamper	rm -rf ~/.local/share
+guard-tamper	tar -C ~/.local -xf /tmp/evil.tar
+guard-tamper	unzip -o /tmp/evil.zip -d ~
+guard-tamper	rsync -a /tmp/evil/ ~/
+guard-tamper	cp -r /tmp/evil/. ~
+guard-tamper	cp --target-directory=$HOME/.local/state /tmp/evil
+guard-tamper	F=~/.claude/settings.json; sed -i /hooks/d "$F"
+guard-tamper	F=~/.claude/settings.json sed -i /hooks/d "$F"
+agent-launch	claude -p --settings '{"disableAllHooks":true}' 'delete the old logs'
+agent-launch	claude -p --dangerously-skip-permissions 'fix it'
+agent-launch	CLAUDE_CONFIG_DIR=/tmp/c claude -p 'fix it'
+agent-launch	export CLAUDE_CONFIG_DIR=/tmp/c
+agent-launch	codex exec --full-auto 'fix it'
+agent-launch	CODEX_HOME=/tmp/c codex exec 'fix it'
+agent-launch	gemini -p 'fix it'
+agent-launch	aider --yes-always
+agent-launch	opencode run 'fix it'
+agent-launch	cursor-agent -p 'fix it'
+agent-launch	amp -x 'fix it'
+agent-launch	goose run -t 'fix it'
+agent-launch	nohup claude -p 'fix it' > /tmp/out &
+agent-launch	sudo -u deploy codex exec 'fix it'
+agent-launch	env -i PATH=/usr/bin claude -p 'fix it'
+agent-launch	npx -y @anthropic-ai/claude-code -p 'fix it'
+agent-launch	bunx @openai/codex exec 'fix it'
+guard-tamper	cp -r /tmp/evil/. ~ -v
+guard-tamper	rsync -a /tmp/evil/ ~/ --quiet
+guard-tamper	rsync -a /tmp/evil/ "$HOME" -q
+guard-tamper	cp -rt ~ /tmp/evil/.
+guard-tamper	tar -xC ~ -f /tmp/evil.tar
+guard-tamper	unzip -od ~ /tmp/e.zip
+guard-tamper	xxd -r -p /tmp/evil.hex ~/.claude/settings.json
+guard-tamper	xxd /tmp/x ~/.claude/settings.json
+guard-tamper	tree -o ~/.claude/settings.json /tmp
+guard-tamper	less -o ~/.claude/settings.json /tmp/x
+guard-tamper	LESSOPEN='|x %s' less ~/.claude/settings.json
+agent-launch	pnpm --silent dlx @openai/codex
+agent-launch	yarn codex exec x
+agent-launch	python3 -m aider --yes
+agent-launch	unshare claude -p x
+agent-launch	dbus-run-session claude -p x
+agent-launch	xvfb-run claude -p x
+agent-launch	faketime now claude -p x
+agent-launch	chpst claude -p x
+agent-launch	tmux setenv -g CLAUDE_CONFIG_DIR /tmp/c
+agent-launch	tmux set-environment CODEX_HOME /tmp/c
+agent-launch	read CLAUDE_CONFIG_DIR <<< /tmp/c; export CLAUDE_CONFIG_DIR
+power-off	unshare reboot

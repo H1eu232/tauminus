@@ -288,12 +288,29 @@ test("maximises a pane from the tab menu and restores the panes", async ({ page 
     .tabList.getByRole("button", { name: /^More actions for /u })
     .click();
   await page.getByRole("menuitem", { name: /Maximise pane/u }).click();
-  await expect(panes(page)).toHaveCount(1);
+  // The other pane stays mounted, inert, so its session keeps running.
+  const shown = panes(page).and(page.locator(":not([inert])"));
+  await expect(shown).toHaveCount(1);
+  await expect(panes(page)).toHaveCount(2);
   await frame(page)
     .tabList.getByRole("button", { name: /^More actions for /u })
     .click();
   await page.getByRole("menuitem", { name: /Restore panes/u }).click();
+  await expect(shown).toHaveCount(2);
+});
+
+test("keeps a keyboard resize of the panes across a reload", async ({ page }) => {
+  await page.keyboard.press("Control+Shift+D");
   await expect(panes(page)).toHaveCount(2);
+  const separator = page.getByRole("separator", { name: "Resize panes side by side" });
+  await expect(separator).toHaveAttribute("aria-valuenow", "50");
+  await separator.focus();
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("ArrowLeft");
+  await expect(separator).toHaveAttribute("aria-valuenow", "40");
+  await page.reload();
+  await expect(panes(page)).toHaveCount(2);
+  await expect(separator).toHaveAttribute("aria-valuenow", "40");
 });
 
 test("scrolls the strip sideways under a vertical wheel, and never the page", async ({ page }) => {

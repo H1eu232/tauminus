@@ -112,7 +112,8 @@ impl SnippetBook {
     }
 
     /// As [`SnippetBook::replace_if`], and only while `hosts` still holds
-    /// `hosts_now`: a sync saves the snippets after the hosts, and a host
+    /// the groups and hosts of `hosts_now`, whose policy revisions the
+    /// save of the hosts may have moved: a sync saves the snippets after the hosts, and a host
     /// edited in between may list a snippet the merge changed without its
     /// note. Takes the hosts' lock, then the snippets', as
     /// [`crate::trust::Trust::check`] does.
@@ -124,7 +125,7 @@ impl SnippetBook {
         hosts_now: &tauminus_domain::Inventory,
     ) -> Result<bool, SnippetBookError> {
         let inventory = hosts.reading().await;
-        if *inventory != *hosts_now {
+        if !inventory.same_lists(hosts_now) {
             return Ok(false);
         }
         self.replace_if(expected, next).await

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::*;
+use crate::LOCK_WAIT;
 
 /// Changes one field of a saved vault file.
 type Tamper<'a> = Box<dyn Fn(&mut serde_json::Value) + 'a>;

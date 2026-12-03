@@ -41,9 +41,12 @@ Input at a detected authentication prompt stays in that pane. Broadcast
 also skips a destination at an authentication prompt. Both checks cover
 the entire line through Enter, Ctrl+C or Ctrl+D once the user starts
 answering a prompt, since an echo of `*` can hide the original prompt.
-For half a second after broadcasting a line or submitting an authentication
-answer, the source's keys wait for the next prompt. The app checks each key
-on arrival, every screen update during the hold, and again before release.
+For half a second after the source submits any line, broadcast or local,
+its keys wait for the next prompt before any of them reach a peer: broadcast
+can come on, or a maximised tab be restored, before that prompt shows. A line
+released from a hold starts its own. Keys always reach their own pane at once.
+The app checks each key on arrival, every screen update during the hold, and
+again before release.
 If any check sees an authentication prompt, the whole batch stays local even
 if the prompt disappears before release. The app reports skipped input and
 leaves ordinary panes in the broadcast group. See [spec 15](../spec.md#15-snippets-autocomplete-broadcast).

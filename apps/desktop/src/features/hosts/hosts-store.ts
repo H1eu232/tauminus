@@ -27,6 +27,14 @@ export interface HostsState {
 
 const EMPTY: HostsView = { groups: [], hosts: [] };
 
+/** The tag that marks a production host, as the domain's `PROD_TAG` names it. */
+export const PROD_TAG = "prod";
+
+/** Whether `host` carries the `prod` tag. Tags are stored in lower case. O(t). */
+export function isProd(host: Pick<HostView, "tags">): boolean {
+  return host.tags.includes(PROD_TAG);
+}
+
 /** Each importer's name, as the menu and the notice say it. */
 export const IMPORT_SOURCES: Record<ImportKind, string> = {
   csv: "a CSV file",
@@ -65,6 +73,7 @@ export class HostsStore {
   };
   #groupNames = new Map<string, string>();
   #guarded = new Map<string, boolean>();
+  #hosts = new Map<string, HostView>();
 
   constructor(client: HostsClient) {
     this.#client = client;
@@ -100,14 +109,28 @@ export class HostsStore {
    */
   guardFor(hostId: string): GuardSource {
     let last = this.#guarded.get(hostId) ?? false;
+    let host = this.#host(hostId);
+    const current = () => {
+      host = this.#host(hostId) ?? host;
+      return host;
+    };
     return {
       active: () => {
         last = this.#guarded.get(hostId) ?? last;
         return last;
       },
+      prod: () => {
+        const known = current();
+        return known ? isProd(known) : false;
+      },
+      name: () => current()?.label ?? "",
       subscribe: this.subscribe,
       check: (lines) => this.#client.checkCommand(hostId, lines),
     };
+  }
+
+  #host(hostId: string): HostView | undefined {
+    return this.#hosts.get(hostId);
   }
 
   /** The host's group name, or "" when it has none. */
@@ -180,6 +203,7 @@ export class HostsStore {
   #setView(view: HostsView, extra: Partial<HostsState> = {}): void {
     this.#groupNames = new Map(view.groups.map((g) => [g.id, g.name]));
     this.#guarded = new Map(view.hosts.map((h) => [h.id, h.guarded]));
+    this.#hosts = new Map(view.hosts.map((h) => [h.id, h]));
     this.#set({ ...this.#state, ...extra, view });
   }
 

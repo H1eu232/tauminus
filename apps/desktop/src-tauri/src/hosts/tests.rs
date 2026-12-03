@@ -16,14 +16,20 @@ struct MemoryStore {
 }
 
 impl HostStore for MemoryStore {
-    fn load(&self) -> BoxFuture<'_, Result<Inventory, StoreError>> {
+    fn load(
+        &self,
+    ) -> BoxFuture<'_, Result<(Inventory, tauminus_app::ports::StoreVersion), StoreError>> {
         let inventory = self.saved.lock().unwrap().clone();
-        Box::pin(async move { Ok(inventory) })
+        Box::pin(async move { Ok((inventory, tauminus_app::ports::StoreVersion(None))) })
     }
 
-    fn save<'a>(&'a self, inventory: &'a Inventory) -> BoxFuture<'a, Result<(), StoreError>> {
+    fn save<'a>(
+        &'a self,
+        inventory: &'a Inventory,
+        _read: tauminus_app::ports::StoreVersion,
+    ) -> BoxFuture<'a, Result<tauminus_app::ports::StoreVersion, StoreError>> {
         *self.saved.lock().unwrap() = inventory.clone();
-        Box::pin(async { Ok(()) })
+        Box::pin(async { Ok(tauminus_app::ports::StoreVersion(None)) })
     }
 
     fn new_id(&self) -> String {
@@ -325,6 +331,119 @@ async fn prod_hosts_are_guarded_and_their_commands_checked() {
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidArgument, "{bad}");
     }
+}
+
+/// A book with `db`, tagged prod, and `dev`, untagged.
+async fn prod_and_dev() -> HostBook {
+    let book = book().await;
+    let mut prod = parse_host(
+        &book,
+        HostInput {
+            tags: vec!["prod".into()],
+            ..input("db", "db")
+        },
+    )
+    .unwrap();
+    prod.id = HostId::parse("db").unwrap();
+    let mut dev = parse_host(&book, input("dev", "dev")).unwrap();
+    dev.id = HostId::parse("dev").unwrap();
+    book.edit(|inventory| {
+        inventory.put_host(prod)?;
+        inventory.put_host(dev)
+    })
+    .await
+    .unwrap();
+    book
+}
+
+#[tokio::test]
+async fn a_verdict_carries_the_question_the_pane_asks() {
+    let book = prod_and_dev().await;
+    let class = async |host: &str, line: String, held: bool| {
+        check_lines(&book, host, vec![line], async move |_: &HostId| held)
+            .await
+            .unwrap()
+            .class
+    };
+    let unreadable = "a".repeat(MAX_LINE + 1);
+    // A finding on a host tagged prod asks for the typed host name.
+    assert_eq!(
+        class("db", "rm -rf /srv".into(), false).await,
+        GuardClass::HighImpact
+    );
+    assert_eq!(
+        class("db", unreadable.clone(), false).await,
+        GuardClass::HighImpact
+    );
+    assert_eq!(class("db", "ls".into(), false).await, GuardClass::Clean);
+    // Guarded without the tag: the confirm dialog.
+    assert_eq!(
+        class("dev", "rm -rf /srv".into(), true).await,
+        GuardClass::Ask
+    );
+    assert_eq!(class("dev", unreadable, true).await, GuardClass::Unread);
+    assert_eq!(
+        class("dev", "rm -rf /srv".into(), false).await,
+        GuardClass::Clean
+    );
+}
+
+/// Every log line written while the test runs, at every level.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_checked_line_is_never_logged() {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    // Global, not per thread: the check runs on a blocking thread.
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    tracing::info!("capture started");
+
+    let book = prod_and_dev().await;
+    let secret = "rm -rf /srv/token-7f3a9c";
+    let flagged = check_lines(&book, "db", vec![secret.into()], async |_: &HostId| false)
+        .await
+        .unwrap();
+    assert_eq!(flagged.class, GuardClass::HighImpact);
+    let long = format!("{secret} {}", "a".repeat(MAX_LINE));
+    check_lines(&book, "db", vec![long], async |_: &HostId| false)
+        .await
+        .unwrap();
+    // Refused calls: too many readings, and a host that is not saved.
+    check_lines(&book, "db", vec![secret.into(); 9], async |_: &HostId| {
+        false
+    })
+    .await
+    .unwrap_err();
+    check_lines(&book, "gone", vec![secret.into()], async |_: &HostId| false)
+        .await
+        .unwrap_err();
+
+    let written = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        written.contains("capture started"),
+        "the capture saw nothing: {written}"
+    );
+    assert!(
+        !written.contains("token-7f3a9c"),
+        "a checked line was logged: {written}"
+    );
 }
 
 #[test]

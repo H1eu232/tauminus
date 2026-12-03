@@ -7,7 +7,7 @@ import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
 
 import { ConnectFailure } from "./ConnectFailure.tsx";
 import type { CompletionState, TerminalController, TerminalStatus } from "./controller.ts";
-import { GuardDialog } from "./GuardDialog.tsx";
+import { GuardQuestion } from "./GuardQuestion.tsx";
 import { type ZmodemState, SETTLE, formatBytes } from "./zmodem.ts";
 
 interface TerminalViewProps {
@@ -16,6 +16,8 @@ interface TerminalViewProps {
   onUnlockVault?: (retry: () => void) => void;
   /** Shows the review of the pane's saved host, then retries. */
   onReview?: (retry: () => void, host: string | undefined) => void;
+  /** The folder of the pane's own project, for the prod guard's question. */
+  project?: string | undefined;
 }
 
 /** The host's padding above and beside the cells; the completion layer copies it. */
@@ -27,12 +29,12 @@ export function TerminalView({
   className,
   onUnlockVault,
   onReview,
+  project,
 }: TerminalViewProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const status = useSyncExternalStore(controller.subscribe, controller.getStatus);
   const prompt = useSyncExternalStore(controller.subscribe, controller.getPrompt);
   const guardRequest = useSyncExternalStore(controller.subscribe, controller.getGuardRequest);
-  const guarded = useSyncExternalStore(controller.subscribeGuard, () => controller.guarded);
   const recording = useSyncExternalStore(controller.subscribe, controller.getRecording);
   const fill = useSyncExternalStore(controller.subscribe, controller.getFill);
   const completion = useSyncExternalStore(controller.subscribe, controller.getCompletion);
@@ -59,7 +61,7 @@ export function TerminalView({
       */}
       <div
         ref={hostRef}
-        className={`min-h-0 flex-1 ${HOST_PAD} pb-1`}
+        className={`terminal-host min-h-0 flex-1 ${HOST_PAD} pb-1`}
         style={{ minWidth: 0, contain: "strict" }}
         data-testid="terminal-host"
       />
@@ -152,20 +154,12 @@ export function TerminalView({
           ● REC
         </output>
       )}
-      {guarded && (
-        <output
-          data-testid="prod-status"
-          className="block bg-prod-fill px-3 py-1 text-xs font-semibold text-white"
-        >
-          PROD · {controller.defaultTitle} · commands are checked before they run
-        </output>
-      )}
       {receive && <Receive controller={controller} state={receive} />}
       {prompt && <PromptDialog prompt={prompt} onAnswer={(answer) => controller.answer(answer)} />}
       {guardRequest && (
-        <GuardDialog
+        <GuardQuestion
           request={guardRequest}
-          host={controller.defaultTitle}
+          project={project}
           onAnswer={(run) => controller.answerGuard(run)}
         />
       )}

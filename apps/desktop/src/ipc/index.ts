@@ -32,6 +32,7 @@ export {
   type EnvSpec,
   type ProtocolSpec,
   type GroupView,
+  type GuardClass,
   type GuardFinding,
   type GuardSpec,
   type GuardVerdict,

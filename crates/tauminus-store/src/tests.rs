@@ -22,8 +22,37 @@ impl Dir {
         Self(dir)
     }
 
-    fn store(&self) -> JsonHostStore {
-        JsonHostStore::new(self.0.join("hosts.json"))
+    fn store(&self) -> Window {
+        Window::new(JsonHostStore::new(self.0.join("hosts.json")))
+    }
+}
+
+/// The host store as a window uses it: each save is checked against the
+/// version this window last loaded or saved, as `HostBook` keeps it.
+struct Window {
+    store: JsonHostStore,
+    version: Mutex<StoreVersion>,
+}
+
+impl Window {
+    fn new(store: JsonHostStore) -> Self {
+        Self {
+            store,
+            version: Mutex::new(StoreVersion(None)),
+        }
+    }
+
+    async fn load(&self) -> Result<Inventory, StoreError> {
+        let (inventory, version) = self.store.load().await?;
+        *self.version.lock().unwrap() = version;
+        Ok(inventory)
+    }
+
+    async fn save(&self, inventory: &Inventory) -> Result<(), StoreError> {
+        let read = *self.version.lock().unwrap();
+        let written = self.store.save(inventory, read).await?;
+        *self.version.lock().unwrap() = written;
+        Ok(())
     }
 }
 
@@ -114,7 +143,7 @@ async fn forwarding_rules_load_back_and_the_file_is_written_at_the_current_versi
     };
     let mut inventory = rich();
     store.save(&inventory).await.unwrap();
-    assert_eq!(version(), 14);
+    assert_eq!(version(), 15);
     let mut host = inventory
         .host(&HostId::parse("db1").unwrap())
         .unwrap()
@@ -155,7 +184,7 @@ async fn forwarding_rules_load_back_and_the_file_is_written_at_the_current_versi
     ];
     inventory.put_host(host).unwrap();
     store.save(&inventory).await.unwrap();
-    assert_eq!(version(), 14);
+    assert_eq!(version(), 15);
     assert_eq!(store.load().await.unwrap(), inventory);
 }
 
@@ -177,7 +206,7 @@ async fn startup_snippets_load_back_at_the_current_version() {
     store.save(&inventory).await.unwrap();
     let bytes = std::fs::read(dir.0.join("hosts.json")).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["version"], 14);
+    assert_eq!(json["version"], 15);
     assert_eq!(store.load().await.unwrap(), inventory);
 }
 
@@ -196,7 +225,7 @@ async fn an_encoding_loads_back_at_the_current_version() {
     store.save(&inventory).await.unwrap();
     let bytes = std::fs::read(dir.0.join("hosts.json")).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["version"], 14);
+    assert_eq!(json["version"], 15);
     assert!(String::from_utf8_lossy(&bytes).contains("\"encoding\": \"EUC-JP\""));
     assert_eq!(store.load().await.unwrap(), inventory);
 }
@@ -217,7 +246,7 @@ async fn an_encoding_set_on_a_group_loads_back_at_the_current_version() {
     store.save(&inventory).await.unwrap();
     let bytes = std::fs::read(dir.0.join("hosts.json")).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["version"], 14);
+    assert_eq!(json["version"], 15);
     assert_eq!(store.load().await.unwrap(), inventory);
 }
 
@@ -236,7 +265,7 @@ async fn a_telnet_host_loads_back_at_the_current_version() {
     store.save(&inventory).await.unwrap();
     let bytes = std::fs::read(dir.0.join("hosts.json")).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["version"], 14);
+    assert_eq!(json["version"], 15);
     assert_eq!(store.load().await.unwrap(), inventory);
 }
 
@@ -262,7 +291,7 @@ async fn a_tmux_session_and_one_turned_off_load_back_at_the_current_version() {
     store.save(&inventory).await.unwrap();
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.0.join("hosts.json")).unwrap()).unwrap();
-    assert_eq!(json["version"], 14);
+    assert_eq!(json["version"], 15);
     assert_eq!(store.load().await.unwrap(), inventory);
 }
 
@@ -285,7 +314,7 @@ async fn highlight_sets_load_back_in_order_at_the_current_version() {
     store.save(&inventory).await.unwrap();
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.0.join("hosts.json")).unwrap()).unwrap();
-    assert_eq!(json["version"], 14);
+    assert_eq!(json["version"], 15);
     assert_eq!(store.load().await.unwrap(), inventory);
 }
 
@@ -306,7 +335,7 @@ async fn a_file_with_the_retired_leave_loads_and_saves_at_the_current_version_wi
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(!text.contains("aiOutput"), "{text}");
     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(json["version"], 14);
+    assert_eq!(json["version"], 15);
     assert_eq!(store.load().await.unwrap(), loaded);
 }
 
@@ -325,7 +354,7 @@ async fn tmux_tabs_load_back_at_the_current_version() {
     store.save(&inventory).await.unwrap();
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.0.join("hosts.json")).unwrap()).unwrap();
-    assert_eq!(json["version"], 14);
+    assert_eq!(json["version"], 15);
     assert_eq!(store.load().await.unwrap(), inventory);
 }
 
@@ -341,7 +370,7 @@ async fn a_host_s_origin_loads_back_at_the_current_version() {
     store.save(&inventory).await.unwrap();
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.0.join("hosts.json")).unwrap()).unwrap();
-    assert_eq!(json["version"], 14);
+    assert_eq!(json["version"], 15);
     assert_eq!(store.load().await.unwrap(), inventory);
     // A file whose origin is not one is refused, not read without it.
     let text = std::fs::read_to_string(dir.0.join("hosts.json"))
@@ -366,7 +395,7 @@ async fn an_identity_agent_loads_back_at_the_current_version() {
     store.save(&inventory).await.unwrap();
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.0.join("hosts.json")).unwrap()).unwrap();
-    assert_eq!(json["version"], 14);
+    assert_eq!(json["version"], 15);
     assert_eq!(store.load().await.unwrap(), inventory);
     // `none` and `SSH_AUTH_SOCK` keep their meaning.
     for agent in [IdentityAgent::None, IdentityAgent::Environment] {
@@ -384,6 +413,183 @@ async fn an_identity_agent_loads_back_at_the_current_version() {
 }
 
 #[tokio::test]
+async fn policy_revisions_load_back_and_only_past_the_first_are_written() {
+    use tauminus_domain::PolicyRevision;
+    let dir = Dir::new();
+    let store = dir.store();
+    let mut inventory = rich();
+    let db = HostId::parse("db1").unwrap();
+    let revision = PolicyRevision::new(7).unwrap();
+    inventory.set_policy_revision(&db, revision).unwrap();
+    store.save(&inventory).await.unwrap();
+    let bytes = std::fs::read(dir.0.join("hosts.json")).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json["version"], 15);
+    let written: Vec<_> = json["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h.get("policyRevision"))
+        .collect();
+    assert_eq!(written, [&serde_json::json!(7)]);
+    let loaded = store.load().await.unwrap();
+    assert_eq!(loaded.policy_revision(&db).unwrap(), revision);
+    assert_eq!(loaded, inventory);
+    // The largest revision a file may hold reads back exactly.
+    inventory
+        .set_policy_revision(&db, PolicyRevision::MAX)
+        .unwrap();
+    store.save(&inventory).await.unwrap();
+    assert_eq!(
+        store.load().await.unwrap().policy_revision(&db).unwrap(),
+        PolicyRevision::MAX
+    );
+}
+
+/// A file one revision below the bound loads, a policy edit saves the
+/// bound, and the file opens again; the edit after that is refused.
+#[tokio::test]
+async fn a_file_at_the_revision_bound_opens_again_after_an_edit() {
+    use tauminus_domain::{HostsError, PolicyRevision};
+    let dir = Dir::new();
+    let db = HostId::parse("db1").unwrap();
+    let mut inventory = rich();
+    let below = PolicyRevision::new(PolicyRevision::MAX.get() - 1).unwrap();
+    inventory.set_policy_revision(&db, below).unwrap();
+    dir.store().save(&inventory).await.unwrap();
+    let guard = |pattern: &str| {
+        GuardSettings::new(Some(true), vec![], vec![Pattern::parse(pattern).unwrap()]).unwrap()
+    };
+    let edit = |before: &Inventory, pattern: &str| {
+        let mut next = before.clone();
+        let mut host = next.host(&db).unwrap().clone();
+        host.settings.guard = guard(pattern);
+        next.put_host(host).unwrap();
+        next.carry_policy_revisions(before).map(|_| next)
+    };
+    let store = dir.store();
+    let loaded = store.load().await.unwrap();
+    let next = edit(&loaded, "reboot").unwrap();
+    assert_eq!(next.policy_revision(&db).unwrap(), PolicyRevision::MAX);
+    store.save(&next).await.unwrap();
+    let reopened = dir.store().load().await.unwrap();
+    assert_eq!(reopened, next);
+    assert_eq!(
+        edit(&reopened, "halt"),
+        Err(HostsError::PolicyRevisions(db.clone()))
+    );
+}
+
+/// A host removed and added again starts above every revision it had,
+/// across a save and a load in between.
+#[tokio::test]
+async fn a_host_removed_and_added_again_after_a_load_takes_a_higher_revision() {
+    use tauminus_domain::PolicyRevision;
+    let dir = Dir::new();
+    let store = dir.store();
+    let mut inventory = rich();
+    let db = HostId::parse("db1").unwrap();
+    inventory
+        .set_policy_revision(&db, PolicyRevision::new(7).unwrap())
+        .unwrap();
+    store.save(&inventory).await.unwrap();
+    let host = inventory.host(&db).unwrap().clone();
+    let before = inventory.clone();
+    inventory.remove_host(&db).unwrap();
+    inventory.carry_policy_revisions(&before).unwrap();
+    store.save(&inventory).await.unwrap();
+    let text = std::fs::read_to_string(dir.0.join("hosts.json")).unwrap();
+    assert!(text.contains("\"policyHighWater\": 7"), "{text}");
+    let loaded = store.load().await.unwrap();
+    assert_eq!(loaded.policy_high_water(), PolicyRevision::new(7));
+    let mut added = loaded.clone();
+    added.put_host(host).unwrap();
+    added.carry_policy_revisions(&loaded).unwrap();
+    assert_eq!(added.policy_revision(&db).unwrap().get(), 8);
+    store.save(&added).await.unwrap();
+    assert_eq!(store.load().await.unwrap(), added);
+}
+
+/// A file without the high water, as an older save of version 15 or any
+/// older version, takes the highest revision a host holds.
+#[tokio::test]
+async fn a_file_without_a_high_water_takes_the_highest_revision() {
+    use tauminus_domain::PolicyRevision;
+    let dir = Dir::new();
+    std::fs::create_dir_all(&dir.0).unwrap();
+    std::fs::write(
+        dir.0.join("hosts.json"),
+        r#"{"version": 15, "hosts": [{"id": "a", "label": "a", "address": "a", "policyRevision": 9}, {"id": "b", "label": "b", "address": "b"}]}"#,
+    )
+    .unwrap();
+    let inventory = dir.store().load().await.unwrap();
+    assert_eq!(inventory.policy_high_water(), PolicyRevision::new(9));
+}
+
+/// A revision of 0 or past 2^53 - 1 was never written: the file is damaged.
+#[tokio::test]
+async fn a_policy_revision_out_of_range_is_reported_and_kept() {
+    let dir = Dir::new();
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("hosts.json");
+    // 2^53, one past the largest revision a file may hold.
+    for value in ["0", "9007199254740992", "-1", "\"2\""] {
+        let contents = format!(
+            r#"{{"version": 15, "hosts": [{{"id": "a", "label": "a", "address": "a", "policyRevision": {value}}}]}}"#
+        );
+        std::fs::write(&path, &contents).unwrap();
+        let result = dir.store().load().await;
+        assert!(
+            matches!(result, Err(StoreError::Corrupt(_))),
+            "{value}: {result:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+    }
+    // The high water has the same bounds, and the error says what to do.
+    for value in ["0", "9007199254740992"] {
+        let contents = format!(
+            r#"{{"version": 15, "hosts": [{{"id": "a", "label": "a", "address": "a"}}], "policyHighWater": {value}}}"#
+        );
+        std::fs::write(&path, &contents).unwrap();
+        let result = dir.store().load().await;
+        let Err(StoreError::Corrupt(message)) = result else {
+            panic!("{value}: {result:?}");
+        };
+        assert!(message.contains("policy high water"), "{message}");
+        assert!(message.contains("set it to a lower value"), "{message}");
+    }
+}
+
+/// A file saved before policy revisions existed loads with every host at
+/// the first revision, and the next save writes the current version.
+#[tokio::test]
+async fn a_file_without_policy_revisions_loads_at_the_first() {
+    use tauminus_domain::PolicyRevision;
+    let dir = Dir::new();
+    std::fs::create_dir_all(&dir.0).unwrap();
+    std::fs::write(
+        dir.0.join("hosts.json"),
+        r#"{"version": 14, "hosts": [{"id": "a", "label": "a", "address": "a", "tags": ["prod"]}]}"#,
+    )
+    .unwrap();
+    let store = dir.store();
+    let inventory = store.load().await.unwrap();
+    let id = HostId::parse("a").unwrap();
+    assert_eq!(
+        inventory.policy_revision(&id).unwrap(),
+        PolicyRevision::FIRST
+    );
+    assert_eq!(
+        inventory.guard_policy(&id).unwrap().revision,
+        PolicyRevision::FIRST
+    );
+    store.save(&inventory).await.unwrap();
+    let text = std::fs::read_to_string(dir.0.join("hosts.json")).unwrap();
+    assert!(!text.contains("policyRevision"), "{text}");
+    assert!(text.contains("\"version\": 15"), "{text}");
+}
+
+#[tokio::test]
 async fn nothing_saved_yet_is_an_empty_list() {
     let dir = Dir::new();
     assert_eq!(dir.store().load().await.unwrap(), Inventory::default());
@@ -396,7 +602,7 @@ async fn a_damaged_or_newer_file_is_reported_and_kept() {
     let path = dir.0.join("hosts.json");
     for (label, contents) in [
         ("not json", "{ hosts: ".to_owned()),
-        ("newer", r#"{"version": 15, "hosts": []}"#.to_owned()),
+        ("newer", r#"{"version": 16, "hosts": []}"#.to_owned()),
         (
             "highlight set id",
             r#"{"version": 8, "hosts": [{"id": "a", "label": "a", "address": "a", "settings": {"triggers": ["no spaces"]}}]}"#.to_owned(),
@@ -583,12 +789,161 @@ async fn a_change_made_elsewhere_is_not_overwritten() {
     second.save(&Inventory::default()).await.unwrap();
 }
 
+/// Where racing saves meet: how many reached the point after their
+/// version check.
+type Meeting = Arc<(Mutex<usize>, std::sync::Condvar)>;
+
+/// A store whose saves stop after their version check until another save
+/// reaches `at` too, or `wait` passes.
+fn paused(path: PathBuf, at: &Meeting, wait: std::time::Duration) -> JsonHostStore {
+    let mut store = JsonHostStore::new(path);
+    let at = Arc::clone(at);
+    store.0.pause = Pause(Some(Arc::new(move || {
+        let (count, arrived) = &*at;
+        let mut count = count.lock().unwrap();
+        *count += 1;
+        arrived.notify_all();
+        let _ = arrived.wait_timeout_while(count, wait, |n| *n < 2).unwrap();
+    })));
+    store
+}
+
+/// Two stores on one file, each holding its save between the version
+/// check and the rename until the other's save gets there too. The
+/// writers' lock keeps the second out until the first has renamed, so it
+/// sees the new file and fails: one save lands, at the version both read.
+#[tokio::test]
+async fn two_stores_saving_at_once_land_one_save() {
+    let wait = std::time::Duration::from_millis(100);
+    for round in 0..20 {
+        let dir = Dir::new();
+        let path = dir.0.join("hosts.json");
+        let at = Meeting::default();
+        let first = Window::new(paused(path.clone(), &at, wait));
+        let second = Window::new(paused(path.clone(), &at, wait));
+        first.load().await.unwrap();
+        second.load().await.unwrap();
+        let (one, two) = (rich(), Inventory::default());
+        let (a, b) = tokio::join!(first.save(&one), second.save(&two));
+        let landed = match (&a, &b) {
+            (Ok(()), Err(StoreError::Conflict)) => one,
+            (Err(StoreError::Conflict), Ok(())) => two,
+            _ => panic!("round {round}: {a:?} and {b:?}"),
+        };
+        assert_eq!(dir.store().load().await.unwrap(), landed, "round {round}");
+        // The losing save never got past its check.
+        assert_eq!(*at.0.lock().unwrap(), 1, "round {round}");
+    }
+}
+
+/// A save waits for a writer holding the lock and goes on once it drops.
+#[tokio::test]
+async fn a_save_waits_for_the_writer_holding_the_lock() {
+    let dir = Dir::new();
+    let path = dir.0.join("hosts.json");
+    let store = dir.store();
+    store.load().await.unwrap();
+    let held = lock_writers(&path, "host list").unwrap();
+    let pause = std::time::Duration::from_millis(150);
+    let release = std::thread::spawn(move || {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a plain thread, never an async worker"
+        )]
+        std::thread::sleep(pause);
+        drop(held);
+    });
+    let started = std::time::Instant::now();
+    store.save(&rich()).await.unwrap();
+    assert!(started.elapsed() >= pause, "{:?}", started.elapsed());
+    release.join().unwrap();
+    assert_eq!(dir.store().load().await.unwrap(), rich());
+}
+
+/// A lock held past the wait fails the save with a time-out and writes
+/// nothing.
+#[tokio::test]
+async fn a_save_gives_up_when_the_lock_stays_held() {
+    let dir = Dir::new();
+    let path = dir.0.join("hosts.json");
+    let store = dir.store();
+    store.load().await.unwrap();
+    let held = lock_writers(&path, "host list").unwrap();
+    let started = std::time::Instant::now();
+    let result = store.save(&rich()).await;
+    let waited = started.elapsed();
+    assert!(
+        matches!(&result, Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut),
+        "{result:?}"
+    );
+    // At least the wait, and bounded; loaded CI runners oversleep.
+    assert!(waited >= LOCK_WAIT && waited < LOCK_WAIT * 10, "{waited:?}");
+    assert!(!path.exists(), "nothing was written");
+    drop(held);
+    store.save(&rich()).await.unwrap();
+}
+
+/// The sync review list takes the same lock.
+#[tokio::test]
+async fn the_trust_store_waits_for_the_lock_too() {
+    let dir = Dir::new();
+    let path = dir.0.join("trust.json");
+    let store = JsonTrustStore::new(path.clone());
+    let (approvals, read) = store.load().await.unwrap();
+    let held = lock_writers(&path, "sync review list").unwrap();
+    let result = store.save(&approvals, read).await;
+    assert!(
+        matches!(&result, Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut),
+        "{result:?}"
+    );
+    drop(held);
+    store.save(&approvals, read).await.unwrap();
+}
+
+/// A save is checked against the version its caller read: a load the
+/// caller did not take in, here one by another caller of the same store,
+/// lets no stale save through.
+#[tokio::test]
+async fn a_save_checks_the_version_its_caller_read() {
+    let dir = Dir::new();
+    let store = JsonHostStore::new(dir.0.join("hosts.json"));
+    let (_, read) = store.load().await.unwrap();
+    let other = dir.store();
+    other.load().await.unwrap();
+    other.save(&rich()).await.unwrap();
+    // The same store reads the new file, and the caller that read the
+    // empty one saves against what it read.
+    let (newer, _) = store.load().await.unwrap();
+    assert_eq!(newer, rich());
+    let result = store.save(&Inventory::default(), read).await;
+    assert!(matches!(result, Err(StoreError::Conflict)), "{result:?}");
+    assert_eq!(dir.store().load().await.unwrap(), rich());
+}
+
+/// A file that does not parse is never replaced by a save made against
+/// the version read before it.
+#[tokio::test]
+async fn a_file_that_does_not_parse_is_not_saved_over() {
+    let dir = Dir::new();
+    let store = JsonHostStore::new(dir.0.join("hosts.json"));
+    let (_, read) = store.load().await.unwrap();
+    let written = store.save(&rich(), read).await.unwrap();
+    std::fs::write(dir.0.join("hosts.json"), b"{ not json").unwrap();
+    assert!(matches!(store.load().await, Err(StoreError::Corrupt(_))));
+    let result = store.save(&Inventory::default(), written).await;
+    assert!(matches!(result, Err(StoreError::Conflict)), "{result:?}");
+    assert_eq!(
+        std::fs::read(dir.0.join("hosts.json")).unwrap(),
+        b"{ not json"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn the_directory_is_private_too() {
     use std::os::unix::fs::PermissionsExt;
     let dir = Dir::new();
-    let store = JsonHostStore::new(dir.0.join("nested/hosts.json"));
+    let store = Window::new(JsonHostStore::new(dir.0.join("nested/hosts.json")));
     store.save(&rich()).await.unwrap();
     let mode = std::fs::metadata(dir.0.join("nested"))
         .unwrap()
@@ -729,7 +1084,7 @@ async fn a_mosh_host_loads_back_at_the_current_version() {
     store.save(&inventory).await.unwrap();
     let bytes = std::fs::read(dir.0.join("hosts.json")).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(json["version"], 14);
+    assert_eq!(json["version"], 15);
     assert_eq!(store.load().await.unwrap(), inventory);
 }
 
@@ -821,7 +1176,7 @@ async fn a_file_of_the_previous_version_loads_with_no_project_and_saves_at_the_n
     assert_eq!(host.forwards, vec![rule_with_project(None)]);
     store.save(&loaded).await.unwrap();
     let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(json["version"], 14);
+    assert_eq!(json["version"], 15);
     assert_eq!(store.load().await.unwrap(), loaded);
 }
 
@@ -891,7 +1246,7 @@ async fn a_file_one_version_newer_than_the_build_is_refused_and_left_as_it_is() 
     let dir = Dir::new();
     std::fs::create_dir_all(&dir.0).unwrap();
     let path = dir.0.join("hosts.json");
-    let contents = r#"{"version": 15, "hosts": [{"id": "a", "label": "a", "address": "a", "forwards": [{"id": "pg", "label": "pg", "kind": "dynamic", "bind": "loopback", "port": 1080, "project": "web-app"}]}]}"#;
+    let contents = r#"{"version": 16, "hosts": [{"id": "a", "label": "a", "address": "a", "forwards": [{"id": "pg", "label": "pg", "kind": "dynamic", "bind": "loopback", "port": 1080, "project": "web-app"}]}]}"#;
     std::fs::write(&path, contents).unwrap();
     let result = dir.store().load().await;
     let Err(StoreError::Corrupt(message)) = result else {
@@ -1042,11 +1397,13 @@ mod project_file {
         store.load().await.unwrap();
         store.save(&sample()).await.unwrap();
         store.save(&ProjectList::default()).await.unwrap();
-        let names: Vec<_> = std::fs::read_dir(&dir.0)
+        let mut names: Vec<_> = std::fs::read_dir(&dir.0)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, ["projects.json"]);
+        names.sort();
+        // The file and the writers' lock beside it.
+        assert_eq!(names, ["projects.json", "projects.json.lock"]);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

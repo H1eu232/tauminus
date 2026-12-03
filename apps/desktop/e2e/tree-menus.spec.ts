@@ -86,13 +86,16 @@ test("maximises an inactive tab from its tree row and restores it from the strip
   await expect(maximise).toHaveAccessibleDescription("Ctrl+Shift+Enter");
   await maximise.click();
   await expect(sidebar.tabs.first()).toHaveAttribute("aria-selected", "true");
-  await expect(sidebar.panes).toHaveCount(1);
+  // The hidden pane stays mounted and inert, so its session keeps running.
+  const shown = sidebar.panes.and(page.locator(":not([inert])"));
+  await expect(shown).toHaveCount(1);
+  await expect(sidebar.panes).toHaveCount(2);
 
   await sidebar.tabs.first().press("Shift+F10");
   const restore = page.getByRole("menuitem", { name: "Restore panes", exact: true });
   await expect(restore).toHaveAccessibleDescription("Ctrl+Shift+Enter");
   await restore.click();
-  await expect(sidebar.panes).toHaveCount(2);
+  await expect(shown).toHaveCount(2);
 });
 
 test("shows which actions are unavailable on This computer and Home", async ({ page }) => {

@@ -49,8 +49,9 @@ pub use forward::{
     ServiceState, clean_text, suggest_port, suggestion_window,
 };
 pub use guard::{
-    Finding, GuardSettings, MAX_LINE, MAX_PATTERNS, MAX_POLICY_PATTERNS, Pattern, PatternError,
-    Policy, Rule, Verdict,
+    CheckFailure, Decision, DenyReason, Finding, GuardSettings, MAX_LINE, MAX_PATTERNS,
+    MAX_POLICY_PATTERNS, Pattern, PatternError, Policy, PolicyRevision, Rule, Verdict,
+    VerdictClass, agent_decision, pane_decision,
 };
 pub use history::{
     EXCERPT_FROM, ExitFilter, HistoryEntry, HistoryHit, HistoryQuery, HistoryQueryError,

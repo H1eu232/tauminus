@@ -46,14 +46,20 @@ impl CloudInventory for One {
 struct Memory(Mutex<Inventory>, AtomicUsize);
 
 impl HostStore for Memory {
-    fn load(&self) -> BoxFuture<'_, Result<Inventory, StoreError>> {
+    fn load(
+        &self,
+    ) -> BoxFuture<'_, Result<(Inventory, tauminus_app::ports::StoreVersion), StoreError>> {
         let inventory = self.0.lock().unwrap().clone();
-        Box::pin(async move { Ok(inventory) })
+        Box::pin(async move { Ok((inventory, tauminus_app::ports::StoreVersion(None))) })
     }
 
-    fn save<'a>(&'a self, inventory: &'a Inventory) -> BoxFuture<'a, Result<(), StoreError>> {
+    fn save<'a>(
+        &'a self,
+        inventory: &'a Inventory,
+        _read: tauminus_app::ports::StoreVersion,
+    ) -> BoxFuture<'a, Result<tauminus_app::ports::StoreVersion, StoreError>> {
         *self.0.lock().unwrap() = inventory.clone();
-        Box::pin(async { Ok(()) })
+        Box::pin(async { Ok(tauminus_app::ports::StoreVersion(None)) })
     }
 
     fn new_id(&self) -> String {

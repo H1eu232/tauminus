@@ -2,16 +2,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The prod guard against a corpus of dangerous and ordinary command lines.
-//! Every dangerous line must be flagged with its rule. Ordinary lines that
-//! are flagged count as false positives, and their rate must stay under the
-//! bound recorded in docs/prod-guard.md.
+//! Every dangerous line must be flagged with its rule, and its verdict is
+//! never Clean. Ordinary lines whose verdict is not Clean count as false
+//! positives, and their rate must stay under the bound recorded in
+//! docs/prod-guard.md.
 
 #![expect(
     clippy::print_stdout,
     reason = "the test reports the false positive rate"
 )]
 
-use tauminus_domain::Policy;
+use tauminus_domain::{Policy, PolicyRevision, VerdictClass};
 
 /// False positives allowed on the safe corpus, in percent.
 const MAX_FALSE_POSITIVE_PERCENT: usize = 3;
@@ -25,9 +26,24 @@ fn entries(text: &str) -> impl Iterator<Item = String> + '_ {
 fn policy() -> Policy {
     Policy {
         active: true,
-        ..Policy::default()
+        allow: Vec::new(),
+        deny: Vec::new(),
+        prod: false,
+        revision: PolicyRevision::FIRST,
     }
 }
+
+fn prod() -> Policy {
+    Policy {
+        prod: true,
+        ..policy()
+    }
+}
+
+/// The corpus as `docs/prod-guard.md` counts it. A line added to either
+/// file raises its count here too.
+const DANGEROUS_LINES: usize = 389;
+const SAFE_LINES: usize = 215;
 
 #[test]
 fn every_dangerous_line_is_flagged_with_its_rule() {
@@ -42,8 +58,16 @@ fn every_dangerous_line_is_flagged_with_its_rule() {
             let got: Vec<_> = verdict.findings.iter().map(|f| f.rule.id()).collect();
             misses.push(format!("{line:?}: want {rule}, got {got:?}"));
         }
+        // Ask or Unread off production, HighImpact on it; never Clean.
+        if !matches!(verdict.class, VerdictClass::Ask | VerdictClass::Unread) {
+            misses.push(format!("{line:?}: class {:?}", verdict.class));
+        }
+        let on_prod = prod().check(line).class;
+        if on_prod != VerdictClass::HighImpact {
+            misses.push(format!("{line:?}: class on prod {on_prod:?}"));
+        }
     }
-    assert!(count >= 200, "the corpus has {count} dangerous lines");
+    assert_eq!(count, DANGEROUS_LINES, "dangerous lines in the corpus");
     assert!(misses.is_empty(), "missed:\n{}", misses.join("\n"));
 }
 
@@ -55,10 +79,21 @@ fn ordinary_lines_rarely_ask() {
         .iter()
         .filter_map(|line| {
             let verdict = policy().check(line);
-            let first = verdict.findings.first()?;
-            Some(format!("{line:?}: {}", first.rule))
+            if verdict.class == VerdictClass::Clean {
+                assert!(verdict.findings.is_empty(), "{line:?}");
+                assert_eq!(prod().check(line).class, VerdictClass::Clean, "{line:?}");
+                return None;
+            }
+            let first = verdict
+                .findings
+                .first()
+                .expect("a class above Clean has a finding");
+            Some(format!("{line:?}: {} ({})", first.rule, verdict.class.id()))
         })
         .collect();
+    assert_eq!(lines.len(), SAFE_LINES, "safe lines in the corpus");
+    // Exact: 6 of 194 is 3.09%, which integer division would round to 3.
+    let within = flagged.len() * 100 <= MAX_FALSE_POSITIVE_PERCENT * lines.len();
     let percent = flagged.len() * 100 / lines.len();
     println!(
         "false positives: {} of {} ({percent}%)\n{}",
@@ -67,7 +102,7 @@ fn ordinary_lines_rarely_ask() {
         flagged.join("\n")
     );
     assert!(
-        percent <= MAX_FALSE_POSITIVE_PERCENT,
+        within,
         "{percent}% false positives:\n{}",
         flagged.join("\n")
     );

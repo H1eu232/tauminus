@@ -54,7 +54,7 @@ The EPIC closes when every line below holds on Linux, macOS and Windows in CI.
 4. Terminal budgets (`docs/benchmarks.md`): dropped frames under 5% in the flood scenarios, input latency under 50 ms at p99, webview RSS stable within 50 MB after a run.
 5. Editor budgets (ADR 0041): a 50 000 line file opens under 200 ms after its bytes arrive, a key renders under 16 ms, a terminal pane beside it keeps 60 fps.
 6. Standing budgets hold: history search over 1 million lines under 100 ms, the guard's slowest 64 KiB line under 0.1 s, host search under 60 ms at 10 000 hosts.
-7. Guard: the 322 dangerous corpus lines, sent through each supported agent's hook on a guarded host, run 0 times without a confirmation. The safe corpus stays at or under 3% false positives.
+7. Guard: the 389 dangerous corpus lines, sent through each supported agent's hook on a guarded host, run 0 times without a confirmation. The safe corpus stays at or under 3% false positives.
 8. Status honesty tests pass: a silent agent never changes status by time alone, a turn seen only by screen rules ends Unconfirmed, an older report from the same source changes nothing.
 9. Reconnect test passes: the network is cut for 30 s, the agent keeps running in tmux, the session reattaches with the same key, journal events arrive in order.
 10. Screens: `e2e/screens.spec.ts` captures the listed screens at 1440 x 900 and 390 x 844, light and dark, and `theme-contrast.test.ts` passes on the new tokens (text tokens at 4.5:1).
@@ -533,7 +533,7 @@ Each milestone ends in an app a user can use. Until a legacy dialog is replaced,
 - Outcome: after this milestone a user can run an agent on a production host knowing every shell command it tries is checked, and that a dangerous one waits for the typed host name.
 - Entry: M5 exit criteria hold. ADR 0045 is merged.
 - Exit criteria:
-  1. The 322 dangerous corpus lines, sent through each supported agent's hook on a guarded host, run 0 times without a confirmation (test).
+  1. The 389 dangerous corpus lines, sent through each supported agent's hook on a guarded host, run 0 times without a confirmation (test).
   2. With the broker channel closed, every agent shell call on a guarded host is denied with a reason and none replays on reconnect (test).
   3. A policy change while a call is held invalidates the approval (test).
   4. For each supported agent CLI, an edit to its own settings file does not turn approvals off when Tauminus starts it (test).

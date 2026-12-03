@@ -8,15 +8,17 @@ export const MAX_SHOWN = 4000;
  * Text to confirm, with nothing hidden: controls other than newline and tab
  * appear as `^X` or `<U+XXXX>`, and so do bidirectional controls, which
  * could make a command read differently than it runs (CVE-2021-42574).
- * Past `MAX_SHOWN` characters the rest is counted, not read: a 1 MiB paste
- * costs as much as 4000 characters. O(min(n, MAX_SHOWN)).
+ * Past `limit` characters, `MAX_SHOWN` unless given, the rest is counted,
+ * not read: a 1 MiB paste costs as much as 4000 characters. The prod
+ * guard's question passes no limit, since it shows every line it would
+ * run. O(min(n, limit)).
  */
-export function visibleText(text: string): string {
+export function visibleText(text: string, limit = MAX_SHOWN): string {
   let shown = "";
   let count = 0;
   let units = 0;
   for (const char of text) {
-    if (count === MAX_SHOWN) break;
+    if (count >= limit) break;
     count += 1;
     units += char.length;
     shown += visible(char);

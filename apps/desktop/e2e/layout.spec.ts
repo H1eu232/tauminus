@@ -5,7 +5,7 @@
 // rail with the tree as a sheet in a narrow window, dialogs that fit the window, touch target sizes, and the
 // theme switch.
 
-import { type Page, expect, test } from "@playwright/test";
+import { type Locator, type Page, expect, test } from "@playwright/test";
 import { dialogs, frame, palette as palettePage } from "./pages/index.ts";
 
 const sidebar = (page: Page) => frame(page).sidebar;
@@ -31,7 +31,7 @@ test.describe("on a phone", () => {
     await expect(focusedScreen(page)).toContainText("$");
   });
 
-  test("stacks a host key prompt that sits in half a phone", async ({ page }) => {
+  test("stacks a host key prompt in a pane at its narrowest", async ({ page }) => {
     await hostsButton(page).click();
     await importConfig(page);
     await frame(page).connectHost("prompt");
@@ -40,7 +40,25 @@ test.describe("on a phone", () => {
     await password.getByLabel("Password", { exact: true }).fill("secret");
     await password.getByLabel("Password", { exact: true }).press("Enter");
     await expect(focusedScreen(page)).toContainText("Welcome to prompt.test");
+    // A phone has no room for two panes side by side.
     await page.keyboard.press("Control+Shift+D");
+    await expect(frame(page).panes).toHaveCount(1);
+    // Turned on its side it has, each pane near its 260 px minimum: the
+    // window leaves the work area 540 px, whatever the rail and padding take.
+    await page.setViewportSize({ width: PHONE.height, height: PHONE.width });
+    const area = page.locator("[data-split-root]");
+    await expect
+      .poll(() => area.evaluate((element) => element.clientWidth))
+      .toBeLessThan(PHONE.height);
+    const chrome = PHONE.height - (await area.evaluate((element) => element.clientWidth));
+    await page.setViewportSize({ width: chrome + 540, height: PHONE.width });
+    // The work area is measured once the window settles; a third pane never fits.
+    await expect
+      .poll(async () => {
+        await page.keyboard.press("Control+Shift+D");
+        return frame(page).panes.count();
+      })
+      .toBe(2);
     const fingerprint = dialogs(page).fingerprint;
     await expect(fingerprint).toBeVisible();
     const label = page.getByText("Fingerprint", { exact: true });
@@ -179,15 +197,39 @@ test("names hosts as written, whatever their typeface", async ({ page }) => {
   expect(names).not.toContain("THIS COMPUTER");
 });
 
-test("marks the focused pane only once a tab is split", async ({ page }) => {
+/** A pane's frame and how far its terminal is dimmed. */
+const look = (pane: Locator) =>
+  pane.evaluate((element) => ({
+    ring: getComputedStyle(element).boxShadow,
+    opacity: getComputedStyle(element.querySelector(".terminal-host")!).opacity,
+  }));
+
+test("dims the panes without focus once a tab is split, and frames none", async ({ page }) => {
   await page.goto("/");
   await expect(focusedScreen(page)).toContainText("$");
-  const ring = () =>
-    frame(page).focusedPane.evaluate((element) => getComputedStyle(element).boxShadow);
-  expect(await ring()).toBe("none");
+  expect(await look(frame(page).focusedPane)).toEqual({ ring: "none", opacity: "1" });
   await page.locator("body").press("Control+Shift+D");
   await expect(frame(page).panes).toHaveCount(2);
-  await expect.poll(ring).not.toBe("none");
+  const other = frame(page).panes.and(page.locator('[data-focused="false"]'));
+  await expect.poll(() => look(other)).toEqual({ ring: "none", opacity: "0.62" });
+  expect(await look(frame(page).focusedPane)).toEqual({ ring: "none", opacity: "1" });
+});
+
+test("dims without a fade when motion is reduced", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/");
+  await expect(focusedScreen(page)).toContainText("$");
+  await page.locator("body").press("Control+Shift+D");
+  await expect(frame(page).panes).toHaveCount(2);
+  const fade = await frame(page)
+    .focusedPane.locator(".terminal-host")
+    .evaluate((element) => getComputedStyle(element).transitionDuration);
+  expect(fade).toBe("0s");
+  // The size badge appears and goes without a fade too.
+  const badge = await frame(page)
+    .focusedPane.locator(".pane-size")
+    .evaluate((element) => getComputedStyle(element).transitionDuration);
+  expect(badge).toBe("0s");
 });
 
 test.describe("on a touch screen", () => {

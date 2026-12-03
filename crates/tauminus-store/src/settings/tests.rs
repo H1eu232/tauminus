@@ -235,7 +235,11 @@ async fn the_file_is_private_and_no_temp_file_stays() {
     store.save(&sample()).await.unwrap();
     let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
-    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    // The file and the writers' lock beside it, private and empty.
+    let lock = dir.path().with_extension("json.lock");
+    let lock = std::fs::metadata(lock).unwrap();
+    assert_eq!((lock.permissions().mode() & 0o777, lock.len()), (0o600, 0));
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2);
 }
 
 #[tokio::test]

@@ -969,6 +969,13 @@ export type GroupView = {
 	settings: SettingsSpec,
 };
 
+/**
+ *  What a verdict asks of the user, from least to most. On a host tagged
+ *  `prod`, `highImpact` and `unread` ask for the typed host name; the
+ *  others ask with the confirm dialog, or not at all for `clean`.
+ */
+export type GuardClass = "clean" | "ask" | "unread" | "highImpact";
+
 export type GuardFinding = {
 	/**  A stable rule name such as `recursive-delete`. */
 	rule: string,
@@ -995,6 +1002,11 @@ export type GuardVerdict = {
 	findings: GuardFinding[],
 	/**  The shell waits for another line before running this one. */
 	incomplete: boolean,
+	/**
+	 *  Which question the pane asks, as the domain decides it for this
+	 *  host (`pane_decision`).
+	 */
+	class: GuardClass,
 };
 
 export type HistoryHitSpec = {

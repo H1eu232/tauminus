@@ -1,12 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import type { GuardFinding, GuardVerdict } from "@/ipc/index.ts";
+import type { GuardClass, GuardFinding, GuardVerdict } from "@/ipc/index.ts";
 
 /** Where the guard's answers come from: the saved host behind a terminal. */
 export interface GuardSource {
   /** Whether commands are checked now. Follows the host's tags and settings. */
   active(): boolean;
+  /** Whether the host carries the `prod` tag now. */
+  prod(): boolean;
+  /** The host's name as the host list shows it now: what the user types to confirm. */
+  name(): string;
   subscribe(listener: () => void): () => void;
   /** Checks several readings of one line in one call; `incomplete` comes from the first. */
   check(lines: string[]): Promise<GuardVerdict>;
@@ -18,6 +22,13 @@ export interface GuardRequest {
   /** The exact text: the command line as the screen shows it, or the paste. */
   readonly text: string;
   readonly findings: readonly GuardFinding[];
+  /** The host's name when the question was asked. */
+  readonly host: string;
+  /**
+   * The verdict is high impact (ADR 0006): a finding on a host tagged
+   * `prod`. The user types the host's name to run it.
+   */
+  readonly typed: boolean;
 }
 
 /** One row of the screen, as xterm.js's `IBufferLine` provides it. */
@@ -133,6 +144,27 @@ export const ECHO_QUIET_MS = 30;
 const PASTE_START = "\u001b[200~";
 const PASTE_END = "\u001b[201~";
 
+/** Classes from least to most asked, as the domain orders them. */
+const RANK: Record<GuardClass, number> = { clean: 0, ask: 1, unread: 2, highImpact: 3 };
+
+/**
+ * The class `findings` give on a host with or without the `prod` tag, as
+ * the domain's `VerdictClass::of` gives it: the pane's own findings
+ * (`unchecked`, `edit-and-run`, ...) count as the backend's do. O(f).
+ */
+export function classOf(findings: readonly GuardFinding[], prod: boolean): GuardClass {
+  if (findings.length === 0) return "clean";
+  if (prod) return "highImpact";
+  return findings.some((f) => f.rule === "unreadable" || f.rule === UNCHECKED.rule)
+    ? "unread"
+    : "ask";
+}
+
+/** The class that asks more. */
+function higher(a: GuardClass, b: GuardClass): GuardClass {
+  return RANK[a] >= RANK[b] ? a : b;
+}
+
 /** Shown when the backend could not check a line; the user decides. */
 const UNCHECKED: GuardFinding = {
   rule: "unchecked",
@@ -211,7 +243,7 @@ export class CommandGuard {
     const epoch = this.#epoch;
     this.#tail = this.#tail
       .then(() => (epoch === this.#epoch ? this.#handle(data) : undefined))
-      .catch((error: unknown) => console.error("prod guard failed", error))
+      .catch((error: unknown) => console.error("prod guard failed:", errorKind(error)))
       .finally(() => {
         this.#queued -= 1;
       });
@@ -345,7 +377,7 @@ export class CommandGuard {
     const findings = merge([...always, ...verdict.findings]);
     if (
       findings.length > 0 &&
-      !(await this.#host.ask({ kind: "command", text: first ?? "", findings }))
+      !(await this.#host.ask(this.#request("command", first ?? "", findings, verdict.class)))
     ) {
       // The line stays on screen for the user to edit or clear.
       return;
@@ -379,7 +411,7 @@ export class CommandGuard {
     const verdict = pieces.length > 0 ? await this.#check(pieces) : undefined;
     if (this.#disposed || epoch !== this.#epoch) return;
     const findings = merge([...(controls ? [CONTROLS] : []), ...(verdict?.findings ?? [])]);
-    if (await this.#host.ask({ kind: "paste", text, findings })) {
+    if (await this.#host.ask(this.#request("paste", text, findings, verdict?.class ?? "clean"))) {
       // Ctrl+C meanwhile: the text shown is no longer what would run.
       if (this.#disposed || epoch !== this.#epoch) return;
       // Where typing started still counts: the next Enter reads from there,
@@ -406,6 +438,22 @@ export class CommandGuard {
     return this.#pending ? `${this.#pending}\n${line}` : line;
   }
 
+  /**
+   * The question for `findings`: the typed host name when the backend's
+   * class or the findings, read with the host's `prod` tag as it is now,
+   * make it high impact. Either source can only raise the class.
+   */
+  #request(
+    kind: GuardRequest["kind"],
+    text: string,
+    findings: readonly GuardFinding[],
+    checked: GuardClass,
+  ): GuardRequest {
+    const prod = this.#source.prod();
+    const level = higher(checked, classOf(findings, prod));
+    return { kind, text, findings, host: this.#source.name(), typed: level === "highImpact" };
+  }
+
   async #check(lines: string[]): Promise<GuardVerdict> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
@@ -414,10 +462,15 @@ export class CommandGuard {
     try {
       return await Promise.race([this.#source.check(lines), timeout]);
     } catch (error) {
-      console.error("prod guard check failed", error);
+      // Only the kind of error: its message may quote the line, which can
+      // hold a secret typed on the command line.
+      console.error("prod guard check failed:", errorKind(error));
       return {
         findings: [{ ...UNCHECKED, command: (lines[0] ?? "").slice(0, 200) }],
         incomplete: false,
+        // As the domain's `pane_decision` treats a failed check: a person
+        // decides, with the typed host name on a prod host.
+        class: this.#source.prod() ? "highImpact" : "unread",
       };
     } finally {
       clearTimeout(timer);
@@ -495,6 +548,19 @@ export function readLine(
     // Full-screen programs fill the rows below with their own text.
     below: last > end && screen.type === "normal" ? read(from.row, from.x, last) : "",
   };
+}
+
+/**
+ * What failed, without the message: an error's message may quote the line
+ * checked. A backend error's code, else the error's name. O(1).
+ */
+export function errorKind(error: unknown): string {
+  if (typeof error === "object" && error !== null) {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === "string") return code;
+    if (error instanceof Error) return error.name;
+  }
+  return typeof error;
 }
 
 /** Findings without repeats, in the order the backend gave them. */

@@ -1,6 +1,6 @@
 # ADR 0044: Runtimes, session keys and the Herdr adapter
 
-- Status: accepted, amended 2026-12-02 (items 1, 2 and 7 settled by the `M5-01` spike, [ADR 0037](0037-agent-status-from-events.md); agent keys)
+- Status: accepted, amended 2026-12-02 (items 1, 2 and 7 settled by the `M5-01` spike, [ADR 0037](0037-agent-status-from-events.md); agent keys), amended 2026-12-03 (the `hosts.json` migration targets version 16)
 - Date: 2026-12-01
 
 ## Context
@@ -17,7 +17,7 @@ attaches. [Spec 2.3](../spec.md#23-status-sources-and-trust) asks that the OSC 7
 What the code does today:
 
 - A host or group carries two settings, `tmux` (a session name) and `tmux_tabs`
-  (`hosts.json` version 13, `crates/tauminus-store/src/format.rs`).
+  (`hosts.json` version 15, `crates/tauminus-store/src/format.rs`).
   `TmuxSession::command` in `crates/tauminus-domain/src/ssh.rs` runs
   `exec "$SHELL" -lc 'exec tmux [-u] new-session -A -s NAME'` on every connect,
   and `control_command` runs the same with `-C`. `new-session -A` creates the
@@ -499,9 +499,12 @@ creates. Create always makes a detached session and attaches it, so
 
 Migration of `hosts.json`:
 
-- The format version goes from 13 to 14. A file of version 13 or older loads. The
-  loader reads both fields and drops them, and the next save writes version 14.
-  An older build refuses version 14, as it does any newer file
+- The format version goes from 15 to 16. Versions 14 (a forwarding rule's
+  project) and 15 (policy revisions and their high water) shipped before this
+  migration, so it takes the next number. A file of version 15 or older loads.
+  The loader reads both fields and drops them, and the next save writes version
+  16, keeping what versions 14 and 15 added. An older build refuses version 16,
+  as it does any newer file
   ([ADR 0005](0005-saved-hosts.md)). A device on an older build stops syncing
   and says why ([ADR 0030](0030-sync.md)).
 - The loader writes a notice row to `state.db`: for each host and group that
@@ -607,7 +610,7 @@ shows only with data that confirms it, and "not known" is never shown as
   prepared by hand works. One without Herdr shows the manual instructions.
 - A Herdr project takes its name from its folder until the app's space names are
   readable.
-- `hosts.json` moves to version 14. A device that stays on an older build stops
+- `hosts.json` moves to version 16. A device that stays on an older build stops
   syncing until it updates.
 - `tauminus-runtime` owns the tmux and Herdr command builders, the parsers and
   the attach and end commands. The domain gains `RuntimeInstance`, `SessionKey`,

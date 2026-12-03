@@ -18,12 +18,16 @@ struct MemoryStore {
 }
 
 impl HostStore for MemoryStore {
-    fn load(&self) -> BoxFuture<'_, Result<Inventory, StoreError>> {
+    fn load(&self) -> BoxFuture<'_, Result<(Inventory, StoreVersion), StoreError>> {
         let inventory = self.saved.lock().unwrap().clone().unwrap_or_default();
-        Box::pin(async move { Ok(inventory) })
+        Box::pin(async move { Ok((inventory, StoreVersion(None))) })
     }
 
-    fn save<'a>(&'a self, inventory: &'a Inventory) -> BoxFuture<'a, Result<(), StoreError>> {
+    fn save<'a>(
+        &'a self,
+        inventory: &'a Inventory,
+        _read: StoreVersion,
+    ) -> BoxFuture<'a, Result<StoreVersion, StoreError>> {
         Box::pin(async move {
             if self.fail.load(Ordering::Relaxed) {
                 return Err(StoreError::Io(std::io::Error::other("disk full")));
@@ -32,12 +36,132 @@ impl HostStore for MemoryStore {
                 return Err(StoreError::Conflict);
             }
             *self.saved.lock().unwrap() = Some(inventory.clone());
-            Ok(())
+            Ok(StoreVersion(None))
         })
     }
 
     fn new_id(&self) -> String {
         format!("id{}", self.next.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// One file two windows share: a save fails with a conflict when the file
+/// is no longer at the version the caller read.
+#[derive(Default)]
+struct SharedFile {
+    /// A count of saves, and what the last one wrote.
+    file: StdMutex<(u64, Option<Inventory>)>,
+    next: AtomicUsize,
+}
+
+impl SharedFile {
+    /// Writes `change` of the list, as another window or an older build
+    /// would.
+    fn write(&self, change: impl FnOnce(&mut Inventory)) {
+        let mut file = self.file.lock().unwrap();
+        let mut inventory = file.1.clone().unwrap_or_default();
+        change(&mut inventory);
+        *file = (file.0 + 1, Some(inventory));
+    }
+
+    fn saved(&self) -> Inventory {
+        self.file.lock().unwrap().1.clone().unwrap_or_default()
+    }
+}
+
+/// A window's store on a [`SharedFile`], which can fail a chosen load or
+/// save of its own.
+struct Window {
+    file: Arc<SharedFile>,
+    /// Loads and saves to let through before the one that fails.
+    load_fails_after: StdMutex<Option<usize>>,
+    save_fails_after: StdMutex<Option<usize>>,
+}
+
+impl Window {
+    fn new(file: &Arc<SharedFile>) -> Self {
+        Self {
+            file: Arc::clone(file),
+            load_fails_after: StdMutex::new(None),
+            save_fails_after: StdMutex::new(None),
+        }
+    }
+
+    /// Fails the load after the next `n`, once, as a file that does not
+    /// parse does.
+    fn fail_load_after(&self, n: usize) {
+        *self.load_fails_after.lock().unwrap() = Some(n);
+    }
+
+    /// Fails the save after the next `n`, once, before it writes.
+    fn fail_save_after(&self, n: usize) {
+        *self.save_fails_after.lock().unwrap() = Some(n);
+    }
+
+    /// Counts one call down, and whether this one fails.
+    fn fails(countdown: &StdMutex<Option<usize>>) -> bool {
+        let mut left = countdown.lock().unwrap();
+        match *left {
+            Some(0) => {
+                *left = None;
+                true
+            }
+            Some(n) => {
+                *left = Some(n - 1);
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+/// Two books on one file, and their windows.
+async fn two_windows() -> (Arc<SharedFile>, [(Arc<Window>, HostBook); 2]) {
+    let file = Arc::new(SharedFile::default());
+    let open = || async {
+        let window = Arc::new(Window::new(&file));
+        let book = HostBook::open(Arc::clone(&window) as Arc<dyn HostStore>)
+            .await
+            .unwrap();
+        (window, book)
+    };
+    let a = open().await;
+    let b = open().await;
+    (file, [a, b])
+}
+
+impl HostStore for Window {
+    fn load(&self) -> BoxFuture<'_, Result<(Inventory, StoreVersion), StoreError>> {
+        let (count, inventory) = self.file.file.lock().unwrap().clone();
+        let fails = Self::fails(&self.load_fails_after);
+        Box::pin(async move {
+            if fails {
+                return Err(StoreError::Corrupt("the host list: unreadable".into()));
+            }
+            Ok((inventory.unwrap_or_default(), StoreVersion(Some(count))))
+        })
+    }
+
+    fn save<'a>(
+        &'a self,
+        inventory: &'a Inventory,
+        read: StoreVersion,
+    ) -> BoxFuture<'a, Result<StoreVersion, StoreError>> {
+        Box::pin(async move {
+            if Self::fails(&self.save_fails_after) {
+                return Err(StoreError::Io(std::io::Error::other("disk full")));
+            }
+            let mut file = self.file.file.lock().unwrap();
+            if read != StoreVersion(Some(file.0)) {
+                return Err(StoreError::Conflict);
+            }
+            *file = (file.0 + 1, Some(inventory.clone()));
+            Ok(StoreVersion(Some(file.0)))
+        })
+    }
+
+    fn new_id(&self) -> String {
+        format!("id{}", self.file.next.fetch_add(1, Ordering::Relaxed))
     }
 }
 
@@ -606,4 +730,497 @@ async fn login_revisions_follow_effective_inheritance_instead_of_inventory_edits
         .unwrap();
     assert!(inherited_changes.has_changed().unwrap());
     assert!(!override_changes.has_changed().unwrap());
+}
+
+fn deny(patterns: &[&str]) -> tauminus_domain::GuardSettings {
+    let patterns = patterns
+        .iter()
+        .map(|p| tauminus_domain::Pattern::parse(p).unwrap())
+        .collect();
+    tauminus_domain::GuardSettings::new(Some(true), vec![], patterns).unwrap()
+}
+
+/// A host in a group, saved through the book.
+async fn guarded_host(book: &HostBook) -> (HostId, GroupId) {
+    let group = Group {
+        id: book.new_group_id().unwrap(),
+        name: Label::parse("team").unwrap(),
+        parent: None,
+        settings: Settings::default(),
+    };
+    let mut host = sample(book, "db");
+    host.group = Some(group.id.clone());
+    let ids = (host.id.clone(), group.id.clone());
+    book.edit(|inventory| {
+        inventory.put_group(group)?;
+        inventory.put_host(host)
+    })
+    .await
+    .unwrap();
+    ids
+}
+
+async fn revision(book: &HostBook, id: &HostId) -> u64 {
+    let revision = book.policy_revision(id).await.unwrap();
+    assert_eq!(book.guard_policy(id).await.unwrap().revision, revision);
+    revision.get()
+}
+
+#[tokio::test]
+async fn guard_edits_move_the_policy_revision_and_other_edits_do_not() {
+    let (store, book) = book().await;
+    let (id, group) = guarded_host(&book).await;
+    assert_eq!(revision(&book, &id).await, 1);
+    // A new address leaves the policy as it was.
+    book.edit(|inventory| {
+        let mut host = inventory.host(&id).unwrap().clone();
+        host.address = HostName::parse("db2.example.com").unwrap();
+        inventory.put_host(host)
+    })
+    .await
+    .unwrap();
+    assert_eq!(revision(&book, &id).await, 1);
+    // The host's own guard.
+    book.edit(|inventory| {
+        let mut host = inventory.host(&id).unwrap().clone();
+        host.settings.guard = deny(&["reboot*"]);
+        inventory.put_host(host)
+    })
+    .await
+    .unwrap();
+    assert_eq!(revision(&book, &id).await, 2);
+    // The prod tag.
+    book.edit(|inventory| {
+        let mut host = inventory.host(&id).unwrap().clone();
+        host.set_tags(vec![tauminus_domain::Tag::parse("prod").unwrap()])?;
+        inventory.put_host(host)
+    })
+    .await
+    .unwrap();
+    assert_eq!(revision(&book, &id).await, 3);
+    assert!(book.guard_policy(&id).await.unwrap().prod);
+    // Its group's guard.
+    book.edit(|inventory| {
+        let mut team = inventory.group(&group).unwrap().clone();
+        team.settings.guard = deny(&["halt"]);
+        inventory.put_group(team)
+    })
+    .await
+    .unwrap();
+    assert_eq!(revision(&book, &id).await, 4);
+    // The revision is saved with the list.
+    let saved = store.saved.lock().unwrap().clone().unwrap();
+    assert_eq!(saved.policy_revision(&id).unwrap().get(), 4);
+    // A rejected change takes no revision.
+    let result = book
+        .edit(|inventory| {
+            let mut host = inventory.host(&id).unwrap().clone();
+            host.settings.guard = deny(&["poweroff"]);
+            inventory.put_host(host)?;
+            Err(HostsError::TooMany)
+        })
+        .await;
+    assert!(result.is_err());
+    assert_eq!(revision(&book, &id).await, 4);
+}
+
+#[tokio::test]
+async fn concurrent_guard_edits_each_take_their_own_revision() {
+    const EDITS: u64 = 16;
+    let (_, book) = book().await;
+    let book = Arc::new(book);
+    let (id, _) = guarded_host(&book).await;
+    let tasks: Vec<_> = (0..EDITS)
+        .map(|n| {
+            let (book, id) = (Arc::clone(&book), id.clone());
+            tokio::spawn(async move {
+                let after = book
+                    .edit(|inventory| {
+                        let mut host = inventory.host(&id).unwrap().clone();
+                        host.settings.guard = deny(&[&format!("stop {n}")]);
+                        inventory.put_host(host)
+                    })
+                    .await
+                    .unwrap();
+                after.policy_revision(&id).unwrap().get()
+            })
+        })
+        .collect();
+    let mut seen = Vec::new();
+    for task in tasks {
+        seen.push(task.await.unwrap());
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, (2..=EDITS + 1).collect::<Vec<_>>());
+    assert_eq!(revision(&book, &id).await, EDITS + 1);
+}
+
+#[tokio::test]
+async fn a_sync_merge_carries_the_revisions_on() {
+    let (store, book) = book().await;
+    let (id, group) = guarded_host(&book).await;
+    book.edit(|inventory| {
+        let mut host = inventory.host(&id).unwrap().clone();
+        host.settings.guard = deny(&["reboot*"]);
+        inventory.put_host(host)
+    })
+    .await
+    .unwrap();
+    // A merge rebuilds the list from the wire, which holds no revision.
+    let rebuilt = |inventory: &Inventory| {
+        Inventory::new(
+            inventory.groups().cloned().collect(),
+            inventory.hosts().cloned().collect(),
+        )
+        .unwrap()
+    };
+    let current = book.snapshot().await;
+    let changes = book.changes();
+    assert!(book.replace_if(&current, rebuilt(&current)).await.unwrap());
+    assert_eq!(revision(&book, &id).await, 2);
+    assert!(!changes.has_changed().unwrap(), "nothing to save");
+    // A merge that changes the group's guard moves the member on.
+    let mut merged = rebuilt(&current);
+    let mut team = merged.group(&group).unwrap().clone();
+    team.settings.guard = deny(&["halt"]);
+    merged.put_group(team).unwrap();
+    assert!(book.replace_if(&current, merged).await.unwrap());
+    assert_eq!(revision(&book, &id).await, 3);
+    let saved = store.saved.lock().unwrap().clone().unwrap();
+    assert_eq!(saved.policy_revision(&id).unwrap().get(), 3);
+}
+
+#[tokio::test]
+async fn after_a_conflict_revisions_go_on_from_this_window_s() {
+    let (store, book) = book().await;
+    let (id, _) = guarded_host(&book).await;
+    for pattern in ["a", "b"] {
+        book.edit(|inventory| {
+            let mut host = inventory.host(&id).unwrap().clone();
+            host.settings.guard = deny(&[pattern]);
+            inventory.put_host(host)
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(revision(&book, &id).await, 3);
+    // Another window saved the same host with an older revision and
+    // another policy.
+    let mut theirs = book.snapshot().await;
+    let mut host = theirs.host(&id).unwrap().clone();
+    host.settings.guard = deny(&["c"]);
+    theirs.put_host(host).unwrap();
+    theirs
+        .set_policy_revision(&id, PolicyRevision::new(2).unwrap())
+        .unwrap();
+    *store.saved.lock().unwrap() = Some(theirs);
+    store.conflict.store(true, Ordering::Relaxed);
+    let result = book
+        .edit(|inventory| {
+            let mut host = inventory.host(&id).unwrap().clone();
+            host.label = Label::parse("mine").unwrap();
+            inventory.put_host(host)
+        })
+        .await;
+    assert!(matches!(
+        result,
+        Err(HostBookError::Store(StoreError::Conflict))
+    ));
+    // Their policy is new here, so it takes the revision after this
+    // window's, never one it already handed out, and the file holds it
+    // before this window uses it.
+    assert_eq!(revision(&book, &id).await, 4);
+    let saved = store.saved.lock().unwrap().clone().unwrap();
+    assert_eq!(saved.policy_revision(&id).unwrap().get(), 4);
+    assert_eq!(saved, book.snapshot().await);
+}
+
+async fn set_deny(book: &HostBook, id: &HostId, pattern: &str) -> Result<(), HostBookError> {
+    book.edit(|inventory| {
+        let mut host = inventory.host(id).unwrap().clone();
+        host.settings.guard = deny(&[pattern]);
+        inventory.put_host(host)
+    })
+    .await
+    .map(drop)
+}
+
+/// Two windows on one file: whatever each holds after a conflict, one
+/// revision of a host never names two policies.
+#[tokio::test]
+async fn after_a_conflict_two_windows_never_share_a_revision_for_two_policies() {
+    let file = Arc::new(SharedFile::default());
+    let a = HostBook::open(Arc::new(Window::new(&file)) as Arc<dyn HostStore>)
+        .await
+        .unwrap();
+    let (id, _) = guarded_host(&a).await;
+    assert_eq!(revision(&a, &id).await, 1);
+    let b = HostBook::open(Arc::new(Window::new(&file)) as Arc<dyn HostStore>)
+        .await
+        .unwrap();
+    set_deny(&b, &id, "b").await.unwrap();
+    assert_eq!(revision(&b, &id).await, 2);
+    // A still holds revision 1: its next save loses to B's and takes B's
+    // list, with the revision B gave that policy.
+    let lost = a
+        .edit(|inventory| {
+            let mut host = inventory.host(&id).unwrap().clone();
+            host.label = Label::parse("mine").unwrap();
+            inventory.put_host(host)
+        })
+        .await;
+    assert!(matches!(
+        lost,
+        Err(HostBookError::Store(StoreError::Conflict))
+    ));
+    assert_eq!(
+        a.guard_policy(&id).await.unwrap(),
+        b.guard_policy(&id).await.unwrap()
+    );
+    assert_eq!(revision(&a, &id).await, 2);
+    // B changes the policy again and hands out the next revision.
+    set_deny(&b, &id, "z").await.unwrap();
+    let (mine, theirs) = (
+        a.guard_policy(&id).await.unwrap(),
+        b.guard_policy(&id).await.unwrap(),
+    );
+    assert!(
+        mine.revision != theirs.revision || mine == theirs,
+        "revision {} names two policies",
+        mine.revision.get()
+    );
+}
+
+/// A revision made while taking the other window's list is saved before
+/// this window uses it, so the other window's next save builds on it.
+#[tokio::test]
+async fn a_revision_made_after_a_conflict_is_saved_before_it_is_used() {
+    let file = Arc::new(SharedFile::default());
+    let a = HostBook::open(Arc::new(Window::new(&file)) as Arc<dyn HostStore>)
+        .await
+        .unwrap();
+    let (id, _) = guarded_host(&a).await;
+    set_deny(&a, &id, "a1").await.unwrap();
+    set_deny(&a, &id, "a2").await.unwrap();
+    assert_eq!(revision(&a, &id).await, 3);
+    // Another writer saves the host with another policy at an older
+    // revision, as a file written before revisions were kept holds it.
+    {
+        let mut file = file.file.lock().unwrap();
+        let mut theirs = file.1.clone().unwrap();
+        let mut host = theirs.host(&id).unwrap().clone();
+        host.settings.guard = deny(&["b"]);
+        theirs.put_host(host).unwrap();
+        theirs
+            .set_policy_revision(&id, PolicyRevision::new(2).unwrap())
+            .unwrap();
+        *file = (file.0 + 1, Some(theirs));
+    }
+    let lost = set_deny(&a, &id, "a3").await;
+    assert!(matches!(
+        lost,
+        Err(HostBookError::Store(StoreError::Conflict))
+    ));
+    assert_eq!(revision(&a, &id).await, 4);
+    let saved = file.file.lock().unwrap().1.clone().unwrap();
+    assert_eq!(saved.policy_revision(&id).unwrap().get(), 4);
+    assert!(saved.policy_high_water() >= PolicyRevision::new(4));
+    // A window opened now reads 4 and goes on from it.
+    let b = HostBook::open(Arc::new(Window::new(&file)) as Arc<dyn HostStore>)
+        .await
+        .unwrap();
+    assert_eq!(revision(&b, &id).await, 4);
+    set_deny(&b, &id, "c").await.unwrap();
+    assert_eq!(revision(&b, &id).await, 5);
+}
+
+#[tokio::test]
+async fn after_a_conflict_a_higher_revision_in_the_file_is_kept() {
+    let (store, book) = book().await;
+    let (id, _) = guarded_host(&book).await;
+    book.edit(|inventory| {
+        let mut host = inventory.host(&id).unwrap().clone();
+        host.settings.guard = deny(&["a"]);
+        inventory.put_host(host)
+    })
+    .await
+    .unwrap();
+    assert_eq!(revision(&book, &id).await, 2);
+    // Another window handed out revisions up to 9 for the same host and
+    // saved it with the policy this window holds.
+    let mut theirs = book.snapshot().await;
+    theirs
+        .set_policy_revision(&id, PolicyRevision::new(9).unwrap())
+        .unwrap();
+    *store.saved.lock().unwrap() = Some(theirs);
+    store.conflict.store(true, Ordering::Relaxed);
+    let result = book
+        .edit(|inventory| {
+            let mut host = inventory.host(&id).unwrap().clone();
+            host.label = Label::parse("mine").unwrap();
+            inventory.put_host(host)
+        })
+        .await;
+    assert!(matches!(
+        result,
+        Err(HostBookError::Store(StoreError::Conflict))
+    ));
+    // The policy is the same, so the revision stays where the file has
+    // it: falling back to 2 would repeat revisions 3 to 9.
+    assert_eq!(revision(&book, &id).await, 9);
+}
+
+async fn relabel(book: &HostBook, id: &HostId, label: &str) -> Result<(), HostBookError> {
+    book.edit(|inventory| {
+        let mut host = inventory.host(id).unwrap().clone();
+        host.label = Label::parse(label).unwrap();
+        inventory.put_host(host)
+    })
+    .await
+    .map(drop)
+}
+
+/// The guard patterns the file holds for a host.
+fn saved_deny(file: &SharedFile, id: &HostId) -> Vec<String> {
+    file.saved()
+        .host(id)
+        .unwrap()
+        .settings
+        .guard
+        .deny()
+        .iter()
+        .map(|p| p.as_str().to_owned())
+        .collect()
+}
+
+/// Another writer saves the host with policy `b` at revision 2, below the
+/// 3 this window handed out, so taking it in needs a repair save.
+fn older_writer(file: &SharedFile, id: &HostId) {
+    file.write(|theirs| {
+        let mut host = theirs.host(id).unwrap().clone();
+        host.settings.guard = deny(&["b"]);
+        theirs.put_host(host).unwrap();
+        theirs
+            .set_policy_revision(id, PolicyRevision::new(2).unwrap())
+            .unwrap();
+    });
+}
+
+/// A repair save that fails after a conflict leaves the book on its old
+/// list: the next edit must reload and repair again before it saves, or
+/// it would put the old guard settings back over the newer ones.
+#[tokio::test]
+async fn after_a_failed_repair_an_edit_keeps_the_newer_guard_settings() {
+    let (file, [(window, a), _]) = two_windows().await;
+    let (id, _) = guarded_host(&a).await;
+    set_deny(&a, &id, "a1").await.unwrap();
+    set_deny(&a, &id, "a2").await.unwrap();
+    assert_eq!(revision(&a, &id).await, 3);
+    older_writer(&file, &id);
+    // The edit's save conflicts; the repair save after the reload fails.
+    window.fail_save_after(1);
+    let lost = set_deny(&a, &id, "a3").await;
+    assert!(
+        matches!(lost, Err(HostBookError::Store(StoreError::Io(_)))),
+        "{lost:?}"
+    );
+    assert_eq!(saved_deny(&file, &id), ["b"]);
+    assert_eq!(revision(&a, &id).await, 3, "nothing new is published");
+    // Writes work again. A label edit reloads and repairs first, and asks
+    // for another try on the list it took in.
+    let retried = relabel(&a, &id, "mine").await;
+    assert!(
+        matches!(retried, Err(HostBookError::Store(StoreError::Conflict))),
+        "{retried:?}"
+    );
+    assert_eq!(saved_deny(&file, &id), ["b"]);
+    assert_eq!(file.saved().policy_revision(&id).unwrap().get(), 4);
+    assert_eq!(file.saved(), a.snapshot().await);
+    relabel(&a, &id, "mine").await.unwrap();
+    let saved = file.saved();
+    assert_eq!(saved.host(&id).unwrap().label.as_str(), "mine");
+    assert_eq!(saved_deny(&file, &id), ["b"]);
+    assert_eq!(saved.policy_revision(&id).unwrap().get(), 4);
+}
+
+/// A reload that fails, as a file that does not parse does, leaves the
+/// book on its old list, and no edit saves over the file it could not
+/// take in.
+#[tokio::test]
+async fn after_a_failed_reload_no_edit_saves_over_the_file() {
+    let (file, [(window, a), _]) = two_windows().await;
+    let (id, _) = guarded_host(&a).await;
+    // B reads A's host, then saves a new policy for it.
+    let b = HostBook::open(Arc::new(Window::new(&file)) as Arc<dyn HostStore>)
+        .await
+        .unwrap();
+    set_deny(&b, &id, "b").await.unwrap();
+    window.fail_load_after(0);
+    let lost = relabel(&a, &id, "mine").await;
+    assert!(
+        matches!(lost, Err(HostBookError::Store(StoreError::Corrupt(_)))),
+        "{lost:?}"
+    );
+    let retried = relabel(&a, &id, "mine").await;
+    assert!(
+        matches!(retried, Err(HostBookError::Store(StoreError::Conflict))),
+        "{retried:?}"
+    );
+    assert_eq!(saved_deny(&file, &id), ["b"]);
+    assert_eq!(
+        a.guard_policy(&id).await.unwrap(),
+        b.guard_policy(&id).await.unwrap()
+    );
+    relabel(&a, &id, "mine").await.unwrap();
+    assert_eq!(saved_deny(&file, &id), ["b"]);
+}
+
+/// A reload whose revisions cannot be reconciled is refused, and so is
+/// every edit after it until they can be: none saves over the file.
+#[tokio::test]
+async fn after_a_failed_reconciliation_no_edit_saves_over_the_file() {
+    let (file, [(_, a), _]) = two_windows().await;
+    let (id, _) = guarded_host(&a).await;
+    // Both lists hold the last revision, each for another policy: the one
+    // taken in would need a revision past the last.
+    let top = PolicyRevision::MAX;
+    file.write(|inventory| inventory.set_policy_revision(&id, top).unwrap());
+    let a = HostBook::open(Arc::new(Window::new(&file)) as Arc<dyn HostStore>)
+        .await
+        .unwrap();
+    file.write(|theirs| {
+        let mut host = theirs.host(&id).unwrap().clone();
+        host.settings.guard = deny(&["b"]);
+        theirs.put_host(host).unwrap();
+    });
+    for _ in 0..2 {
+        let refused = relabel(&a, &id, "mine").await;
+        assert!(
+            matches!(
+                refused,
+                Err(HostBookError::Hosts(HostsError::PolicyRevisions(_)))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(saved_deny(&file, &id), ["b"]);
+        assert_eq!(file.saved().host(&id).unwrap().label.as_str(), "db");
+    }
+}
+
+/// A save that fails outright leaves the book and its version as they
+/// were: the next edit saves on top of the same file.
+#[tokio::test]
+async fn after_a_failed_save_the_next_edit_saves() {
+    let (file, [(window, a), _]) = two_windows().await;
+    let (id, _) = guarded_host(&a).await;
+    window.fail_save_after(0);
+    let failed = set_deny(&a, &id, "a1").await;
+    assert!(
+        matches!(failed, Err(HostBookError::Store(StoreError::Io(_)))),
+        "{failed:?}"
+    );
+    assert_eq!(revision(&a, &id).await, 1);
+    set_deny(&a, &id, "a1").await.unwrap();
+    assert_eq!(saved_deny(&file, &id), ["a1"]);
+    assert_eq!(file.saved().policy_revision(&id).unwrap().get(), 2);
 }

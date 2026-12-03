@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::*;
-use crate::guard::{Pattern, PatternError};
+use crate::guard::{Pattern, PatternError, PolicyRevision, VerdictClass};
 use crate::ssh::{EnvError, EnvVar, MAX_ENV, env_list};
 
 fn gid(id: &str) -> GroupId {
@@ -560,10 +560,15 @@ fn the_guard_is_on_for_prod_hosts_unless_a_level_turns_it_off() {
     )
     .unwrap();
     assert!(!inventory.guard_policy(&hid("db")).unwrap().active);
+    assert!(!inventory.guard_policy(&hid("db")).unwrap().prod);
     let mut db = inventory.host(&hid("db")).unwrap().clone();
     db.set_tags(vec![Tag::parse("prod").unwrap()]).unwrap();
     inventory.put_host(db.clone()).unwrap();
     assert!(inventory.guard_policy(&hid("db")).unwrap().active);
+    // The policy carries the tag, so its verdicts are high impact.
+    let policy = inventory.guard_policy(&hid("db")).unwrap();
+    assert!(policy.prod);
+    assert_eq!(policy.check("rm -rf /srv").class, VerdictClass::HighImpact);
     // A group can turn it off, and the host can turn it back on.
     let mut team = inventory.group(&gid("team")).unwrap().clone();
     team.settings.guard = guard(Some(false), &[], &[]);
@@ -1162,5 +1167,427 @@ fn an_origin_is_plain_ascii_of_a_bounded_length() {
     let long = "a".repeat(MAX_ORIGIN + 1);
     for bad in ["", "a b", "x\ny", "é", "a;b", long.as_str()] {
         assert_eq!(Origin::parse(bad), Err(HostsError::Origin), "{bad}");
+    }
+}
+
+/// Applies `change` to a copy of `inventory` and carries the revisions
+/// on, as the host book does for every edit. Returns the hosts whose
+/// revision changed.
+fn carried(
+    inventory: &mut Inventory,
+    change: impl FnOnce(&mut Inventory),
+) -> Result<Vec<HostId>, HostsError> {
+    let before = inventory.clone();
+    let mut next = inventory.clone();
+    change(&mut next);
+    let changed = next.carry_policy_revisions(&before)?;
+    *inventory = next;
+    Ok(changed)
+}
+
+fn revision(inventory: &Inventory, id: &str) -> u64 {
+    let revision = inventory.policy_revision(&hid(id)).unwrap();
+    assert_eq!(inventory.guard_policy(&hid(id)).unwrap().revision, revision);
+    revision.get()
+}
+
+fn revisions_inventory() -> Inventory {
+    Inventory::new(
+        vec![
+            group("root", None),
+            group("team", Some("root")),
+            group("ops", None),
+        ],
+        vec![
+            host("db", Some("team")),
+            host("web", Some("root")),
+            host("lone", None),
+        ],
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_policy_revision_changes_with_the_hosts_own_guard_and_prod_tag() {
+    let mut inventory = revisions_inventory();
+    assert_eq!(revision(&inventory, "db"), 1);
+    // An edit that leaves the guard alone keeps the revision.
+    let changed = carried(&mut inventory, |i| {
+        let mut db = i.host(&hid("db")).unwrap().clone();
+        db.address = HostName::parse("db2.example.com").unwrap();
+        db.label = Label::parse("Database").unwrap();
+        db.set_tags(vec![Tag::parse("eu").unwrap()]).unwrap();
+        i.put_host(db).unwrap();
+    })
+    .unwrap();
+    assert_eq!(changed, Vec::<HostId>::new());
+    assert_eq!(revision(&inventory, "db"), 1);
+    // Its own patterns.
+    let changed = carried(&mut inventory, |i| {
+        let mut db = i.host(&hid("db")).unwrap().clone();
+        db.settings.guard = guard(None, &[], &["reboot*"]);
+        i.put_host(db).unwrap();
+    })
+    .unwrap();
+    assert_eq!(changed, [hid("db")]);
+    assert_eq!(revision(&inventory, "db"), 2);
+    assert_eq!(revision(&inventory, "web"), 1);
+    // The `prod` tag, which turns the guard on and makes findings high impact.
+    carried(&mut inventory, |i| {
+        let mut db = i.host(&hid("db")).unwrap().clone();
+        db.set_tags(vec![Tag::parse(PROD_TAG).unwrap()]).unwrap();
+        i.put_host(db).unwrap();
+    })
+    .unwrap();
+    assert_eq!(revision(&inventory, "db"), 3);
+    // The same settings saved again change nothing.
+    carried(&mut inventory, |i| {
+        let db = i.host(&hid("db")).unwrap().clone();
+        i.put_host(db).unwrap();
+    })
+    .unwrap();
+    assert_eq!(revision(&inventory, "db"), 3);
+}
+
+#[test]
+fn a_group_change_moves_the_revision_of_every_member_whose_policy_it_changes() {
+    let mut inventory = revisions_inventory();
+    // `team` is under `root`: a root pattern reaches db and web.
+    let changed = carried(&mut inventory, |i| {
+        let mut root = i.group(&gid("root")).unwrap().clone();
+        root.settings.guard = guard(None, &["ls *"], &[]);
+        i.put_group(root).unwrap();
+    })
+    .unwrap();
+    assert_eq!(changed, [hid("db"), hid("web")]);
+    assert_eq!(revision(&inventory, "lone"), 1);
+    // A team pattern reaches db only.
+    carried(&mut inventory, |i| {
+        let mut team = i.group(&gid("team")).unwrap().clone();
+        team.settings.guard = guard(Some(true), &[], &[]);
+        i.put_group(team).unwrap();
+    })
+    .unwrap();
+    assert_eq!(
+        (revision(&inventory, "db"), revision(&inventory, "web")),
+        (3, 2)
+    );
+    // Renaming a group changes no policy.
+    let changed = carried(&mut inventory, |i| {
+        let mut team = i.group(&gid("team")).unwrap().clone();
+        team.name = Label::parse("Team").unwrap();
+        i.put_group(team).unwrap();
+    })
+    .unwrap();
+    assert_eq!(changed, Vec::<HostId>::new());
+    // Moving a host into a group with other patterns changes its policy.
+    carried(&mut inventory, |i| {
+        let mut lone = i.host(&hid("lone")).unwrap().clone();
+        lone.group = Some(gid("root"));
+        i.put_host(lone).unwrap();
+    })
+    .unwrap();
+    assert_eq!(revision(&inventory, "lone"), 2);
+    // Moving it into an empty group, with an empty parent, changes it back.
+    carried(&mut inventory, |i| {
+        let mut lone = i.host(&hid("lone")).unwrap().clone();
+        lone.group = Some(gid("ops"));
+        i.put_host(lone).unwrap();
+    })
+    .unwrap();
+    assert_eq!(revision(&inventory, "lone"), 3);
+    // Moving a whole group changes its members' policies.
+    carried(&mut inventory, |i| {
+        let mut team = i.group(&gid("team")).unwrap().clone();
+        team.parent = Some(gid("ops"));
+        i.put_group(team).unwrap();
+    })
+    .unwrap();
+    assert_eq!(revision(&inventory, "db"), 4);
+    // Removing a group hands its patterns to its members: no change.
+    let changed = carried(&mut inventory, |i| {
+        i.remove_group(&gid("team")).unwrap();
+    })
+    .unwrap();
+    assert_eq!(changed, Vec::<HostId>::new());
+    assert_eq!(revision(&inventory, "db"), 4);
+}
+
+#[test]
+fn a_new_host_starts_above_every_revision_handed_out() {
+    let mut inventory = revisions_inventory();
+    assert_eq!(inventory.policy_high_water(), Some(PolicyRevision::FIRST));
+    carried(&mut inventory, |i| {
+        let mut db = i.host(&hid("db")).unwrap().clone();
+        db.settings.guard = guard(Some(true), &[], &[]);
+        i.put_host(db).unwrap();
+        i.put_host(host("new", Some("team"))).unwrap();
+    })
+    .unwrap();
+    assert_eq!(revision(&inventory, "db"), 2);
+    // The high water before the change was 1.
+    assert_eq!(revision(&inventory, "new"), 2);
+    assert_eq!(inventory.policy_high_water(), PolicyRevision::new(2));
+    carried(&mut inventory, |i| {
+        i.remove_host(&hid("db")).unwrap();
+    })
+    .unwrap();
+    assert!(inventory.policy_revision(&hid("db")).is_err());
+    // The removed host's revision stays in the high water.
+    assert_eq!(inventory.policy_high_water(), PolicyRevision::new(2));
+    // A list rebuilt without revisions, as sync merges one, keeps them.
+    carried(&mut inventory, |i| {
+        let mut web = i.host(&hid("web")).unwrap().clone();
+        web.settings.guard = guard(None, &[], &["halt"]);
+        i.put_host(web).unwrap();
+    })
+    .unwrap();
+    let before = inventory.clone();
+    let mut merged = Inventory::new(
+        before.groups().cloned().collect(),
+        before.hosts().cloned().collect(),
+    )
+    .unwrap();
+    assert_eq!(revision(&merged, "web"), 1);
+    assert!(
+        merged
+            .carry_policy_revisions(&before)
+            .unwrap()
+            .contains(&hid("web"))
+    );
+    assert_eq!(merged, before);
+}
+
+#[test]
+fn a_new_host_past_the_last_revision_fails_the_change() {
+    let mut inventory = revisions_inventory();
+    inventory.raise_high_water(PolicyRevision::MAX);
+    let before = inventory.clone();
+    let result = carried(&mut inventory, |i| {
+        i.put_host(host("new", None)).unwrap();
+    });
+    assert_eq!(result, Err(HostsError::PolicyRevisions(hid("new"))));
+    assert_eq!(inventory, before);
+}
+
+/// A host removed and added again under the same id must not repeat a
+/// revision it had: an approval bound to that revision would then hold
+/// for the new host's policy.
+#[test]
+fn a_host_removed_and_added_again_takes_a_revision_above_its_old_ones() {
+    let mut inventory = revisions_inventory();
+    for _ in 0..3 {
+        carried(&mut inventory, |i| {
+            let mut db = i.host(&hid("db")).unwrap().clone();
+            let flip = db.settings.guard.enabled != Some(true);
+            db.settings.guard = guard(Some(flip), &[], &[]);
+            i.put_host(db).unwrap();
+        })
+        .unwrap();
+    }
+    let old = revision(&inventory, "db");
+    assert_eq!(old, 4);
+    let db = inventory.host(&hid("db")).unwrap().clone();
+    carried(&mut inventory, |i| {
+        i.remove_host(&hid("db")).unwrap();
+    })
+    .unwrap();
+    // A list rebuilt without revisions in between, as a sync merge.
+    carried(&mut inventory, |i| {
+        *i = Inventory::new(i.groups().cloned().collect(), i.hosts().cloned().collect()).unwrap();
+    })
+    .unwrap();
+    carried(&mut inventory, |i| i.put_host(db.clone()).unwrap()).unwrap();
+    assert!(revision(&inventory, "db") > old, "{inventory:?}");
+    // Removed and added in one change, the host keeps its revision: the
+    // change does not show it was ever gone.
+    let kept = revision(&inventory, "db");
+    carried(&mut inventory, |i| {
+        let db = i.remove_host(&hid("db")).unwrap();
+        i.put_host(db).unwrap();
+    })
+    .unwrap();
+    assert_eq!(revision(&inventory, "db"), kept);
+    carried(&mut inventory, |i| {
+        let mut db = i.host(&hid("db")).unwrap().clone();
+        db.settings.guard = guard(Some(true), &["ls"], &[]);
+        i.put_host(db).unwrap();
+    })
+    .unwrap();
+    let kept = revision(&inventory, "db");
+    // A list rebuilt without the host, as a sync merge drops one, keeps
+    // its revision handed out too.
+    let before = inventory.clone();
+    let mut merged = Inventory::new(
+        inventory.groups().cloned().collect(),
+        inventory
+            .hosts()
+            .filter(|h| h.id != hid("db"))
+            .cloned()
+            .collect(),
+    )
+    .unwrap();
+    merged.carry_policy_revisions(&before).unwrap();
+    let mut back = merged.clone();
+    back.put_host(db).unwrap();
+    back.carry_policy_revisions(&merged).unwrap();
+    assert!(revision(&back, "db") > kept, "{back:?}");
+}
+
+#[test]
+fn a_policy_revision_never_wraps_or_repeats() {
+    let mut inventory = revisions_inventory();
+    inventory
+        .set_policy_revision(&hid("db"), PolicyRevision::MAX)
+        .unwrap();
+    // An unrelated edit at the last revision still saves.
+    carried(&mut inventory, |i| {
+        let mut db = i.host(&hid("db")).unwrap().clone();
+        db.label = Label::parse("Last").unwrap();
+        i.put_host(db).unwrap();
+    })
+    .unwrap();
+    // A policy change past it fails as a whole, with nothing applied.
+    let before = inventory.clone();
+    let result = carried(&mut inventory, |i| {
+        let mut db = i.host(&hid("db")).unwrap().clone();
+        db.settings.guard = guard(Some(true), &[], &[]);
+        i.put_host(db).unwrap();
+    });
+    assert_eq!(result, Err(HostsError::PolicyRevisions(hid("db"))));
+    assert_eq!(inventory, before);
+    assert_eq!(
+        inventory.policy_revision(&hid("db")).unwrap(),
+        PolicyRevision::MAX
+    );
+    assert!(
+        inventory
+            .set_policy_revision(&hid("nope"), PolicyRevision::FIRST)
+            .is_err()
+    );
+}
+
+#[test]
+fn same_lists_ignores_policy_revisions_and_nothing_else() {
+    let plain = revisions_inventory();
+    let mut moved = plain.clone();
+    moved
+        .set_policy_revision(&hid("db"), PolicyRevision::new(5).unwrap())
+        .unwrap();
+    assert_ne!(moved, plain, "equality still sees the revision");
+    assert!(moved.same_lists(&plain));
+    let mut edited = plain.clone();
+    edited.put_host(host("new", None)).unwrap();
+    assert!(!edited.same_lists(&plain));
+}
+
+/// A group pattern a host already holds changes no merged policy; one it
+/// does not hold changes it; with the host's own patterns edited in the
+/// same change, the merged lists decide.
+#[test]
+fn a_group_pattern_moves_only_the_hosts_it_changes() {
+    let mut inventory = revisions_inventory();
+    carried(&mut inventory, |i| {
+        let mut db = i.host(&hid("db")).unwrap().clone();
+        db.settings.guard = guard(None, &[], &["halt"]);
+        i.put_host(db).unwrap();
+    })
+    .unwrap();
+    assert_eq!(revision(&inventory, "db"), 2);
+    let root = |i: &mut Inventory, deny: &[&str]| {
+        let mut g = i.group(&gid("root")).unwrap().clone();
+        g.settings.guard = guard(None, &[], deny);
+        i.put_group(g).unwrap();
+    };
+    let changed = carried(&mut inventory, |i| root(i, &["halt"])).unwrap();
+    assert_eq!(changed, [hid("web")]);
+    let changed = carried(&mut inventory, |i| root(i, &["halt", "reboot"])).unwrap();
+    assert_eq!(changed, [hid("db"), hid("web")]);
+    // db drops "halt" from its own list as root keeps it: the same policy.
+    let changed = carried(&mut inventory, |i| {
+        let mut db = i.host(&hid("db")).unwrap().clone();
+        db.settings.guard = guard(None, &[], &[]);
+        i.put_host(db).unwrap();
+    })
+    .unwrap();
+    assert!(changed.is_empty(), "{changed:?}");
+    // Turning the guard on at the root moves every host it reaches.
+    let changed = carried(&mut inventory, |i| {
+        let mut g = i.group(&gid("root")).unwrap().clone();
+        g.settings.guard = guard(Some(true), &[], &["halt", "reboot"]);
+        i.put_group(g).unwrap();
+    })
+    .unwrap();
+    assert_eq!(changed, [hid("db"), hid("web")]);
+}
+
+/// The largest list a carry may face: [`MAX_HOSTS`] hosts under a chain
+/// of [`MAX_GROUP_DEPTH`] groups, every host holding [`MAX_PATTERNS`]
+/// allow and deny patterns and every group one fewer, so the root has
+/// room for one more.
+fn largest_inventory() -> Inventory {
+    use crate::guard::MAX_PATTERNS;
+    let level = |name: &str, count: usize| {
+        let list = |kind: &str| -> Vec<String> {
+            (0..count).map(|i| format!("{name}-{kind}-{i} *")).collect()
+        };
+        let patterns = |kind: &str| -> Vec<Pattern> {
+            list(kind)
+                .iter()
+                .map(|p| Pattern::parse(p).unwrap())
+                .collect()
+        };
+        GuardSettings::new(None, patterns("allow"), patterns("deny")).unwrap()
+    };
+    let groups = (0..MAX_GROUP_DEPTH)
+        .map(|d| {
+            let parent = (d > 0).then(|| format!("g{}", d - 1));
+            let mut g = group(&format!("g{d}"), parent.as_deref());
+            g.settings.guard = level(&format!("g{d}"), MAX_PATTERNS - 1);
+            g
+        })
+        .collect();
+    let leaf = format!("g{}", MAX_GROUP_DEPTH - 1);
+    let hosts = (0..MAX_HOSTS)
+        .map(|i| {
+            let mut h = host(&format!("h{i}"), Some(&leaf));
+            h.settings.guard = level(&format!("h{i}"), MAX_PATTERNS);
+            h
+        })
+        .collect();
+    Inventory::new(groups, hosts).unwrap()
+}
+
+/// Two root edits on the largest list: one adds a deny pattern another
+/// level already holds, so every merged policy stays as it was and each
+/// must be compared in full; the other adds a new one and moves every
+/// host on. Each carry stays within the bound `docs/prod-guard.md`
+/// gives. Run with
+///
+/// ```text
+/// cargo test --release -p tauminus-domain --lib a_root_edit_on_the_largest
+/// ```
+#[test]
+#[cfg_attr(debug_assertions, ignore = "times a release build")]
+fn a_root_edit_on_the_largest_list_carries_within_the_bound() {
+    const BOUND: std::time::Duration = std::time::Duration::from_millis(100);
+    let before = largest_inventory();
+    for (added, moved) in [("g15-deny-0 *", 0), ("other *", MAX_HOSTS)] {
+        let mut edited = before.clone();
+        let mut root = edited.group(&gid("g0")).unwrap().clone();
+        let mut deny = root.settings.guard.deny().to_vec();
+        deny.push(Pattern::parse(added).unwrap());
+        let allow = root.settings.guard.allow().to_vec();
+        root.settings.guard = GuardSettings::new(None, allow, deny).unwrap();
+        edited.put_group(root).unwrap();
+        let mut took = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let mut next = edited.clone();
+            let started = std::time::Instant::now();
+            let changed = next.carry_policy_revisions(&before).unwrap();
+            took = took.min(started.elapsed());
+            assert_eq!(changed.len(), moved, "{added}");
+        }
+        assert!(took < BOUND, "{added}: {took:?}");
     }
 }

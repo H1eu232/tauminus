@@ -416,17 +416,18 @@ describe("This computer and the Home project", () => {
 
   it("the 65th open returns a reason and says it", async () => {
     const app = shell();
+    const toasts: string[] = [];
+    app.onToast((message) => toasts.push(message));
     const opens = Array.from({ length: 64 }, () => app.newLocalTerminal());
     expect(await Promise.all(opens)).toEqual(opens.map(() => ({ ok: true })));
     const reason = "At most 64 terminals can be open at once";
     await expect(app.newLocalTerminal()).resolves.toEqual({ ok: false, reason });
-    expect(app.hosts.getSnapshot().notice).toBe(reason);
+    expect(toasts).toEqual([reason]);
     expect(app.workspace.paneCount).toBe(64);
 
     // The split shortcut at the limit says why too.
-    app.hosts.dismissNotice();
     expect(app.commands.run("pane.splitRight")).toEqual({ status: "ran" });
-    expect(app.hosts.getSnapshot().notice).toBe(reason);
+    expect(toasts).toEqual([reason, reason]);
   });
 
   it("a split in a full tab says why", () => {
@@ -434,9 +435,11 @@ describe("This computer and the Home project", () => {
     app.workspace.newTab(HOME_TERMINAL, { kind: "local", project: "home" });
     for (let i = 1; i < 16; i += 1)
       expect(app.splitPane(i % 2 ? "row" : "column")).toEqual({ ok: true });
-    app.hosts.dismissNotice();
     app.commands.run("pane.splitDown");
-    expect(app.hosts.getSnapshot().notice).toBe("A tab holds at most 16 panes");
+    // No view listens yet: the toast keeps the message for the first one.
+    const toasts: string[] = [];
+    app.onToast((message) => toasts.push(message));
+    expect(toasts).toEqual(["A tab holds at most 16 panes"]);
     expect(app.workspace.paneCount).toBe(16);
   });
 });

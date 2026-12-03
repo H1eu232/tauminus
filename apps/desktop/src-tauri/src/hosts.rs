@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauminus_app::{Forwards, HostBook, HostBookError, ImportReport};
 use tauminus_domain::{
-    Encoding, EnvError, EnvVar, Group, GroupId, GuardSettings, Hop, Host, HostId, HostName,
-    HostsError, IdentityAgent, IdentityId, Inventory, Label, MAX_ENV, MAX_PATTERNS, Pattern,
-    Protocol, Route, Settings, SnippetId, Tag, Tmux, TmuxSession, TriggerSetId, UserName, env_list,
+    Decision, Encoding, EnvError, EnvVar, Group, GroupId, GuardSettings, Hop, Host, HostId,
+    HostName, HostsError, IdentityAgent, IdentityId, Inventory, Label, MAX_ENV, MAX_PATTERNS,
+    Pattern, Protocol, Route, Settings, SnippetId, Tag, Tmux, TmuxSession, TriggerSetId, UserName,
+    VerdictClass, env_list, pane_decision,
 };
 use tauminus_ssh::OpenSshConfig;
 use tauri::State;
@@ -188,6 +189,32 @@ pub(crate) struct GuardVerdict {
     pub(crate) findings: Vec<GuardFinding>,
     /// The shell waits for another line before running this one.
     pub(crate) incomplete: bool,
+    /// Which question the pane asks, as the domain decides it for this
+    /// host (`pane_decision`).
+    pub(crate) class: GuardClass,
+}
+
+/// What a verdict asks of the user, from least to most. On a host tagged
+/// `prod`, `highImpact` and `unread` ask for the typed host name; the
+/// others ask with the confirm dialog, or not at all for `clean`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum GuardClass {
+    Clean,
+    Ask,
+    Unread,
+    HighImpact,
+}
+
+impl From<VerdictClass> for GuardClass {
+    fn from(class: VerdictClass) -> Self {
+        match class {
+            VerdictClass::Clean => Self::Clean,
+            VerdictClass::Ask => Self::Ask,
+            VerdictClass::Unread => Self::Unread,
+            VerdictClass::HighImpact => Self::HighImpact,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
@@ -955,13 +982,22 @@ async fn check_lines(
     // The readings share one budget (8·MAX_LINE characters lexed, 64 Mi
     // characters matched) but may take milliseconds, so they run off the
     // async workers.
+    let prod = policy.prod;
     let verdict = tauri::async_runtime::spawn_blocking(move || {
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
         policy.check_all(&lines)
     })
     .await
     .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))?;
+    let class = match pane_decision(Ok(&verdict), prod) {
+        Decision::Allow => GuardClass::Clean,
+        Decision::Ask(class) => class.into(),
+        // The pane path never denies; were it to, the line is asked about
+        // as one the guard could not read.
+        Decision::Deny(_) => GuardClass::Unread,
+    };
     Ok(GuardVerdict {
+        class,
         findings: verdict
             .findings
             .into_iter()

@@ -897,14 +897,18 @@ async fn the_router_sends_each_host_to_its_adapter() {
 struct MemoryHosts(StdMutex<Option<Inventory>>);
 
 impl HostStore for MemoryHosts {
-    fn load(&self) -> BoxFuture<'_, Result<Inventory, StoreError>> {
+    fn load(&self) -> BoxFuture<'_, Result<(Inventory, crate::ports::StoreVersion), StoreError>> {
         let inventory = self.0.lock().unwrap().clone().unwrap_or_default();
-        Box::pin(async move { Ok(inventory) })
+        Box::pin(async move { Ok((inventory, crate::ports::StoreVersion(None))) })
     }
-    fn save<'a>(&'a self, inventory: &'a Inventory) -> BoxFuture<'a, Result<(), StoreError>> {
+    fn save<'a>(
+        &'a self,
+        inventory: &'a Inventory,
+        _read: crate::ports::StoreVersion,
+    ) -> BoxFuture<'a, Result<crate::ports::StoreVersion, StoreError>> {
         Box::pin(async move {
             *self.0.lock().unwrap() = Some(inventory.clone());
-            Ok(())
+            Ok(crate::ports::StoreVersion(None))
         })
     }
     fn new_id(&self) -> String {

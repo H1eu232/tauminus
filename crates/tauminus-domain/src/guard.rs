@@ -15,14 +15,22 @@
 //! run by file name, and programs that delete data without a recognizable
 //! command line.
 
+mod decision;
 mod lex;
+mod places;
 mod sql;
 
 use std::fmt;
+use std::sync::Arc;
 
 use thiserror::Error;
 
 use lex::{Command, RedirectKind, Word};
+use places::Place;
+
+pub use decision::{
+    CheckFailure, Decision, DenyReason, PolicyRevision, VerdictClass, agent_decision, pane_decision,
+};
 
 /// Longest line the guard reads. Longer lines are flagged unread.
 pub const MAX_LINE: usize = 64 * 1024;
@@ -80,6 +88,13 @@ pub enum Rule {
     OpenPermissions,
     /// Text piped or fed into a shell, which runs whatever it says.
     PipeToShell,
+    /// Names the guard helper's folders or an agent's settings, which a
+    /// command could use to remove the guard (ADR 0006, ADR 0045 case c).
+    GuardTamper,
+    /// Starts a coding agent's CLI, which runs commands of its own and can
+    /// start without the guard's hook (ADR 0045 case a), or points one at
+    /// other settings: `claude -p`, `codex exec`, `CLAUDE_CONFIG_DIR=...`.
+    AgentLaunch,
     /// The command's name, or a script it runs, is only known when the
     /// shell expands it: `$X`, `$(...)`, a glob, history.
     Opaque,
@@ -104,6 +119,8 @@ impl Rule {
             Self::DiskWrite => "disk-write",
             Self::OpenPermissions => "open-permissions",
             Self::PipeToShell => "pipe-to-shell",
+            Self::GuardTamper => "guard-tamper",
+            Self::AgentLaunch => "agent-launch",
             Self::Opaque => "opaque",
             Self::Unreadable => "unreadable",
             Self::Denied => "denied",
@@ -124,6 +141,8 @@ impl Rule {
             Self::DiskWrite => "writes to a disk device",
             Self::OpenPermissions => "changes permissions or owners recursively from /",
             Self::PipeToShell => "runs piped text as a script",
+            Self::GuardTamper => "touches the command guard's files or an agent's settings",
+            Self::AgentLaunch => "starts a coding agent, which runs commands of its own",
             Self::Opaque => "runs a command whose name is only known when the shell expands it",
             Self::Unreadable => "is too long or too nested to check",
             Self::Denied => "matches a deny pattern",
@@ -160,8 +179,35 @@ pub struct Pattern {
     /// the pattern has no `?`.
     segments: Vec<String>,
     question: bool,
+    /// The basename of the first word when it holds no wildcard, for
+    /// [`Pattern::may_name`].
+    name: Option<String>,
+    /// The pattern starts with `*`.
+    leading: bool,
     /// The pattern split at spaces, for matching word by word.
     words: Vec<Vec<char>>,
+}
+
+impl Pattern {
+    /// Whether the pattern may match a command named `name`: its first word
+    /// is `name` by basename, or holds a wildcard. One that starts with `*`
+    /// counts only when `leading` is set.
+    fn may_name(&self, name: &str, leading: bool) -> bool {
+        if self.leading {
+            leading
+        } else {
+            self.name.as_deref().is_none_or(|first| first == name)
+        }
+    }
+
+    /// Whether the pattern's first word is the literal command `name`,
+    /// compared by basename: `psql *` names `/usr/bin/psql`.
+    fn is_command(&self, name: &str) -> bool {
+        self.text
+            .split_whitespace()
+            .next()
+            .is_some_and(|first| !first.contains(['*', '?']) && basename(first) == basename(name))
+    }
 }
 
 impl PartialEq for Pattern {
@@ -205,6 +251,12 @@ impl Pattern {
             chars: text.chars().collect(),
             segments: text.split('*').map(str::to_owned).collect(),
             question: text.contains('?'),
+            name: text
+                .split_whitespace()
+                .next()
+                .filter(|first| !first.contains(['*', '?']))
+                .map(|first| basename(first).to_owned()),
+            leading: text.starts_with('*'),
             words: text
                 .split_whitespace()
                 .map(|w| w.chars().collect())
@@ -317,16 +369,27 @@ impl fmt::Display for Pattern {
     }
 }
 
-/// Guard settings a host or group may set.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Guard settings a host or group may set. The lists are shared: a
+/// clone of an inventory shares them, so comparing a level with its
+/// clone checks two pointers, O(1), instead of up to 200 patterns.
+#[derive(Debug, Clone, Default, Eq)]
 pub struct GuardSettings {
     /// `None` inherits; with no level setting it, the guard is on for
     /// hosts tagged `prod`.
     pub enabled: Option<bool>,
     /// Commands that never need confirmation from the built-in rules.
-    allow: Vec<Pattern>,
+    allow: Arc<[Pattern]>,
     /// Commands that always need confirmation.
-    deny: Vec<Pattern>,
+    deny: Arc<[Pattern]>,
+}
+
+impl PartialEq for GuardSettings {
+    fn eq(&self, other: &Self) -> bool {
+        let same = |a: &Arc<[Pattern]>, b: &Arc<[Pattern]>| Arc::ptr_eq(a, b) || a == b;
+        self.enabled == other.enabled
+            && same(&self.allow, &other.allow)
+            && same(&self.deny, &other.deny)
+    }
 }
 
 impl GuardSettings {
@@ -350,8 +413,8 @@ impl GuardSettings {
         }
         Ok(Self {
             enabled,
-            allow,
-            deny,
+            allow: allow.into(),
+            deny: deny.into(),
         })
     }
 
@@ -383,8 +446,8 @@ impl GuardSettings {
         };
         let allow = merge(&self.allow, &parent.allow)?;
         let deny = merge(&self.deny, &parent.deny)?;
-        self.allow = allow;
-        self.deny = deny;
+        self.allow = allow.into();
+        self.deny = deny.into();
         if self.enabled.is_none() {
             self.enabled = parent.enabled;
         }
@@ -393,12 +456,22 @@ impl GuardSettings {
 }
 
 /// The guard as it applies to one host: whether it is on, and the patterns
-/// of the host and all its groups.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// of the host and all its groups. A snapshot of one revision: the backend
+/// hands it out with the revision it was read at, and every verdict it
+/// gives carries that revision. It has no `Default`: a policy built
+/// without its revision would carry one it was never read at.
+///
+/// ```compile_fail
+/// let _ = tauminus_domain::Policy::default();
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
     pub active: bool,
     pub allow: Vec<Pattern>,
     pub deny: Vec<Pattern>,
+    /// The host carries the `prod` tag: a finding there is high impact.
+    pub prod: bool,
+    pub revision: PolicyRevision,
 }
 
 /// One reason a line needs confirmation.
@@ -410,13 +483,23 @@ pub struct Finding {
     pub command: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// A check's result. It has no `Default`: every verdict carries the
+/// revision of the policy that made it.
+///
+/// ```compile_fail
+/// let _ = tauminus_domain::Verdict::default();
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
     /// Empty when the line may run without asking.
     pub findings: Vec<Finding>,
     /// The shell will ask for more before it runs anything: the next line
     /// continues this one.
     pub incomplete: bool,
+    /// What the findings ask of the user, given the host's `prod` tag.
+    pub class: VerdictClass,
+    /// The revision of the policy that made this verdict.
+    pub revision: PolicyRevision,
 }
 
 impl Policy {
@@ -430,21 +513,45 @@ impl Policy {
     /// the whole screen line, under one shared budget: findings from all of
     /// them count, and `incomplete` comes from the first. The cost of the
     /// whole call is bounded as one line's is.
+    ///
+    /// Each simple command of a line is checked on its own, in this order:
+    ///
+    /// 1. Deny patterns. A match is a `denied` finding that nothing
+    ///    silences, so a command that matches deny and allow asks.
+    /// 2. Built-in rules.
+    /// 3. Allow patterns. A match silences the built-in findings of that
+    ///    one command, never those of the other commands on the line: in
+    ///    `ls && rm -rf /srv`, `rm -rf /srv` decides.
+    ///
+    /// Deny patterns also match the whole line, so they match more. The
+    /// cost is O(n) over the lexed text: every nested script, brace
+    /// expansion included, counts against a budget of 8 x 64 KiB lexed
+    /// characters and 64 Mi compared ones, past which the line is unread.
     pub fn check_all(&self, lines: &[&str]) -> Verdict {
+        let (findings, incomplete) = self.findings(lines);
+        Verdict {
+            class: VerdictClass::of(&findings, self.prod),
+            findings,
+            incomplete,
+            revision: self.revision,
+        }
+    }
+
+    fn findings(&self, lines: &[&str]) -> (Vec<Finding>, bool) {
         if !self.active || lines.is_empty() {
-            return Verdict::default();
+            return (Vec::new(), false);
         }
         let patterns = self.allow.len() + self.deny.len();
         if patterns > MAX_POLICY_PATTERNS {
-            return Verdict {
-                findings: vec![Finding {
+            return (
+                vec![Finding {
                     rule: Rule::Unreadable,
                     command: format!(
                         "this host's guard has {patterns} patterns; at most {MAX_POLICY_PATTERNS} can be checked"
                     ),
                 }],
-                incomplete: false,
-            };
+                false,
+            );
         }
         let mut analysis = Analysis {
             policy: self,
@@ -452,6 +559,9 @@ impl Policy {
             commands: 0,
             quoted: false,
             lenient: false,
+            fed: false,
+            links: false,
+            silenced: Vec::new(),
             work: 0,
             matching: 0,
             done: false,
@@ -474,15 +584,25 @@ impl Policy {
             }
         }
         let mut findings = analysis.findings;
+        // A link made on the line can point a path an allow pattern names
+        // anywhere: `ln -s / /tmp/build/x && rm -rf /tmp/build/x/srv`.
+        if analysis.links {
+            for finding in analysis.silenced {
+                if findings.len() < MAX_FINDINGS && !findings.contains(&finding) {
+                    findings.push(finding);
+                }
+            }
+        }
         findings.sort_by(|a, b| (a.rule, &a.command).cmp(&(b.rule, &b.command)));
         findings.dedup();
-        Verdict {
-            findings,
-            incomplete,
-        }
+        (findings, incomplete)
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is a separate mode of the reading that a different rule reads"
+)]
 struct Analysis<'a> {
     policy: &'a Policy,
     findings: Vec<Finding>,
@@ -493,6 +613,16 @@ struct Analysis<'a> {
     /// Reading code whose words may be expansions by design, such as an awk
     /// program or a hook: a name the shell expands is not flagged there.
     lenient: bool,
+    /// Reading a command run by `xargs`, `parallel`, `fd -x` or another
+    /// [`feeds`] command, which add arguments the line does not show: no
+    /// allow pattern applies.
+    fed: bool,
+    /// The line makes a symbolic link or moves a file (`ln -s`, `cp -s`,
+    /// `mv`), so a path an allow pattern names may lead anywhere: the
+    /// findings allow patterns silenced count again.
+    links: bool,
+    /// Findings an allow pattern silenced, at most `MAX_FINDINGS`.
+    silenced: Vec<Finding>,
     /// Characters lexed so far, against `MAX_WORK`.
     work: usize,
     /// Characters compared by pattern matching, against `MAX_MATCH_WORK`.
@@ -523,6 +653,12 @@ impl Analysis<'_> {
         if rule == Rule::Unreadable {
             self.done = true;
         }
+        // Only a pattern with as many words as the command can match it.
+        // Checking that first, in O(P) for P ≤ 400 patterns, spares a
+        // command no pattern fits the copy of its words below: each scanned
+        // word position may record a finding.
+        let fits =
+            words.is_some_and(|w| self.policy.allow.iter().any(|p| p.words.len() == w.len()));
         // Backtracking compares each word with each pattern word.
         let allow_cost = words.map_or(0, |w| {
             let len: usize = w.iter().map(|w| w.text.len()).sum::<usize>() + PAIR_COST;
@@ -533,8 +669,12 @@ impl Analysis<'_> {
                 .map(|p| len.saturating_mul(p.chars.len()))
                 .fold(0, usize::saturating_add)
         });
+        // `xargs rm -rf /tmp/x` and `find -exec rm -rf {}` run the command
+        // with words the line does not hold.
+        let fed = self.fed || words.is_some_and(|w| w.iter().any(|w| w.text.contains("{}")));
         let allowed = !matches!(rule, Rule::Denied | Rule::Unreadable)
-            && !self.policy.allow.is_empty()
+            && !fed
+            && fits
             && self.charge(allow_cost)
             && words.is_some_and(|words| {
                 let literal = words.iter().all(|w| {
@@ -555,6 +695,9 @@ impl Analysis<'_> {
         // Repeats would fill the cap and crowd out later reasons. O(f), f ≤ 64.
         if !allowed && !self.findings.contains(&finding) {
             self.findings.push(finding);
+        } else if allowed && self.silenced.len() < MAX_FINDINGS && !self.silenced.contains(&finding)
+        {
+            self.silenced.push(finding);
         }
     }
 
@@ -580,6 +723,42 @@ impl Analysis<'_> {
         commands
             .iter()
             .any(|command| self.policy.deny.iter().any(|p| p.matches(command)))
+    }
+
+    /// Whether a deny pattern matches one of the [`DenyForms`] of the
+    /// command `words`. Only patterns that can name the command take part
+    /// ([`Pattern::may_name`]); `leading` admits those that start with `*`,
+    /// which the line's whole text has met already unless `words` is the
+    /// command that runs. The forms' length and their matching count against
+    /// `MAX_MATCH_WORK` before any form is built.
+    fn denied_forms(&mut self, words: &[Word], leading: bool) -> bool {
+        let policy = self.policy;
+        let name = basename(&words[0].text);
+        let patterns: Vec<&Pattern> = policy
+            .deny
+            .iter()
+            .filter(|p| p.may_name(name, leading))
+            .collect();
+        if patterns.is_empty() {
+            return false;
+        }
+        let forms = DenyForms::new(words);
+        let cost = forms
+            .lens()
+            .into_iter()
+            .map(|len| {
+                patterns
+                    .iter()
+                    .map(|p| p.cost(len))
+                    .fold(len, usize::saturating_add)
+            })
+            .fold(0, usize::saturating_add);
+        if !self.charge(cost) {
+            return false;
+        }
+        forms
+            .build()
+            .any(|form| patterns.iter().any(|p| p.matches(&form)))
     }
 
     /// Counts pattern matching against its budget. False once it is spent.
@@ -705,6 +884,12 @@ impl Analysis<'_> {
 
     fn redirects(&mut self, command: &Command) {
         for redirect in &command.redirects {
+            // A read leaves the file as it was.
+            if redirect.kind == RedirectKind::Write
+                && places::place(&redirect.target) == Place::Guard
+            {
+                self.flag(Rule::GuardTamper, &format!("> {}", redirect.target.text));
+            }
             if redirect.kind != RedirectKind::Write {
                 continue;
             }
@@ -720,9 +905,26 @@ impl Analysis<'_> {
 
     fn command(&mut self, command: &Command, words: &[Word], depth: usize) {
         let start = command_start(words);
+        // Set before the quoted arguments are read: `parallel 'rm -rf x'`.
+        let outer = self.fed;
+        self.fed |= feeds(&words[start..]);
+        self.command_in(command, words, start, depth);
+        self.fed = outer;
+    }
+
+    fn command_in(&mut self, command: &Command, words: &[Word], start: usize, depth: usize) {
         let effective = unwrap(words, start);
         // Assignments alone, such as `PROMPT_COMMAND='...'`, still hold code.
         self.deferred(words, effective, depth);
+        self.tamper(words, start, effective);
+        // `CLAUDE_CONFIG_DIR=/tmp/c claude` reads settings without the hook,
+        // and `export CODEX_HOME=...` does it for every later launch.
+        if words
+            .iter()
+            .any(|w| assignment(w).is_some_and(|(name, _)| AGENT_SETTINGS.contains(&name)))
+        {
+            self.flag(Rule::AgentLaunch, &join(words));
+        }
         // `[[ ... ]]` is a test: its words never run, and substitutions
         // inside it were read already.
         if words.get(start).is_none_or(|w| w.raw == "[[") {
@@ -738,7 +940,18 @@ impl Analysis<'_> {
                 self.flag(Rule::Opaque, &join(&words[effective..]));
             }
             let from = join(&words[effective..]);
-            if self.denied(&[&from, &joined]) {
+            // The text as typed, then the command as it runs: its name
+            // reduced to the basename, paths resolved, and the options
+            // before its first operand dropped ([`DenyForms`]).
+            let mut texts = vec![from.as_str()];
+            if effective != start {
+                texts.push(joined.as_str());
+            }
+            // A word only the shell resolves, such as `$x`, may become
+            // anything a deny pattern for this command names.
+            let unknown = words[effective + 1..].iter().any(Word::opaque)
+                && self.policy.deny.iter().any(|p| p.is_command(&word.text));
+            if unknown || self.denied(&texts) || self.denied_forms(&words[effective..], true) {
                 self.flag(Rule::Denied, &from);
             }
         }
@@ -750,7 +963,7 @@ impl Analysis<'_> {
         let mut runs = false;
         for at in start..words.len() {
             if self.done {
-                return;
+                break;
             }
             let word = &words[at];
             let scanned = Some(at) != effective;
@@ -762,9 +975,114 @@ impl Analysis<'_> {
                 } else {
                     words.len()
                 };
-                self.at(command, &words[at..end], depth, scanned && !runs);
+                let words = &words[at..end];
+                // `nsenter -t 1 -m systemctl stop nginx` runs what a deny
+                // pattern for `systemctl stop *` names.
+                if scanned && self.denied_forms(words, false) {
+                    self.flag(Rule::Denied, &join(words));
+                }
+                self.at(command, words, depth, scanned && !runs);
             }
             runs |= word.text == "--" || RUNNERS.contains(&basename(&word.text));
+        }
+    }
+
+    /// Flags a command that could use a guard place to remove the guard
+    /// (ADR 0006, "The `guard-tamper` rule"). No allow pattern silences it:
+    /// a pattern written for `rm -rf /home/deploy/*` must not let
+    /// `rm -rf /home/deploy/.claude` through.
+    ///
+    /// - An assignment whose value names a guard place, such as
+    ///   `F=~/.claude/settings.json`, which a later `"$F"` uses.
+    /// - A command that names a guard place, unless it only reads
+    ///   ([`reads`]).
+    /// - A command that changes files ([`WRITERS`]) and names a folder above
+    ///   a guard place: `mv ~/.local /tmp/x`, `tar -C ~/.local -xf x.tar`.
+    /// - The home folder, where using it can replace what is in it:
+    ///   [`home_use`].
+    ///
+    /// O(L) over the words' L bytes.
+    fn tamper(&mut self, words: &[Word], start: usize, effective: Option<usize>) {
+        if words[..start]
+            .iter()
+            .any(|w| is_assignment(w) && places::place(w) == Place::Guard)
+        {
+            self.flag(Rule::GuardTamper, &join(words));
+            return;
+        }
+        let args = &words[start..];
+        if args.first().is_none_or(|w| w.raw == "[[") {
+            return;
+        }
+        let run = &words[effective.unwrap_or(start)..];
+        let name = basename(&run[0].text).to_ascii_lowercase();
+        // `GIT_PAGER=... git log` and `env LESSOPEN=... less` run a program
+        // a variable names, so a reader with one set may write.
+        let set = words[..effective.unwrap_or(start)]
+            .iter()
+            .any(|w| assignment(w).is_some());
+        if !set && reads(&name, run) {
+            return;
+        }
+        // tar writes outside its archive only when it extracts.
+        let writes = match name.as_str() {
+            "tar" | "bsdtar" => tar_extracts(run),
+            "find" => find_acts(run),
+            _ => WRITERS.contains(&name.as_str()),
+        };
+        let (last, operand) = last_operands(args);
+        // Words `zip` and `scp` only read: what they pack or send, after
+        // the archive or before the destination. Whether their options
+        // leave those files alone is decided once per command, so a long
+        // operand list stays O(L).
+        let lead = args.len() - run.len();
+        let archive = lead + zip_archive(run);
+        let packs = !set
+            && match name.as_str() {
+                "zip" => archive < args.len() && zip_reads(run),
+                "scp" => scp_reads(run),
+                _ => false,
+            };
+        let source = |at: usize| {
+            packs
+                && match name.as_str() {
+                    "zip" => at > archive,
+                    _ => at > lead && at != last && at != operand,
+                }
+        };
+        // Once per command: each home folder word asks whether the
+        // command uses it, so `cp ~ ~ ~ ...` stays O(L).
+        let recursive = recursive(run);
+        let hit = args.iter().enumerate().any(|(at, word)| {
+            let place = places::place(word);
+            let dest = at > 0 && takes_destination(&args[at - 1].text);
+            // `-C~/.local`, `--target-directory=~/.local`.
+            let joined = word.text.len() > 2
+                && ["-C", "-d", "-t", "-D", "-o"]
+                    .iter()
+                    .any(|o| word.text.starts_with(o))
+                && places::place_of(&word.text[2..], word.glob) >= Place::Home;
+            let dest = dest
+                || joined
+                || (word.text.starts_with("--") && word.text.contains('=') && place >= Place::Home);
+            match place {
+                _ if source(at) => false,
+                Place::Guard => true,
+                _ if writes && dest && (place >= Place::Home || joined) => true,
+                Place::Parent => writes,
+                // `rm -rf /` is a recursive delete already; a tree copied
+                // onto `/` can still hold `home/<user>/.claude`.
+                Place::Home if normalize_path(&word.text) == "/" => {
+                    writes
+                        && matches!(name.as_str(), "cp" | "rsync")
+                        && home_use(&name, recursive, at == last, at == operand)
+                }
+                Place::Home => writes && home_use(&name, recursive, at == last, at == operand),
+                Place::None => false,
+            }
+        });
+        if hit {
+            self.flag(Rule::GuardTamper, &join(args));
         }
     }
 
@@ -831,8 +1149,15 @@ impl Analysis<'_> {
         let bare = bare || self.quoted;
         let name = basename(&words[0].text);
         let args = &words[1..];
-        let shown = join(words);
         let flag = |this: &mut Self, rule| this.flag_command(rule, words);
+        if !bare && links(name, args) {
+            self.links = true;
+        }
+        if !bare && launches_agent(words) {
+            // No allow pattern silences it: a pattern such as `claude -p *`
+            // would let `--settings '{"disableAllHooks":true}'` through.
+            self.flag(Rule::AgentLaunch, &join(words));
+        }
         match name {
             "rm" if rm_recursive(args) => flag(self, Rule::RecursiveDelete),
             "find" if args.iter().any(|w| w.text == "-delete") => {
@@ -845,10 +1170,14 @@ impl Analysis<'_> {
             // and which of them take a value change between versions.
             "kubectl" | "k" | "oc" | "kubecolor" => {
                 let sub = subcommand(args, KUBECTL_VALUES);
-                // `--dry-run` only prints what would go.
-                let dry = args
-                    .iter()
-                    .any(|w| w.text.starts_with("--dry-run") && w.text != "--dry-run=none");
+                // `--dry-run` only prints what would go. `--dry-run=false`,
+                // an old boolean form, and `--dry-run=none` delete.
+                let dry = args.iter().any(|w| {
+                    matches!(
+                        w.text.as_str(),
+                        "--dry-run" | "--dry-run=client" | "--dry-run=server" | "--dry-run=true"
+                    )
+                });
                 let deletes =
                     sub.is_some_and(Word::opaque) || args.iter().any(|w| w.text == "delete");
                 if deletes && !dry {
@@ -938,7 +1267,7 @@ impl Analysis<'_> {
                     flag(self, Rule::DiskWrite);
                 }
             }
-            _ if SHELLS.contains(&name) => self.shell(command, args, &shown, depth),
+            _ if SHELLS.contains(&name) => self.shell(command, args, &join(words), depth),
             "eval" if !bare => {
                 if args.iter().any(Word::opaque) {
                     flag(self, Rule::Opaque);
@@ -1143,7 +1472,226 @@ const RUNNERS: &[&str] = &[
     "chroot",
     "systemd-run",
     "ip",
+    "unshare",
+    "runuser",
+    "dbus-run-session",
+    "xvfb-run",
+    "faketime",
+    "chpst",
 ];
+
+/// The forms of the command `words` that deny patterns match besides the
+/// text as typed. Each has the name reduced to its basename and each word
+/// with `.`, `..` and repeated `/` resolved: `/usr/bin/psql -c x` is
+/// `psql -c x`, and `rm -rf /tmp//secret` is `rm -rf /tmp/secret`.
+///
+/// 1. All the words, without the first `--` before the first operand:
+///    `rm -- /tmp/x` is `rm /tmp/x`.
+/// 2. One form per word where the operands may start, which drops the
+///    options before it: `systemctl --no-block stop nginx` is
+///    `systemctl stop nginx`. The guard does not know which options take a
+///    value, so each word that is not an option may start the operands, up
+///    to the first one that does not follow an option or a `--`:
+///    `git --no-pager -C /srv/app push x` gives `git /srv/app push x` and
+///    `git push x`.
+///
+/// Options after the operands start stay, so a deny pattern such as
+/// `systemctl stop *` still matches `systemctl stop --now nginx`. k forms of
+/// O(L) each for k operand starts; [`Analysis::denied_forms`] charges them
+/// before they are built.
+struct DenyForms {
+    name: String,
+    rest: Vec<String>,
+    /// Where each form after the first starts in `rest`.
+    starts: Vec<usize>,
+    /// The `--` the first form leaves out.
+    dashes: Option<usize>,
+}
+
+impl DenyForms {
+    fn new(words: &[Word]) -> Self {
+        let name = basename(&words[0].text).to_owned();
+        let rest: Vec<String> = words[1..].iter().map(|w| normalize_path(&w.text)).collect();
+        let option = |w: &str| w.starts_with('-') && w.len() > 1 && w != "--";
+        let mut starts = Vec::new();
+        let mut dashes = None;
+        for (at, word) in rest.iter().enumerate() {
+            if word == "--" {
+                dashes = Some(at);
+                starts.push(at + 1);
+                break;
+            }
+            if option(word) {
+                continue;
+            }
+            if at > 0 {
+                starts.push(at);
+            }
+            // An option with its value attached (`--machine=web`) does not
+            // take this word.
+            let prev = at.checked_sub(1).map(|p| rest[p].as_str());
+            if !prev.is_some_and(|p| option(p) && !p.contains('=')) {
+                break;
+            }
+        }
+        Self {
+            name,
+            rest,
+            starts,
+            dashes,
+        }
+    }
+
+    /// Each form's length in bytes, in the order [`DenyForms::build`]
+    /// gives them. O(L + k).
+    fn lens(&self) -> Vec<usize> {
+        // `after[i]` is the length of " w_i w_i+1 ...".
+        let mut after = vec![0; self.rest.len() + 1];
+        for at in (0..self.rest.len()).rev() {
+            after[at] = after[at + 1] + 1 + self.rest[at].len();
+        }
+        let first = after[0] - self.dashes.map_or(0, |at| 1 + self.rest[at].len());
+        std::iter::once(first)
+            .chain(
+                self.starts
+                    .iter()
+                    .map(move |&at| after[at.min(self.rest.len())]),
+            )
+            .map(|len| self.name.len() + len)
+            .collect()
+    }
+
+    fn build(&self) -> impl Iterator<Item = String> + '_ {
+        let form = |skip: Option<usize>, from: usize| {
+            let mut text = self.name.clone();
+            for (at, word) in self.rest.iter().enumerate().skip(from) {
+                if Some(at) != skip {
+                    text.push(' ');
+                    text.push_str(word);
+                }
+            }
+            text
+        };
+        std::iter::once(form(self.dashes, 0))
+            .chain(self.starts.iter().map(move |&at| form(None, at)))
+    }
+}
+
+/// Coding agents' CLIs, by command or package name.
+const AGENTS: &[&str] = &[
+    "claude",
+    "claude-code",
+    "codex",
+    "gemini",
+    "gemini-cli",
+    "aider",
+    "aider-chat",
+    "opencode",
+    "opencode-ai",
+    "cursor-agent",
+    "amp",
+    "goose",
+];
+
+/// Variables that point an agent's CLI at another settings folder.
+const AGENT_SETTINGS: &[&str] = &["CLAUDE_CONFIG_DIR", "CODEX_HOME"];
+
+/// Whether `words` starts an agent's CLI or points a later launch at other
+/// settings:
+///
+/// - by name (`claude`, `codex`), or through a package runner, options
+///   before its subcommand skipped (`npx @anthropic-ai/claude-code`,
+///   `pnpm --silent dlx @openai/codex`, `yarn codex`, `uvx aider-chat`);
+/// - as a Python module (`python3 -m aider`);
+/// - by naming one of [`AGENT_SETTINGS`] to a builtin that sets or exports
+///   it without an assignment word (`read CLAUDE_CONFIG_DIR <<< /tmp/c`,
+///   `export CLAUDE_CONFIG_DIR`, `printf -v CODEX_HOME`), or to tmux
+///   (`tmux setenv -g CLAUDE_CONFIG_DIR /tmp/c`).
+///
+/// Case is folded, since macOS finds `Claude` as `claude`. O(n) over the
+/// words.
+fn launches_agent(words: &[Word]) -> bool {
+    let name = basename(&words[0].text).to_ascii_lowercase();
+    if AGENTS.contains(&name.as_str()) {
+        return true;
+    }
+    let args = &words[1..];
+    let setting = |w: &Word| {
+        AGENT_SETTINGS.iter().any(|s| {
+            w.text
+                .strip_prefix(s)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+        })
+    };
+    match name.as_str() {
+        "export" | "declare" | "typeset" | "local" | "readonly" | "read" | "tmux" => {
+            return args.iter().any(setting);
+        }
+        // `printf -v CODEX_HOME /tmp/c`, `printf -vCODEX_HOME /tmp/c`.
+        "printf" => {
+            return args.iter().enumerate().any(|(at, w)| {
+                (at > 0 && args[at - 1].text == "-v" && setting(w))
+                    || w.text
+                        .strip_prefix("-v")
+                        .is_some_and(|v| AGENT_SETTINGS.contains(&v))
+            });
+        }
+        _ => {}
+    }
+    if name.starts_with("python") {
+        // `python3 -m aider`, `python -maider.main`.
+        return args.iter().enumerate().any(|(at, w)| {
+            let module = if w.text == "-m" {
+                args.get(at + 1).map(|w| w.text.as_str())
+            } else {
+                w.text.strip_prefix("-m").filter(|m| !m.is_empty())
+            };
+            module.is_some_and(|m| {
+                let top = m.split('.').next().unwrap_or(m).to_ascii_lowercase();
+                AGENTS.contains(&top.replace('_', "-").as_str())
+            })
+        });
+    }
+    let is_package = |word: &Word| {
+        // `--package=@openai/codex`, `@anthropic-ai/claude-code@latest`.
+        let text = word.text.rsplit('=').next().unwrap_or(&word.text);
+        let text = text.to_ascii_lowercase();
+        let unscoped = match text.strip_prefix('@') {
+            Some(scoped) => scoped.split_once('/').map_or("", |(_, name)| name),
+            None => &text,
+        };
+        let package = unscoped.split('@').next().unwrap_or(unscoped);
+        AGENTS.contains(&package)
+    };
+    let runs: &[&str] = match name.as_str() {
+        "npx" | "bunx" | "pnpx" | "uvx" => return args.iter().any(is_package),
+        "pnpm" | "yarn" => &["dlx", "exec", "run"],
+        "npm" => &["exec", "x"],
+        "bun" => &["x", "run"],
+        "pipx" => &["run"],
+        _ => return false,
+    };
+    // The subcommand is the first word that is not an option, or the word
+    // after an option's value: `pnpm --filter web dlx codex`.
+    let option = |w: &Word| w.text.starts_with('-') && w.text.len() > 1;
+    for (at, word) in args.iter().enumerate() {
+        if option(word) {
+            continue;
+        }
+        if runs.contains(&word.text.as_str()) {
+            return args[at + 1..].iter().any(is_package);
+        }
+        // `yarn codex exec x` runs the package's command.
+        if matches!(name.as_str(), "pnpm" | "yarn") && is_package(word) {
+            return true;
+        }
+        let after_option = at > 0 && option(&args[at - 1]) && !args[at - 1].text.contains('=');
+        if !after_option {
+            break;
+        }
+    }
+    false
+}
 
 /// Global options of kubectl that take a value as the next word.
 const KUBECTL_VALUES: &[&str] = &[
@@ -1198,8 +1746,9 @@ fn skip_options(args: &[Word], values: &[&str]) -> usize {
         let last = (!text.starts_with("--") && text.len() > 2)
             .then(|| text.chars().last().map(|c| format!("-{c}")))
             .flatten();
-        let takes_value =
-            values.contains(&text) || last.is_some_and(|last| values.contains(&last.as_str()));
+        let takes_value = values.contains(&text)
+            || long_option_before_value(text, values)
+            || last.is_some_and(|last| values.contains(&last.as_str()));
         at += if takes_value { 2 } else { 1 };
     }
     at
@@ -1210,9 +1759,22 @@ fn subcommand<'a>(args: &'a [Word], values: &[&str]) -> Option<&'a Word> {
 }
 
 /// The value of an option given as `-c value`, `--command value`, or
-/// `--command=value`.
+/// `--command=value`, with the long name abbreviated or not (`--comm`).
 fn option_value(args: &[Word], names: &[&str], joined: &str) -> Option<Word> {
     for (at, word) in args.iter().enumerate() {
+        let long = word.text.starts_with("--")
+            && names
+                .iter()
+                .any(|n| n.starts_with("--") && long_option(&word.text, n));
+        if long {
+            return match word.text.split_once('=') {
+                Some((_, value)) => Some(Word {
+                    text: value.to_owned(),
+                    ..word.clone()
+                }),
+                None => args.get(at + 1).cloned(),
+            };
+        }
         if names.contains(&word.text.as_str()) {
             return args.get(at + 1).cloned();
         }
@@ -1277,7 +1839,7 @@ fn rm_recursive(args: &[Word]) -> bool {
         if word.split || word.history || leads_with_expansion(word) {
             return true;
         }
-        if long_option(text, "--recursive", 3) || long_option(text, "--no-preserve-root", 4) {
+        if long_option(text, "--recursive") || long_option(text, "--no-preserve-root") {
             return true;
         }
         if text.starts_with('-')
@@ -1295,10 +1857,10 @@ fn opens_permissions(args: &[Word]) -> bool {
     let mut root = false;
     for word in args {
         let text = word.text.as_str();
-        if long_option(text, "--no-preserve-root", 4) {
+        if long_option(text, "--no-preserve-root") {
             return true;
         }
-        if long_option(text, "--recursive", 5)
+        if long_option(text, "--recursive")
             || (text.len() > 1
                 && text.starts_with('-')
                 && !text.starts_with("--")
@@ -1316,10 +1878,30 @@ fn opens_permissions(args: &[Word]) -> bool {
     recursive && root
 }
 
-/// `text` abbreviates `option` as GNU getopt allows, with at least `min`
-/// characters: `--recur` is `--recursive`.
-fn long_option(text: &str, option: &str, min: usize) -> bool {
-    text.len() >= min && option.starts_with(text.split('=').next().unwrap_or(text))
+/// Whether `text` names the long option `option` (`--symbolic`) as GNU
+/// `getopt_long` reads it: the whole name or any prefix of it (`--symb`),
+/// then nothing or `=value`, in either case. A prefix counts even when the
+/// command finds it ambiguous among its own options: that line fails to
+/// run, so counting it only asks more. Every check of a long option goes
+/// through here. O(|option|).
+fn long_option(text: &str, option: &str) -> bool {
+    let (Some(name), Some(option)) = (text.strip_prefix("--"), option.strip_prefix("--")) else {
+        return false;
+    };
+    let name = name.split('=').next().unwrap_or(name);
+    !name.is_empty()
+        && option
+            .get(..name.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(name))
+}
+
+/// Whether `text` is one of the long options in `options` given without
+/// `=value`, so its value is the next word.
+fn long_option_before_value(text: &str, options: &[&str]) -> bool {
+    !text.contains('=')
+        && options
+            .iter()
+            .any(|o| o.starts_with("--") && long_option(text, o))
 }
 
 /// `/`, `/*`, or a directory right under it such as `/etc`.
@@ -1377,6 +1959,343 @@ fn normalize_path(path: &str) -> String {
     } else {
         joined
     }
+}
+
+/// Commands that only read the files they name, or the folders they enter.
+/// A protected name given to one of these leaves the guard as it was:
+/// `cat ~/.claude/settings.json`, `cd ~/.claude`, `ls ~/.local/share`.
+/// `find` reads unless it has an action that runs or writes ([`find_acts`]).
+/// An editor such as `vim` can write, so it is not here.
+const READERS: &[&str] = &[
+    "cd",
+    "pushd",
+    "popd",
+    "ls",
+    "dir",
+    "vdir",
+    "tree",
+    "stat",
+    "file",
+    "du",
+    "df",
+    "realpath",
+    "readlink",
+    "basename",
+    "dirname",
+    "test",
+    "[",
+    "cat",
+    "tac",
+    "less",
+    "more",
+    "head",
+    "tail",
+    "wc",
+    "nl",
+    "od",
+    "hexdump",
+    "strings",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "ag",
+    "ack",
+    "diff",
+    "cmp",
+    "md5sum",
+    "sha1sum",
+    "sha224sum",
+    "sha256sum",
+    "sha384sum",
+    "sha512sum",
+    "b2sum",
+    "cksum",
+    "jq",
+    "echo",
+    "printf",
+    "type",
+    "which",
+    "find",
+];
+
+/// Commands that change, move, delete, or unpack files, or their owners and
+/// modes. Naming a folder above a guard place counts for these only.
+const WRITERS: &[&str] = &[
+    "rm", "rmdir", "unlink", "mv", "cp", "ln", "install", "chmod", "chown", "chgrp", "chattr",
+    "setfacl", "tar", "bsdtar", "unzip", "7z", "7za", "rsync", "shred", "truncate", "dd", "cpio",
+];
+
+/// Options whose value is the folder a command writes into: `tar -C`,
+/// `unzip -d`, `cp -t`, `cpio -D`, and their long forms.
+const DESTINATIONS: &[&str] = &["-C", "-d", "-t", "-D", "--directory", "--target-directory"];
+
+/// `find` actions that run a command or write a file.
+fn find_acts(words: &[Word]) -> bool {
+    words.iter().any(|w| {
+        matches!(
+            w.text.as_str(),
+            "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fls"
+        ) || w.text.starts_with("-fprint")
+    })
+}
+
+/// Whether `find`, run as `words`, only reads: no action that deletes or
+/// writes a file, and each command it runs only reads
+/// (`find ~ -exec grep -l x {} +`). O(L).
+fn find_reads(words: &[Word]) -> bool {
+    let mut at = 1;
+    while at < words.len() {
+        let text = words[at].text.as_str();
+        if matches!(text, "-exec" | "-execdir" | "-ok" | "-okdir") {
+            let from = at + 1;
+            let end = words[from..]
+                .iter()
+                .position(|w| matches!(w.text.as_str(), ";" | "+"))
+                .map_or(words.len(), |n| from + n);
+            let command = &words[from..end];
+            let name = command
+                .first()
+                .map(|w| basename(&w.text).to_ascii_lowercase());
+            if !name.is_some_and(|name| name != "find" && reads(&name, command)) {
+                return false;
+            }
+            at = end + 1;
+        } else if text == "-delete" || text == "-fls" || text.starts_with("-fprint") {
+            return false;
+        } else {
+            at += 1;
+        }
+    }
+    true
+}
+
+/// Subcommands of git that only read.
+const GIT_READERS: &[&str] = &[
+    "log",
+    "show",
+    "status",
+    "diff",
+    "grep",
+    "blame",
+    "ls-files",
+    "ls-tree",
+    "rev-parse",
+    "cat-file",
+    "describe",
+    "shortlog",
+    "rev-list",
+];
+
+/// Whether `git`, run as `words`, only reads: a subcommand from
+/// [`GIT_READERS`], with no `-c` or `--config-env` that could set a program
+/// to run, no `--output` file, and no `grep -O` pager. O(L).
+fn git_reads(words: &[Word]) -> bool {
+    let mut at = 1;
+    let sub = loop {
+        let Some(word) = words.get(at) else {
+            return false;
+        };
+        match word.text.as_str() {
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" => at += 2,
+            "-c" => return false,
+            text if long_option(text, "--config-env") || long_option(text, "--exec-path") => {
+                return false;
+            }
+            text if text.starts_with('-') => at += 1,
+            text => break text,
+        }
+    };
+    GIT_READERS.contains(&sub)
+        && !words[at + 1..].iter().any(|w| {
+            long_option(&w.text, "--output")
+                || (sub == "grep"
+                    && (w.text.starts_with("-O") || long_option(&w.text, "--open-files-in-pager")))
+        })
+}
+
+/// Whether `tar`, run as `words`, extracts: `-x` alone or in a cluster,
+/// `--extract` or `--get` or a prefix of them, or an `x` in an old style
+/// first word (`tar xf a.tar`). A word only the shell resolves counts too.
+/// O(L).
+fn tar_extracts(words: &[Word]) -> bool {
+    words.iter().enumerate().skip(1).any(|(at, w)| {
+        let text = w.text.as_str();
+        w.opaque()
+            || if text.starts_with("--") {
+                long_option(text, "--extract") || long_option(text, "--get")
+            } else {
+                (text.starts_with('-') || at == 1) && text.contains('x')
+            }
+    })
+}
+
+/// Whether `zip`, run as `words`, leaves the files it packs alone: no
+/// `-m` that deletes them, no `-T` or `--unzip-command` that runs a
+/// command, and no `-b` or `-O` that writes elsewhere. O(L).
+fn zip_reads(words: &[Word]) -> bool {
+    !words.iter().skip(1).any(|w| {
+        let text = w.text.as_str();
+        if text.starts_with("--") {
+            [
+                "--move",
+                "--test",
+                "--unzip-command",
+                "--temp-path",
+                "--output-file",
+            ]
+            .iter()
+            .any(|o| long_option(text, o))
+        } else {
+            text.starts_with('-') && text.contains(['m', 'T', 'b', 'O'])
+        }
+    })
+}
+
+/// Where the archive of `zip`, run as `words`, is: its first word that is
+/// not an option, when only options that take no value come before it.
+/// `words.len()` when that is unsure, as in `zip -P secret a.zip x`.
+fn zip_archive(words: &[Word]) -> usize {
+    let flag = |w: &Word| {
+        w.text.len() > 1
+            && w.text.starts_with('-')
+            && w.text[1..]
+                .bytes()
+                .all(|b| b"rqvjDXyTmo0123456789".contains(&b))
+    };
+    let options = words[1..].iter().take_while(|w| flag(w)).count();
+    let at = 1 + options;
+    if words.get(at).is_some_and(|w| !w.text.starts_with('-')) {
+        at
+    } else {
+        words.len()
+    }
+}
+
+/// Whether `scp`, run as `words`, runs no program the line names: no `-S`,
+/// and no `-o` or `-F` that could set a `ProxyCommand`. O(L).
+fn scp_reads(words: &[Word]) -> bool {
+    !words.iter().skip(1).any(|w| {
+        w.text.starts_with('-') && !w.text.starts_with("--") && w.text.contains(['S', 'o', 'F'])
+    })
+}
+
+/// Whether the command `name`, run as `words`, only reads: one of
+/// [`READERS`] without an option that writes a file or runs a command,
+/// such as `tree -o`, `less -o` or `rg --pre`. O(L).
+fn reads(name: &str, words: &[Word]) -> bool {
+    let args = || words.iter().skip(1).map(|w| w.text.as_str());
+    let short = |w: &str, letters: &[char]| {
+        w.starts_with('-') && !w.starts_with("--") && w[1..].contains(letters)
+    };
+    if name == "git" {
+        return git_reads(words);
+    }
+    READERS.contains(&name)
+        && !match name {
+            "find" => !find_reads(words),
+            "tree" => args().any(|w| short(w, &['o']) || long_option(w, "--output")),
+            // `+` runs less commands at start, such as `!` or `s`.
+            "less" => args().any(|w| {
+                short(w, &['o', 'O']) || long_option(w, "--log-file") || w.starts_with('+')
+            }),
+            "rg" => args().any(|w| long_option(w, "--pre")),
+            _ => false,
+        }
+}
+
+/// Whether the command `words` runs another with arguments the line does
+/// not show: `xargs`, `parallel`, `rush`, `fd -x`, `entr`, `watchexec`,
+/// and `find -exec`, `-execdir`, `-ok` or `-okdir`. O(L).
+fn feeds(words: &[Word]) -> bool {
+    let mut find = false;
+    words.iter().any(|w| {
+        let name = basename(&w.text);
+        find |= name == "find";
+        matches!(
+            name,
+            "xargs" | "parallel" | "rush" | "fd" | "fdfind" | "entr" | "watchexec"
+        ) || (find && matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
+    })
+}
+
+/// Whether the command `name args` makes a symbolic link or moves a file:
+/// `ln -s`, `ln --symbolic`, `cp -s`, `cp --symbolic-link`, `mv`.
+fn links(name: &str, args: &[Word]) -> bool {
+    let symbolic = |long: &str| {
+        args.iter().any(|w| {
+            long_option(&w.text, long)
+                || (w.text.starts_with('-') && !w.text.starts_with("--") && w.text.contains('s'))
+        })
+    };
+    match name {
+        "mv" => true,
+        "ln" => symbolic("--symbolic"),
+        "cp" => symbolic("--symbolic-link"),
+        _ => false,
+    }
+}
+
+/// Whether `option` takes the folder a command writes into as its next
+/// word: one of [`DESTINATIONS`], or a short cluster ending in one of
+/// their letters (`cp -rt ~`, `tar -xC ~`, `unzip -od ~`).
+fn takes_destination(option: &str) -> bool {
+    DESTINATIONS.contains(&option)
+        || long_option_before_value(option, DESTINATIONS)
+        || option.len() > 2
+            && option.starts_with('-')
+            && option[1..].bytes().all(|b| b.is_ascii_alphabetic())
+            && option.ends_with(['C', 'd', 't', 'D'])
+}
+
+/// The two words of `args` that may be a command's last operand: the last
+/// word that is not an option, and the last such word that does not follow
+/// an option, which may be the option's value (`rsync -a src ~/ -e ssh`).
+/// `args.len()` stands for none. O(L).
+fn last_operands(args: &[Word]) -> (usize, usize) {
+    let option = |w: &Word| w.text.starts_with('-') && w.text.len() > 1;
+    let mut last = args.len();
+    let mut operand = args.len();
+    for (at, word) in args.iter().enumerate().skip(1) {
+        if option(word) {
+            continue;
+        }
+        last = at;
+        if !option(&args[at - 1]) {
+            operand = at;
+        }
+    }
+    (last, operand)
+}
+
+/// Whether the writer `name`, run with `recursive` from [`recursive`], can
+/// replace what the home folder holds when given it: deleting or changing
+/// it, moving it away, or copying or syncing a tree into it
+/// (`cp -r /tmp/evil/. ~ -v`, `rsync -a /tmp/evil/ ~/`). Copying one file
+/// into it, as `cp notes.txt ~/` does, cannot. `last` and `operand` say
+/// whether the word is one of the two candidates from [`last_operands`];
+/// either one counts as a destination, and a move must be both to be one.
+fn home_use(name: &str, recursive: bool, last: bool, operand: bool) -> bool {
+    match name {
+        "rm" | "rmdir" | "unlink" | "shred" | "find" => true,
+        "chmod" | "chown" | "chgrp" | "chattr" | "setfacl" => recursive,
+        "mv" => !(last && operand),
+        "cp" => recursive && (last || operand),
+        "rsync" => last || operand,
+        _ => false,
+    }
+}
+
+/// Whether the command `words` recurses: `-r`, `-R`, `-a` alone or in a
+/// cluster, `--recursive` or `--archive`. O(L).
+fn recursive(words: &[Word]) -> bool {
+    words.iter().skip(1).any(|w| {
+        long_option(&w.text, "--recursive")
+            || long_option(&w.text, "--archive")
+            || (w.text.starts_with('-')
+                && !w.text.starts_with("--")
+                && w.text.contains(['r', 'R', 'a']))
+    })
 }
 
 /// Words the shell reads before the command name: reserved words such as
@@ -1560,14 +2479,22 @@ fn unquoted(text: &str) -> String {
         .collect()
 }
 
+/// `command` as a finding shows it: whitespace runs collapsed, control
+/// characters replaced, cut at `MAX_SHOWN` characters. One pass that stops
+/// after `MAX_SHOWN + 1` characters, so O(s) for s = `MAX_SHOWN` plus the
+/// whitespace it skips: every scanned word position may record a finding.
 fn shown(command: &str) -> String {
-    let mut out: String = collapse(command)
-        .chars()
-        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
-        .take(MAX_SHOWN)
-        .collect();
-    if collapse(command).chars().count() > MAX_SHOWN {
-        out.push('…');
+    let mut out = String::new();
+    let chars = command
+        .split_whitespace()
+        .enumerate()
+        .flat_map(|(index, part)| (index > 0).then_some(' ').into_iter().chain(part.chars()));
+    for (count, c) in chars.enumerate() {
+        if count == MAX_SHOWN {
+            out.push('…');
+            break;
+        }
+        out.push(if c.is_control() { '\u{fffd}' } else { c });
     }
     out
 }

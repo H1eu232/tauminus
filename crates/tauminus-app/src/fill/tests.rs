@@ -23,14 +23,18 @@ use crate::vault::tests::{secret, vault};
 struct MemoryHosts(StdMutex<Option<Inventory>>);
 
 impl HostStore for MemoryHosts {
-    fn load(&self) -> BoxFuture<'_, Result<Inventory, StoreError>> {
+    fn load(&self) -> BoxFuture<'_, Result<(Inventory, crate::ports::StoreVersion), StoreError>> {
         let inventory = self.0.lock().unwrap().clone().unwrap_or_default();
-        Box::pin(async move { Ok(inventory) })
+        Box::pin(async move { Ok((inventory, crate::ports::StoreVersion(None))) })
     }
 
-    fn save<'a>(&'a self, inventory: &'a Inventory) -> BoxFuture<'a, Result<(), StoreError>> {
+    fn save<'a>(
+        &'a self,
+        inventory: &'a Inventory,
+        _read: crate::ports::StoreVersion,
+    ) -> BoxFuture<'a, Result<crate::ports::StoreVersion, StoreError>> {
         *self.0.lock().unwrap() = Some(inventory.clone());
-        Box::pin(async { Ok(()) })
+        Box::pin(async { Ok(crate::ports::StoreVersion(None)) })
     }
 
     fn new_id(&self) -> String {

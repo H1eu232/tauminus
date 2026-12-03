@@ -33,7 +33,8 @@ pub fn hosts_to_json(inventory: &Inventory) -> Result<Vec<u8>, String> {
 /// A record that is not valid on its own, or more hosts or groups than
 /// the limits.
 pub fn hosts_from_json(bytes: &[u8]) -> Result<(Inventory, Vec<Repair>), String> {
-    let (groups, hosts) = crate::format::parts(bytes)?;
+    // A wire object holds no policy revision; each device numbers its own.
+    let (groups, hosts, _, _) = crate::format::parts(bytes)?;
     Inventory::repaired(groups, hosts).map_err(|e| e.to_string())
 }
 
@@ -121,6 +122,27 @@ mod tests {
         assert_eq!(snippets_from_json(&bytes).unwrap(), library);
     }
 
+    /// Each device numbers its own policies: the wire carries no revision,
+    /// and a list read from it has every host at the first.
+    #[test]
+    fn the_wire_carries_no_policy_revision() {
+        let mut inventory = host_with_rule(None);
+        let id = HostId::parse("h1").unwrap();
+        let revision = tauminus_domain::PolicyRevision::new(9).unwrap();
+        inventory.set_policy_revision(&id, revision).unwrap();
+        let bytes = hosts_to_json(&inventory).unwrap();
+        assert!(
+            !String::from_utf8(bytes.clone())
+                .unwrap()
+                .contains("policyRevision")
+        );
+        let (read, _) = hosts_from_json(&bytes).unwrap();
+        assert_eq!(
+            read.policy_revision(&id).unwrap(),
+            tauminus_domain::PolicyRevision::FIRST
+        );
+    }
+
     fn host_with_rule(project: Option<&str>) -> Inventory {
         use tauminus_domain::{
             Bind, BindAddress, Destination, Forward, ForwardId, ForwardRule, ProjectId,
@@ -165,7 +187,7 @@ mod tests {
         // keeps the build's version.
         let bytes = hosts_to_json(&host_with_rule(None)).unwrap();
         assert_eq!(hosts_version(&bytes), Some(12));
-        assert_eq!(HOSTS_VERSION, 14);
+        assert_eq!(HOSTS_VERSION, 15);
     }
 
     #[test]

@@ -23,7 +23,13 @@ import {
   isLive,
 } from "@/features/workspace/close-tab.ts";
 import { TabNames } from "@/features/workspace/tab-names.ts";
-import { type Direction, type PaneId, paneIds } from "@/features/workspace/layout.ts";
+import {
+  type Direction,
+  type PaneId,
+  minSpan,
+  paneIds,
+  splitPane as splitLayout,
+} from "@/features/workspace/layout.ts";
 import {
   HOME_PROJECT,
   HOME_TERMINAL,
@@ -96,13 +102,30 @@ import { LegacyBridge } from "./legacy-bridge.ts";
 import { SettingsHub } from "@/features/settings-dialog/hub.ts";
 
 const KEYMAP_STORAGE_KEY = "tauminus.keymap";
-/** How long keys typed after a broadcast line wait for a prompt to show. */
+/** How long keys typed after a line wait for a prompt to show. */
 const HOLD_MS = 500;
 /** Characters of a fired line the app's notice shows. */
 const NOTICE_CHARS = 160;
 /** Enter, Ctrl+C, or Ctrl+D: the end of a secret typed at a prompt. */
 // oxlint-disable-next-line no-control-regex -- these keys are controls
 const ENDS_SECRET = /[\r\n\u0003\u0004]/u;
+
+/**
+ * Where a typed key may be mirrored, fixed when the key arrives: a key held
+ * past a restore or a broadcast change still goes only where it could go
+ * when it was typed.
+ */
+interface Route {
+  /** The panes the key may reach: none while a maximised tab pauses broadcast. */
+  readonly peers: ReadonlySet<PaneId>;
+}
+
+/** A key held after a line went out, with the route it had when typed. */
+interface HeldKey {
+  readonly data: string;
+  readonly route: Route;
+}
+
 /**
  * The webview key an older build kept "sidebar hidden" in, read through
  * the settings as `layout.sidebarOpen`. Only a device with no saved sidebar
@@ -260,7 +283,6 @@ export class AppShell {
    * prompt does not.
    */
   readonly #secret = new Map<PaneId, number>();
-  /** Keys a source typed just after sending a line, waiting to be judged. */
   /**
    * Keys held after a line went out, with whether the source showed an
    * authentication prompt at any moment while they were held.
@@ -268,7 +290,7 @@ export class AppShell {
   readonly #held = new Map<
     PaneId,
     {
-      keys: string[];
+      keys: HeldKey[];
       timer: ReturnType<typeof setTimeout>;
       secret: boolean;
       stop: () => void;
@@ -478,6 +500,7 @@ export class AppShell {
         // session starts at its own prompt.
         controller.subscribe(() => {
           if (controller.getStatus().kind !== "running") this.#forget(paneId);
+          this.#surface(paneId);
         });
         // Not over Telnet: it reports running once TCP connects, and the text
         // would go to the device's login prompt.
@@ -489,16 +512,7 @@ export class AppShell {
       (tab) => groupKey(this.tabPlace(tab)),
     );
     this.tabNames = new TabNames(this.workspace);
-    // Panes of the shown tab are watched; the others collect activity.
-    // O(P) per change, P ≤ 64.
-    this.workspace.subscribe(() => {
-      const { tabs, activeTabId } = this.workspace.getSnapshot();
-      for (const tab of tabs) {
-        for (const pane of paneIds(tab.root)) {
-          this.workspace.terminal(pane)?.setWatched(tab.id === activeTabId);
-        }
-      }
-    });
+    this.workspace.subscribe(() => this.#syncWatched());
     // A closed pane leaves the broadcast. Read from the layout, which
     // changes before the pane is disposed. O(P), P ≤ 64.
     this.workspace.subscribe(() => {
@@ -540,7 +554,8 @@ export class AppShell {
     });
     // A maximised pane, a close question or Session info ends with its tab,
     // and a pane's close question with its pane; a maximised tab left with
-    // one pane shows it as it is. O(t + p) per change.
+    // one pane shows it as it is, and one whose focus moved to another pane
+    // shows all its panes again. O(t + p) per change.
     this.workspace.subscribe(() => {
       const { closing, maximized, sessionInfo } = this.#state;
       const tabOf = (id: string | undefined) =>
@@ -552,7 +567,10 @@ export class AppShell {
           asked && (closing.paneId === undefined || paneIds(asked.root).includes(closing.paneId))
             ? closing
             : undefined,
-        maximized: max && max.root.kind === "split" ? maximized : undefined,
+        maximized:
+          max && max.root.kind === "split" && max.focused === this.#maximizedPane
+            ? maximized
+            : undefined,
         sessionInfo: tabOf(sessionInfo) ? sessionInfo : undefined,
       };
       if (
@@ -572,6 +590,15 @@ export class AppShell {
   /** The sidebar a save is writing, and the one to write after it. */
   #sidebarSaving: Promise<void> | undefined;
   #sidebarNext: SidebarLayout | undefined;
+  /** The pane that fills the maximised tab: focus on another pane restores the tab. */
+  #maximizedPane: PaneId | undefined;
+  /** Broadcast panes the maximised tab hid while their source was typed into. */
+  readonly #missed = new Set<PaneId>();
+  readonly #toastListeners = new Set<(message: string) => void>();
+  /** Toast messages raised before a view listened. */
+  readonly #toastsHeld: string[] = [];
+  /** The room the panes of the shown tab have, once a tab has been drawn. */
+  #workArea: { width: number; height: number } | undefined;
   #stopScheme: (() => void) | undefined;
   readonly #clipboard: TextClipboard | undefined;
   readonly #history: HistoryClient | undefined;
@@ -1002,12 +1029,39 @@ export class AppShell {
 
   /**
    * Sends what the user typed in `from` to the other panes of its tab it
-   * broadcasts with. For half a second after a line is sent, keys wait:
-   * a password typed ahead of its prompt must be judged once the prompt
-   * shows. Ctrl+C never waits, and drops what did.
+   * broadcasts with. For half a second after any line, keys wait: a
+   * password typed ahead of its prompt must be judged once the prompt
+   * shows, and broadcast may come on before it does. Ctrl+C never waits,
+   * and drops what did.
    */
   #broadcastFrom(from: PaneId, data: string): void {
     if (!typedByUser(data)) return;
+    const { reached, paused } = this.#reachOf(from);
+    // Panes a maximised tab hides miss this key: the restore says so.
+    if (paused) for (const pane of reached) this.#missed.add(pane);
+    this.#route(from, data, { peers: new Set(paused ? [] : reached) });
+  }
+
+  /**
+   * The panes of `from`'s tab it broadcasts to now, and whether a maximised
+   * tab pauses them. No side effects. O(P).
+   */
+  #reachOf(from: PaneId): { reached: PaneId[]; paused: boolean } {
+    const tab = this.workspace.getSnapshot().tabs.find((t) => paneIds(t.root).includes(from));
+    if (!tab) return { reached: [], paused: false };
+    const inTab = new Set(paneIds(tab.root));
+    const reached = this.broadcast.targets(from).filter((pane) => inTab.has(pane));
+    return { reached, paused: this.#state.maximized === tab.id };
+  }
+
+  /** The panes a key `route` allowed can reach now. O(P). */
+  #targetsOf(from: PaneId, route: Route): PaneId[] {
+    const { reached, paused } = this.#reachOf(from);
+    return paused ? [] : reached.filter((pane) => route.peers.has(pane));
+  }
+
+  /** Sends or holds `data` along `route`, the route it had when it was typed. */
+  #route(from: PaneId, data: string, route: Route): void {
     const held = this.#held.get(from);
     if (data === "\u0003") {
       if (held) {
@@ -1019,37 +1073,36 @@ export class AppShell {
       // Judged on arrival too: the screen before this key's echo may show a
       // prompt that is gone by the time the hold ends.
       if (this.#latched(from) || this.workspace.terminal(from)?.atSecretPrompt) held.secret = true;
-      held.keys.push(data);
+      held.keys.push({ data, route });
       return;
     }
-    this.#deliver(from, data);
+    this.#deliver(from, data, route);
   }
 
   /**
    * A prompt that echoes `*` may stop matching after the first key, so
    * authentication input stays local until the user finishes that line.
    */
-  #deliver(from: PaneId, data: string): void {
-    const tab = this.workspace.getSnapshot().tabs.find((t) => paneIds(t.root).includes(from));
-    const inTab = new Set(tab ? paneIds(tab.root) : []);
-    const targets = this.broadcast.targets(from).filter((pane) => inTab.has(pane));
+  #deliver(from: PaneId, data: string, route: Route): void {
+    // Only panes it could reach both when typed and now.
+    const { reached, paused } = this.#reachOf(from);
+    const targets = paused ? [] : reached.filter((pane) => route.peers.has(pane));
+    // A key held past a maximise misses the peers it could reach when typed.
+    if (paused) for (const pane of reached) if (route.peers.has(pane)) this.#missed.add(pane);
+    const line = /[\r\n]/u.test(data);
     const interrupt = data === "\u0003";
     const ends = ENDS_SECRET.test(data);
     const source = this.workspace.terminal(from);
     const secret = this.#latched(from) || source?.atSecretPrompt === true;
     if (secret && !ends) this.#latch(from);
     if (ends) this.#secret.delete(from);
-    if (targets.length === 0) return;
-    if (secret) {
+    if (secret && targets.length > 0) {
       this.#authenticationHeldBack(
         "source",
         "Broadcast held a secret back: input stayed in its own pane",
       );
-      // A retry or a second factor may prompt next: hold what comes after.
-      if (/[\r\n]/u.test(data)) this.#hold(from);
-      return;
     }
-    for (const pane of targets) {
+    for (const pane of secret ? [] : targets) {
       const controller = this.workspace.terminal(pane);
       if (!controller) {
         this.broadcast.remove(pane);
@@ -1064,9 +1117,11 @@ export class AppShell {
         controller.typeShared(data);
       }
     }
-    // A line went out: what comes next may be a password for a prompt not
-    // drawn yet.
-    if (/[\r\n]/u.test(data)) this.#hold(from);
+    // Any line, whatever its route: what comes next may be a password, a
+    // retry or a second factor for a prompt not drawn yet, and broadcast
+    // may come on, or a restore come, before it shows. The keys a hold
+    // keeps back from peers are already in their own pane.
+    if (line) this.#hold(from);
   }
 
   /**
@@ -1086,7 +1141,7 @@ export class AppShell {
       if (source.atSecretPrompt) held.secret = true;
     });
     const held = {
-      keys: prev?.keys ?? ([] as string[]),
+      keys: prev?.keys ?? ([] as HeldKey[]),
       secret: prev?.secret ?? false,
       stop: () => watch?.dispose(),
       timer: setTimeout(() => {
@@ -1094,21 +1149,25 @@ export class AppShell {
         held.stop();
         if (held.secret || this.workspace.terminal(from)?.atSecretPrompt) {
           if (held.keys.length === 0) return;
-          for (const key of held.keys) {
-            if (ENDS_SECRET.test(key)) this.#secret.delete(from);
+          for (const { data } of held.keys) {
+            if (ENDS_SECRET.test(data)) this.#secret.delete(from);
             else this.#latch(from);
           }
-          this.#authenticationHeldBack(
-            "source",
-            "Broadcast held a secret back: a password prompt showed while keys were held",
-          );
-          if (held.keys.some((key) => /[\r\n]/u.test(key))) this.#hold(from);
+          if (held.keys.some(({ route }) => this.#targetsOf(from, route).length > 0)) {
+            this.#authenticationHeldBack(
+              "source",
+              "Broadcast held a secret back: a password prompt showed while keys were held",
+            );
+          }
+          // A held line, broadcast or not, may be a password that meets a
+          // retry prompt.
+          if (held.keys.some(({ data }) => /[\r\n]/u.test(data))) this.#hold(from);
           return;
         }
         const [next, ...rest] = held.keys;
         if (next === undefined) return;
-        this.#deliver(from, next);
-        for (const key of rest) this.#broadcastFrom(from, key);
+        this.#deliver(from, next.data, next.route);
+        for (const key of rest) this.#route(from, key.data, key.route);
       }, HOLD_MS),
     };
     this.#held.set(from, held);
@@ -1648,6 +1707,15 @@ export class AppShell {
     if (this.#state.maximized === tabId) {
       this.#set({ ...this.#state, maximized: undefined });
     } else if (tab.root.kind === "split") {
+      // A question in a pane it would hide would go unseen.
+      const asking = paneIds(tab.root).some(
+        (pane) => pane !== tab.focused && asksUser(this.workspace.terminal(pane)),
+      );
+      if (asking) {
+        this.#toast("Another pane in this tab is waiting for an answer");
+        return;
+      }
+      this.#maximizedPane = tab.focused;
       this.#set({ ...this.#state, maximized: tabId });
     }
     this.focusActivePane();
@@ -1947,6 +2015,15 @@ export class AppShell {
    * why.
    */
   splitPane(direction: Direction): Opened {
+    const tab = this.workspace.activeTab;
+    if (tab && this.#workArea) {
+      // The panes keep their minimum sizes: a split they cannot fit opens nothing.
+      const next = splitLayout(tab.root, tab.focused, direction, "\u0000pane", "\u0000split");
+      const room = direction === "row" ? this.#workArea.width : this.#workArea.height;
+      if (minSpan(next, direction) > room) {
+        return this.#say({ ok: false, reason: NO_ROOM[direction] });
+      }
+    }
     // The new pane shows beside the others, so a maximised pane gives way.
     if (this.#state.maximized !== undefined) this.#set({ ...this.#state, maximized: undefined });
     return this.#opened(this.workspace.split(direction));
@@ -1957,9 +2034,68 @@ export class AppShell {
     return this.#say(opened);
   }
 
+  /** Where the panes of the shown tab are drawn, in px; splits are judged against it. */
+  setWorkArea = (space: { width: number; height: number }): void => {
+    this.#workArea = space;
+  };
+
+  /**
+   * A pane is watched while the user can see it: in the shown tab, and not
+   * hidden by a maximised pane. The others collect activity. O(P), P ≤ 64.
+   */
+  #syncWatched(): void {
+    const { tabs, activeTabId } = this.workspace.getSnapshot();
+    const { maximized } = this.#state;
+    for (const tab of tabs) {
+      for (const pane of paneIds(tab.root)) {
+        this.workspace
+          .terminal(pane)
+          ?.setWatched(tab.id === activeTabId && (maximized !== tab.id || pane === tab.focused));
+      }
+    }
+  }
+
+  /**
+   * A pane hidden by a maximised tab that asks a question (a password, a
+   * failed connect, a production check) shows every pane again, so the
+   * question is seen and can take focus. Focus stays where it was. O(p).
+   */
+  #surface(paneId: PaneId): void {
+    const { maximized } = this.#state;
+    if (maximized === undefined) return;
+    const tab = this.workspace.getSnapshot().tabs.find((t) => t.id === maximized);
+    if (!tab || tab.focused === paneId || !paneIds(tab.root).includes(paneId)) return;
+    if (asksUser(this.workspace.terminal(paneId))) {
+      this.#set({ ...this.#state, maximized: undefined });
+    }
+  }
+
+  /**
+   * Hands the app-wide toast a message about the workspace, which shows
+   * whatever form the sidebar has. Held until a view listens, the last
+   * four, as the toast shows. O(l) listeners.
+   */
+  #toast(message: string): void {
+    if (this.#toastListeners.size === 0) {
+      this.#toastsHeld.push(message);
+      this.#toastsHeld.splice(0, this.#toastsHeld.length - TOASTS_HELD);
+      return;
+    }
+    for (const listener of this.#toastListeners) listener(message);
+  }
+
+  /** Calls `listener` with each workspace message for the toast, held ones first. */
+  onToast = (listener: (message: string) => void): (() => void) => {
+    this.#toastListeners.add(listener);
+    for (const message of this.#toastsHeld.splice(0)) listener(message);
+    return () => {
+      this.#toastListeners.delete(listener);
+    };
+  };
+
   /** Says why an open was refused. */
   #say(opened: Opened): Opened {
-    if (!opened.ok) this.hosts.notify(opened.reason);
+    if (!opened.ok) this.#toast(opened.reason);
     return opened;
   }
 
@@ -2033,8 +2169,28 @@ export class AppShell {
   }
 
   #set(state: ShellState): void {
+    const before = this.#state.maximized;
     this.#state = state;
+    if (before !== state.maximized) this.#maximizeChanged(before);
     for (const listener of this.#listeners) listener();
+  }
+
+  /**
+   * Hidden panes stop or start being watched, and a restore says once when
+   * broadcast panes missed input while they were hidden. O(P).
+   */
+  #maximizeChanged(before: string | undefined): void {
+    this.#syncWatched();
+    if (before !== undefined) {
+      const open = [...this.#missed].filter((pane) => this.workspace.terminal(pane));
+      if (open.length > 0) {
+        const count = open.length;
+        this.#toast(
+          `Broadcast resumed. Input lines differ in ${String(count)} pane${count === 1 ? "" : "s"}`,
+        );
+      }
+    }
+    this.#missed.clear();
   }
 }
 
@@ -2124,6 +2280,32 @@ export function sessionHost(
   return undefined;
 }
 
+/**
+ * The folder of the project a pane's session runs in, for the prod guard's
+ * question. A shell of This computer records its project; a saved host's
+ * session is in the tab's project only when the tab is placed on that
+ * host. Any other pane has no project, and the tab's is never borrowed:
+ * a split can hold panes of other projects. O(P).
+ */
+export function paneProjectPath(
+  spec: SessionSpec | undefined,
+  tab: { readonly host: string | null; readonly project: string },
+  projects: readonly ProjectView[],
+): string | undefined {
+  let host: string | null;
+  let id: string;
+  if (spec?.kind === "local") {
+    host = null;
+    id = spec.project;
+  } else {
+    const saved = savedHostId(spec);
+    if (saved === undefined || saved !== tab.host) return undefined;
+    host = saved;
+    id = tab.project;
+  }
+  return projects.find((p) => p.host === host && p.id === id)?.path || undefined;
+}
+
 /** A restored pane that opens nothing and says why. */
 function unavailablePane(label: string, message: string, saved: PaneLaunchSpec): SessionSpec {
   return { kind: "unavailable", label, message, saved };
@@ -2163,4 +2345,23 @@ function legacySidebar(storage: Storage | undefined): SidebarLayout {
   } catch {
     return DEFAULT_SIDEBAR;
   }
+}
+
+/** Toasts kept for a view that is not drawn yet: as many as the toast shows. */
+const TOASTS_HELD = 4;
+
+/** Why a split opens nothing when the panes would be under their minimum size. */
+const NO_ROOM: Record<Direction, string> = {
+  row: "No room for another pane side by side",
+  column: "No room for another pane top and bottom",
+};
+
+/** Whether a pane shows a question: a password or host key, a failed connect, a production check. */
+function asksUser(terminal: TerminalController | undefined): boolean {
+  if (!terminal) return false;
+  return (
+    terminal.getPrompt() !== undefined ||
+    terminal.getGuardRequest() !== undefined ||
+    terminal.getStatus().kind === "failed"
+  );
 }

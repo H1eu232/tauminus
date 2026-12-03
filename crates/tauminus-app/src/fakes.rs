@@ -1128,32 +1128,48 @@ pub(crate) fn login(id: &str, address: &str) -> Login {
     )
 }
 
-/// A host list in memory.
+/// A host list in memory, at a version that each save moves on. A save
+/// against any other version conflicts, as the file store's does.
 #[derive(Default)]
 pub(crate) struct FakeHostStore {
-    saved: Mutex<Option<tauminus_domain::Inventory>>,
+    saved: Mutex<(u64, Option<tauminus_domain::Inventory>)>,
     ids: AtomicUsize,
 }
 
 impl FakeHostStore {
     pub(crate) fn saved(&self) -> Option<tauminus_domain::Inventory> {
-        self.saved.lock().unwrap().clone()
+        self.saved.lock().unwrap().1.clone()
     }
 }
 
 impl crate::ports::HostStore for FakeHostStore {
-    fn load(&self) -> BoxFuture<'_, Result<tauminus_domain::Inventory, crate::ports::StoreError>> {
-        let saved = self.saved().unwrap_or_default();
-        Box::pin(async move { Ok(saved) })
+    fn load(
+        &self,
+    ) -> BoxFuture<
+        '_,
+        Result<(tauminus_domain::Inventory, crate::ports::StoreVersion), crate::ports::StoreError>,
+    > {
+        let (version, saved) = self.saved.lock().unwrap().clone();
+        Box::pin(async move {
+            Ok((
+                saved.unwrap_or_default(),
+                crate::ports::StoreVersion(Some(version)),
+            ))
+        })
     }
 
     fn save<'a>(
         &'a self,
         inventory: &'a tauminus_domain::Inventory,
-    ) -> BoxFuture<'a, Result<(), crate::ports::StoreError>> {
+        read: crate::ports::StoreVersion,
+    ) -> BoxFuture<'a, Result<crate::ports::StoreVersion, crate::ports::StoreError>> {
         Box::pin(async move {
-            *self.saved.lock().unwrap() = Some(inventory.clone());
-            Ok(())
+            let mut saved = self.saved.lock().unwrap();
+            if read != crate::ports::StoreVersion(Some(saved.0)) {
+                return Err(crate::ports::StoreError::Conflict);
+            }
+            *saved = (saved.0 + 1, Some(inventory.clone()));
+            Ok(crate::ports::StoreVersion(Some(saved.0)))
         })
     }
 

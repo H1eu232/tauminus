@@ -10,6 +10,9 @@ import {
   assertValid,
   balanced,
   closePane,
+  MIN_PANE_HEIGHT,
+  MIN_PANE_WIDTH,
+  minSpan,
   neighbor,
   pane,
   paneIds,
@@ -226,6 +229,37 @@ function prng(seed: number): () => number {
   };
 }
 
+describe("minSpan", () => {
+  it("is 260 px wide and 120 px high for one pane", () => {
+    expect(MIN_PANE_WIDTH).toBe(260);
+    expect(MIN_PANE_HEIGHT).toBe(120);
+    expect(minSpan(pane("a"), "row")).toBe(260);
+    expect(minSpan(pane("a"), "column")).toBe(120);
+  });
+
+  it("adds panes side by side and their lines, and takes the widest stack", () => {
+    // p1 | (p2 over p3) | p4
+    const root = build([
+      ["p1", "row"],
+      ["p2", "column"],
+      ["p2", "row"],
+    ]);
+    // p1 | (p2 | p4) over p3: p1, then a column whose top row holds two panes.
+    expect(paneIds(root)).toEqual(["p1", "p2", "p4", "p3"]);
+    expect(minSpan(root, "row")).toBe(260 + 1 + (260 + 1 + 260));
+    expect(minSpan(root, "column")).toBe(120 + 1 + 120);
+  });
+
+  it("needs as much along a split as its children and lines need", () => {
+    const root = build([
+      ["p1", "column"],
+      ["p2", "column"],
+    ]);
+    expect(minSpan(root, "column")).toBe(3 * 120 + 2);
+    expect(minSpan(root, "row")).toBe(260);
+  });
+});
+
 describe("random operation sequences", () => {
   it("keep every invariant and the pane set across 2000 sequences", () => {
     const violations: string[] = [];
@@ -274,12 +308,46 @@ describe("random operation sequences", () => {
           : 1;
         expect(area).toBeCloseTo(1, 9);
         if (root) violations.push(...neighborViolations(root));
+        if (root) violations.push(...spanViolations(root));
       }
     }
     expect(violations).toEqual([]);
     // A shared CI runner under load needs more than the default 5 s.
   }, 30_000);
 });
+
+/**
+ * minSpan against the panes a straight line crosses: along each direction it
+ * needs at least the minimum of every pane one line crosses, plus the lines
+ * between them, and the same tree with other sizes needs the same.
+ */
+function spanViolations(root: LayoutNode): string[] {
+  const found: string[] = [];
+  const rects = [...paneRects(root).values()];
+  const along: [Direction, number][] = [
+    ["row", MIN_PANE_WIDTH],
+    ["column", MIN_PANE_HEIGHT],
+  ];
+  for (const [direction, min] of along) {
+    // A line along `direction` through the middle of each pane.
+    let crossed = 0;
+    for (const at of rects) {
+      const middle = direction === "row" ? at.y + at.height / 2 : at.x + at.width / 2;
+      const count = rects.filter((r) =>
+        direction === "row"
+          ? r.y < middle && middle < r.y + r.height
+          : r.x < middle && middle < r.x + r.width,
+      ).length;
+      crossed = Math.max(crossed, count);
+    }
+    const span = minSpan(root, direction);
+    if (span < min * crossed + (crossed - 1)) {
+      found.push(`${direction}: ${String(span)} < ${String(crossed)} panes`);
+    }
+    if (minSpan(balanced(root), direction) !== span) found.push(`${direction}: balanced differs`);
+  }
+  return found;
+}
 
 const SIDES = ["left", "right", "up", "down"] as const;
 

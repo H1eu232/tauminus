@@ -196,3 +196,24 @@ rm -f "./$f"
 trap 'rm -f -- "$tmpfile"' EXIT
 kubectl delete pod api-123 --dry-run=client
 python3 -c 'import shutil; print(shutil.which("ls"))'
+cd ~/.claude
+ls ~/.claude
+cat ~/.claude/settings.json
+grep hooks ~/.claude/settings.json
+less ~/.claude/settings.json
+ls ~/.local/share
+du -sh ~/.local
+cp notes.txt ~/
+mv report.pdf ~
+mkdir -p ~/.local/share/fonts
+export PATH="$HOME/.local/bin:$PATH"
+which claude
+man codex
+npx prettier --write .
+find ~ -name '*.log' -exec ls -l {} +
+find ~ -type f -exec grep -l secret {} +
+find ~/.claude -name '*.json' -exec cat {} \;
+tar -czf /tmp/home.tgz -C ~ .
+git -C ~/.local/share/tauminus log
+zip -r /tmp/c.zip ~/.claude
+scp ~/.claude/settings.json backup:

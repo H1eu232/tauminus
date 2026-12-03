@@ -205,7 +205,14 @@ test.describe("saved hosts", () => {
       "Production host, commands are checked before they run",
     );
     await expect(strip.getByText("prod", { exact: true })).toBeVisible();
-    await expect(page.getByTestId("prod-status")).toContainText("PROD · db");
+    // The work area's 2 px line marks production; no pane gets a frame.
+    const line = page.getByTestId("prod-line");
+    await expect(line).toBeVisible();
+    expect((await line.boundingBox())?.height).toBe(2);
+    await expect(page.getByTestId("prod-status")).toHaveCount(0);
+    expect(await frame(page).focusedPane.evaluate((pane) => getComputedStyle(pane).boxShadow)).toBe(
+      "none",
+    );
     // The connection sits under its saved host, prod tag in sight, and not under Home.
     const tree = frame(page).hostTree;
     const rows = await levels(page);
@@ -227,25 +234,41 @@ test.describe("saved hosts", () => {
     await page.keyboard.type("rm -rf /srv");
     await expect(focusedScreen(page)).toContainText("$ rm -rf /srv");
     await page.keyboard.press("Enter");
-    const dialog = dialogs(page).named("Run this on db?");
+    const dialog = dialogs(page).named("Confirm production command");
     await expect(dialog).toBeVisible();
     await expect(dialog.getByTestId("guard-text")).toHaveText("rm -rf /srv");
     await expect(dialog.getByTestId("guard-findings")).toContainText("Deletes files recursively");
+    // The pane's session is in no project of its Home tab, so no folder is named.
+    await expect(dialog).toContainText("It will run on db. This can stop");
+    const run = dialog.getByRole("button", { name: "Run on db" });
+    await expect(run).toHaveAttribute("aria-disabled", "true");
 
-    // Enter lands on Cancel, so a reflex does not run it.
+    // A reflexive Enter runs nothing, and neither does a name in the wrong case.
     await page.keyboard.press("Enter");
+    await page.keyboard.type("DB");
+    await expect(run).toHaveAttribute("aria-disabled", "true");
+    await run.click({ force: true });
+    await expect(dialog).toBeVisible();
+    await expect(focusedScreen(page)).not.toContainText("command not found");
+
+    // Escape asks before it drops the typed name; the line stays.
+    await page.keyboard.press("Escape");
+    await dialog.getByRole("button", { name: "Discard" }).click();
     await expect(dialog).toHaveCount(0);
+    await expect(focusedScreen(page)).toContainText("$ rm -rf /srv");
     await expect(focusedScreen(page)).not.toContainText("command not found");
 
     await page.keyboard.press("Enter");
-    await dialog.getByRole("button", { name: "Run" }).click();
+    await expect(dialog).toBeVisible();
+    await page.keyboard.type("db");
+    await run.click();
     await expect(focusedScreen(page)).toContainText("rm: command not found");
 
     // A harmless line runs without a question.
     await page.keyboard.type("echo fine");
     await page.keyboard.press("Enter");
     await expect(focusedScreen(page)).toContainText(/^.*fine\s*\$/m);
-    await expect(dialogs(page).named(/Run this/)).toHaveCount(0);
+    await expect(dialogs(page).named(/^Run |^Confirm production/)).toHaveCount(0);
   });
 
   test("asks before a multi-line paste into a prod host", async ({ page, context }) => {
@@ -264,7 +287,7 @@ test.describe("saved hosts", () => {
     await expect(focusedScreen(page)).toContainText("two");
   });
 
-  test("turning the guard off in the editor removes the frame", async ({ page }) => {
+  test("turning the guard off in the editor stops the checks", async ({ page }) => {
     await connectProd(page);
     await frame(page).hostAction("db", "Edit host");
     const editor = dialogs(page).named("Edit db");
@@ -273,7 +296,9 @@ test.describe("saved hosts", () => {
       .getByRole("combobox", { name: "Check commands before they run" })
       .selectOption("off");
     await editor.getByRole("button", { name: "Save" }).click();
-    await expect(page.getByTestId("prod-status")).toHaveCount(0);
+    await expect(frame(page).focusedPane).toHaveAttribute("data-guarded", "false");
+    // The prod tag still marks the work area.
+    await expect(page.getByTestId("prod-line")).toBeVisible();
     await frame(page).focusedPane.click();
     await page.keyboard.type("rm -rf /srv");
     await page.keyboard.press("Enter");

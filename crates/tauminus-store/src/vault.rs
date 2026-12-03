@@ -25,7 +25,7 @@ use rand::TryRng;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{MAX_FILE, fingerprint, read_limited, write_atomic};
+use crate::{MAX_FILE, fingerprint, lock_writers, read_limited, write_atomic};
 
 const FORMAT: &str = "tauminus-vault";
 const VERSION: u32 = 1;
@@ -682,45 +682,10 @@ impl OpenVault {
     }
 }
 
-/// How long a save waits for another process's save.
-const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// An exclusive lock on `<vault>.lock`, held until the handle drops. The
-/// lock file holds nothing; it only orders writers.
+/// An exclusive lock on `<vault>.lock`, held until the handle drops, as
+/// every store's writers take it ([`lock_writers`]).
 fn lock_file(path: &Path) -> Result<std::fs::File, VaultError> {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".lock");
-    if let Some(dir) = path.parent() {
-        // Private, as `write_atomic` makes it: this may create it first.
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(dir)?;
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).truncate(false).write(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let lock = options.open(PathBuf::from(name))?;
-    // Bounded: a writer stuck elsewhere must not hang every vault call here.
-    let deadline = std::time::Instant::now() + LOCK_WAIT;
-    while std::time::Instant::now() < deadline {
-        match lock.try_lock() {
-            Ok(()) => return Ok(lock),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "saves run on a blocking thread, never on an async worker"
-                )]
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-        }
-    }
-    Err(VaultError::Io(std::io::Error::other(
-        "another Tauminus window is saving the vault; try again",
-    )))
+    Ok(lock_writers(path, "vault")?)
 }
 
 /// A slot's additional data. The password slot also binds the KDF costs

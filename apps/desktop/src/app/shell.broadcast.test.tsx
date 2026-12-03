@@ -46,6 +46,39 @@ async function show(app: AppShell) {
   );
 }
 
+/**
+ * A split of two running panes, `one` the source, with `two`'s shared keys
+ * recorded and its prompt plain. Timers are fake: call inside try/finally.
+ */
+async function heldSplit() {
+  const app = shell();
+  app.workspace.newTab(HOME_TERMINAL);
+  app.commands.run("pane.splitRight");
+  const [left, right] = paneIds(app.workspace.activeTab!.root);
+  await show(app);
+  const one = app.workspace.terminal(left!)!;
+  const two = app.workspace.terminal(right!)!;
+  await vi.waitFor(() => expect(two.getStatus().kind).toBe("running"));
+  const typed = vi.spyOn(two, "typeShared").mockImplementation(() => {});
+  vi.spyOn(two, "atSecretPrompt", "get").mockReturnValue(false);
+  // Only the screen speaks for the host, as sudo would: the fake shell
+  // must not run a password as a command.
+  vi.spyOn(one, "type").mockImplementation(() => {});
+  app.workspace.focusPane(left!);
+  // xterm drains writes on timers, which are fake: step them 1 ms at a time.
+  const write = async (text: string) => {
+    const pending = { done: false };
+    one.terminal.write(text, () => {
+      pending.done = true;
+    });
+    // oxlint-disable-next-line no-await-in-loop -- one fake millisecond per step
+    for (let i = 0; i < 100 && !pending.done; i++) await vi.advanceTimersByTimeAsync(1);
+  };
+  const on = () => app.broadcast.set([left!, right!]);
+  const sent = () => typed.mock.calls.map(([d]) => d);
+  return { app, one, write, on, sent };
+}
+
 describe("AppShell broadcast", () => {
   it("types into panes that run, in the same tab, and not into one still opening", async () => {
     const app = shell();
@@ -232,6 +265,195 @@ describe("AppShell broadcast", () => {
       await write("\r\n$ ");
       await vi.advanceTimersByTimeAsync(600);
       expect(typed.mock.calls.map(([d]) => d)).toEqual(["sudo -v\r", "sudo -v\r"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps keys typed while maximised local when a hold from before ends after restore", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const app = shell();
+      app.workspace.newTab(HOME_TERMINAL);
+      app.commands.run("pane.splitRight");
+      const [left, right] = paneIds(app.workspace.activeTab!.root);
+      await show(app);
+      const one = app.workspace.terminal(left!)!;
+      const two = app.workspace.terminal(right!)!;
+      await vi.waitFor(() => expect(two.getStatus().kind).toBe("running"));
+      app.commands.run("broadcast.tab");
+      const typed = vi.spyOn(two, "typeShared").mockImplementation(() => {});
+      vi.spyOn(two, "atSecretPrompt", "get").mockReturnValue(false);
+      app.workspace.focusPane(left!);
+
+      // The line goes out and starts the hold; the keys after it wait.
+      one.terminal.input("ls\r");
+      app.toggleMaximize();
+      expect(app.getState().maximized).toBe(app.workspace.activeTab!.id);
+      one.terminal.input("p");
+      app.toggleMaximize();
+      expect(app.getState().maximized).toBeUndefined();
+      one.terminal.input("q");
+      await vi.advanceTimersByTimeAsync(600);
+      // The key typed while broadcast was paused stays in its pane; the one
+      // typed after the restore goes.
+      expect(typed.mock.calls.map(([d]) => d)).toEqual(["ls\r", "q"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps keys typed while broadcast was off local when it is back on before the hold ends", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const app = shell();
+      app.workspace.newTab(HOME_TERMINAL);
+      app.commands.run("pane.splitRight");
+      const [left, right] = paneIds(app.workspace.activeTab!.root);
+      await show(app);
+      const one = app.workspace.terminal(left!)!;
+      const two = app.workspace.terminal(right!)!;
+      await vi.waitFor(() => expect(two.getStatus().kind).toBe("running"));
+      app.broadcast.set([left!, right!]);
+      const typed = vi.spyOn(two, "typeShared").mockImplementation(() => {});
+      vi.spyOn(two, "atSecretPrompt", "get").mockReturnValue(false);
+
+      one.terminal.input("ls\r");
+      app.broadcast.clear();
+      one.terminal.input("p");
+      app.broadcast.set([left!, right!]);
+      one.terminal.input("q");
+      await vi.advanceTimersByTimeAsync(600);
+      expect(typed.mock.calls.map(([d]) => d)).toEqual(["ls\r", "q"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("holds the keys after a line sent while maximised, so a password typed after restore stays local", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const app = shell();
+      app.workspace.newTab(HOME_TERMINAL);
+      app.commands.run("pane.splitRight");
+      const [left, right] = paneIds(app.workspace.activeTab!.root);
+      await show(app);
+      const one = app.workspace.terminal(left!)!;
+      const two = app.workspace.terminal(right!)!;
+      await vi.waitFor(() => expect(two.getStatus().kind).toBe("running"));
+      app.commands.run("broadcast.tab");
+      const typed = vi.spyOn(two, "typeShared").mockImplementation(() => {});
+      vi.spyOn(two, "atSecretPrompt", "get").mockReturnValue(false);
+      app.workspace.focusPane(left!);
+      const write = async (text: string) => {
+        const pending = { done: false };
+        one.terminal.write(text, () => {
+          pending.done = true;
+        });
+        // oxlint-disable-next-line no-await-in-loop -- one fake millisecond per step
+        for (let i = 0; i < 100 && !pending.done; i++) await vi.advanceTimersByTimeAsync(1);
+      };
+
+      app.toggleMaximize();
+      one.terminal.input("sudo -v\r");
+      app.toggleMaximize();
+      // Typed ahead of the prompt, after the restore: held, then judged.
+      one.terminal.input("s3cret\r");
+      expect(typed).not.toHaveBeenCalled();
+      await write("\r\n[sudo] password for me: ");
+      await vi.advanceTimersByTimeAsync(600);
+      expect(typed).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("holds after a local line queued behind a broadcast one, so a password typed ahead stays local", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { app, one, write, on, sent } = await heldSplit();
+      on();
+      one.terminal.input("ls\r");
+      app.broadcast.clear();
+      one.terminal.input("sudo -v\r");
+      on();
+      // The first hold ends with no prompt: the local line goes, and its own
+      // hold starts.
+      await vi.advanceTimersByTimeAsync(600);
+      one.terminal.input("s3cret\r");
+      await write("\r\n[sudo] password for me: ");
+      await vi.advanceTimersByTimeAsync(600);
+      expect(sent()).toEqual(["ls\r"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("holds after a line typed while broadcast was off, so a password typed after it turns on stays local", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { one, write, on, sent } = await heldSplit();
+      one.terminal.input("sudo -v\r");
+      on();
+      one.terminal.input("s3cret\r");
+      await write("\r\n[sudo] password for me: ");
+      await vi.advanceTimersByTimeAsync(600);
+      expect(sent()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("holds again after a held local line met a prompt, so a retry typed ahead stays local", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { app, one, write, on, sent } = await heldSplit();
+      on();
+      one.terminal.input("sudo -v\r");
+      app.broadcast.clear();
+      await write("\r\n[sudo] password for me: ");
+      // The password, typed while broadcast was off: held, then kept local.
+      one.terminal.input("wrong\r");
+      await write("\r\n");
+      await vi.advanceTimersByTimeAsync(600);
+      on();
+      // Typed ahead of the retry prompt.
+      one.terminal.input("right\r");
+      await write("Sorry, try again.\r\n[sudo] password for me: ");
+      await vi.advanceTimersByTimeAsync(600);
+      expect(sent()).toEqual(["sudo -v\r"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports drift on restore only for peers a key could reach when it was typed", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { app, one, on, sent } = await heldSplit();
+      const toasts: string[] = [];
+      app.onToast((message) => toasts.push(message));
+      on();
+      one.terminal.input("ls\r");
+      app.broadcast.clear();
+      // Queued while broadcast is off: no pane could get it.
+      one.terminal.input("p");
+      on();
+      app.toggleMaximize();
+      await vi.advanceTimersByTimeAsync(600);
+      app.toggleMaximize();
+      expect(toasts).toEqual([]);
+
+      // Queued while broadcast is on, released while maximised: the peer
+      // misses it, and the restore says so.
+      await vi.advanceTimersByTimeAsync(600);
+      one.terminal.input("ls\r");
+      one.terminal.input("q");
+      app.toggleMaximize();
+      await vi.advanceTimersByTimeAsync(600);
+      app.toggleMaximize();
+      expect(sent()).toEqual(["ls\r", "ls\r"]);
+      expect(toasts).toEqual(["Broadcast resumed. Input lines differ in 1 pane"]);
     } finally {
       vi.useRealTimers();
     }

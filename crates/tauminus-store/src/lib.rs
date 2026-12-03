@@ -10,6 +10,10 @@
 //!
 //! A file that does not parse is reported and never overwritten, so a bug
 //! or a newer version cannot destroy a user's list by saving over it.
+//!
+//! Every writer of a file takes an exclusive lock on `<file>.lock` beside
+//! it, from the version check through the rename, so two windows or two
+//! processes cannot both pass the check and each replace the file.
 
 mod format;
 pub mod history;
@@ -66,7 +70,8 @@ type Seen = Option<u64>;
 /// Before each write the file is read again; if it no longer holds what
 /// this store last saw, another window changed it, and the write is refused
 /// with [`StoreError::Conflict`] instead of replacing that change. The check
-/// costs one read of the file per save.
+/// costs one read of the file per save, and runs under the writers' lock
+/// (see [`replace_if`]).
 #[derive(Debug, Clone)]
 struct JsonFile {
     path: PathBuf,
@@ -76,6 +81,31 @@ struct JsonFile {
     what: &'static str,
     /// Refuse a symlink or anything but a regular file at the path.
     strict: bool,
+    pause: Pause,
+}
+
+/// Runs between a save's version check and its write, in tests only, so a
+/// test can hold one writer there while another tries to save.
+#[derive(Clone, Default)]
+struct Pause(#[cfg(test)] Option<Arc<dyn Fn() + Send + Sync>>);
+
+impl Pause {
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "the hook exists in tests only")
+    )]
+    fn run(&self) {
+        #[cfg(test)]
+        if let Some(pause) = &self.0 {
+            pause();
+        }
+    }
+}
+
+impl std::fmt::Debug for Pause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pause")
+    }
 }
 
 impl JsonFile {
@@ -85,6 +115,7 @@ impl JsonFile {
             seen: Arc::default(),
             what,
             strict: false,
+            pause: Pause::default(),
         }
     }
 
@@ -131,18 +162,79 @@ impl JsonFile {
         let path = self.path.clone();
         let seen = Arc::clone(&self.seen);
         let temp_name = new_id();
-        let strict = self.strict;
+        let (what, strict, pause) = (self.what, self.strict, self.pause.clone());
         blocking(move || {
             let mut seen = lock(&seen);
-            if let Some(expected) = *seen {
-                let current = read_with(&path, strict)?.as_deref().map(fingerprint);
-                if current != expected {
-                    return Err(StoreError::Conflict);
-                }
-            }
-            write_atomic(&path, &bytes, &temp_name)?;
+            let check = Check {
+                what,
+                strict,
+                expected: *seen,
+                pause: &pause,
+            };
+            replace_if(&path, &check, &bytes, &temp_name)?;
             *seen = Some(Some(fingerprint(&bytes)));
             Ok(())
+        })
+        .await
+    }
+}
+
+impl JsonFile {
+    /// Parses the file with `parse`, or gives `empty` when it does not
+    /// exist, with the version read. Keeps no baseline of its own: the
+    /// caller holds the version with what it parsed, and hands it back to
+    /// [`JsonFile::save_at`].
+    async fn load_at<T: Send + 'static>(
+        &self,
+        empty: impl FnOnce() -> T + Send + 'static,
+        parse: impl FnOnce(&[u8]) -> Result<T, String> + Send + 'static,
+    ) -> Result<(T, StoreVersion), StoreError> {
+        let path = self.path.clone();
+        let (what, strict) = (self.what, self.strict);
+        blocking(move || {
+            let bytes = read_with(&path, strict)?;
+            let version = StoreVersion(bytes.as_deref().map(fingerprint));
+            let parsed = match bytes {
+                None => empty(),
+                Some(bytes) => parse(&bytes)
+                    .map_err(|why| StoreError::Corrupt(format!("the {what}: {why}")))?,
+            };
+            Ok((parsed, version))
+        })
+        .await
+    }
+
+    /// Writes `bytes` if the file is still at version `read`, and returns
+    /// the version written. A check against the version the caller read,
+    /// never the last any caller read: a load in between that the caller
+    /// did not take in must not let a stale write pass. One read of the
+    /// file per save.
+    async fn save_at(
+        &self,
+        bytes: Result<Vec<u8>, serde_json::Error>,
+        read: StoreVersion,
+    ) -> Result<StoreVersion, StoreError> {
+        let bytes = bytes.map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(StoreError::Io(std::io::Error::other(format!(
+                "the {} would take {} MiB; the limit is {} MiB",
+                self.what,
+                bytes.len() / 1024 / 1024,
+                MAX_FILE / 1024 / 1024
+            ))));
+        }
+        let path = self.path.clone();
+        let temp_name = new_id();
+        let (what, strict, pause) = (self.what, self.strict, self.pause.clone());
+        blocking(move || {
+            let check = Check {
+                what,
+                strict,
+                expected: Some(read.0),
+                pause: &pause,
+            };
+            replace_if(&path, &check, &bytes, &temp_name)?;
+            Ok(StoreVersion(Some(fingerprint(&bytes))))
         })
         .await
     }
@@ -159,14 +251,18 @@ impl JsonHostStore {
 }
 
 impl HostStore for JsonHostStore {
-    fn load(&self) -> BoxFuture<'_, Result<Inventory, StoreError>> {
-        Box::pin(self.0.load(Inventory::default, format::from_json))
+    fn load(&self) -> BoxFuture<'_, Result<(Inventory, StoreVersion), StoreError>> {
+        Box::pin(self.0.load_at(Inventory::default, format::from_json))
     }
 
-    fn save<'a>(&'a self, inventory: &'a Inventory) -> BoxFuture<'a, Result<(), StoreError>> {
+    fn save<'a>(
+        &'a self,
+        inventory: &'a Inventory,
+        read: StoreVersion,
+    ) -> BoxFuture<'a, Result<StoreVersion, StoreError>> {
         // Serialize here, write on the blocking pool. O(H + G).
         let bytes = format::to_json(inventory);
-        Box::pin(self.0.save(bytes))
+        Box::pin(self.0.save_at(bytes, read))
     }
 
     fn new_id(&self) -> String {
@@ -341,10 +437,13 @@ impl TrustStore for JsonTrustStore {
         Box::pin(async move {
             let bytes = bytes.map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
             blocking(move || {
-                if read_limited(&path)?.as_deref().map(fingerprint) != read.0 {
-                    return Err(StoreError::Conflict);
-                }
-                write_atomic(&path, &bytes, &temp_name)
+                let check = Check {
+                    what: "sync review list",
+                    strict: false,
+                    expected: Some(read.0),
+                    pause: &Pause::default(),
+                };
+                replace_if(&path, &check, &bytes, &temp_name)
             })
             .await
         })
@@ -441,6 +540,101 @@ fn read_with(path: &Path, strict: bool) -> Result<Option<Vec<u8>>, StoreError> {
         )));
     }
     Ok(Some(bytes))
+}
+
+/// How long a save waits for another writer of the same file. A save of
+/// 10 000 hosts takes 44 ms; the rest covers a slow disk's flush.
+pub(crate) const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What a save checks before it writes.
+struct Check<'a> {
+    /// What the file holds, for messages.
+    what: &'static str,
+    strict: bool,
+    /// The version the file must still be at; `None` writes without a
+    /// check (a store's first save before any load).
+    expected: Option<Seen>,
+    pause: &'a Pause,
+}
+
+/// Replaces `path` with `bytes` if it still holds `check.expected`, under
+/// the writers' lock: the check, the temporary file, its flush, the rename
+/// and the directory's flush happen with no other writer between them.
+/// The lock drops on every return.
+fn replace_if(
+    path: &Path,
+    check: &Check<'_>,
+    bytes: &[u8],
+    temp_name: &str,
+) -> Result<(), StoreError> {
+    let _lock = lock_writers(path, check.what)?;
+    if let Some(expected) = check.expected
+        && read_with(path, check.strict)?.as_deref().map(fingerprint) != expected
+    {
+        return Err(StoreError::Conflict);
+    }
+    check.pause.run();
+    write_atomic(path, bytes, temp_name)
+}
+
+/// An exclusive lock on `<path>.lock`, held until the handle drops; every
+/// writer of `path` takes it. The data file cannot carry the lock: a rename
+/// replaces it, and the next writer would lock the new file while the
+/// previous one still holds the old. The lock file holds nothing and is
+/// never removed, since removing it would let two writers lock two files.
+///
+/// `File::try_lock` is `flock(LOCK_EX)` on Unix and `LockFileEx` on
+/// Windows, held per open handle, so two stores in one process exclude
+/// each other as two processes do. Waits at most [`LOCK_WAIT`], then fails
+/// with [`std::io::ErrorKind::TimedOut`]; a file system without locks fails
+/// at once. Either way the caller writes nothing. Runs on a blocking thread.
+pub(crate) fn lock_writers(path: &Path, what: &str) -> std::io::Result<std::fs::File> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    if let Some(dir) = path.parent() {
+        // Private, as `write_atomic` makes it: this may create it first.
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(dir)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    // A link or a FIFO planted at the name is refused, not followed or
+    // waited on.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        );
+    }
+    let lock = options.open(PathBuf::from(name))?;
+    if !lock.metadata()?.is_file() {
+        return Err(std::io::Error::other("the lock file is not a regular file"));
+    }
+    let deadline = std::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "saves run on a blocking thread, never on an async worker"
+                )]
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("another Tauminus window is saving the {what}; try again"),
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
 }
 
 /// Writes `bytes` to `path` so that readers see the old file or the new one.

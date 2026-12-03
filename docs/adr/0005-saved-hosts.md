@@ -27,8 +27,31 @@ A save writes a temporary file with an unguessable name, created exclusively
 (so a planted symlink is not followed), flushes it, renames it over the old
 file, and flushes the directory. A file that does not parse is reported and
 never overwritten. Before writing, the store checks that the file still
-holds what it last read; a change from another window makes the save fail
-and the list reload, instead of the last writer winning.
+holds the version the caller read or wrote last; a change from another
+window makes the save fail and the list reload, instead of the last writer
+winning. The host list's caller keeps that version with its list, so a load
+it could not take in moves neither.
+
+Every writer of `hosts.json` takes an exclusive lock on `hosts.json.lock`
+beside it and holds it from the version check through the temporary file,
+its flush, the rename and the directory's flush. Without the lock, two
+windows or two processes can both pass the check and both rename, each
+believing its save landed. The rule holds for every file the store checks
+before it writes (snippets, projects, highlight sets, settings, the sync
+review list and the vault), each with its own `<file>.lock`. The lock is on
+a separate file because a rename replaces the data file, and a lock on the
+old file would not exclude a writer that opens the new one. The lock file
+stays: removing it would let two writers lock two different files.
+
+The lock is `File::try_lock`: `flock(LOCK_EX)` on Linux and macOS,
+`LockFileEx` on Windows, held per open handle, so two stores in one
+process exclude each other as two processes do. A save retries for up to
+2 s, then fails with a time-out and writes nothing; a file system that
+refuses locks fails the save at once. A save of 10 000 hosts takes 44 ms,
+so the wait is only reached when a writer hangs. On NFS, Linux maps
+`flock` to the server's byte-range locks, which exclude writers on other
+clients while the lock service runs; a share that keeps locks local to
+each client excludes only writers on the same machine.
 
 ### Nearest setting wins; the route is one setting
 
