@@ -12,6 +12,7 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context, Result, bail};
 
 mod flood;
+mod guard_helper;
 mod updater;
 
 const BINDINGS: &str = "apps/desktop/src/ipc/bindings.ts";
@@ -25,6 +26,7 @@ Tasks:
   deps      Check that inner layers depend only on what they are allowed to
   web       Frontend format check, lint, type check, and tests
   bindings  Regenerate the TypeScript IPC bindings
+  guard-helper  Build and check the static guard helper for each host target
   flood     Benchmark output: flood text <MiB> | yes <seconds> | report <hex> | note <hex>
   updater-sign  Sign a release's update bundles and write latest.json (see --help)
 ";
@@ -33,6 +35,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("flood") => flood::run(&args[1..]),
+        Some("guard-helper") => guard_helper::run(&args[1..], &workspace_root()),
         Some("updater-sign") => updater::run(&args[1..], &workspace_root()),
         task => run(task),
     };

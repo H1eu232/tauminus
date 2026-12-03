@@ -117,3 +117,12 @@ unimplemented = "deny"
 codegen-units = 1
 lto = "thin"
 strip = "debuginfo"
+
+# The guard helper copied to hosts (ADR 0045): small, static, and the same
+# bytes from the same source. Unwinding stays on, since the broker turns a
+# panicking evaluation into a `check-failed` deny.
+[profile.guard-helper]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+strip = "symbols"

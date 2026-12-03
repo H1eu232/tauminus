@@ -7559,6 +7559,7 @@ dependencies = [
  "minisign-verify",
  "scrypt",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
