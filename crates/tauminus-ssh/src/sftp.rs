@@ -265,11 +265,10 @@ impl Sftp {
         outcome.map(|()| (entries, !capped))
     }
 
-    /// One OPENDIR and one CLOSE: O(1) whatever the folder holds.
+    /// One OPENDIR, one READDIR and one CLOSE: O(1) whatever the folder
+    /// holds, each request bounded by the session's own timeout.
     async fn open_close(&self, dir: &str) -> Result<(), SftpError> {
-        let handle = self.raw.opendir(dir).await.map_err(server_error)?.handle;
-        let _ = self.raw.close(handle).await;
-        Ok(())
+        check_listable(&*self.raw, dir).await
     }
 
     async fn stat_path(&self, path: &str) -> Result<RemoteEntry, SftpError> {
@@ -422,6 +421,41 @@ impl SftpPort for Sftp {
     }
 }
 
+/// The three requests that tell whether a folder can be listed.
+trait DirRequests {
+    async fn opendir(&self, dir: &str) -> Result<String, RawError>;
+    /// Asks for one batch of names; only whether it was answered matters.
+    async fn readdir(&self, handle: &str) -> Result<(), RawError>;
+    async fn close(&self, handle: &str);
+}
+
+impl DirRequests for RawSftpSession {
+    async fn opendir(&self, dir: &str) -> Result<String, RawError> {
+        Ok(RawSftpSession::opendir(self, dir).await?.handle)
+    }
+
+    async fn readdir(&self, handle: &str) -> Result<(), RawError> {
+        RawSftpSession::readdir(self, handle).await.map(drop)
+    }
+
+    async fn close(&self, handle: &str) {
+        let _ = RawSftpSession::close(self, handle).await;
+    }
+}
+
+/// A server can allow OPENDIR and refuse READDIR, so opening is no proof
+/// that a listing works: one READDIR is asked too. The end of the listing
+/// means an empty folder, which lists. The handle is closed either way.
+async fn check_listable(requests: &impl DirRequests, dir: &str) -> Result<(), SftpError> {
+    let handle = requests.opendir(dir).await.map_err(server_error)?;
+    let read = requests.readdir(&handle).await;
+    requests.close(&handle).await;
+    match read {
+        Err(error) if !is_eof(&error) => Err(server_error(error)),
+        _ => Ok(()),
+    }
+}
+
 /// Requests in flight, answered in the order they went out.
 type InFlight<T> = VecDeque<tokio::task::JoinHandle<T>>;
 
@@ -436,5 +470,92 @@ mod tests {
         let mut out = Vec::new();
         ssh_string(&mut out, "ab");
         assert_eq!(out, [0, 0, 0, 2, b'a', b'b']);
+    }
+
+    use std::sync::Mutex;
+
+    /// A server that answers as told, and records what it was asked.
+    struct Script {
+        open: Result<(), &'static str>,
+        read: Result<(), &'static str>,
+        eof: bool,
+        asked: Mutex<Vec<String>>,
+    }
+
+    fn refused(words: &str) -> RawError {
+        RawError::Status(russh_sftp::protocol::Status {
+            id: 1,
+            status_code: StatusCode::PermissionDenied,
+            error_message: words.to_owned(),
+            language_tag: String::new(),
+        })
+    }
+
+    #[allow(
+        clippy::unused_async_trait_impl,
+        reason = "the fake answers at once; the trait method is async"
+    )]
+    impl DirRequests for Script {
+        async fn opendir(&self, _dir: &str) -> Result<String, RawError> {
+            self.asked.lock().unwrap().push("opendir".into());
+            self.open.map(|()| "h".to_owned()).map_err(refused)
+        }
+
+        async fn readdir(&self, _handle: &str) -> Result<(), RawError> {
+            self.asked.lock().unwrap().push("readdir".into());
+            if self.eof {
+                return Err(RawError::Status(russh_sftp::protocol::Status {
+                    id: 2,
+                    status_code: StatusCode::Eof,
+                    error_message: String::new(),
+                    language_tag: String::new(),
+                }));
+            }
+            self.read.map_err(refused)
+        }
+
+        async fn close(&self, _handle: &str) {
+            self.asked.lock().unwrap().push("close".into());
+        }
+    }
+
+    fn script(open: Result<(), &'static str>, read: Result<(), &'static str>, eof: bool) -> Script {
+        Script {
+            open,
+            read,
+            eof,
+            asked: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_opens_but_cannot_be_read_is_not_listable() {
+        let server = script(Ok(()), Err("no readdir"), false);
+        let outcome = check_listable(&server, "/srv/a").await;
+        assert!(matches!(outcome, Err(SftpError::Server(why)) if why == "no readdir"));
+        // One of each, and the handle is closed after the refused read.
+        assert_eq!(
+            *server.asked.lock().unwrap(),
+            ["opendir", "readdir", "close"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_reads_or_is_empty_is_listable_and_a_refused_open_stops_at_once() {
+        let server = script(Ok(()), Ok(()), false);
+        assert!(check_listable(&server, "/srv/a").await.is_ok());
+        // The end of the listing is an empty folder.
+        let empty = script(Ok(()), Ok(()), true);
+        assert!(check_listable(&empty, "/srv/a").await.is_ok());
+        assert_eq!(
+            *empty.asked.lock().unwrap(),
+            ["opendir", "readdir", "close"]
+        );
+        let shut = script(Err("denied"), Ok(()), false);
+        assert!(matches!(
+            check_listable(&shut, "/srv/a").await,
+            Err(SftpError::Server(why)) if why == "denied"
+        ));
+        assert_eq!(*shut.asked.lock().unwrap(), ["opendir"]);
     }
 }

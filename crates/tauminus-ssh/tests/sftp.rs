@@ -211,6 +211,20 @@ async fn a_folder_opens_for_listing_only_when_the_account_may_read_it() {
 }
 
 #[tokio::test]
+async fn a_folder_the_server_opens_but_will_not_read_is_not_listable() {
+    // A server that allows OPENDIR and bans READDIR.
+    let Some(setup) = setup_with("internal-sftp -P readdir").await else {
+        return;
+    };
+    let open = setup.remote("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::create_dir(format!("{open}/d")).unwrap();
+    assert!(setup.sftp.open_dir(&open).await.is_err());
+    // A missing folder is refused at the open, as before.
+    assert!(setup.sftp.open_dir(&setup.remote("nothing")).await.is_err());
+}
+
+#[tokio::test]
 async fn files_are_listed_made_moved_and_changed() {
     let Some(setup) = setup().await else { return };
     let dir = setup.remote("tree");
