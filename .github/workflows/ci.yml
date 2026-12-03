@@ -124,6 +124,26 @@ jobs:
         # --workspace: the Test step's build, not a feature set of its own.
         run: cargo test --workspace --locked --test sk_agent --test sk_direct -- --ignored
 
+      # The guard helper against peers of another user (ADR 0045): a socket
+      # and a listener owned by another uid, and a client of another uid.
+      # The runner's passwordless sudo makes those users real.
+      - name: Guard helper against other users
+        if: runner.os == 'Linux'
+        run: cargo test -p tauminus-guard --locked --test cross_user -- --ignored
+
+      # The helper copied to hosts: static musl binaries on Linux, macOS
+      # binaries that load only libSystem, each under 3 MiB (ADR 0045).
+      - name: Guard helper binaries
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          else
+            rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          fi
+          cargo xtask guard-helper
+
       # v0.3 exit criterion: 1 GiB up and down over SFTP with matching
       # checksums. Release build, since debug crypto takes minutes; Unix
       # runners, where the test sshd runs.
