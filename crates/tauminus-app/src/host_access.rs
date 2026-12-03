@@ -257,7 +257,7 @@ impl SshHosts {
             Ok(_) | Err(SftpError::TooMany(_)) => {}
             Err(e) => return Err(sftp_problem(&e)),
         }
-        if path.family() == OsFamily::Posix {
+        if path.family() == OsFamily::Posix && shell_safe(path.as_str()) {
             // Listing needs read permission; a shell also needs search
             // permission to enter, which only `cd` proves. A host that
             // allows no commands (an SFTP-only account) skips this.
@@ -303,10 +303,33 @@ fn sftp_problem(error: &SftpError) -> FolderProblem {
     }
 }
 
-/// One argument for a POSIX shell, every login shell included (`sh`, bash,
-/// zsh, fish and tcsh read this the same).
+/// One argument as every common login shell reads it: `sh`, dash, bash,
+/// zsh, ksh, fish, csh and tcsh.
+///
+/// The text goes in single quotes, and the two characters some shells read
+/// inside single quotes leave them: a quote becomes `'\''` and a backslash
+/// `'\\'`. Fish reads `\\` and `\'` inside single quotes as escapes, so
+/// plain POSIX quoting lets a name ending in a backslash close the quote
+/// and run the rest as commands there. Outside quotes every one of these
+/// shells reads `\\` as a backslash and `\'` as a quote. A control
+/// character (a newline breaks a csh word) is refused by the callers.
 fn sh_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('\'');
+    for c in text.chars() {
+        match c {
+            '\'' => out.push_str("'\\''"),
+            '\\' => out.push_str("'\\\\'"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Whether `text` can go to a login shell as a word: no control character.
+fn shell_safe(text: &str) -> bool {
+    !text.chars().any(char::is_control)
 }
 
 /// Why an open did not give a channel.
@@ -523,7 +546,7 @@ impl SshHosts {
         run_command(
             &self.slots(&id, &connection),
             &connection,
-            &remote_command(request),
+            &remote_command(request)?,
             request.max_output,
             request.timeout,
         )
@@ -536,7 +559,9 @@ impl SshHosts {
 /// an exec channel merges into the output) is dropped. A removal rule
 /// ending in `*` removes the bare prefix name; the remote environment is the
 /// account's own, so this is not a defence against its owner.
-fn remote_command(request: &ExecRequest) -> String {
+///
+/// A word with a control character is refused: csh cannot quote a newline.
+fn remote_command(request: &ExecRequest) -> Result<String, ExecError> {
     let mut words: Vec<String> = vec!["env".to_owned()];
     for name in &request.env_remove {
         words.push("-u".to_owned());
@@ -546,8 +571,16 @@ fn remote_command(request: &ExecRequest) -> String {
         words.push(format!("{name}={value}"));
     }
     words.extend(request.argv.iter().cloned());
+    if !words.iter().all(|w| shell_safe(w)) {
+        return Err(ExecError::Spawn(
+            "an argument holds a control character, which a login shell may misread".to_owned(),
+        ));
+    }
     let quoted: Vec<String> = words.iter().map(|w| sh_quote(w)).collect();
-    format!("sh -c 'exec \"$@\" 2>/dev/null' sh {}", quoted.join(" "))
+    Ok(format!(
+        "sh -c 'exec \"$@\" 2>/dev/null' sh {}",
+        quoted.join(" ")
+    ))
 }
 
 impl HostFolders for SshHosts {

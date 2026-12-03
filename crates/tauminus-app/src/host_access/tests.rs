@@ -1171,3 +1171,184 @@ async fn a_live_only_lookup_finds_an_identity_login_while_the_vault_is_locked() 
     assert_eq!(r.connector.logins.load(Ordering::SeqCst), 1);
     assert!(!r.vault.status().await.unlocked);
 }
+
+/// How fish reads a line of words: inside single quotes `\\` and `\'` are
+/// escapes, outside them a backslash escapes the next character. Only what
+/// `sh_quote` writes is modelled; `None` when the quotes do not close.
+fn fish_words(line: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut chars = line.chars();
+    let mut quoted = false;
+    let mut started = false;
+    while let Some(c) = chars.next() {
+        match (quoted, c) {
+            (true, '\\') => match chars.next()? {
+                e @ ('\\' | '\'') => word.push(e),
+                other => {
+                    word.push('\\');
+                    word.push(other);
+                }
+            },
+            (true, '\'') => quoted = false,
+            (true, c) => word.push(c),
+            (false, '\'') => {
+                quoted = true;
+                started = true;
+            }
+            (false, '\\') => {
+                word.push(chars.next()?);
+                started = true;
+            }
+            (false, ' ') => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            // A `;` or anything else bare would be shell syntax.
+            (false, _) => return None,
+        }
+    }
+    if quoted {
+        return None;
+    }
+    if started {
+        words.push(word);
+    }
+    Some(words)
+}
+
+/// How a POSIX shell reads the same: nothing is special inside single quotes.
+fn posix_words(line: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut chars = line.chars();
+    let mut started = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                started = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => word.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                word.push(chars.next()?);
+                started = true;
+            }
+            ' ' => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    Some(words)
+}
+
+const HOSTILE: &[&str] = &[
+    "/srv/plain",
+    "/srv/with space",
+    "/srv/it's",
+    "/srv/ends\\",
+    "/srv/a\\'; touch /tmp/pwned #",
+    "/srv/x\\\\'y",
+    "/srv/$(id)`id`$HOME",
+    "/srv/glob*?[a]{b,c}",
+    "/srv/semi;amp&pipe|lt<gt>",
+    "/srv/\"double\"",
+    "/srv/bang!hist",
+    "/srv/caf\u{e9}",
+    "",
+];
+
+#[test]
+fn a_quoted_word_reads_back_the_same_in_posix_shells_and_fish() {
+    for text in HOSTILE {
+        let quoted = sh_quote(text);
+        let line = format!("{quoted} {quoted}");
+        let want = vec![(*text).to_owned(), (*text).to_owned()];
+        assert_eq!(posix_words(&line), Some(want.clone()), "sh: {text:?}");
+        assert_eq!(fish_words(&line), Some(want), "fish: {text:?}");
+    }
+}
+
+#[test]
+fn a_backslash_never_sits_inside_quotes_where_fish_would_read_it() {
+    for text in HOSTILE {
+        let quoted = sh_quote(text);
+        let mut inside = false;
+        for c in quoted.chars() {
+            if c == '\'' {
+                inside = !inside;
+            }
+            assert!(!(inside && c == '\\'), "{quoted}");
+        }
+    }
+}
+
+/// Every shell installed here prints each hostile word back unchanged.
+/// Shells that are not installed are skipped; sh is always there on POSIX.
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a plain test thread, not a runtime worker: blocking stalls nothing"
+)]
+fn installed_shells_read_each_quoted_word_back() {
+    let shells = ["sh", "dash", "bash", "zsh", "ksh", "fish", "tcsh", "csh"];
+    let mut ran = 0;
+    for shell in shells {
+        for text in HOSTILE {
+            let line = format!("printf '%s' {}", sh_quote(text));
+            let Ok(out) = std::process::Command::new(shell)
+                .arg("-c")
+                .arg(&line)
+                .env_remove("ENV")
+                .output()
+            else {
+                break;
+            };
+            ran += 1;
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                *text,
+                "{shell}: {line}"
+            );
+        }
+    }
+    assert!(ran >= HOSTILE.len(), "no shell ran");
+}
+
+#[tokio::test]
+async fn a_command_word_with_a_control_character_is_refused_before_it_is_sent() {
+    let r = rig();
+    let run = r
+        .hosts
+        .run(&r.web, ExecRequest::new(vec!["echo".into(), "a\nb".into()]))
+        .await;
+    assert!(matches!(run, Err(ExecError::Spawn(m)) if m.contains("control")));
+    assert!(r.conn.commands.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_path_ending_in_a_backslash_stays_one_word_in_the_enter_check() {
+    let r = rig();
+    r.dir("/srv/a\\");
+    r.reply("cd --", Reply::Out("", 0));
+    r.hosts
+        .probe(&r.web, &path(OsFamily::Posix, "/srv/a\\"))
+        .await
+        .unwrap();
+    let commands = r.conn.commands.lock().unwrap().clone();
+    assert_eq!(commands[0], r#"sh -c 'cd -- "$1" && pwd' sh '/srv/a'\\''"#);
+}
