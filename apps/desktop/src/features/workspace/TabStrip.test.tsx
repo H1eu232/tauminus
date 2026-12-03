@@ -739,7 +739,9 @@ describe("TabStrip", () => {
   });
 });
 
-const newTabButton = () => page.getByRole("button", { name: "New tab" });
+// The strip's button carries the label; the empty project view has its own
+// "New tab" button with that text, so match the label only.
+const newTabButton = () => page.getByLabelText("New tab", { exact: true });
 const launcher = () => document.querySelector<HTMLElement>('[role="menu"]');
 /** A launcher row's name: its label, without the reason or hint beside it. */
 const rowName = (row: Element | null) =>
