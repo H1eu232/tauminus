@@ -307,4 +307,42 @@ describe("ProjectsStore", () => {
         .map((p) => p.name),
     ).toEqual(["A", "B"]);
   });
+
+  it("lists a project it adds, renames or moves at once, over a load still in flight", async () => {
+    const projects = fakeProjects({
+      home: "/home/me",
+      folders: [
+        { host: null, path: "/home/me" },
+        { host: null, path: "/srv/a" },
+        { host: null, path: "/srv/b" },
+      ],
+    });
+    let answer: ((list: ProjectView[]) => void) | undefined;
+    const store = new ProjectsStore({
+      ...projects,
+      list: () => new Promise((resolve) => (answer = resolve)),
+    });
+    const stale = store.load();
+    const { added } = await store.add({ host: null, path: "/srv/a" });
+    answer?.(named("stale"));
+    await stale;
+    const names = () => store.getSnapshot().projects.map((p) => p.name);
+    expect(store.getSnapshot().status).toBe("ready");
+    expect(names()).toEqual(["Home", "a"]);
+    await store.rename(added.id, "api");
+    expect(names()).toEqual(["Home", "api"]);
+    await store.setPath(added.id, "/srv/b");
+    expect(store.getSnapshot().projects.find((p) => p.id === added.id)?.path).toBe("/srv/b");
+  });
+
+  it("refuses changes and folder lookups without a client", async () => {
+    const store = new ProjectsStore();
+    await expect(store.add({ host: null, path: "/srv" })).rejects.toThrow(
+      "Project storage is unavailable",
+    );
+    await expect(store.browse(null, null)).rejects.toThrow("Project storage is unavailable");
+    await expect(store.checkPath({ kind: "host" }, "/srv")).rejects.toThrow(
+      "Project storage is unavailable",
+    );
+  });
 });

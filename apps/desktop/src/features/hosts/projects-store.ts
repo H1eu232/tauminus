@@ -5,7 +5,17 @@
 // the backend lists them. Without a client, or while the list cannot be
 // read, This computer still shows Home, so its tabs stay in reach.
 
-import type { ProjectCheck, ProjectMoveTarget, ProjectView, ProjectsClient } from "@/ipc/index.ts";
+import type {
+  AddedProjectView,
+  BrowseView,
+  CheckFor,
+  PathCheckView,
+  ProjectAddInput,
+  ProjectCheck,
+  ProjectMoveTarget,
+  ProjectView,
+  ProjectsClient,
+} from "@/ipc/index.ts";
 import { HOME_PROJECT } from "@/features/workspace/workspace.ts";
 
 import type { MoveOutcome } from "./reorder.ts";
@@ -80,8 +90,40 @@ export class ProjectsStore {
   }
 
   async remove(id: string): Promise<void> {
+    this.#landed(await this.#needClient().remove(id));
+  }
+
+  /** Adds a project after the backend checked its folder; lists it at once. */
+  async add(input: ProjectAddInput): Promise<AddedProjectView> {
+    const added = await this.#needClient().add(input);
+    this.#landed(added.projects);
+    return added;
+  }
+
+  async rename(id: string, name: string): Promise<void> {
+    this.#landed(await this.#needClient().rename(id, name));
+  }
+
+  /** Open tabs keep their folder: only the project's path changes. */
+  async setPath(id: string, path: string): Promise<void> {
+    this.#landed(await this.#needClient().setPath(id, path));
+  }
+
+  async browse(host: string | null, path: string | null): Promise<BrowseView> {
+    return this.#needClient().browse(host, path);
+  }
+
+  async checkPath(target: CheckFor, path: string): Promise<PathCheckView> {
+    return this.#needClient().checkPath(target, path);
+  }
+
+  #needClient(): ProjectsClient {
     if (!this.#client) throw new Error("Project storage is unavailable");
-    const projects = await this.#client.remove(id);
+    return this.#client;
+  }
+
+  /** A list a change returned wins over any load still in flight. */
+  #landed(projects: readonly ProjectView[]): void {
     this.#loads++;
     this.#set({ status: "ready", projects });
   }
