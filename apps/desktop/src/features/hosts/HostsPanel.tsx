@@ -439,9 +439,13 @@ export function HostsPanel({
         renderHostMenu={(host, props) => (
           <HostMenu shell={shell} host={host} items={hostMenuEntries} menu={props} />
         )}
-        renderHostStatus={(host) =>
+        renderHostStatus={(host, descriptionId) =>
           shell.hostLinks && host.saved?.protocol === "ssh" ? (
-            <HostLinkStatus client={shell.hostLinks} id={host.saved.id} />
+            <HostLinkStatus
+              client={shell.hostLinks}
+              id={host.saved.id}
+              descriptionId={descriptionId}
+            />
           ) : undefined
         }
         renderProjectMenu={(project, host, props) => (

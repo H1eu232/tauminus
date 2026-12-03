@@ -21,16 +21,26 @@ export function useHostLink(
   return snapshot?.id === id ? snapshot?.view : undefined;
 }
 
-export function HostLinkStatus({ client, id }: { client: HostLinkClient; id: string }) {
+export function HostLinkStatus({
+  client,
+  id,
+  descriptionId,
+}: {
+  client: HostLinkClient;
+  id: string;
+  descriptionId: string;
+}) {
   const link = useHostLink(client, id);
   const label = describeLink(link);
   return (
-    <output
-      aria-label={label}
+    <span
+      id={descriptionId}
       data-tip={label}
       data-status={link?.kind ?? "unknown"}
       className={`size-1.5 shrink-0 rounded-full ${tone(link)}`}
-    />
+    >
+      <span className="tm-sr">{label}</span>
+    </span>
   );
 }
 

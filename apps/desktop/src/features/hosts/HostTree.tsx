@@ -134,7 +134,7 @@ export interface HostTreeProps {
   /** A reveal asked for a tab that has no row. */
   onRevealMissed?: (tabId: string) => void;
   renderHostMenu: (host: HostNode, menu: MenuPresentation) => ReactNode;
-  renderHostStatus?: (host: HostNode) => ReactNode;
+  renderHostStatus?: (host: HostNode, descriptionId: string) => ReactNode;
   renderProjectMenu?: (project: ProjectView, host: HostNode, menu: MenuPresentation) => ReactNode;
   renderTabMenu?: (tabId: string, menu: MenuPresentation, rename: () => void) => ReactNode;
   onRenameTab?: (id: string, name: string, unchanged: boolean) => void;
@@ -377,21 +377,27 @@ export function HostTree({
       onKeyDown,
     };
     switch (row.kind) {
-      case "host":
+      case "host": {
+        const statusId = `${noteId}-status`;
+        const status = renderHostStatus?.(row.host, statusId);
         items.push(
           <HostRow
             key={row.key}
             {...common}
             row={row}
-            description={row.host.gone && note(`${noteId}-gone`, row.host.gone)}
+            description={describedBy(
+              row.host.gone && note(`${noteId}-gone`, row.host.gone),
+              status ? statusId : undefined,
+            )}
             localOs={localOs}
             addProject={addProject}
             menu={renderHostMenu}
-            status={renderHostStatus?.(row.host)}
+            status={status}
             onToggle={() => tree.toggle(row.key)}
           />,
         );
         break;
+      }
       case "project": {
         // Marks say what a closed tab list holds; an open one shows it.
         const herdr = !row.open && row.project.origin.kind === "herdr";

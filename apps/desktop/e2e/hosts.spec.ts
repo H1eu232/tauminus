@@ -68,6 +68,10 @@ test.describe("saved hosts", () => {
     await Promise.all(
       ["prompt", "kbd", "changed"].map((name) => expect(frame(page).host(name)).toBeVisible()),
     );
+    const prompt = frame(page).host("prompt");
+    await prompt.focus();
+    await expect(prompt).toBeFocused();
+    await expect(prompt).toHaveAccessibleDescription("Host connection status unknown");
     await expect(sidebar(page)).not.toContainText("No saved hosts yet.");
   });
 
