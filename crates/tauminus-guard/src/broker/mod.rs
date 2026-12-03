@@ -41,7 +41,7 @@ use crate::reason::Reason;
 use crate::spool::{Batch, Spool};
 use crate::sys;
 use crate::wire::{
-    self, DESKTOP_FRAME, FrameError, FromDesktop, HelperId, Key, PROTOCOL, Reply, Request,
+    self, Choice, DESKTOP_FRAME, FrameError, FromDesktop, HelperId, Key, PROTOCOL, Reply, Request,
     SOCKET_FRAME, ToDesktop,
 };
 
@@ -222,8 +222,22 @@ pub(crate) fn run(socket: &Path) -> i32 {
         events,
         exe,
         helper,
+        link_lost: false,
     };
     runtime.run(&inbox)
+}
+
+/// The verdict a client gets. Once a frame to the desktop was lost, an allow
+/// becomes `check-failed`: the core queues a call's record before its
+/// verdict, so an allow is given only when its record was queued.
+fn after_loss(reply: Reply, link_lost: bool) -> Reply {
+    match reply {
+        Reply::Verdict {
+            decision: Choice::Allow,
+            ..
+        } if link_lost => Reply::deny(Reason::CheckFailed),
+        reply @ Reply::Verdict { .. } => reply,
+    }
 }
 
 /// Creates the socket's folder and the one above with mode 0700 when
@@ -249,6 +263,9 @@ struct Runtime {
     events: SyncSender<Event>,
     exe: Option<PathBuf>,
     helper: Option<HelperId>,
+    /// A frame to the desktop could not be queued, so the broker is ending
+    /// and no `call` record of a later verdict would reach the desktop.
+    link_lost: bool,
 }
 
 impl Runtime {
@@ -351,15 +368,17 @@ impl Runtime {
             for output in outputs {
                 match output {
                     Output::Desktop(frame) => {
-                        let pushed = wire::encode(&frame, DESKTOP_FRAME)
-                            .is_some_and(|bytes| self.outbox.push(bytes));
+                        let pushed = !self.link_lost
+                            && wire::encode(&frame, DESKTOP_FRAME)
+                                .is_some_and(|bytes| self.outbox.push(bytes));
                         if !pushed {
+                            self.link_lost = true;
                             self.core.exit(Exit::Error("queue-full"));
                         }
                     }
                     Output::Reply(conn, reply) => {
                         if let Some(sender) = self.replies.remove(&conn) {
-                            let _ = sender.try_send(reply);
+                            let _ = sender.try_send(after_loss(reply, self.link_lost));
                         }
                     }
                     Output::Evaluate {
@@ -528,6 +547,10 @@ fn spawn_acceptor(listener: UnixListener, events: SyncSender<Event>) {
         let mut next: ConnId = 1;
         for stream in listener.incoming() {
             let Ok(stream) = stream else {
+                // Out of descriptors: wait for some to close rather than
+                // spin on the same error.
+                #[expect(clippy::disallowed_methods, reason = "no async runtime in the helper")]
+                thread::sleep(Duration::from_millis(50));
                 continue;
             };
             // A peer of another user is closed unread.
@@ -724,6 +747,17 @@ impl Outbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn after_a_lost_frame_an_allow_becomes_a_deny() {
+        assert_eq!(after_loss(Reply::allow(), false), Reply::allow());
+        assert_eq!(
+            after_loss(Reply::allow(), true),
+            Reply::deny(Reason::CheckFailed)
+        );
+        let deny = Reply::deny(Reason::DeniedByUser);
+        assert_eq!(after_loss(deny.clone(), true), deny);
+    }
 
     #[test]
     fn paths_name_the_lock_and_spool_from_the_socket() {

@@ -207,6 +207,33 @@ fn a_clean_command_is_allowed_with_no_round_trip() {
     assert_eq!(records(&outputs), [(Outcome::Allowed, "")]);
 }
 
+/// The position of the first output that matches.
+fn position(outputs: &[Output], what: impl Fn(&Output) -> bool) -> usize {
+    outputs.iter().position(what).expect("no such output")
+}
+
+#[test]
+fn every_record_goes_out_before_its_verdict() {
+    let mut rig = Rig::new();
+    let is_record = |o: &Output| matches!(o, Output::Desktop(ToDesktop::Call { .. }));
+    let (conn, outputs) = rig.call(CLEAN);
+    let is_reply = |o: &Output| matches!(o, Output::Reply(c, _) if *c == conn);
+    assert!(position(&outputs, is_record) < position(&outputs, is_reply));
+
+    let (conn, id) = rig.hold();
+    let outputs = rig.desktop(FromDesktop::Answer {
+        id: Num(id),
+        revision: Num(1),
+        decision: Choice::Allow,
+    });
+    let is_reply = |o: &Output| matches!(o, Output::Reply(c, _) if *c == conn);
+    assert!(position(&outputs, is_record) < position(&outputs, is_reply));
+
+    let (conn, outputs) = rig.request(check(&key(9), CLEAN));
+    let is_reply = |o: &Output| matches!(o, Output::Reply(c, _) if *c == conn);
+    assert!(position(&outputs, is_record) < position(&outputs, is_reply));
+}
+
 #[test]
 fn a_flagged_command_waits_for_an_answer_with_its_id_and_revision() {
     let mut rig = Rig::new();

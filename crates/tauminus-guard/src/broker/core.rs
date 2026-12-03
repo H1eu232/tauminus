@@ -580,9 +580,9 @@ impl Core {
     }
 
     /// Ends call `id`: allows it when `reason` is `None`, denies it
-    /// otherwise. Sends the verdict (unless its client is gone), the
-    /// `cancelled` frame for a held call that was not allowed, and the
-    /// `call` record.
+    /// otherwise. Sends the `cancelled` frame for a held call that was not
+    /// allowed, the `call` record, then the verdict unless its client is
+    /// gone.
     fn end(&mut self, id: u64, reason: Option<Reason>) {
         let Some(call) = self.calls.remove(&id) else {
             return;
@@ -598,16 +598,14 @@ impl Core {
             State::Held { .. } => self.held -= 1,
         }
         let was_held = matches!(call.state, State::Held { .. });
-        if reason != Some(Reason::ClientGone) {
-            let reply = reason.map_or_else(Reply::allow, Reply::deny);
-            self.out.push(Output::Reply(call.conn, reply));
-        }
         if was_held && let Some(reason) = reason {
             self.out.push(Output::Desktop(ToDesktop::Cancelled {
                 id,
                 reason: reason.id(),
             }));
         }
+        // The record goes out before the verdict, so the runtime can turn
+        // an allow into a deny when the record could not be queued.
         self.out.push(Output::Desktop(ToDesktop::Call {
             call: fields(id, &call),
             outcome: if reason.is_none() {
@@ -617,6 +615,10 @@ impl Core {
             },
             reason: reason.map_or("", Reason::id),
         }));
+        if reason != Some(Reason::ClientGone) {
+            let reply = reason.map_or_else(Reply::allow, Reply::deny);
+            self.out.push(Output::Reply(call.conn, reply));
+        }
     }
 
     fn unqueue(&mut self, agent: &Key, id: u64) {

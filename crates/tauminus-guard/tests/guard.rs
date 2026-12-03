@@ -20,6 +20,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -84,6 +85,9 @@ struct Broker {
     spool: PathBuf,
     home: PathBuf,
     beating: Arc<Mutex<bool>>,
+    /// While set, the desktop's end stops reading the broker's stdout after
+    /// the frame it is reading.
+    paused: Arc<AtomicBool>,
 }
 
 impl Broker {
@@ -106,8 +110,16 @@ impl Broker {
             .unwrap();
         let mut stdout = child.stdout.take().unwrap();
         let (send, frames) = mpsc::channel();
+        let paused = Arc::new(AtomicBool::new(false));
+        let reader_paused = Arc::clone(&paused);
         thread::spawn(move || {
-            while let Some(value) = read_frame(&mut stdout) {
+            loop {
+                while reader_paused.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let Some(value) = read_frame(&mut stdout) else {
+                    return;
+                };
                 if send.send(value).is_err() {
                     return;
                 }
@@ -124,6 +136,7 @@ impl Broker {
             spool,
             home,
             beating: Arc::new(Mutex::new(false)),
+            paused,
         };
         broker.send(&json!({"type": "hello", "protocol": 1}));
         let hello = broker.expect("hello");
@@ -370,6 +383,43 @@ fn a_flagged_command_waits_for_its_answer() {
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr(&output).starts_with("denied-by-user: "));
     broker.finish();
+}
+
+#[test]
+fn no_allow_is_given_without_its_record_queued_for_the_desktop() {
+    let broker = Broker::start(1);
+    broker.beat();
+    broker.paused.store(true, Ordering::Release);
+    // A heartbeat answer lands on the reader's current read; after it, the
+    // broker's stdout fills its pipe and then its outbound queue.
+    thread::sleep(Duration::from_millis(1500));
+    // Only call records fill the queue from here; the loss deadline is 15 s.
+    broker.stop_beating();
+    let command = format!("echo {}", "a".repeat(60_000));
+    let mut allowed = 0;
+    let mut denied = None;
+    for _ in 0..200 {
+        let output = broker.check(1, &command).wait_with_output().unwrap();
+        if output.status.code() == Some(0) {
+            allowed += 1;
+        } else {
+            denied = Some(stderr(&output));
+            break;
+        }
+    }
+    // The queue holds 64 frames, so the run must end in a deny.
+    let denied = denied.expect("the queue never filled");
+    assert!(denied.starts_with("check-failed: "), "{denied}");
+    // Resume within the broker's 1 s drain at exit and count the records.
+    broker.paused.store(false, Ordering::Release);
+    let records = broker
+        .drain(Duration::from_secs(3))
+        .into_iter()
+        .filter(|frame| frame["type"] == "call" && frame["outcome"] == "allowed")
+        .count();
+    assert_eq!(records, allowed);
+    let (output, _dir) = broker.finish();
+    assert_eq!(output.status.code(), Some(1));
 }
 
 #[test]
