@@ -349,14 +349,14 @@ fn manage_projects<R: tauri::Runtime>(
     home: Option<&std::path::Path>,
     connections: Arc<tauminus_app::Connections>,
     vault: Arc<Vault>,
-) {
+) -> Option<Arc<tauminus_app::SshHosts>> {
     let hosts = match &*app.state::<hosts::Hosts>() {
         hosts::Hosts::Ready(book) => Arc::clone(book),
         hosts::Hosts::Unavailable(reason) => {
             app.manage(projects::ProjectsState::Unavailable(format!(
                 "the saved hosts could not be read: {reason}"
             )));
-            return;
+            return None;
         }
     };
     let family = if cfg!(windows) {
@@ -381,9 +381,10 @@ fn manage_projects<R: tauri::Runtime>(
         },
         gate: app.state::<sync::Gate>().inner().clone(),
     });
+    let saved = Arc::new(tauminus_app::SshHosts::new(logins, connections));
     let access = Arc::new(tauminus_app::Routed {
         local: Arc::new(LocalHost::new()),
-        saved: Arc::new(tauminus_app::SshHosts::new(logins, connections)),
+        saved: Arc::clone(&saved),
     });
     let opened = tauri::async_runtime::block_on(tauminus_app::Projects::open(
         store,
@@ -400,6 +401,7 @@ fn manage_projects<R: tauri::Runtime>(
             projects::ProjectsState::Unavailable(e.to_string())
         }
     });
+    Some(saved)
 }
 
 /// Builds every adapter and use case and hands them to Tauri as state. The
@@ -500,14 +502,14 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     remove_retired_ai_settings(&config_dir);
     manage_sync(app, &vault, &config_dir, trust);
     // After sync: a project command checks the review list as it logs in.
-    manage_projects(
+    let saved_access = manage_projects(
         app,
         &config_dir,
         home.as_deref(),
         Arc::clone(&connections),
         Arc::clone(&vault),
     );
-    host_links::manage(app, connections, Arc::clone(&vault));
+    host_links::manage(app, connections, Arc::clone(&vault), saved_access);
     app.manage(vault);
     let local = ssh::local_user().unwrap_or_default();
     app.manage(hosts::SshConfig(

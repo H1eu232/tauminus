@@ -352,6 +352,19 @@ async fn open_sftp(
     .map_err(OpenFailure::text)
 }
 
+struct ExecStream {
+    stream: TerminalStream,
+    complete: bool,
+}
+
+impl Drop for ExecStream {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.stream.terminator.kill();
+        }
+    }
+}
+
 /// Runs `command` on a channel with no PTY and collects its output to the
 /// cap, ending at exit, the deadline, or the connection's loss.
 async fn run_command(
@@ -365,7 +378,7 @@ async fn run_command(
     let command = command.to_owned();
     // Open the channel, then run the command only if the caller still
     // waits; a channel that arrives late is closed with nothing sent.
-    let mut stream = open_owned(
+    let stream = open_owned(
         slots,
         async move { conn.open_session().await },
         move |channel: Box<dyn ControlChannel>, cancelled| {
@@ -398,9 +411,13 @@ async fn run_command(
         OpenFailure::Busy => ExecError::Unreachable(e.text()),
         OpenFailure::Failed(why) => ExecError::Spawn(why),
     })?;
+    let mut stream = ExecStream {
+        stream,
+        complete: false,
+    };
     let mut bytes = Vec::new();
     let read = async {
-        while let Some(event) = stream.events.recv().await {
+        while let Some(event) = stream.stream.events.recv().await {
             match event {
                 TerminalEvent::Output(chunk) => {
                     let room = cap.saturating_sub(bytes.len());
@@ -423,20 +440,18 @@ async fn run_command(
     let outcome = tokio::time::timeout(timeout, read).await;
     match outcome {
         Ok(Ok((code, truncated))) => {
-            if truncated {
-                stream.terminator.kill();
-            }
+            stream.complete = !truncated;
             Ok(ExecOutput {
                 code,
                 stdout: bytes,
                 truncated,
             })
         }
-        Ok(Err(e)) => Err(e),
-        Err(_) => {
-            stream.terminator.kill();
-            Err(ExecError::TimedOut)
+        Ok(Err(e)) => {
+            stream.complete = true;
+            Err(e)
         }
+        Err(_) => Err(ExecError::TimedOut),
     }
 }
 
@@ -586,3 +601,5 @@ impl<L: HostFolders, S: HostFolders> HostFolders for Routed<L, S> {
 
 #[cfg(test)]
 mod tests;
+
+mod tmux_scan;

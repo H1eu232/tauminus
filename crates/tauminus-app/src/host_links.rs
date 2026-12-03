@@ -10,8 +10,8 @@ use std::hash::BuildHasher as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tauminus_domain::HostId;
 use tauminus_domain::reconnect::{Failure, Ladder, Retry};
+use tauminus_domain::{HostId, SessionKey};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep, timeout};
 
@@ -23,14 +23,36 @@ const SILENCE: Duration = Duration::from_secs(5);
 const ANSWER: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TmuxSessionIdentity {
+    pub key: SessionKey,
+    pub created_seconds: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TmuxSessionScan {
+    NotRunning,
+    Sessions(Vec<TmuxSessionIdentity>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncompleteState {
+    pub reason: String,
+    pub tmux: Option<Arc<TmuxSessionScan>>,
+}
+
+impl From<String> for IncompleteState {
+    fn from(reason: String) -> Self {
+        Self { reason, tmux: None }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkStatus {
     Idle,
     Connecting,
     Syncing,
     Connected,
-    StateUnavailable {
-        reason: String,
-    },
+    StateUnavailable(IncompleteState),
     Reconnecting {
         attempt: u32,
         retry_at_ms: u64,
@@ -102,8 +124,8 @@ pub trait LinkSource: Send + Sync + 'static {
     fn refresh<'a>(
         &'a self,
         host: &'a HostId,
-        connection: &'a dyn SshConnection,
-    ) -> BoxFuture<'a, Result<(), String>>;
+        connection: &'a Arc<dyn SshConnection>,
+    ) -> BoxFuture<'a, Result<(), IncompleteState>>;
 }
 
 pub(crate) struct AuthorizationEdit(watch::Sender<u64>);
@@ -278,7 +300,7 @@ impl HostLinks {
 
 enum Progress {
     Dialed(Result<Arc<dyn SshConnection>, LinkFailure>),
-    Refreshed(Result<(), String>),
+    Refreshed(Result<(), IncompleteState>),
     Retry,
 }
 
@@ -345,17 +367,24 @@ impl Worker {
                         reason: "The SSH link stopped answering".into(),
                     });
                 },
-                progress = &mut self.work => match progress {
-                    Progress::Dialed(Ok(lease)) => self.refresh(lease),
-                    Progress::Dialed(Err(error)) => self.failed(error),
-                    Progress::Refreshed(result) => {
-                        self.work = Box::pin(pending());
-                        self.status.send_replace(match result {
-                            Ok(()) => LinkStatus::Connected,
-                            Err(reason) => LinkStatus::StateUnavailable { reason },
-                        });
-                    },
-                    Progress::Retry => self.begin(None),
+                progress = &mut self.work => {
+                    let active = active.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !*active { break; }
+                    match progress {
+                        Progress::Dialed(Ok(lease)) => self.refresh(lease),
+                        Progress::Dialed(Err(error)) => self.failed(error),
+                        Progress::Refreshed(result) => {
+                            self.work = Box::pin(pending());
+                            let _revision = revisions.borrow();
+                            if matches!(revisions.has_changed(), Ok(false)) {
+                                self.status.send_replace(match result {
+                                    Ok(()) => LinkStatus::Connected,
+                                    Err(state) => LinkStatus::StateUnavailable(state),
+                                });
+                            }
+                        },
+                        Progress::Retry => self.begin(None),
+                    }
                 },
             }
         }
@@ -452,10 +481,12 @@ impl Worker {
         let host = self.host.clone();
         self.work = Box::pin(async move {
             Progress::Refreshed(
-                timeout(FIRST_DATA, source.refresh(&host, lease.as_ref()))
+                timeout(FIRST_DATA, source.refresh(&host, &lease))
                     .await
                     .unwrap_or_else(|_| {
-                        Err("Current host state did not arrive within 60 seconds".into())
+                        Err("Current host state did not arrive within 60 seconds"
+                            .to_owned()
+                            .into())
                     }),
             )
         });

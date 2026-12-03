@@ -30,6 +30,7 @@ enum Snapshot {
     Pending,
     Fresh,
     Unavailable,
+    TmuxObserved,
 }
 
 #[derive(Clone)]
@@ -89,8 +90,8 @@ impl LinkSource for Source {
     fn refresh<'a>(
         &'a self,
         _host: &'a HostId,
-        _connection: &'a dyn SshConnection,
-    ) -> BoxFuture<'a, Result<(), String>> {
+        _connection: &'a Arc<dyn SshConnection>,
+    ) -> BoxFuture<'a, Result<(), IncompleteState>> {
         let mut snapshot = self.snapshot.subscribe();
         Box::pin(async move {
             match *snapshot
@@ -99,7 +100,11 @@ impl LinkSource for Source {
                 .unwrap()
             {
                 Snapshot::Fresh => Ok(()),
-                Snapshot::Unavailable => Err(UNAVAILABLE.into()),
+                Snapshot::Unavailable => Err(UNAVAILABLE.to_owned().into()),
+                Snapshot::TmuxObserved => Err(IncompleteState {
+                    reason: UNAVAILABLE.into(),
+                    tmux: Some(Arc::new(TmuxSessionScan::NotRunning)),
+                }),
                 Snapshot::Pending => unreachable!(),
             }
         })
@@ -430,11 +435,9 @@ async fn only_a_successful_refresh_publishes_connected() {
     assert_eq!(*second.borrow(), LinkStatus::Syncing);
     rig.source.snapshot.send_replace(Snapshot::Unavailable);
     assert_eq!(
-        rig.wait_for(|status| matches!(status, LinkStatus::StateUnavailable { .. }))
+        rig.wait_for(|status| matches!(status, LinkStatus::StateUnavailable(_)))
             .await,
-        LinkStatus::StateUnavailable {
-            reason: UNAVAILABLE.into()
-        }
+        LinkStatus::StateUnavailable(UNAVAILABLE.to_owned().into())
     );
     let held = rig.newest();
     assert!(held.is_open());
@@ -446,6 +449,27 @@ async fn only_a_successful_refresh_publishes_connected() {
     assert_eq!(*second.borrow_and_update(), LinkStatus::Connected);
     assert_eq!(rig.targets(), [ADDRESS]);
     assert!(held.is_open());
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirmed_tmux_state_stays_partial_and_is_retired_when_the_lease_dies() {
+    let mut rig = Rig::new(Snapshot::TmuxObserved);
+    rig.reconnect().await;
+    let status = rig
+        .wait_for(|status| matches!(status, LinkStatus::StateUnavailable(_)))
+        .await;
+    let LinkStatus::StateUnavailable(state) = status else {
+        panic!("expected partial state");
+    };
+    assert_eq!(state.tmux.as_deref(), Some(&TmuxSessionScan::NotRunning));
+    rig.source.snapshot.send_replace(Snapshot::Pending);
+    rig.newest().disconnect();
+    rig.wait_for(|status| matches!(status, LinkStatus::Reconnecting { .. }))
+        .await;
+    assert!(matches!(
+        *rig.status.borrow(),
+        LinkStatus::Reconnecting { .. }
+    ));
 }
 
 #[tokio::test(start_paused = true)]

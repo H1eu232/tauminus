@@ -711,6 +711,86 @@ async fn a_command_runs_as_one_quoted_line_without_stderr() {
 }
 
 #[tokio::test]
+async fn tmux_state_uses_the_exact_lease_and_its_existing_open_slots() {
+    use crate::host_links::TmuxSessionScan;
+
+    let r = rig_with(true);
+    let host = HostId::parse("web").unwrap();
+    let lease = r.dyn_conn();
+    let full = r
+        .slots()
+        .try_acquire_many_owned(u32::try_from(OPENS_PER_HOST).unwrap())
+        .unwrap();
+    assert!(matches!(
+        r.hosts.scan_tmux(&host, &lease).await,
+        Err(ExecError::Unreachable(_))
+    ));
+    assert!(r.conn.commands.lock().unwrap().is_empty());
+    drop(full);
+
+    r.reply("list-sessions", Reply::Out("123 456 $0 789\n", 0));
+    let scan = r.hosts.scan_tmux(&host, &lease).await.unwrap();
+    assert!(
+        matches!(scan, TmuxSessionScan::Sessions(sessions) if sessions.len() == 1 && sessions[0].created_seconds == 789)
+    );
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 0);
+    let commands = r.conn.commands.lock().unwrap();
+    let [command] = commands.as_slice() else {
+        panic!("expected one read-only command");
+    };
+    assert!(command.contains("'LC_ALL=C'"));
+    assert!(command.contains(
+        "'-u' 'TMUX' '-u' 'TMUX_PANE' '-u' 'HC_SESSION' '-u' 'HC_SOCKET' '-u' 'HC_TERMINAL_ID'"
+    ));
+    assert!(command.contains("tmux -S \"${TMUX_TMPDIR:-/tmp}/tmux-$uid/default\""));
+    assert!(command.contains("'list-sessions' '-F'"));
+    assert!(command.contains("2>&1"));
+}
+
+#[tokio::test]
+async fn tmux_state_checks_the_supplied_connections_os_instead_of_a_host_cache() {
+    let r = rig();
+    let host = HostId::parse("web").unwrap();
+    r.hosts
+        .families
+        .lock()
+        .unwrap()
+        .insert(host.clone(), OsFamily::Posix);
+    *r.conn.sftp.home.lock().unwrap() = "/C:/Users/ops".into();
+    assert!(matches!(
+        r.hosts.scan_tmux(&host, &r.dyn_conn()).await,
+        Err(ExecError::Spawn(reason)) if reason.contains("Windows")
+    ));
+    assert!(r.conn.commands.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn dropping_a_tmux_state_read_terminates_the_owned_channel() {
+    let r = rig();
+    r.reply("list-sessions", Reply::Hang);
+    let host = HostId::parse("web").unwrap();
+    let lease = r.dyn_conn();
+    let reader = tokio::spawn(async move { r.hosts.scan_tmux(&host, &lease).await });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while r.conn.commands.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    reader.abort();
+    assert!(reader.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while r.conn.kills.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(r.conn.kills.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn output_is_capped_a_lost_link_reported_and_a_hang_times_out() {
     let r = rig();
     r.reply("big", Reply::Out("0123456789", 0));

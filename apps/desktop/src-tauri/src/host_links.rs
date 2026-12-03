@@ -7,10 +7,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Serialize;
 use specta::Type;
-use tauminus_app::host_links::{HostLinks, LinkFailure, LinkSource, LinkStatus};
+use tauminus_app::host_links::{
+    HostLinks, IncompleteState, LinkFailure, LinkSource, LinkStatus, TmuxSessionScan,
+};
 use tauminus_app::ports::{BoxFuture, SshConnection};
 use tauminus_app::vault::{Vault, VaultError};
-use tauminus_app::{Connections, HostBook, Login, LoginError};
+use tauminus_app::{Connections, HostBook, Login, LoginError, SshHosts};
 use tauminus_domain::reconnect::Failure;
 use tauminus_domain::{HostId, Inventory, Protocol, UserName};
 use tauri::{Manager, State, ipc::Channel};
@@ -106,6 +108,7 @@ struct SavedSource {
     vault: Arc<Vault>,
     gate: sync::Gate,
     user: Option<UserName>,
+    access: Option<Arc<SshHosts>>,
 }
 
 impl SavedSource {
@@ -160,11 +163,60 @@ impl LinkSource for SavedSource {
 
     fn refresh<'a>(
         &'a self,
-        _host: &'a HostId,
-        _connection: &'a dyn SshConnection,
-    ) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async {
-            Err("Current runtime inventory, sessions, and journal position are unavailable".into())
+        host: &'a HostId,
+        connection: &'a Arc<dyn SshConnection>,
+    ) -> BoxFuture<'a, Result<(), IncompleteState>> {
+        Box::pin(async move {
+            let Some(access) = &self.access else {
+                return Err("Remote session scanning is unavailable".to_owned().into());
+            };
+            let identity = self
+                .hosts
+                .identity(host)
+                .await
+                .map_err(|error| error.to_string())?;
+            let revisions = self.gate.sign_in_changes(host, identity.as_ref());
+            let current = || {
+                revisions.iter().all(|revision| {
+                    let value = revision.borrow();
+                    value.is_multiple_of(2) && matches!(revision.has_changed(), Ok(false))
+                })
+            };
+            self.gate
+                .check_in(&self.hosts, host)
+                .await
+                .map_err(|error| error.message)?;
+            if !current() {
+                return Err("Saved host authorization changed during refresh"
+                    .to_owned()
+                    .into());
+            }
+            let tmux = access
+                .scan_tmux(host, connection)
+                .await
+                .map_err(|error| error.to_string())?;
+            self.gate
+                .check_in(&self.hosts, host)
+                .await
+                .map_err(|error| error.message)?;
+            if !current() {
+                return Err("Saved host authorization changed during refresh"
+                    .to_owned()
+                    .into());
+            }
+            let tmux_status = match &tmux {
+                TmuxSessionScan::NotRunning => "No default tmux server is running".to_owned(),
+                TmuxSessionScan::Sessions(sessions) => format!(
+                    "Read the default tmux server's session identities ({})",
+                    sessions.len()
+                ),
+            };
+            Err(IncompleteState {
+                reason: format!(
+                    "{tmux_status}. Herdr sessions and the agent journal position are unavailable."
+                ),
+                tmux: Some(Arc::new(tmux)),
+            })
         })
     }
 }
@@ -173,6 +225,7 @@ pub(crate) fn manage<R: tauri::Runtime>(
     app: &tauri::App<R>,
     connections: Arc<Connections>,
     vault: Arc<Vault>,
+    access: Option<Arc<SshHosts>>,
 ) {
     app.manage(Arc::clone(&connections));
     let hosts = app.state::<Hosts>();
@@ -181,6 +234,7 @@ pub(crate) fn manage<R: tauri::Runtime>(
             let source = SavedSource {
                 hosts: Arc::clone(hosts),
                 vault,
+                access,
                 gate: app.state::<sync::Gate>().inner().clone(),
                 user: ssh::local_user()
                     .ok()
@@ -306,7 +360,9 @@ impl From<LinkStatus> for LinkView {
             LinkStatus::Connecting => Self::Connecting,
             LinkStatus::Syncing => Self::Syncing,
             LinkStatus::Connected => Self::Connected,
-            LinkStatus::StateUnavailable { reason } => Self::StateUnavailable { reason },
+            LinkStatus::StateUnavailable(state) => Self::StateUnavailable {
+                reason: state.reason,
+            },
             LinkStatus::Reconnecting {
                 attempt,
                 retry_at_ms,

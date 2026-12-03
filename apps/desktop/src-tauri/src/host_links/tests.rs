@@ -1,8 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use serde_json::json;
+use tauminus_app::ports::{
+    Answer, ConnectError, Credentials, Prompt, Prompter, ScriptOutcome, SshConnector,
+};
 use tauminus_domain::Label;
+use tauminus_domain::SshTarget;
 
 use super::*;
 use crate::ipc_tests::{app, call};
@@ -176,4 +182,84 @@ fn releasing_an_old_status_subscription_keeps_the_new_one() {
     assert!(has_current());
     saved.clear_streams();
     assert!(!has_current());
+}
+
+#[derive(Default)]
+struct CheckedDial(AtomicUsize);
+
+impl SshConnector for CheckedDial {
+    fn connection<'a>(
+        &'a self,
+        _target: &'a SshTarget,
+        _prompter: Arc<dyn Prompter>,
+        _credentials: Arc<Credentials>,
+        _forward_agent: bool,
+    ) -> BoxFuture<'a, Result<Arc<dyn SshConnection>, ConnectError>> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Err(ConnectError::Cancelled) })
+    }
+
+    fn run_script<'a>(
+        &'a self,
+        _target: &'a SshTarget,
+        _prompter: Arc<dyn Prompter>,
+        _credentials: Arc<Credentials>,
+        _script: &'a str,
+    ) -> BoxFuture<'a, Result<ScriptOutcome, ConnectError>> {
+        Box::pin(async { Err(ConnectError::Cancelled) })
+    }
+}
+
+struct Decline;
+
+impl Prompter for Decline {
+    fn ask(&self, _prompt: Prompt) -> BoxFuture<'_, Answer> {
+        Box::pin(async { Answer::Cancel })
+    }
+}
+
+#[test]
+fn saved_source_watches_transport_settings_even_during_admission() {
+    let (app, _scratch) = app("link-settings");
+    let inventory = call(
+        &app,
+        "host_save",
+        json!({
+            "host": {"label": "database", "address": "db.invalid"}
+        }),
+    )
+    .unwrap();
+    let host = HostId::parse(inventory["hosts"][0]["id"].as_str().unwrap()).unwrap();
+    let hosts = app.state::<Hosts>();
+    let Hosts::Ready(book) = &*hosts else {
+        panic!("expected the saved host book");
+    };
+    let source = SavedSource {
+        hosts: Arc::clone(book),
+        vault: Arc::clone(app.state::<Arc<Vault>>().inner()),
+        gate: app.state::<sync::Gate>().inner().clone(),
+        user: Some(UserName::parse("ops").unwrap()),
+        access: None,
+    };
+    tauri::async_runtime::block_on(async {
+        let changes = source.revisions(&host);
+        let login = source.login(&host).await.unwrap();
+        source
+            .hosts
+            .edit(|inventory| {
+                let mut saved = inventory.host(&host).unwrap().clone();
+                saved.settings.tmux_tabs = Some(true);
+                inventory.put_host(saved)
+            })
+            .await
+            .unwrap();
+        assert!(!changes.has_changed().unwrap());
+        let connector = Arc::new(CheckedDial::default());
+        let connections = Connections::new(Arc::clone(&connector) as Arc<dyn SshConnector>);
+        assert!(matches!(
+            connections.acquire(&login, Arc::new(Decline)).await,
+            Err(ConnectError::Cancelled)
+        ));
+        assert_eq!(connector.0.load(Ordering::Relaxed), 1);
+    });
 }
