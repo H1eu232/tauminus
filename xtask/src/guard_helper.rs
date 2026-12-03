@@ -71,7 +71,7 @@ pub(crate) fn run(args: &[String], root: &Path) -> Result<()> {
     let out = target_dir.join("guard-helper-dist");
     std::fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
     for target in targets {
-        build(root, target)?;
+        build(root, &target_dir, target)?;
         let built = target_dir
             .join(target)
             .join("guard-helper")
@@ -95,7 +95,7 @@ pub(crate) fn run(args: &[String], root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn build(root: &Path, target: &str) -> Result<()> {
+fn build(root: &Path, target_dir: &Path, target: &str) -> Result<()> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut command = Command::new(cargo);
     command.current_dir(root).args([
@@ -110,6 +110,9 @@ fn build(root: &Path, target: &str) -> Result<()> {
         "--target",
         target,
     ]);
+    // The binary is read back from this folder, so cargo must not pick
+    // another one from a config file.
+    command.arg("--target-dir").arg(target_dir);
     // Paths of this checkout and of the registry would end up in panic
     // locations; remapped, two checkouts build the same bytes. These flags
     // replace RUSTFLAGS, which would otherwise win over them.
@@ -213,13 +216,19 @@ fn check_elf(arch: &str, bytes: &[u8]) -> Result<()> {
     let entry = usize::from(read.u16(0x36)?);
     let count = usize::from(read.u16(0x38)?);
     for index in 0..count {
-        let header = table + index * entry;
+        let header = index
+            .checked_mul(entry)
+            .and_then(|at| at.checked_add(table))
+            .context("a program header past the address space")?;
         match read.u32(header)? {
             PT_INTERP => bail!("has a program interpreter, so it is not static"),
             PT_DYNAMIC => {
-                let start = read.usize64(header + 0x08)?;
-                let size = read.usize64(header + 0x20)?;
-                for offset in (start..start + size).step_by(16) {
+                let start = read.usize64(header.checked_add(0x08).context("overflow")?)?;
+                let size = read.usize64(header.checked_add(0x20).context("overflow")?)?;
+                let end = start
+                    .checked_add(size)
+                    .context("a dynamic table past the address space")?;
+                for offset in (start..end).step_by(16) {
                     match read.u64(offset)? {
                         DT_NULL => break,
                         DT_NEEDED => bail!("needs a shared library, so it is not static"),
@@ -268,17 +277,22 @@ fn check_mach_o(arch: &str, bytes: &[u8]) -> Result<()> {
     for _ in 0..count {
         let command = read.u32(offset)?;
         let size = usize::try_from(read.u32(offset + 4)?)?;
+        let next = offset
+            .checked_add(size)
+            .context("a load command past the address space")?;
         ensure!(size >= 8, "a load command of {size} bytes");
         if LIBRARY_COMMANDS.contains(&command) {
-            let name = offset + usize::try_from(read.u32(offset + 8)?)?;
-            let end = (offset + size).min(bytes.len());
+            let name = offset
+                .checked_add(usize::try_from(read.u32(offset + 8)?)?)
+                .context("a library name past the address space")?;
+            let end = next.min(bytes.len());
             let field = bytes
                 .get(name..end)
                 .context("a library name past its command")?;
             let length = field.iter().position(|&b| b == 0).unwrap_or(field.len());
             libraries.push(String::from_utf8_lossy(&field[..length]).into_owned());
         }
-        offset += size;
+        offset = next;
     }
     ensure!(
         libraries.iter().all(|library| library == LIB_SYSTEM),
@@ -366,6 +380,14 @@ mod tests {
         assert!(check(MUSL, b"\x7fELF").is_err());
         assert!(check(MUSL, &[]).is_err());
         assert!(check("x86_64-apple-darwin", &elf(1, &[])).is_err());
+    }
+
+    #[test]
+    fn offsets_that_overflow_fail_instead_of_wrapping() {
+        let mut dynamic = elf(2, &[]);
+        dynamic[72..80].copy_from_slice(&u64::MAX.to_le_bytes());
+        dynamic[96..104].copy_from_slice(&16_u64.to_le_bytes());
+        assert!(check(MUSL, &dynamic).is_err());
     }
 
     #[test]
