@@ -323,6 +323,11 @@ fn check_with_no_socket_says_policy_unavailable_within_two_seconds() {
     fs::DirBuilder::new().mode(0o700).create(&folder).unwrap();
     run();
     assert_eq!(fs::read_to_string(&spool).unwrap().lines().count(), 2);
+    // The spool is busy: the write gives up its lock wait after 1 s and the
+    // denial still comes inside the 2 s.
+    let _lock = hold_spool_lock(&spool);
+    run();
+    assert_eq!(fs::read_to_string(&spool).unwrap().lines().count(), 2);
 }
 
 #[test]

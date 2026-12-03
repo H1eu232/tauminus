@@ -82,6 +82,38 @@ struct ToolInput {
 
 /// Runs the check. A deny the broker never recorded goes to the spool.
 pub(crate) fn run(args: &Args, stdin: impl Read + Send + 'static, env: &Env) -> Outcome {
+    run_with(args, stdin, env, |spool, record| {
+        // A failed write loses the record; the denial stands either way.
+        let _ = spool.append(
+            record.agent.as_ref(),
+            record.reason,
+            record.command.as_deref(),
+            record.deadline,
+        );
+    })
+}
+
+/// A denial for the spool.
+pub(crate) struct Record {
+    pub(crate) agent: Option<Key>,
+    pub(crate) reason: Reason,
+    pub(crate) command: Option<String>,
+    /// When the write gives up its lock wait, and the check stops waiting
+    /// for it.
+    pub(crate) deadline: Instant,
+}
+
+/// [`run`] with the spool write passed in, so a test can stall it. The write
+/// runs in a thread and the check waits for it until `SPOOL_WRITE` after the
+/// deny decision: a hung home folder can stall `fsync` or a rename for as
+/// long as it likes, and the denial must still be printed in time. A write
+/// left behind dies with the process.
+fn run_with(
+    args: &Args,
+    stdin: impl Read + Send + 'static,
+    env: &Env,
+    write: impl FnOnce(Spool, Record) + Send + 'static,
+) -> Outcome {
     let start = Instant::now();
     let agent = env.agent.as_deref().and_then(Key::new);
     let (outcome, command) = decide(args, stdin, env, start);
@@ -90,13 +122,19 @@ pub(crate) fn run(args: &Args, stdin: impl Read + Send + 'static, env: &Env) -> 
         && spooled(reason)
         && let Some(spool) = Spool::new(&args.spool)
     {
-        // A failed write loses the record; the denial stands either way.
-        let _ = spool.append(
-            agent.as_ref(),
+        let deadline = Instant::now() + SPOOL_WRITE;
+        let (finished, done) = mpsc::sync_channel::<()>(1);
+        let record = Record {
+            agent,
             reason,
-            command.as_deref(),
-            Instant::now() + SPOOL_WRITE,
-        );
+            command,
+            deadline,
+        };
+        thread::spawn(move || {
+            write(spool, record);
+            let _ = finished.send(());
+        });
+        let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     }
     outcome
 }

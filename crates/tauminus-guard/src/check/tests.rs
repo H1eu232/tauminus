@@ -99,6 +99,44 @@ fn no_socket_denies_within_two_seconds_and_spools() {
 }
 
 #[test]
+fn a_stalled_spool_write_delays_the_denial_by_the_write_budget_at_most() {
+    let setup = Setup::new();
+    let (_hold, stuck) = mpsc::channel::<()>();
+    let started = Instant::now();
+    let outcome = run_with(
+        &setup.args,
+        Cursor::new(input("ls").into_bytes()),
+        &env(),
+        move |_, _| {
+            // A hung folder: it returns after 4 s, long after the budget.
+            let _ = stuck.recv_timeout(Duration::from_secs(4));
+        },
+    );
+    let waited = started.elapsed();
+    assert_eq!(outcome, Outcome::Deny(Reason::NoBroker));
+    assert!(waited >= SPOOL_WRITE, "{waited:?}");
+    assert!(
+        waited < SPOOL_WRITE + Duration::from_millis(700),
+        "{waited:?}"
+    );
+    assert!(waited < Duration::from_secs(2));
+}
+
+#[test]
+fn a_spool_write_that_finishes_ends_the_wait_at_once() {
+    let setup = Setup::new();
+    let started = Instant::now();
+    let outcome = run_with(
+        &setup.args,
+        Cursor::new(input("ls").into_bytes()),
+        &env(),
+        |_, _| {},
+    );
+    assert_eq!(outcome, Outcome::Deny(Reason::NoBroker));
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+#[test]
 fn an_allow_verdict_allows_and_the_request_carries_the_call() {
     let setup = Setup::new();
     let read = setup.broker(Some(Reply::allow()));
