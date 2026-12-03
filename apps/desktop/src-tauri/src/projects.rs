@@ -67,6 +67,10 @@ pub(crate) enum ProjectsState {
     Unavailable(String),
 }
 
+/// Logs in to a saved host for the folder browser when that login asks a
+/// question. `None` when the saved hosts could not be read.
+pub(crate) struct ProjectLogins(pub(crate) Option<Arc<tauminus_app::SshHosts>>);
+
 impl ProjectsState {
     pub(crate) fn projects(&self) -> Result<&Projects, CommandError> {
         match self {
@@ -122,6 +126,7 @@ pub(crate) enum ProblemKind {
     NotADirectory,
     Unreadable,
     Unreachable,
+    TimedOut,
 }
 
 /// Why a project's folder cannot be used now.
@@ -224,11 +229,13 @@ pub(crate) struct BrowseView {
     pub(crate) project: Option<ProjectMarkView>,
     /// Sorted by name, at most 5 000.
     pub(crate) folders: Vec<FolderView>,
-    /// Folders past the 5 000 shown.
+    /// Folders found and not shown.
     pub(crate) more: u32,
     /// `false` when the host held too many entries to read them all, so
     /// folders may be neither shown nor counted.
     pub(crate) complete: bool,
+    /// Links that were not followed, so they are not shown.
+    pub(crate) links_skipped: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
@@ -285,6 +292,7 @@ impl From<ProjectsError> for CommandError {
             ProjectsError::Folder(FolderProblem::Unreachable(_)) | ProjectsError::HostGone(_) => {
                 ErrorCode::Unavailable
             }
+            ProjectsError::Folder(FolderProblem::TimedOut) => ErrorCode::TimedOut,
             ProjectsError::Project(_) | ProjectsError::Folder(_) | ProjectsError::Id(_) => {
                 ErrorCode::InvalidArgument
             }
@@ -338,6 +346,7 @@ fn problem_view(problem: &FolderProblem) -> ProblemView {
             FolderProblem::NotADirectory => ProblemKind::NotADirectory,
             FolderProblem::Unreadable(_) => ProblemKind::Unreadable,
             FolderProblem::Unreachable(_) => ProblemKind::Unreachable,
+            FolderProblem::TimedOut => ProblemKind::TimedOut,
         },
         message: problem.to_string(),
     }
@@ -380,6 +389,7 @@ pub(crate) fn browse_view(browse: &Browse) -> BrowseView {
         folders: browse.folders.iter().map(folder_view).collect(),
         more: u32::try_from(browse.more).unwrap_or(u32::MAX),
         complete: browse.complete,
+        links_skipped: u32::try_from(browse.links_skipped).unwrap_or(u32::MAX),
     }
 }
 
@@ -667,6 +677,31 @@ pub(crate) async fn project_browse(
     let projects = state.projects()?;
     let browse = projects.browse(&host_ref(host)?, path.as_deref()).await?;
     Ok(browse_view(&browse))
+}
+
+/// Logs in to a saved host for browsing, with any question on `on_prompt`,
+/// and keeps the connection for the browse and checks that follow. The
+/// webview names the host by id; the login comes from the host book.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn project_connect(
+    logins: State<'_, ProjectLogins>,
+    broker: State<'_, Arc<crate::ssh::PromptBroker>>,
+    host: String,
+    on_prompt: tauri::ipc::Channel<crate::ssh::PromptRequest>,
+) -> Result<(), CommandError> {
+    let Some(hosts) = &logins.0 else {
+        return Err(CommandError::new(
+            ErrorCode::StoreFailed,
+            "the saved hosts could not be read",
+        ));
+    };
+    let host = host_ref(Some(host))?;
+    let prompter = crate::ssh::prompter(&broker, on_prompt);
+    hosts.connect(&host, prompter).await.map_err(|e| match e {
+        tauminus_app::HostLoginError::Login(why) => CommandError::new(ErrorCode::NotFound, why),
+        tauminus_app::HostLoginError::Connect(error) => crate::ssh::connect_failed(&error),
+    })
 }
 
 /// Checks a typed folder without saving anything: valid for the host, not

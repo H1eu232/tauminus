@@ -16,6 +16,7 @@ import type {
   ProjectView,
   ProjectsClient,
 } from "@/ipc/index.ts";
+import type { PromptHandler } from "@/ipc/sessions.ts";
 import { HOME_PROJECT } from "@/features/workspace/workspace.ts";
 
 import type { MoveOutcome } from "./reorder.ts";
@@ -115,6 +116,11 @@ export class ProjectsStore {
 
   async checkPath(target: CheckFor, path: string): Promise<PathCheckView> {
     return this.#needClient().checkPath(target, path);
+  }
+
+  /** Logs in to a saved host for browsing, asking `onPrompt` what it needs. */
+  async connect(host: string, onPrompt: PromptHandler): Promise<void> {
+    return this.#needClient().connect(host, onPrompt);
   }
 
   #needClient(): ProjectsClient {

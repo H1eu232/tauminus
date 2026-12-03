@@ -27,6 +27,9 @@ const MAX_BRANCH: usize = 256;
 /// Folders one browse returns; the rest are counted, and reached by typing
 /// a path.
 pub const BROWSE_LIMIT: usize = 5_000;
+/// Bytes of names and paths one browse returns, so long names on a deep
+/// path cannot make a reply of many megabytes. The rest are counted.
+pub(crate) const BROWSE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ProjectsError {
@@ -57,7 +60,7 @@ impl ProjectsError {
         match self {
             Self::Project(e) => e.field(),
             // A host that does not answer is not a fault of the path.
-            Self::Folder(FolderProblem::Unreachable(_)) => None,
+            Self::Folder(FolderProblem::Unreachable(_) | FolderProblem::TimedOut) => None,
             Self::Folder(_) => Some("path"),
             _ => None,
         }
@@ -109,11 +112,13 @@ pub struct Browse {
     pub project: Option<ProjectMark>,
     /// Sorted by name, ignoring case; at most [`BROWSE_LIMIT`].
     pub folders: Vec<BrowsedFolder>,
-    /// Folders found past [`BROWSE_LIMIT`].
+    /// Folders found past [`BROWSE_LIMIT`] or [`BROWSE_BYTES`].
     pub more: usize,
-    /// `false` when the host held more entries than one listing reads, or
-    /// links were left unfollowed: some folders are not shown or counted.
+    /// `false` when the host held more entries than one listing reads:
+    /// some folders are neither shown nor counted.
     pub complete: bool,
+    /// Links that were not followed, so they are not shown as folders.
+    pub links_skipped: usize,
 }
 
 /// A project named next to a folder it already uses.
@@ -425,39 +430,46 @@ impl Projects {
 
     fn browsed(&self, host: &HostRef, path: HostPath, scan: FolderScan) -> Browse {
         let projects = self.by_path(host);
-        let mut folders: Vec<BrowsedFolder> = scan
-            .folders
-            .into_iter()
-            .map(|found| {
-                let joined = if found.exact_name {
-                    path.join(&found.name).map_err(|e| e.to_string())
-                } else {
-                    Err("the name is not valid text, so it cannot be opened from here".to_owned())
-                };
-                let (path, denied) = match joined {
-                    Ok(p) => (Some(p), found.denied),
-                    Err(why) => (None, Some(why)),
-                };
-                BrowsedFolder {
-                    project: path.as_ref().and_then(|p| projects.get(p).cloned()),
-                    name: found.name,
-                    path,
-                    link: found.link,
-                    denied,
-                }
-            })
-            .collect();
-        folders.sort_by_cached_key(|f| (f.name.to_lowercase(), f.name.clone()));
-        let more = folders.len().saturating_sub(BROWSE_LIMIT);
-        folders.truncate(BROWSE_LIMIT);
+        let mut found = scan.folders;
+        // Sort and cut first, so only the folders shown are joined: a sort of
+        // n names is O(n log n) and the joins are O(BROWSE_LIMIT).
+        found.sort_by_cached_key(|f| (f.name.to_lowercase(), f.name.clone()));
+        let total = found.len();
+        let mut bytes = 0usize;
+        let mut folders = Vec::with_capacity(total.min(BROWSE_LIMIT));
+        for found in found.into_iter().take(BROWSE_LIMIT) {
+            // Each folder carries its name and its path to the webview.
+            let cost = 2 * found.name.len() + path.as_str().len() + 1;
+            if bytes + cost > BROWSE_BYTES {
+                break;
+            }
+            bytes += cost;
+            let joined = if found.exact_name {
+                path.join(&found.name).map_err(|e| e.to_string())
+            } else {
+                Err("the name is not valid text, so it cannot be opened from here".to_owned())
+            };
+            let (at, denied) = match joined {
+                Ok(p) => (Some(p), found.denied),
+                Err(why) => (None, Some(why)),
+            };
+            folders.push(BrowsedFolder {
+                project: at.as_ref().and_then(|p| projects.get(p).cloned()),
+                name: found.name,
+                path: at,
+                link: found.link,
+                denied,
+            });
+        }
         Browse {
             parent: path.parent(),
             crumbs: path.ancestors(),
             project: projects.get(&path).cloned(),
             path,
+            more: total - folders.len(),
             folders,
-            more,
             complete: scan.complete,
+            links_skipped: scan.links_skipped,
         }
     }
 

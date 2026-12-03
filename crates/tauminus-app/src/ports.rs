@@ -1043,6 +1043,9 @@ pub struct RemoteEntry {
     pub modified: Option<u64>,
     /// Permission bits, as `chmod` takes them.
     pub mode: Option<u32>,
+    /// The owner's user and group ids, when the server sends them.
+    pub owner: Option<u32>,
+    pub group: Option<u32>,
 }
 
 #[derive(Debug, Error)]
@@ -1209,6 +1212,21 @@ pub trait RemoteWrite: Send + Sync + 'static {
 pub trait SftpPort: Send + Sync + 'static {
     /// At most 100 000 entries, without `.` and `..`.
     fn list<'a>(&'a self, dir: &'a str) -> BoxFuture<'a, Result<Vec<RemoteEntry>, SftpError>>;
+    /// As [`Self::list`], but a folder with more entries than the cap gives
+    /// the entries read up to it and `false`, in place of
+    /// [`SftpError::TooMany`].
+    fn list_partial<'a>(
+        &'a self,
+        dir: &'a str,
+    ) -> BoxFuture<'a, Result<(Vec<RemoteEntry>, bool), SftpError>> {
+        Box::pin(async move {
+            match self.list(dir).await {
+                Ok(entries) => Ok((entries, true)),
+                Err(SftpError::TooMany(_)) => Ok((Vec::new(), false)),
+                Err(e) => Err(e),
+            }
+        })
+    }
     /// Follows links; `name` is the last component.
     fn stat<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<RemoteEntry, SftpError>>;
     /// The absolute form of `path`; `.` is the login directory.
@@ -1462,6 +1480,10 @@ pub enum FolderProblem {
     Unreadable(String),
     #[error("the host could not be asked: {0}")]
     Unreachable(String),
+    /// The host, or a slow file system, did not answer in time. Asking
+    /// again may work; the host may well be connected.
+    #[error("the host did not answer in time")]
+    TimedOut,
 }
 
 /// Looks at folders on a host. Read-only: nothing is created or changed.
@@ -1499,9 +1521,12 @@ pub const MAX_SCAN: usize = 100_000;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FolderScan {
     pub folders: Vec<SubFolder>,
-    /// `false` when the host held more than [`MAX_SCAN`] entries, or some
-    /// links were not followed, so folders may be missing.
+    /// `false` when the host held more than [`MAX_SCAN`] entries, so
+    /// folders may be missing.
     pub complete: bool,
+    /// Symbolic links left unfollowed past the adapter's cap: some of them
+    /// may lead to folders that are not listed.
+    pub links_skipped: usize,
 }
 
 /// One folder inside a listed folder.

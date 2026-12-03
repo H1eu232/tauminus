@@ -158,6 +158,8 @@ pub(crate) fn entry(name: String, attrs: &FileAttributes) -> RemoteEntry {
         size: attrs.size.unwrap_or(0),
         modified: attrs.mtime.map(u64::from),
         mode: attrs.permissions.map(|p| p & 0o7777),
+        owner: attrs.uid,
+        group: attrs.gid,
     }
 }
 
@@ -176,6 +178,14 @@ fn ssh_string(out: &mut Vec<u8>, text: &str) {
 
 impl Sftp {
     async fn list_dir(&self, dir: &str) -> Result<Vec<RemoteEntry>, SftpError> {
+        match self.list_some(dir).await? {
+            (entries, true) => Ok(entries),
+            (_, false) => Err(SftpError::TooMany(MAX_ENTRIES)),
+        }
+    }
+
+    /// The entries of `dir`, and `false` when the cap cut the listing short.
+    async fn list_some(&self, dir: &str) -> Result<(Vec<RemoteEntry>, bool), SftpError> {
         let handle = self.raw.opendir(dir).await.map_err(server_error)?.handle;
         let result = self.read_entries(&handle).await;
         let _ = self.raw.close(handle).await;
@@ -183,8 +193,10 @@ impl Sftp {
     }
 
     /// Keeps [`LIST_AHEAD`] READDIR requests going on `handle`, taking the
-    /// replies in order; once one says the end, the rest are drained.
-    async fn read_entries(&self, handle: &str) -> Result<Vec<RemoteEntry>, SftpError> {
+    /// replies in order; once one says the end, the rest are drained. Past
+    /// the caps it stops and gives what it read, with `false`.
+    async fn read_entries(&self, handle: &str) -> Result<(Vec<RemoteEntry>, bool), SftpError> {
+        let mut capped = false;
         let mut entries = Vec::new();
         let mut bytes = 0;
         let mut empty = 0;
@@ -222,7 +234,7 @@ impl Sftp {
                     // sending only skipped ones still reaches the end.
                     seen += name.files.len();
                     if seen > 2 * MAX_ENTRIES {
-                        outcome = Err(SftpError::TooMany(MAX_ENTRIES));
+                        capped = true;
                         ended = true;
                         continue;
                     }
@@ -236,7 +248,7 @@ impl Sftp {
                         }
                         bytes += file.filename.len();
                         if entries.len() == MAX_ENTRIES || bytes > MAX_NAME_BYTES {
-                            outcome = Err(SftpError::TooMany(MAX_ENTRIES));
+                            capped = true;
                             ended = true;
                             break;
                         }
@@ -250,7 +262,7 @@ impl Sftp {
                 }
             }
         }
-        outcome.map(|()| entries)
+        outcome.map(|()| (entries, !capped))
     }
 
     async fn stat_path(&self, path: &str) -> Result<RemoteEntry, SftpError> {
@@ -288,6 +300,12 @@ impl Sftp {
 impl SftpPort for Sftp {
     fn list<'a>(&'a self, dir: &'a str) -> BoxFuture<'a, Result<Vec<RemoteEntry>, SftpError>> {
         Box::pin(self.list_dir(dir))
+    }
+    fn list_partial<'a>(
+        &'a self,
+        dir: &'a str,
+    ) -> BoxFuture<'a, Result<(Vec<RemoteEntry>, bool), SftpError>> {
+        Box::pin(self.list_some(dir))
     }
 
     fn stat<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<RemoteEntry, SftpError>> {

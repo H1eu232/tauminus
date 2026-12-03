@@ -3,7 +3,14 @@
 
 import { describe, expect, it } from "vitest";
 
-import { checkWords, familyOfText, parentOf, projectNameFrom } from "./project-dialog.ts";
+import {
+  checkWords,
+  displayName,
+  familyOfText,
+  parentOf,
+  projectNameFrom,
+  skippedLinksWords,
+} from "./project-dialog.ts";
 
 describe("projectNameFrom", () => {
   it("takes the last folder of a POSIX path, as the backend names it", () => {
@@ -96,5 +103,41 @@ describe("checkWords", () => {
         "posix",
       ),
     ).toEqual({ kind: "error", error: "permission denied" });
+    // A slow host is not called offline.
+    expect(
+      checkWords(
+        {
+          kind: "problem",
+          problem: { kind: "timedOut", message: "the host did not answer in time" },
+        },
+        "web",
+        "posix",
+      ),
+    ).toEqual({
+      kind: "error",
+      error: "Cannot check the folder: web did not answer in time. Edit the path to try again",
+    });
+  });
+});
+
+describe("displayName", () => {
+  it("shows hidden characters as text and keeps the rest", () => {
+    expect(displayName("report")).toBe("report");
+    expect(displayName("caf\u00e9 \u{1F600} \u0645")).toBe("caf\u00e9 \u{1F600} \u0645");
+    expect(displayName("invoice\u202Etxt.exe")).toBe("invoice\\u{202E}txt.exe");
+    expect(displayName("a\nb\tc\u0007")).toBe("a\\u{000A}b\\u{0009}c\\u{0007}");
+    expect(displayName("x\u200By\u2066z\u061C\uFEFF\u0085")).toBe(
+      "x\\u{200B}y\\u{2066}z\\u{061C}\\u{FEFF}\\u{0085}",
+    );
+  });
+});
+
+describe("skippedLinksWords", () => {
+  it("counts links left unfollowed, and says nothing for none", () => {
+    expect(skippedLinksWords(0)).toBeNull();
+    expect(skippedLinksWords(1)).toBe("1 link was not followed. Type the path to use one.");
+    expect(skippedLinksWords(1200)).toBe(
+      "1,200 links were not followed. Type the path to use one.",
+    );
   });
 });

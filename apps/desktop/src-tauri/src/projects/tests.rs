@@ -60,6 +60,13 @@ fn errors_map_to_codes_and_field_errors_name_their_field() {
     let down: CommandError =
         ProjectsError::Folder(FolderProblem::Unreachable("offline".into())).into();
     assert_eq!(down.code, ErrorCode::Unavailable);
+    // A slow host is its own case: the form offers Try again, not Reconnect.
+    let slow: CommandError = ProjectsError::Folder(FolderProblem::TimedOut).into();
+    assert_eq!(slow.code, ErrorCode::TimedOut);
+    assert_eq!(
+        problem_view(&FolderProblem::TimedOut).kind,
+        ProblemKind::TimedOut
+    );
 }
 
 #[test]
@@ -107,6 +114,7 @@ fn a_browse_view_names_each_crumb_and_counts_what_is_not_shown() {
         ],
         more: 12,
         complete: false,
+        links_skipped: 3,
         path,
     });
     assert_eq!(view.family, FamilyView::Windows);
@@ -129,6 +137,7 @@ fn a_browse_view_names_each_crumb_and_counts_what_is_not_shown() {
     assert_eq!(view.folders[1].path, None);
     assert_eq!(view.more, 12);
     assert!(!view.complete);
+    assert_eq!(view.links_skipped, 3);
 }
 
 #[test]

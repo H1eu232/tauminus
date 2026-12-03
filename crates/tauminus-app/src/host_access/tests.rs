@@ -30,6 +30,19 @@ struct FakeSftp {
     stat_calls: StdMutex<Vec<String>>,
     canonicalized: AtomicUsize,
     stall_canonicalize: std::sync::atomic::AtomicBool,
+    /// Mode, owner and group by full path, as the server reports them.
+    perms: StdMutex<BTreeMap<String, (u32, u32, u32)>>,
+}
+
+impl FakeSftp {
+    fn with_perms(&self, path: &str, mut entry: RemoteEntry) -> RemoteEntry {
+        if let Some((mode, owner, group)) = self.perms.lock().unwrap().get(path).copied() {
+            entry.mode = Some(mode);
+            entry.owner = Some(owner);
+            entry.group = Some(group);
+        }
+        entry
+    }
 }
 
 fn entry(kind: EntryKind) -> RemoteEntry {
@@ -39,6 +52,8 @@ fn entry(kind: EntryKind) -> RemoteEntry {
         size: 0,
         modified: None,
         mode: None,
+        owner: None,
+        group: None,
     }
 }
 
@@ -53,9 +68,15 @@ impl SftpPort for FakeSftp {
                 None => Ok(found
                     .unwrap_or_default()
                     .into_iter()
-                    .map(|(name, kind)| RemoteEntry {
-                        name,
-                        ..entry(kind)
+                    .map(|(name, kind)| {
+                        let full = format!("{}/{name}", dir.trim_end_matches('/'));
+                        self.with_perms(
+                            &full,
+                            RemoteEntry {
+                                name,
+                                ..entry(kind)
+                            },
+                        )
                     })
                     .collect()),
             }
@@ -66,7 +87,7 @@ impl SftpPort for FakeSftp {
         let found = self.stats.lock().unwrap().get(path).copied();
         Box::pin(async move {
             match found {
-                Some(Ok(kind)) => Ok(entry(kind)),
+                Some(Ok(kind)) => Ok(self.with_perms(path, entry(kind))),
                 Some(Err(why)) => Err(SftpError::Server(why.to_owned())),
                 None => Err(SftpError::Server("No such file".to_owned())),
             }
@@ -325,19 +346,34 @@ impl SshConnection for FakeConn {
 struct FakeSsh {
     conn: StdMutex<Arc<FakeConn>>,
     logins: AtomicUsize,
+    /// The login asks for a password and fails without one.
+    asks: std::sync::atomic::AtomicBool,
 }
 
 impl SshConnector for FakeSsh {
     fn connection<'a>(
         &'a self,
         _target: &'a tauminus_domain::SshTarget,
-        _prompter: Arc<dyn Prompter>,
+        prompter: Arc<dyn Prompter>,
         _credentials: Arc<crate::ports::Credentials>,
         _forward_agent: bool,
     ) -> BoxFuture<'a, Result<Arc<dyn SshConnection>, ConnectError>> {
         self.logins.fetch_add(1, Ordering::SeqCst);
+        let asks = self.asks.load(Ordering::SeqCst);
         let conn = Arc::clone(&self.conn.lock().unwrap()) as Arc<dyn SshConnection>;
-        Box::pin(async move { Ok(conn) })
+        Box::pin(async move {
+            if asks {
+                let answer = prompter
+                    .ask(Prompt::Password {
+                        endpoint: "ops@web.internal".into(),
+                    })
+                    .await;
+                if !matches!(answer, Answer::Secret(_)) {
+                    return Err(ConnectError::Cancelled);
+                }
+            }
+            Ok(conn)
+        })
     }
     fn run_script<'a>(
         &'a self,
@@ -391,6 +427,7 @@ fn rig_with(missing: bool) -> Rig {
     let connector = Arc::new(FakeSsh {
         conn: StdMutex::new(Arc::clone(&conn)),
         logins: AtomicUsize::new(0),
+        asks: std::sync::atomic::AtomicBool::default(),
     });
     let connections = Arc::new(Connections::new(
         Arc::clone(&connector) as Arc<dyn SshConnector>
@@ -487,11 +524,16 @@ async fn a_folder_is_missing_a_file_unreadable_or_fine() {
         .lock()
         .unwrap()
         .insert("/srv/locked".into(), "Permission denied");
+    // An account that runs no commands: the listing decides.
+    r.conn.replies.lock().unwrap().clear();
     let locked = r
         .hosts
         .probe(&r.web, &path(OsFamily::Posix, "/srv/locked"))
         .await;
-    assert!(matches!(locked, Err(FolderProblem::Unreadable(m)) if m.contains("Permission denied")));
+    assert!(
+        matches!(&locked, Err(FolderProblem::Unreadable(m)) if m.contains("Permission denied")),
+        "{locked:?}"
+    );
 }
 
 #[tokio::test]
@@ -505,7 +547,10 @@ async fn a_folder_that_lists_but_cannot_be_entered_is_unreadable() {
         .await;
     assert!(matches!(out, Err(FolderProblem::Unreadable(m)) if m.contains("search")));
     let commands = r.conn.commands.lock().unwrap().clone();
-    assert_eq!(commands, ["sh -c 'cd -- \"$1\" && pwd' sh '/srv/noexec'"]);
+    assert_eq!(
+        commands,
+        ["sh -c 'cd -- \"$1\" && test -r . && pwd' sh '/srv/noexec'"]
+    );
 }
 
 #[tokio::test]
@@ -533,7 +578,7 @@ async fn a_path_with_a_quote_reaches_the_shell_as_one_word() {
     let commands = r.conn.commands.lock().unwrap().clone();
     assert_eq!(
         commands[0],
-        r#"sh -c 'cd -- "$1" && pwd' sh '/srv/it'\''s'"#
+        r#"sh -c 'cd -- "$1" && test -r . && pwd' sh '/srv/it'"'"'s'"#
     );
 }
 
@@ -594,7 +639,7 @@ async fn a_command_runs_as_one_quoted_line_without_stderr() {
     let commands = r.conn.commands.lock().unwrap().clone();
     assert_eq!(
         commands.last().unwrap(),
-        r#"sh -c 'exec "$@" 2>/dev/null' sh 'env' '-u' 'GIT_DIR' '-u' 'GIT_CONFIG' 'GIT_TERMINAL_PROMPT=0' 'git' '-C' '/srv/it'\''s' 'rev-parse'"#
+        r#"sh -c 'exec "$@" 2>/dev/null' sh 'env' '-u' 'GIT_DIR' '-u' 'GIT_CONFIG' 'GIT_TERMINAL_PROMPT=0' 'git' '-C' '/srv/it'"'"'s' 'rev-parse'"#
     );
 }
 
@@ -709,6 +754,7 @@ impl HostFolders for Tag {
             Ok(FolderScan {
                 folders: vec![SubFolder::named(tag)],
                 complete: true,
+                links_skipped: 0,
             })
         })
     }
@@ -809,8 +855,9 @@ async fn a_remote_listing_keeps_folders_and_links_that_lead_to_folders() {
             ("to-dir", true, true),
         ]
     );
-    // Nothing was run: the listing is SFTP only, and no name reached a shell.
-    assert!(r.conn.commands.lock().unwrap().is_empty());
+    // The listing is SFTP only: the one command asks who the account is,
+    // and no name reached a shell.
+    assert_eq!(*r.conn.commands.lock().unwrap(), ["sh -c 'id -u && id -G'"]);
 }
 
 #[tokio::test]
@@ -830,7 +877,9 @@ async fn a_remote_listing_follows_at_most_its_share_of_links() {
         .list(&r.web, &path(OsFamily::Posix, "/"))
         .await
         .unwrap();
-    assert!(!scan.complete);
+    // The listing itself is whole; the links past the share are counted.
+    assert!(scan.complete);
+    assert_eq!(scan.links_skipped, 3);
     assert_eq!(scan.folders.len(), MAX_LINKS);
     // One stat for the folder itself, one per followed link.
     assert_eq!(r.conn.sftp.stat_calls.lock().unwrap().len(), MAX_LINKS + 1);
@@ -1012,12 +1061,9 @@ async fn a_stalled_login_ends_every_call_at_its_deadline() {
     let p = path(OsFamily::Posix, "/srv/api");
     assert_eq!(
         r.hosts.probe(&r.web, &p).await,
-        Err(FolderProblem::Unreachable("did not answer".into()))
+        Err(FolderProblem::TimedOut)
     );
-    assert_eq!(
-        r.hosts.family(&r.web).await,
-        Err(FolderProblem::Unreachable("did not answer".into()))
-    );
+    assert_eq!(r.hosts.family(&r.web).await, Err(FolderProblem::TimedOut));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1025,13 +1071,10 @@ async fn stalled_os_discovery_ends_at_the_deadline() {
     let r = rig();
     r.conn.sftp.stall_canonicalize.store(true, Ordering::SeqCst);
     let request = ExecRequest::new(vec!["true".into()]).limited(10, Duration::from_secs(3));
-    let started = tokio::time::Instant::now();
+    let started = Instant::now();
     assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
     assert_eq!(started.elapsed(), Duration::from_secs(3));
-    assert_eq!(
-        r.hosts.family(&r.web).await,
-        Err(FolderProblem::Unreachable("did not answer".into()))
-    );
+    assert_eq!(r.hosts.family(&r.web).await, Err(FolderProblem::TimedOut));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1039,7 +1082,7 @@ async fn a_channel_that_never_opens_ends_at_the_deadline() {
     let r = rig();
     r.conn.set_mode(OpenMode::Stall);
     let request = ExecRequest::new(vec!["hangopen".into()]).limited(10, Duration::from_secs(3));
-    let started = tokio::time::Instant::now();
+    let started = Instant::now();
     assert_eq!(r.hosts.run(&r.web, request).await, Err(ExecError::TimedOut));
     assert_eq!(
         started.elapsed(),
@@ -1053,7 +1096,7 @@ async fn a_channel_that_never_opens_ends_at_the_deadline() {
         r.hosts
             .probe(&r.web, &path(OsFamily::Posix, "/srv/api"))
             .await,
-        Err(FolderProblem::Unreachable("did not answer".into()))
+        Err(FolderProblem::TimedOut)
     );
 }
 
@@ -1087,7 +1130,7 @@ async fn an_add_whose_git_never_answers_still_ends_saved_with_no_git() {
     )
     .await
     .unwrap();
-    let started = tokio::time::Instant::now();
+    let started = Instant::now();
     let added = projects
         .add(r.web.clone(), "/srv/api", None, ProjectOrigin::Manual)
         .await
@@ -1150,7 +1193,7 @@ async fn a_dead_peer_cannot_grow_the_open_tasks_past_the_cap() {
     assert_eq!(slots.available_permits(), 0);
     assert_eq!(r.conn.sessions.load(Ordering::SeqCst), OPENS_PER_HOST);
     // A fifth fails at once: no waiting, no new open.
-    let started = tokio::time::Instant::now();
+    let started = Instant::now();
     let request = ExecRequest::new(vec!["dead".into()]).limited(10, Duration::from_secs(1));
     let out = r.hosts.run(&r.web, request).await;
     assert!(matches!(out, Err(ExecError::Unreachable(m)) if m.contains("too many")));
@@ -1313,6 +1356,7 @@ async fn book_rig() -> BookRig {
     let connector = Arc::new(FakeSsh {
         conn: StdMutex::new(Arc::clone(&conn)),
         logins: AtomicUsize::new(0),
+        asks: std::sync::atomic::AtomicBool::default(),
     });
     let connections = Arc::new(Connections::new(
         Arc::clone(&connector) as Arc<dyn SshConnector>
@@ -1402,6 +1446,10 @@ fn fish_words(line: &str) -> Option<Vec<String>> {
                 word.push(chars.next()?);
                 started = true;
             }
+            (false, '"') => {
+                started = true;
+                double_quoted(&mut chars, &mut word)?;
+            }
             (false, ' ') => {
                 if started {
                     words.push(std::mem::take(&mut word));
@@ -1442,6 +1490,10 @@ fn posix_words(line: &str) -> Option<Vec<String>> {
                 word.push(chars.next()?);
                 started = true;
             }
+            '"' => {
+                started = true;
+                double_quoted(&mut chars, &mut word)?;
+            }
             ' ' => {
                 if started {
                     words.push(std::mem::take(&mut word));
@@ -1449,6 +1501,83 @@ fn posix_words(line: &str) -> Option<Vec<String>> {
                 }
             }
             _ => return None,
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    Some(words)
+}
+
+/// The inside of a double-quoted run as `sh_quote` writes it: quote
+/// characters only. Anything a shell expands there (`$`, a backquote, a
+/// backslash) is `None`, as `sh_quote` never writes it.
+fn double_quoted(chars: &mut std::str::Chars<'_>, word: &mut String) -> Option<()> {
+    loop {
+        match chars.next()? {
+            '"' => return Some(()),
+            '$' | '`' | '\\' => return None,
+            c => word.push(c),
+        }
+    }
+}
+
+/// PowerShell's single quotes: `'` and U+2018 to U+201B.
+fn pwsh_single(c: char) -> bool {
+    matches!(c, '\'' | '\u{2018}'..='\u{201B}')
+}
+
+/// PowerShell's double quotes: `"` and U+201C to U+201E.
+fn pwsh_double(c: char) -> bool {
+    matches!(c, '"' | '\u{201C}'..='\u{201E}')
+}
+
+/// How PowerShell reads a line of words in argument mode, for what
+/// `sh_quote` writes: any of its single quotes opens and closes a literal
+/// run (a doubled one inside is an escaped quote), any of its double quotes
+/// a run where a backquote or `$` would expand, and a bare backslash or `!`
+/// is a plain character. Anything else bare (`;`, `|`, `&`, a letter) is
+/// `None`: it could start a statement.
+fn pwsh_words(line: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut chars = line.chars().peekable();
+    let mut started = false;
+    while let Some(c) = chars.next() {
+        if pwsh_single(c) {
+            started = true;
+            loop {
+                let c = chars.next()?;
+                if pwsh_single(c) {
+                    if chars.peek().copied().is_some_and(pwsh_single) {
+                        return None;
+                    }
+                    break;
+                }
+                word.push(c);
+            }
+        } else if pwsh_double(c) {
+            started = true;
+            loop {
+                let c = chars.next()?;
+                if pwsh_double(c) {
+                    break;
+                }
+                if c == '`' || c == '$' {
+                    return None;
+                }
+                word.push(c);
+            }
+        } else if c == '\\' || c == '!' {
+            word.push(c);
+            started = true;
+        } else if c == ' ' {
+            if started {
+                words.push(std::mem::take(&mut word));
+                started = false;
+            }
+        } else {
+            return None;
         }
     }
     if started {
@@ -1469,7 +1598,13 @@ const HOSTILE: &[&str] = &[
     "/srv/semi;amp&pipe|lt<gt>",
     "/srv/\"double\"",
     "/srv/bang!hist",
+    "/srv/!!",
     "/srv/caf\u{e9}",
+    "/tmp/x';Remove-Item ~ -r;'",
+    "/tmp/x\u{2019};whoami;\u{2018}",
+    "/tmp/\u{201B}\u{201A}\u{201C}\u{201D}\u{201E}$x`whoami`",
+    "/srv/a'\\!'b",
+    "''",
     "",
 ];
 
@@ -1484,17 +1619,37 @@ fn a_quoted_word_reads_back_the_same_in_posix_shells_and_fish() {
     }
 }
 
+/// PowerShell, as some hosts' login shell, reads each word as one word and
+/// runs nothing. It keeps the backslash of `\\` and `\!`, so those words
+/// arrive changed.
 #[test]
-fn a_backslash_never_sits_inside_quotes_where_fish_would_read_it() {
+fn powershell_reads_each_quoted_word_as_one_word() {
     for text in HOSTILE {
         let quoted = sh_quote(text);
-        let mut inside = false;
+        let line = format!("{quoted} {quoted}");
+        let seen = text.replace('\\', "\\\\").replace('!', "\\!");
+        assert_eq!(
+            pwsh_words(&line),
+            Some(vec![seen.clone(), seen]),
+            "pwsh: {text:?} as {quoted}"
+        );
+    }
+}
+
+#[test]
+fn a_backslash_or_bang_never_sits_inside_quotes_where_fish_or_tcsh_would_read_it() {
+    for text in HOSTILE {
+        let quoted = sh_quote(text);
+        let mut inside: Option<char> = None;
         for c in quoted.chars() {
-            if c == '\'' {
-                inside = !inside;
+            match (inside, c) {
+                (None, '\'' | '"') => inside = Some(c),
+                (Some(q), c) if c == q => inside = None,
+                (Some(_), '\\' | '!') => panic!("{quoted}"),
+                _ => {}
             }
-            assert!(!(inside && c == '\\'), "{quoted}");
         }
+        assert_eq!(inside, None, "{quoted}");
     }
 }
 
@@ -1552,5 +1707,230 @@ async fn a_path_ending_in_a_backslash_stays_one_word_in_the_enter_check() {
         .await
         .unwrap();
     let commands = r.conn.commands.lock().unwrap().clone();
-    assert_eq!(commands[0], r#"sh -c 'cd -- "$1" && pwd' sh '/srv/a'\\''"#);
+    assert_eq!(
+        commands[0],
+        r#"sh -c 'cd -- "$1" && test -r . && pwd' sh '/srv/a'\\"#
+    );
+}
+
+/// Answers every password question, and counts them.
+#[derive(Default)]
+struct Answers(AtomicUsize);
+
+impl Prompter for Answers {
+    fn ask(&self, _prompt: Prompt) -> BoxFuture<'_, Answer> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Answer::Secret(crate::ports::Secret::new("pw".to_owned())) })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_host_that_asks_is_refused_quietly_until_connect_answers() {
+    let r = rig();
+    r.connector.asks.store(true, Ordering::SeqCst);
+    r.entries("/srv", &[("app", EntryKind::Dir)]);
+    let srv = path(OsFamily::Posix, "/srv");
+    assert!(matches!(
+        r.hosts.list(&r.web, &srv).await,
+        Err(FolderProblem::Unreachable(_))
+    ));
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 1);
+    // A browse or check soon after does not log in again.
+    assert!(r.hosts.list(&r.web, &srv).await.is_err());
+    assert!(r.hosts.check(&r.web, &srv).await.is_err());
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 1);
+
+    let answers = Arc::new(Answers::default());
+    r.hosts
+        .connect(&r.web, Arc::clone(&answers) as Arc<dyn Prompter>)
+        .await
+        .unwrap();
+    assert_eq!(
+        answers.0.load(Ordering::SeqCst),
+        1,
+        "the password was asked"
+    );
+    let scan = r.hosts.list(&r.web, &srv).await.unwrap();
+    assert_eq!(scan.folders.len(), 1);
+    // The held connection is used; nobody logs in again.
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_login_is_tried_again_after_the_pause() {
+    let r = rig();
+    r.connector.asks.store(true, Ordering::SeqCst);
+    let srv = path(OsFamily::Posix, "/srv");
+    assert!(r.hosts.list(&r.web, &srv).await.is_err());
+    tokio::time::advance(RETRY_AFTER + Duration::from_secs(1)).await;
+    r.connector.asks.store(false, Ordering::SeqCst);
+    r.dir("/srv");
+    assert!(r.hosts.list(&r.web, &srv).await.is_ok());
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_declined_connect_says_so() {
+    let r = rig();
+    r.connector.asks.store(true, Ordering::SeqCst);
+    let failed = r.hosts.connect(&r.web, Arc::new(NoPrompts)).await;
+    assert!(matches!(
+        failed,
+        Err(HostLoginError::Connect(ConnectError::Cancelled))
+    ));
+    let gone = rig_with(true)
+        .hosts
+        .connect(&r.web, Arc::new(NoPrompts))
+        .await;
+    assert!(matches!(gone, Err(HostLoginError::Login(_))));
+    // This computer needs no login.
+    assert!(
+        r.hosts
+            .connect(&HostRef::Local, Arc::new(NoPrompts))
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_is_held_while_used_and_let_go_when_idle() {
+    let r = rig();
+    r.dir("/srv");
+    let srv = path(OsFamily::Posix, "/srv");
+    r.hosts.check(&r.web, &srv).await.unwrap();
+    let id = HostId::parse("web").unwrap();
+    let held = |r: &Rig| r.hosts.held.lock().unwrap().contains_key(&id);
+    assert!(held(&r));
+    tokio::time::sleep(HOLD_IDLE.saturating_sub(Duration::from_secs(10))).await;
+    // A use restarts the idle time.
+    r.hosts.check(&r.web, &srv).await.unwrap();
+    tokio::time::sleep(HOLD_IDLE.saturating_sub(Duration::from_secs(10))).await;
+    assert!(held(&r));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(!held(&r));
+}
+
+#[tokio::test]
+async fn a_remote_listing_marks_the_folders_the_account_cannot_open() {
+    let r = rig();
+    r.entries(
+        "/srv",
+        &[
+            ("open", EntryKind::Dir),
+            ("root-only", EntryKind::Dir),
+            ("team", EntryKind::Dir),
+            ("other-team", EntryKind::Dir),
+            ("mine", EntryKind::Dir),
+            ("no-mode", EntryKind::Dir),
+            ("to-root-only", EntryKind::Link),
+        ],
+    );
+    let perms = [
+        ("/srv/open", (0o755, 0, 0)),
+        ("/srv/root-only", (0o700, 0, 0)),
+        ("/srv/team", (0o750, 0, 50)),
+        ("/srv/other-team", (0o750, 0, 60)),
+        ("/srv/mine", (0o700, 1000, 1000)),
+        ("/srv/to-root-only", (0o700, 0, 0)),
+    ];
+    for (p, m) in perms {
+        r.conn.sftp.perms.lock().unwrap().insert(p.to_owned(), m);
+    }
+    r.dir("/srv/to-root-only");
+    r.reply("id -u", Reply::Out("1000\n1000 50\n", 0));
+    let scan = r
+        .hosts
+        .list(&r.web, &path(OsFamily::Posix, "/srv"))
+        .await
+        .unwrap();
+    let mut denied: Vec<_> = scan
+        .folders
+        .iter()
+        .filter(|f| f.denied.is_some())
+        .map(|f| f.name.as_str())
+        .collect();
+    denied.sort_unstable();
+    assert_eq!(denied, ["other-team", "root-only", "to-root-only"]);
+    // The account is asked once per connection.
+    r.hosts
+        .list(&r.web, &path(OsFamily::Posix, "/srv"))
+        .await
+        .unwrap();
+    let asked = r
+        .conn
+        .commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.contains("id -u"))
+        .count();
+    assert_eq!(asked, 1);
+}
+
+#[tokio::test]
+async fn an_account_that_runs_no_commands_sees_no_folder_marked() {
+    let r = rig();
+    r.entries("/srv", &[("root-only", EntryKind::Dir)]);
+    r.conn
+        .sftp
+        .perms
+        .lock()
+        .unwrap()
+        .insert("/srv/root-only".to_owned(), (0o700, 0, 0));
+    // No reply: the channel is lost, as on an SFTP-only account.
+    let scan = r
+        .hosts
+        .list(&r.web, &path(OsFamily::Posix, "/srv"))
+        .await
+        .unwrap();
+    assert_eq!(scan.folders[0].denied, None);
+}
+
+#[test]
+fn mode_bits_decide_for_owner_group_and_others_and_root_sees_all() {
+    let account = Account {
+        uid: 1000,
+        groups: vec![1000, 50],
+    };
+    let at = |mode, owner, group| RemoteEntry {
+        mode: Some(mode),
+        owner: Some(owner),
+        group: Some(group),
+        ..entry(EntryKind::Dir)
+    };
+    assert_eq!(denied_by_mode(&at(0o700, 1000, 0), &account), None);
+    // Read without search cannot be entered; search without read cannot list.
+    assert!(denied_by_mode(&at(0o600, 1000, 0), &account).is_some());
+    assert!(denied_by_mode(&at(0o300, 1000, 0), &account).is_some());
+    assert_eq!(denied_by_mode(&at(0o050, 0, 50), &account), None);
+    // The owner's bits apply to the owner even when others may.
+    assert!(denied_by_mode(&at(0o077, 1000, 50), &account).is_some());
+    assert_eq!(denied_by_mode(&at(0o005, 0, 0), &account), None);
+    assert!(denied_by_mode(&at(0o770, 0, 0), &account).is_some());
+    let root = Account {
+        uid: 0,
+        groups: vec![0],
+    };
+    assert_eq!(denied_by_mode(&at(0o000, 1, 1), &root), None);
+    assert_eq!(denied_by_mode(&entry(EntryKind::Dir), &account), None);
+}
+
+#[test]
+fn the_account_is_read_from_id_output() {
+    assert_eq!(
+        parse_account("1000\n1000 4 27\n"),
+        Some(Account {
+            uid: 1000,
+            groups: vec![1000, 4, 27]
+        })
+    );
+    assert_eq!(
+        parse_account("0\n"),
+        Some(Account {
+            uid: 0,
+            groups: vec![]
+        })
+    );
+    assert_eq!(parse_account("uid=1000\n"), None);
+    assert_eq!(parse_account(""), None);
 }

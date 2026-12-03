@@ -498,26 +498,27 @@ impl From<SshOpenError> for CommandError {
     fn from(error: SshOpenError) -> Self {
         match error {
             SshOpenError::Session(error) => error.into(),
-            SshOpenError::Connect(error) => {
-                let code = match &error {
-                    ConnectError::HostKeyChanged { .. } => ErrorCode::HostKeyChanged,
-                    ConnectError::HostKeyRevoked { .. } => ErrorCode::HostKeyRevoked,
-                    ConnectError::HostKeyRejected { .. } | ConnectError::Cancelled => {
-                        ErrorCode::Cancelled
-                    }
-                    ConnectError::AuthFailed { .. } => ErrorCode::AuthFailed,
-                    ConnectError::Secret(_) => ErrorCode::SecretUnavailable,
-                    ConnectError::Resolve { .. }
-                    | ConnectError::Refused { .. }
-                    | ConnectError::Timeout { .. }
-                    | ConnectError::Proxy(_)
-                    | ConnectError::Io(_) => ErrorCode::ConnectFailed,
-                    ConnectError::Protocol(_) => ErrorCode::ProtocolError,
-                };
-                Self::new(code, error.to_string())
-            }
+            SshOpenError::Connect(error) => connect_failed(&error),
         }
     }
+}
+
+/// The code and words of a failed login, for any command that logs in.
+pub(crate) fn connect_failed(error: &ConnectError) -> CommandError {
+    let code = match error {
+        ConnectError::HostKeyChanged { .. } => ErrorCode::HostKeyChanged,
+        ConnectError::HostKeyRevoked { .. } => ErrorCode::HostKeyRevoked,
+        ConnectError::HostKeyRejected { .. } | ConnectError::Cancelled => ErrorCode::Cancelled,
+        ConnectError::AuthFailed { .. } => ErrorCode::AuthFailed,
+        ConnectError::Secret(_) => ErrorCode::SecretUnavailable,
+        ConnectError::Resolve { .. }
+        | ConnectError::Refused { .. }
+        | ConnectError::Timeout { .. }
+        | ConnectError::Proxy(_)
+        | ConnectError::Io(_) => ErrorCode::ConnectFailed,
+        ConnectError::Protocol(_) => ErrorCode::ProtocolError,
+    };
+    CommandError::new(code, error.to_string())
 }
 
 /// Connects to an SSH host and opens a shell. Questions for the user arrive

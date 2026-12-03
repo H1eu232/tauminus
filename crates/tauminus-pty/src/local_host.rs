@@ -292,6 +292,7 @@ fn list_dir(path: &std::path::Path, cap: usize) -> Result<FolderScan, FolderProb
     let mut scan = FolderScan {
         folders: Vec::new(),
         complete: true,
+        links_skipped: 0,
     };
     for (seen, entry) in entries.enumerate() {
         if seen == cap {
@@ -305,7 +306,13 @@ fn list_dir(path: &std::path::Path, cap: usize) -> Result<FolderScan, FolderProb
         };
         let link = kind.is_symlink();
         let full = entry.path();
-        let is_dir = if link {
+        // Following a link to a share would make Windows sign in to that
+        // server with the user's credentials, just to show a row.
+        let to_share =
+            link && cfg!(windows) && std::fs::read_link(&full).is_ok_and(|t| leads_to_share(&t));
+        let is_dir = if to_share {
+            true
+        } else if link {
             std::fs::metadata(&full).is_ok_and(|m| m.is_dir())
         } else {
             kind.is_dir()
@@ -321,10 +328,31 @@ fn list_dir(path: &std::path::Path, cap: usize) -> Result<FolderScan, FolderProb
             name,
             exact_name,
             link,
-            denied: denied(&full),
+            denied: if to_share {
+                Some(SHARE_LINK.to_owned())
+            } else {
+                denied(&full)
+            },
         });
     }
     Ok(scan)
+}
+
+/// Why a link to a network share is shown but not followed.
+const SHARE_LINK: &str = "this link leads to a network share, which is not opened from here";
+
+/// Whether a link's target names a network share: `\\server\share`,
+/// `//server/share`, or the `\\?\UNC\` form.
+fn leads_to_share(target: &std::path::Path) -> bool {
+    let text = target.to_string_lossy();
+    let b = text.as_bytes();
+    b.len() > 2
+        && matches!(b[0], b'\\' | b'/')
+        && matches!(b[1], b'\\' | b'/')
+        && (b[2] != b'?' && b[2] != b'.'
+            || text
+                .get(4..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case("UNC\\")))
 }
 
 /// Why the account cannot list and enter `path`, or `None` when it can.
@@ -353,23 +381,23 @@ async fn bounded_blocking<T: Send + 'static>(
     wait: Duration,
     work: impl FnOnce() -> Result<T, FolderProblem> + Send + 'static,
 ) -> Result<T, FolderProblem> {
-    let did_not_answer = || FolderProblem::Unreachable("did not answer".to_owned());
+    // This computer is always there: a failure here is the file system's.
     let run = async {
         let permit = slots
             .acquire_owned()
             .await
-            .map_err(|e| FolderProblem::Unreachable(e.to_string()))?;
+            .map_err(|e| FolderProblem::Unreadable(e.to_string()))?;
         tokio::task::spawn_blocking(move || {
             let result = work();
             drop(permit);
             result
         })
         .await
-        .map_err(|e| FolderProblem::Unreachable(e.to_string()))?
+        .map_err(|e| FolderProblem::Unreadable(e.to_string()))?
     };
     tokio::time::timeout(wait, run)
         .await
-        .map_err(|_| did_not_answer())?
+        .map_err(|_| FolderProblem::TimedOut)?
 }
 
 /// Follows symlinks, as a shell opening the folder would.
@@ -621,7 +649,7 @@ mod tests {
         let path = HostPath::parse(OsFamily::Posix, "/").unwrap();
         assert_eq!(
             host.probe(&HostRef::Local, &path).await,
-            Err(FolderProblem::Unreachable("did not answer".into()))
+            Err(FolderProblem::TimedOut)
         );
         drop(held);
         assert_eq!(host.probe(&HostRef::Local, &path).await, Ok(()));
@@ -752,19 +780,13 @@ mod tests {
                 Ok(())
             })
             .await;
-            assert_eq!(
-                out,
-                Err(FolderProblem::Unreachable("did not answer".into()))
-            );
+            assert_eq!(out, Err(FolderProblem::TimedOut));
         }
         // Every waiter is gone, yet no slot is free: the closures still run.
         assert_eq!(slots.available_permits(), 0);
         let fifth =
             bounded_blocking(Arc::clone(&slots), Duration::from_millis(50), || Ok(())).await;
-        assert_eq!(
-            fifth,
-            Err(FolderProblem::Unreachable("did not answer".into()))
-        );
+        assert_eq!(fifth, Err(FolderProblem::TimedOut));
         // Release them: the slots come back once the work ends.
         for _ in 0..4 {
             release.send(()).unwrap();
@@ -820,6 +842,24 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_link_to_a_network_share_is_known_by_its_target() {
+        use std::path::Path;
+        for share in [r"\\server\share", "//server/share", r"\\?\UNC\server\share"] {
+            assert!(leads_to_share(Path::new(share)), "{share}");
+        }
+        for local in [
+            r"C:\Work",
+            r"\\?\C:\Work",
+            r"\\.\pipe\x",
+            "/srv/app",
+            "app",
+            r"\\",
+        ] {
+            assert!(!leads_to_share(Path::new(local)), "{local}");
+        }
     }
 
     #[test]

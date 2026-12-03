@@ -1210,6 +1210,7 @@ fn scan(names: &[&str]) -> FolderScan {
     FolderScan {
         folders: names.iter().map(|n| SubFolder::named(*n)).collect(),
         complete: true,
+        links_skipped: 0,
     }
 }
 
@@ -1303,6 +1304,55 @@ async fn a_huge_folder_returns_its_first_five_thousand_and_counts_the_rest() {
     assert_eq!(b.more, 7);
     assert!(!b.complete);
     assert_eq!(b.folders[0].name, "d00000");
+}
+
+#[tokio::test]
+async fn long_names_stop_a_browse_at_its_byte_budget_and_are_counted() {
+    let r = rig().await;
+    // 250-byte names: 5 000 of them, twice each with the path, pass 2 MiB.
+    let names: Vec<String> = (0..BROWSE_LIMIT)
+        .map(|i| format!("{i:05}{}", "x".repeat(245)))
+        .collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    r.folders.holds(&r.web, "/data", Ok(scan(&refs)));
+    let b = r.projects.browse(&r.web, Some("/data")).await.unwrap();
+    let bytes: usize = b
+        .folders
+        .iter()
+        .map(|f| f.name.len() + f.path.as_ref().map_or(0, |p| p.as_str().len()))
+        .sum();
+    assert!(bytes <= BROWSE_BYTES, "{bytes}");
+    assert!(b.folders.len() < BROWSE_LIMIT);
+    assert_eq!(
+        b.folders.len() + b.more,
+        BROWSE_LIMIT,
+        "the rest are counted"
+    );
+    assert!(b.complete);
+}
+
+#[tokio::test]
+async fn a_browse_counts_the_links_it_did_not_follow() {
+    let r = rig().await;
+    let mut found = scan(&["app"]);
+    found.links_skipped = 4;
+    r.folders.holds(&r.web, "/srv", Ok(found));
+    let b = r.projects.browse(&r.web, Some("/srv")).await.unwrap();
+    assert_eq!(b.links_skipped, 4);
+    assert!(b.complete);
+}
+
+#[tokio::test]
+async fn a_host_that_does_not_answer_in_time_is_not_a_fault_of_the_path() {
+    let r = rig().await;
+    r.folders
+        .holds(&r.web, "/srv", Err(FolderProblem::TimedOut));
+    let err = r.projects.browse(&r.web, Some("/srv")).await.unwrap_err();
+    assert!(matches!(
+        err,
+        ProjectsError::Folder(FolderProblem::TimedOut)
+    ));
+    assert_eq!(err.field(), None);
 }
 
 #[tokio::test]

@@ -25,7 +25,7 @@ import {
   type ProjectView,
   commands,
 } from "./bindings.ts";
-import { SessionCommandError } from "./sessions.ts";
+import { type PromptHandler, SessionCommandError, promptChannel } from "./sessions.ts";
 
 export type {
   AddOrigin,
@@ -98,6 +98,12 @@ export interface ProjectsClient {
   browse(host: string | null, path: string | null): Promise<BrowseView>;
   /** Checks a typed folder without saving anything. */
   checkPath(target: CheckFor, path: string): Promise<PathCheckView>;
+  /**
+   * Logs in to saved host `host` for browsing, asking `onPrompt` whatever
+   * the login needs. A browse or check never asks: a host that needs a
+   * password is `unavailable` until this succeeds.
+   */
+  connect(host: string, onPrompt: PromptHandler): Promise<void>;
 }
 
 /** The form field a failed command belongs to, when its message names one. */
@@ -132,4 +138,6 @@ export const tauriProjects: ProjectsClient = {
   ownerAvatar: (owner) => unwrap(commands.forgeAvatar(owner)),
   browse: (host, path) => unwrap(commands.projectBrowse(host, path)),
   checkPath: (target, path) => unwrap(commands.projectCheckPath(target, path)),
+  connect: (host, onPrompt) =>
+    unwrap(commands.projectConnect(host, promptChannel(onPrompt))).then(() => {}),
 };

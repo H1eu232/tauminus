@@ -51,7 +51,7 @@ pub use forwards::{
     CheckError, Failure, Forwards, HostMark, Phase, PreviewSource, PreviewSourceError, RuleSource,
     RuleState, StartError, Ticket,
 };
-pub use host_access::{BookLogins, LoginSource, Routed, SshHosts};
+pub use host_access::{BookLogins, HostLoginError, LoginSource, Routed, SshHosts};
 pub use hosts::{Duplicated, HostBook, HostBookError, IMPORT_GROUP, ImportReport, Reading};
 pub use local::{LocalShells, UnknownShell};
 pub use mosh::{MoshOpenError, MoshSessions};

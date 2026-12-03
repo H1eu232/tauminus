@@ -344,5 +344,8 @@ describe("ProjectsStore", () => {
     await expect(store.checkPath({ kind: "host" }, "/srv")).rejects.toThrow(
       "Project storage is unavailable",
     );
+    await expect(store.connect("web", async () => ({ kind: "cancel" }))).rejects.toThrow(
+      "Project storage is unavailable",
+    );
   });
 });

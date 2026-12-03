@@ -133,6 +133,8 @@ pub(crate) enum ErrorCode {
     /// The preview is off on this platform until its engine's isolation
     /// checks were run. The message says so.
     UnsupportedPlatform,
+    /// The host took longer than the limit to answer. Trying again may work.
+    TimedOut,
     Internal,
 }
 

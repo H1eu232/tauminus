@@ -28,6 +28,7 @@ import {
   type ProjectView,
   type ProjectsClient,
 } from "./projects.ts";
+import type { PromptKind } from "./bindings.ts";
 import { SessionCommandError } from "./sessions.ts";
 
 export type OsFamily = "posix" | "windows";
@@ -76,6 +77,11 @@ export interface FakeProjectsOptions {
   homes?: Readonly<Record<string, string>>;
   /** Saved hosts that are not connected: nothing on them can be asked. */
   unreachable?: readonly string[];
+  /**
+   * Saved hosts whose login asks for a password: a browse or check fails
+   * `unavailable` until `connect` gets one.
+   */
+  needsPassword?: readonly string[];
 }
 
 const reserved = /[<>:"|?*]/u;
@@ -224,7 +230,9 @@ const parentOf = (family: OsFamily, path: string): string | null => {
 const refuseFolder = (host: string | null, problem: ProblemKind): never =>
   problem === "unreachable"
     ? fail("unavailable", unreachable(host))
-    : fail("invalid_argument", `path: ${problemMessage(problem)}`);
+    : problem === "timedOut"
+      ? fail("timed_out", `path: ${problemMessage(problem)}`)
+      : fail("invalid_argument", `path: ${problemMessage(problem)}`);
 
 interface Stored {
   id: string;
@@ -255,6 +263,7 @@ function problemMessage(kind: ProblemKind): string {
     notADirectory: "the path is not a folder",
     unreadable: "the folder cannot be read",
     unreachable: "the host could not be asked",
+    timedOut: "the host did not answer in time",
   }[kind];
 }
 
@@ -286,6 +295,14 @@ export interface FakeProjects extends ProjectsClient {
   readonly setReachable: (host: string, reachable: boolean) => void;
   /** Listings asked for, in order: `host:path`. */
   readonly browsed: () => readonly string[];
+  /** The saved host takes longer than the deadline to answer, or not. */
+  readonly setSlow: (host: string, slow: boolean) => void;
+  /** Links in `path` that a listing leaves unfollowed. */
+  readonly setLinksSkipped: (host: string | null, path: string, count: number) => void;
+  /** Questions `connect` asked, in order. */
+  readonly prompts: () => readonly PromptKind[];
+  /** The saved host's login asks for a password from now on. */
+  readonly requirePassword: (host: string) => void;
 }
 
 export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
@@ -297,6 +314,17 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
   const fetched = new Map<string, string | null>();
   const requests: string[] = [];
   const down = new Set(options.unreachable ?? []);
+  const locked = new Set(options.needsPassword ?? []);
+  const slow = new Set<string>();
+  const skipped = new Map<string, number>();
+  const questions: PromptKind[] = [];
+  /** A host that cannot be asked now, as the backend says it. */
+  const unusable = (host: string | null): ["unavailable" | "timed_out", string] | null => {
+    if (host === null) return null;
+    if (down.has(host) || locked.has(host)) return ["unavailable", unreachable(host)];
+    if (slow.has(host)) return ["timed_out", "path: the host did not answer in time"];
+    return null;
+  };
   const listings: string[] = [];
   const hostsNow = () => options.hosts?.() ?? [];
   const familyOf = (host: string | null): OsFamily =>
@@ -372,7 +400,8 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
   };
   /** A declared folder's state; a folder above a declared one exists too. */
   const stateOf = (host: string | null, path: string): ProblemKind | null => {
-    if (host !== null && down.has(host)) return "unreachable";
+    if (host !== null && (down.has(host) || locked.has(host))) return "unreachable";
+    if (host !== null && slow.has(host)) return "timedOut";
     const family = familyOf(host);
     const found = folders.find((f) => f.host === host && key(family, f.path) === key(family, path));
     if (found !== undefined) return found.problem ?? null;
@@ -396,7 +425,8 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
   };
   const browse = (host: string | null, asked: string | null): BrowseView => {
     knownHost(host);
-    if (host !== null && down.has(host)) fail("unavailable", unreachable(host));
+    const cannot = unusable(host);
+    if (cannot !== null) fail(...cannot);
     const family = familyOf(host);
     const home = host === null ? options.home : options.homes?.[host];
     const path = normalisePath(family, asked ?? home ?? (family === "posix" ? "/" : "C:\\"));
@@ -444,6 +474,7 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
       folders: sorted.slice(0, BROWSE_LIMIT),
       more: Math.max(0, sorted.length - BROWSE_LIMIT),
       complete: true,
+      linksSkipped: skipped.get(`${host ?? ""}:${path}`) ?? 0,
     };
   };
   const checkPath = (target: CheckFor, text: string): PathCheckView => {
@@ -460,8 +491,10 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
       host = target.host ?? null;
       knownHost(host);
     }
-    if (host !== null && down.has(host)) {
-      return { kind: "problem", problem: { kind: "unreachable", message: unreachable(host) } };
+    const cannot = unusable(host);
+    if (cannot !== null) {
+      const kind = cannot[0] === "timed_out" ? "timedOut" : "unreachable";
+      return { kind: "problem", problem: { kind, message: problemMessage(kind) } };
     }
     const family = familyOf(host);
     let path: string;
@@ -516,6 +549,27 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
       else down.add(host);
     },
     browsed: () => listings,
+    setSlow: (host, isSlow) => {
+      if (isSlow) slow.add(host);
+      else slow.delete(host);
+    },
+    setLinksSkipped: (host, path, count) => {
+      skipped.set(`${host ?? ""}:${path}`, count);
+    },
+    prompts: () => questions,
+    requirePassword: (host) => {
+      locked.add(host);
+    },
+    connect: async (host, onPrompt) => {
+      knownHost(host);
+      if (down.has(host)) fail("connect_failed", `could not reach ${host}`);
+      if (!locked.has(host)) return;
+      const prompt: PromptKind = { kind: "password", endpoint: `ops@${host}` };
+      questions.push(prompt);
+      const answer = await onPrompt(prompt);
+      if (answer.kind !== "secret") fail("cancelled", "the login was cancelled");
+      locked.delete(host);
+    },
     browse: async (host, path) => browse(host, path),
     checkPath: async (target, path) => checkPath(target, path),
     removeFolder: (host, path) => {

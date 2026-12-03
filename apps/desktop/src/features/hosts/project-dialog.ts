@@ -107,8 +107,59 @@ export function checkWords(view: PathCheckView, host: string, family: FamilyView
           error: `Cannot check the folder: ${host} is not connected (${view.problem.message})`,
         };
       }
+      if (view.problem.kind === "timedOut") {
+        return {
+          kind: "error",
+          error: `Cannot check the folder: ${host} did not answer in time. Edit the path to try again`,
+        };
+      }
       return { kind: "error", error: view.problem.message };
     default:
       return { kind: "error", error: "The folder could not be checked" };
   }
+}
+
+/**
+ * Whether a character changes how the text around it reads without showing
+ * itself: C0 and C1 controls, bidi marks, embeddings, overrides and
+ * isolates, line and paragraph separators, and zero-width characters.
+ */
+function hidden(code: number): boolean {
+  return (
+    code <= 0x1f ||
+    (code >= 0x7f && code <= 0x9f) ||
+    code === 0x61c ||
+    (code >= 0x200b && code <= 0x200f) ||
+    (code >= 0x2028 && code <= 0x202e) ||
+    (code >= 0x2060 && code <= 0x2069) ||
+    code === 0xfeff ||
+    (code >= 0xfff9 && code <= 0xfffb)
+  );
+}
+
+/**
+ * A name the host wrote, as the dialog shows it: each hidden character
+ * becomes visible text such as `\u{202E}`, so a name cannot reverse,
+ * hide or break the text around it. Other text is kept. O(length).
+ */
+export function displayName(text: string): string {
+  let out = "";
+  let changed = false;
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0;
+    if (hidden(code)) {
+      out += `\\u{${code.toString(16).toUpperCase().padStart(4, "0")}}`;
+      changed = true;
+    } else {
+      out += char;
+    }
+  }
+  return changed ? out : text;
+}
+
+/** The note under the folder list for links a listing left unfollowed. */
+export function skippedLinksWords(count: number): string | null {
+  if (count <= 0) return null;
+  const links = count === 1 ? "1 link was" : `${count.toLocaleString("en-US")} links were`;
+  return `${links} not followed. Type the path to use one.`;
 }
