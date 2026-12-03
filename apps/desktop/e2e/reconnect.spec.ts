@@ -1,16 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// A lost connection: the pane says so, connects again on its own, and
-// keeps what it showed.
-
 import { type Page, expect, test } from "@playwright/test";
 import { dialogs, frame } from "./pages/index.ts";
 
 const sidebar = (page: Page) => frame(page).sidebar;
 const screen = (page: Page) => frame(page).focusedScreen;
 
-test("a dropped connection comes back by itself", async ({ page }) => {
+test("a dropped Telnet connection waits for an explicit retry", async ({ page }) => {
   await page.goto("/");
   await expect(screen(page)).toContainText("$");
   await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
@@ -28,9 +25,13 @@ test("a dropped connection comes back by itself", async ({ page }) => {
   await page.keyboard.type("drop");
   await page.keyboard.press("Enter");
   await expect(screen(page)).toContainText("[connection lost]");
-  await expect(page.getByTestId("reconnecting")).toContainText("Connection to router lost");
+  const retry = page.getByRole("button", { name: "Try again" });
+  await expect(retry).toBeVisible();
+  await expect(screen(page)).not.toContainText("[connected again]");
+  await retry.click();
   await expect(screen(page)).toContainText("[connected again]", { timeout: 10_000 });
-  await expect(page.getByTestId("reconnecting")).toHaveCount(0);
+  await expect(retry).toHaveCount(0);
+  await expect(frame(page).terminalInput).toBeFocused();
   // What the pane showed is still there, and the new session takes input.
   await expect(screen(page)).toContainText("before$");
   await page.keyboard.type("echo after");

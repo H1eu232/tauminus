@@ -165,7 +165,7 @@ describe("opening a saved host", () => {
     commands.tmuxPaneAttach.mockReturnValueOnce(reply.promise);
     const { abort, opened, tmux } = savedOpen(TMUX);
     await vi.waitFor(() => expect(commands.tmuxPaneAttach).toHaveBeenCalledOnce());
-    const topology = commands.tmuxOpen.mock.calls[0]?.[3];
+    const topology = commands.tmuxOpen.mock.calls[0]?.[4];
     topology?.onmessage({ kind: "closed", window: 2 });
     abort.abort();
     topology?.onmessage({ kind: "renamed", window: 1, name: "late" });
@@ -186,7 +186,7 @@ describe("opening a saved host", () => {
     commands.tmuxPaneAttach.mockReturnValueOnce(attachReply.promise);
     const { opened, tmux } = savedOpen(TMUX);
     await vi.waitFor(() => expect(commands.tmuxOpen).toHaveBeenCalledOnce());
-    const topology = commands.tmuxOpen.mock.calls[0]?.[3];
+    const topology = commands.tmuxOpen.mock.calls[0]?.[4];
     const early: TopologyView = { kind: "renamed", window: 1, name: "before open reply" };
     topology?.onmessage(early);
     openReply.resolve(ok({ control: 7, windows: [FIRST_WINDOW] }));
@@ -210,7 +210,7 @@ describe("opening a saved host", () => {
     commands.tmuxPaneAttach.mockReturnValueOnce(attachReply.promise);
     const { opened, tmux } = savedOpen(TMUX);
     await vi.waitFor(() => expect(commands.tmuxPaneAttach).toHaveBeenCalledOnce());
-    const topology = commands.tmuxOpen.mock.calls[0]?.[3];
+    const topology = commands.tmuxOpen.mock.calls[0]?.[4];
     for (let n = 0; n < 257; n += 1) topology?.onmessage({ kind: "closed", window: n });
     expect(commands.tmuxDetach).toHaveBeenCalledWith(9);
     attachReply.resolve(ok(51));
@@ -230,10 +230,25 @@ describe("opening a saved host", () => {
 
     await expect(opened).rejects.toMatchObject({ code: "cancelled" });
     const event: TopologyView = { kind: "renamed", window: 1, name: "active" };
-    commands.tmuxOpen.mock.calls[0]?.[3].onmessage(event);
+    commands.tmuxOpen.mock.calls[0]?.[4].onmessage(event);
     expect(tmux.topology).toHaveBeenCalledWith(event);
     expect(commands.sessionClose).toHaveBeenCalledWith(50);
     expect(commands.tmuxDetach).not.toHaveBeenCalled();
+  });
+
+  it("never falls back to a create-capable connection after an explicit reattach fails", async () => {
+    commands.hostOpenBegin.mockResolvedValueOnce(ok(19));
+    commands.tmuxOpen.mockResolvedValueOnce({
+      status: "error",
+      error: { code: "unsupported", message: "cannot show this tmux session" },
+    });
+    const { opened, tmux } = savedOpen({ ...TMUX, reattach: "tmux" });
+
+    await expect(opened).rejects.toMatchObject({ code: "unsupported" });
+    expect(commands.tmuxOpen.mock.calls[0]?.slice(0, 3)).toEqual(["db", 19, true]);
+    expect(commands.hostConnect).not.toHaveBeenCalled();
+    expect(commands.tmuxPaneAttach).not.toHaveBeenCalled();
+    expect(tmux.fellBack).not.toHaveBeenCalled();
   });
 
   it("claims another ticket for the plain shell fallback", async () => {

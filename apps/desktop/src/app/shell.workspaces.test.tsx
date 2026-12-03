@@ -90,7 +90,7 @@ describe("AppShell workspaces", () => {
   });
 
   it.each(["tmux", "ssh"] as const)(
-    "keeps a saved %s pane when its named tmux session has no verification witness",
+    "keeps the selected legacy %s pane when the existing tmux session cannot attach",
     async (transport) => {
       const hosts = fakeHosts();
       await hosts.saveHost({
@@ -105,7 +105,7 @@ describe("AppShell workspaces", () => {
       first.workspace.newTab(
         HOME_TERMINAL,
         transport === "tmux"
-          ? { kind: "tmux", hostId: id, label, control: 1, window: 7, pane: 2 }
+          ? { kind: "tmux", hostId: id, label }
           : { kind: "host", hostId: id, label, target: target! },
       );
       await settle();
@@ -116,17 +116,27 @@ describe("AppShell workspaces", () => {
       const tab = fresh.workspace.activeTab!;
       expect(fresh.workspace.getSnapshot().tabs).toHaveLength(2);
       expect(fresh.workspace.focusedSpec()).toMatchObject({
-        kind: "unavailable",
-        saved: { kind: "host", hostId: id, transport },
+        kind: "tmux",
+        hostId: id,
+        reattach: transport,
       });
       const controller = fresh.workspace.terminal(tab.focused)!;
       const view = await render(
         <TerminalView controller={controller} className="h-[300px] w-[600px]" />,
       );
       await expect
-        .element(view.getByText("The previous tmux session cannot be verified."))
+        .element(view.getByText(/It may differ from the session this tab showed/u))
         .toBeVisible();
-      expect(open.mock.calls.map(([spec]) => spec.kind)).toEqual(["unavailable"]);
+      expect(open).not.toHaveBeenCalled();
+      await view.getByRole("button", { name: "Reattach" }).click();
+      await expect
+        .element(view.getByText("No existing tmux session has the configured name."))
+        .toBeVisible();
+      expect(open).toHaveBeenCalledOnce();
+      expect(fresh.workspace.activeTab?.id).toBe(tab.id);
+      expect(fresh.workspace.activeTab?.focused).toBe(tab.focused);
+      expect(fresh.workspace.getSnapshot().tabs).toHaveLength(2);
+      expect(controller.terminal.options.disableStdin).toBe(true);
       await view.getByRole("button", { name: "New terminal" }).click();
       expect(fresh.workspace.getSnapshot().tabs.map(({ id: tabId }) => tabId)).toContain(tab.id);
       expect(fresh.workspace.focusedSpec()).toMatchObject({
@@ -145,6 +155,49 @@ describe("AppShell workspaces", () => {
       });
     },
   );
+
+  it("keeps one tmux restore action in a split tab after its primary tab closes", async () => {
+    const hosts = fakeHosts();
+    await hosts.saveHost({
+      label: "work",
+      address: "tmux.test",
+      settings: { tmux: "work", tmuxTabs: true },
+    });
+    const store = fakeWorkspace();
+    const app = shell(hosts);
+    await app.restoreWorkspace(store);
+    const { id: hostId, label } = app.hosts.getSnapshot().view.hosts[0]!;
+    app.workspace.newTab(HOME_TERMINAL, { kind: "tmux", hostId, label });
+    const primary = app.workspace.activeTab!;
+    app.workspace.newTab(HOME_TERMINAL, {
+      kind: "tmux",
+      hostId,
+      label,
+      primaryPane: primary.focused,
+      control: 1,
+      window: 7,
+      pane: 2,
+    });
+    app.workspace.split("row");
+    const secondary = app.workspace.activeTab!;
+    app.workspace.closeTab(primary.id);
+    await settle();
+    expect(store.saved?.activeTab).toBe(secondary.id);
+    expect(store.saved?.tabs.at(-1)?.tree).toMatchObject({
+      kind: "split",
+      children: [
+        { launch: { kind: "unavailable", reason: "notRestorable" } },
+        { launch: { kind: "host", hostId, transport: "tmux" } },
+      ],
+    });
+
+    const revived = shell(hosts);
+    await revived.restoreWorkspace(store);
+    expect(revived.workspace.templates().at(-1)).toMatchObject({
+      kind: "split",
+      children: [{ spec: { kind: "unavailable" } }, { spec: { kind: "tmux", reattach: "tmux" } }],
+    });
+  });
 
   it("keeps a renamed tab's name and the tab order across a restart", async () => {
     const store = fakeWorkspace();

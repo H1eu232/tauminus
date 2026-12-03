@@ -320,6 +320,34 @@ fn work_login() -> Login {
     login
 }
 
+#[tokio::test]
+async fn cancelling_before_the_attach_reply_terminates_the_control_stream() {
+    let world = world("3.4", &["work"]);
+    let (to_app, events) = mpsc::channel(1);
+    let (input, _commands) = mpsc::channel(1);
+    world.tmux.state().to_app = Some(to_app);
+    let login = work_login();
+    let mut opening = Box::pin(world.tmuxes.open_client(
+        &login,
+        TerminalSize::new(100, 30).unwrap(),
+        world.topology.clone(),
+        TerminalStream {
+            input,
+            events,
+            terminator: Box::new(Ends(world.tmux.clone())),
+        },
+        true,
+    ));
+    tokio::select! {
+        biased;
+        result = &mut opening => panic!("attach passed before the reply: {result:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    drop(opening);
+    assert!(world.tmux.state().to_app.is_none());
+    assert!(lock(&world.tmuxes.controls).is_empty());
+}
+
 impl World {
     async fn open(&self) -> Result<Opened, TmuxError> {
         let login = work_login();

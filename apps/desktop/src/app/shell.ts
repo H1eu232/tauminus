@@ -651,6 +651,7 @@ export class AppShell {
           hostId: spec.hostId,
           label: `${spec.label}: ${window.name}`,
           control: id,
+          primaryPane: paneId,
           window: window.window,
           pane: window.pane,
         }),
@@ -1165,7 +1166,7 @@ export class AppShell {
 
   /**
    * Types a host's startup snippets each time the user brings its session
-   * up: not after an automatic reconnect, and never into a tmux session.
+   * up, and never into a tmux session.
    * A host with none costs no call.
    */
   #startupOn(controller: TerminalController, hostId: string): void {
@@ -1180,9 +1181,6 @@ export class AppShell {
     controller.subscribe(() => {
       const now = controller.getStatus().kind;
       const started = now === "running" && was !== "running";
-      // Back on its own after a loss: nobody is watching what the text
-      // would land in (a `tmux attach` snippet's session, for one).
-      const automatic = was === "reconnecting";
       was = now;
       // A session that ends before it ever came up never gets its keys:
       // a retry an hour later is not the moment the user ran them for.
@@ -1194,7 +1192,7 @@ export class AppShell {
       const host = this.hosts.getSnapshot().view.hosts.find((h) => h.id === hostId);
       // A tmux session may already be running, from another pane or an
       // earlier run: the text would be typed into whatever it shows.
-      if (!snippets || !host || host.startup.length === 0 || host.joinsTmux || automatic) {
+      if (!snippets || !host || host.startup.length === 0 || host.joinsTmux) {
         this.#startupTyped.set(controller, true);
         done(true);
         return;
@@ -1368,12 +1366,8 @@ export class AppShell {
               unavailablePane(host.label, "This host has no SSH target.", launch)
             );
           }
-          if (launch.transport === "tmux" || (host.protocol === "ssh" && host.joinsTmux)) {
-            return unavailablePane(
-              host.label,
-              "The previous tmux session cannot be verified.",
-              launch,
-            );
+          if (launch.transport === "tmux" || (launch.transport === "ssh" && host.joinsTmux)) {
+            return { kind: "tmux", hostId: host.id, label: host.label, reattach: launch.transport };
           }
           const spec = specFor(host);
           return typeof spec === "string" ? unavailablePane(host.label, spec, launch) : spec;
@@ -1625,8 +1619,12 @@ export class AppShell {
   /** One pane as the close question sees it. O(1). */
   #closingPane(paneId: PaneId): ClosingPane {
     const terminal = this.workspace.terminal(paneId);
-    const status = terminal?.getStatus().kind;
-    return { spec: terminal?.spec, live: isLive(status), cached: status === "cached" };
+    const status = terminal?.getStatus();
+    return {
+      spec: terminal?.spec,
+      live: isLive(status?.kind),
+      cached: status?.kind === "cached" || (status?.kind === "failed" && status.afterLoss === true),
+    };
   }
 
   /** Answers the close question: `close` ends the tab or pane, else it stays. */

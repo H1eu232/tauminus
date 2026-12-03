@@ -66,7 +66,10 @@ export type SessionSpec =
       kind: "tmux";
       hostId: string;
       label: string;
+      /** A legacy workspace record can choose its currently configured existing session. */
+      reattach?: "ssh" | "tmux";
       control?: number;
+      primaryPane?: string;
       window?: number;
       pane?: number;
     }
@@ -157,8 +160,6 @@ export interface TerminalSession {
   resize(size: GridSize): Promise<void>;
   /** Reports output bytes the terminal has parsed, so the backend can resume. */
   acknowledge(bytes: number): Promise<void>;
-  /** Checks the link still answers; a dead one ends the session as lost. */
-  probe(): Promise<void>;
   close(): Promise<void>;
   /**
    * Whether the session's saved host has a login password the vault may
@@ -255,7 +256,7 @@ export const tauriSessions: SessionClient = {
     if (spec.kind === "tmux" && spec.control !== undefined && spec.pane !== undefined) {
       opening = commands.tmuxPaneAttach(spec.control, spec.pane, size, ...channels());
     } else if (spec.kind === "tmux") {
-      opening = openTmux(spec.hostId, size, channels, events);
+      opening = openTmux(spec, size, channels, events);
     } else if (spec.kind === "local") {
       opening = commands.sessionOpen(spec.project, size, spec.shell ?? null, ...channels());
     } else if (spec.kind === "telnet") {
@@ -289,7 +290,6 @@ export const tauriSessions: SessionClient = {
       writeBytes: (data) => done(commands.sessionWriteBytes(id, [...data])),
       resize: (next) => done(commands.sessionResize(id, next)),
       acknowledge: (bytes) => done(commands.sessionAcknowledge(id, bytes)),
-      probe: () => done(commands.sessionProbe(id)),
       close: () => done(commands.sessionClose(id)),
       fillOffer: () => unwrap(commands.sessionFillOffer(id)),
       fillPassword: (seen) => done(commands.sessionFillPassword(id, seen)),
@@ -304,7 +304,7 @@ export const tauriSessions: SessionClient = {
  * (`unsupported`) is joined the plain way instead.
  */
 async function openTmux(
-  hostId: string,
+  { hostId, reattach }: Extract<SessionSpec, { kind: "tmux" }>,
   size: GridSize,
   channels: () => readonly [Channel<ArrayBuffer>, Channel<SessionExit>],
   { onPrompt, signal, tmux }: SessionEvents,
@@ -324,13 +324,20 @@ async function openTmux(
   const opened = await withHostOpen(hostId, "tmux", signal, (attempt) => {
     const topology = new Channel<TopologyView>();
     topology.onmessage = deliver;
-    return commands.tmuxOpen(hostId, attempt, size, topology, promptChannel(onPrompt));
+    return commands.tmuxOpen(
+      hostId,
+      attempt,
+      reattach ? true : null,
+      size,
+      topology,
+      promptChannel(onPrompt),
+    );
   });
   if (opened.status === "error") {
     receive = undefined;
     pending.length = 0;
     if (signal?.aborted) throw openCancelled();
-    if (opened.error.code !== "unsupported") return opened;
+    if (reattach || opened.error.code !== "unsupported") return opened;
     tmux?.fellBack(opened.error.message);
     return withHostOpen(hostId, "shell", signal, (attempt) =>
       commands.hostConnect(hostId, attempt, null, size, ...channels(), promptChannel(onPrompt)),

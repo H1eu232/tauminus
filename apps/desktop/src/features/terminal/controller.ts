@@ -131,102 +131,15 @@ export type TerminalStatus =
   | { kind: "running" }
   | { kind: "cached"; since: number; link: LinkView | undefined; error: string | undefined }
   | { kind: "exited"; code: number | null }
-  /** The connection was lost; a new one is tried at `retryAt` (ms since epoch). */
-  | {
-      kind: "reconnecting";
-      attempt: number;
-      retryAt: number;
-      /** Waiting for other panes of the host to finish connecting first. */
-      queued?: boolean;
-    }
   | {
       kind: "failed";
       message: string;
       code: ErrorCode | undefined;
-      /** Reconnecting gave up: the screen holds the lost session's work. */
+      /** The screen holds the lost session's work. */
       afterLoss?: boolean;
     };
 
 const CANCEL: AnswerSpec = { kind: "cancel" };
-/** How long each try waits after a connection is lost, in ms. */
-const RECONNECT_DELAYS = [1000, 2000, 5000, 10_000, 15_000, 30_000];
-/** About ten minutes of tries. */
-const MAX_RECONNECTS = 25;
-/** A session up this long, in ms, was stable: its next loss starts the tries over. */
-const STABLE_MS = 60_000;
-/** Panes of one host connecting again at the same time: under sshd's `MaxStartups` (10). */
-const RECONNECTS_PER_HOST = 6;
-/** Losses within this window, in ms, past {@link MAX_LOSSES} give up. */
-const LOSS_WINDOW_MS = 30 * 60_000;
-const MAX_LOSSES = 10;
-/** Back to the window after this long away, in ms, a running pane checks its link. */
-const AWAY_MS = 15_000;
-/** How long, in ms, a host's refusal stops its other panes from asking. */
-const REFUSAL_MS = 60_000;
-/** Focus and `online` act at most this often per pane, in ms. */
-const WAKE_MS = 5000;
-
-/** Reconnects in flight, by host; shared by every pane. */
-const inFlight = new Map<string, number>();
-/** Panes waiting for a slot, by host, oldest first. */
-const waiting = new Map<string, (() => boolean)[]>();
-
-/** Gives a slot of `key` back; the next pane in line takes it. */
-function freeSlot(key: string): void {
-  const left = (inFlight.get(key) ?? 1) - 1;
-  if (left > 0) inFlight.set(key, left);
-  else inFlight.delete(key);
-  // After this call returns; one that no longer needs the slot passes it on.
-  queueMicrotask(() => handOn(key));
-}
-
-/** Gives `key`'s free slot to the first pane in line that takes it. */
-function handOn(key: string): void {
-  const queue = waiting.get(key) ?? [];
-  while ((inFlight.get(key) ?? 0) < RECONNECTS_PER_HOST) {
-    const next = queue.shift();
-    if (!next) break;
-    next();
-  }
-  if (queue.length === 0) waiting.delete(key);
-}
-/** When this window last lost focus; 0 if never. */
-let windowBlurredAt = 0;
-globalThis.addEventListener?.("blur", () => {
-  windowBlurredAt = Date.now();
-});
-/** The last refusal a reconnect got, by host. */
-const refusals = new Map<string, { at: number; message: string; code: ErrorCode | undefined }>();
-
-/**
- * Whether a lost session of this kind is worth connecting again. Mosh
- * keeps its own session across networks; its client exits only when the
- * server is gone.
- */
-function reconnects(spec: SessionSpec): boolean {
-  return spec.kind === "ssh" || spec.kind === "telnet";
-}
-
-/** Which host a reconnect knocks on. */
-function reconnectKey(spec: SessionSpec): string {
-  switch (spec.kind) {
-    case "host":
-    case "telnet":
-    case "mosh":
-      return `host:${spec.hostId}`;
-    case "ssh": {
-      const { user, host, port } = spec.target.destination;
-      return `ssh:${user}@${host}:${port}`;
-    }
-    default:
-      return spec.kind;
-  }
-}
-
-/** `ms`, give or take a quarter. */
-function jittered(ms: number): number {
-  return Math.round(ms * (0.75 + Math.random() * 0.5));
-}
 /** A shell of This computer in Home. */
 const LOCAL: SessionSpec = { kind: "local", project: "home" };
 
@@ -274,27 +187,11 @@ export class TerminalController {
   #activity: Activity = "idle";
   #recording: RecordingView | undefined;
   #serialize: SerializeAddon | undefined;
-  /** Tries since the connection was lost, or last stayed up a while. */
-  #reconnects = 0;
-  #reconnectTimer: ReturnType<typeof setTimeout> | undefined;
-  /** When the session last came up, for telling a flapping link from a stable one. */
-  #connectedAt = 0;
   /** Counts opens; an open's callbacks act only while it is the latest. */
   #openEpoch = 0;
   #openingAbort: AbortController | undefined;
-  /** The host whose reconnect slot this pane holds, while it holds one. */
-  #slot: string | undefined;
-  /** A try that came from a wake, not the timer: it does not count. */
-  #wakeTry = false;
-  #lastWake = 0;
-  /** When the session was lost, for the last {@link LOSS_WINDOW_MS}. */
-  #losses: number[] = [];
   /** The open in progress follows a lost session, whose screen stays. */
   #afterLoss = false;
-  /** Waking, or the network coming back: try now, or check the link. */
-  readonly #onWake = (event: Event) => this.#wake(event.type);
-  /** Called when this pane's turn to connect again comes. */
-  readonly #turn = (): boolean => this.#attempt();
   /** Set while a pointer event is being handled, so its keys stay here. */
   #fromPointer = false;
   /** What the shell's OSC 133 marks say. */
@@ -534,13 +431,8 @@ export class TerminalController {
       return false;
     });
     this.terminal.onBell(() => this.#mark("waiting"));
-    // Back from sleep, or on a network again: no need to wait for the timer.
-    if (reconnects(this.spec)) {
-      globalThis.addEventListener?.("online", this.#onWake);
-      globalThis.addEventListener?.("focus", this.#onWake);
-    }
     this.terminal.onData((raw) => {
-      if (this.#status.kind === "cached") return;
+      if (this.#inputLocked()) return;
       // tmux answers its panes' queries itself: an answer from here would
       // reach the program twice.
       if (this.spec.kind === "tmux" && this.#isReply(raw)) return;
@@ -561,7 +453,7 @@ export class TerminalController {
       else this.type(data);
     });
     this.terminal.onBinary((data) => {
-      if (this.#status.kind !== "cached") {
+      if (!this.#inputLocked()) {
         this.#input.push({ kind: "bytes", data: binaryStringToBytes(data) });
       }
     });
@@ -609,154 +501,28 @@ export class TerminalController {
     this.#setStatus({ ...this.#status, link: this.#link, error: this.#linkError });
   }
 
-  /** Connects again at once instead of waiting for the next try. */
+  /** Reconnects the supervised host now. */
   reconnectNow(): void {
-    if (this.#status.kind === "cached" && this.#savedLinkHost && this.#hostLinks) {
-      void this.#hostLinks
-        .reconnect(this.#savedLinkHost, (prompt, withdrawn) => this.#ask(prompt, withdrawn))
-        .catch((error: unknown) => this.#linkFailed(error));
-      return;
-    }
-    this.#wakeTry = false;
-    this.#attempt();
+    if (this.#status.kind !== "cached" || !this.#savedLinkHost || !this.#hostLinks) return;
+    void this.#hostLinks
+      .reconnect(this.#savedLinkHost, (prompt, withdrawn) => this.#ask(prompt, withdrawn))
+      .catch((error: unknown) => this.#linkFailed(error));
   }
 
-  /** Gives up connecting again; the pane shows the connection closed. */
+  /** Cancels the supervised host's current reconnect. */
   stopReconnecting(): void {
-    if (this.#status.kind === "cached" && this.#savedLinkHost && this.#hostLinks) {
-      void this.#hostLinks
-        .cancel(this.#savedLinkHost)
-        .catch((error: unknown) => this.#linkFailed(error));
-      return;
-    }
-    if (this.#status.kind !== "reconnecting") return;
-    clearTimeout(this.#reconnectTimer);
-    this.#reconnectTimer = undefined;
-    this.#reconnects = 0;
-    this.#openEpoch += 1;
-    this.#openingAbort?.abort();
-    this.#opening = false;
-    this.#settleOpened?.(undefined);
-    for (const pending of this.#prompts.splice(0)) pending.resolve(CANCEL);
-    this.#leaveLine();
-    this.#setStatus({ kind: "exited", code: null });
+    if (this.#status.kind !== "cached" || !this.#savedLinkHost || !this.#hostLinks) return;
+    void this.#hostLinks
+      .cancel(this.#savedLinkHost)
+      .catch((error: unknown) => this.#linkFailed(error));
   }
 
-  /**
-   * One try, if this host has a free slot: at most
-   * {@link RECONNECTS_PER_HOST} panes of one host connect at a time, so a
-   * wake does not flood its sshd, and a host that just refused one pane is
-   * not asked by the others.
-   */
-  /** Returns whether this pane took a slot and is connecting. */
-  #attempt(): boolean {
-    if (this.#status.kind !== "reconnecting" || this.#opening || this.#disposed) return false;
-    const key = reconnectKey(this.spec);
-    const refused = refusals.get(key);
-    if (refused && Date.now() - refused.at < REFUSAL_MS) {
-      this.#giveUp(refused.message, refused.code);
-      return false;
-    }
-    if ((inFlight.get(key) ?? 0) >= RECONNECTS_PER_HOST) {
-      // Waits its turn, in order; that is not a try.
-      const queue = waiting.get(key) ?? [];
-      if (!queue.includes(this.#turn)) queue.push(this.#turn);
-      waiting.set(key, queue);
-      if (!this.#status.queued) this.#setStatus({ ...this.#status, queued: true });
-      return false;
-    }
-    inFlight.set(key, (inFlight.get(key) ?? 0) + 1);
-    this.#slot = key;
-    if (this.#status.queued) {
-      const { queued: _, ...status } = this.#status;
-      this.#setStatus(status);
-    }
-    if (!this.#wakeTry) {
-      clearTimeout(this.#reconnectTimer);
-      this.#reconnectTimer = undefined;
-    }
-    this.#open();
-    return true;
-  }
-
-  /**
-   * The next counted try, in `wait` ms. One that comes due while a wake's
-   * try is still connecting waits for it instead of being spent.
-   */
-  #armTimer(wait: number): void {
-    clearTimeout(this.#reconnectTimer);
-    this.#reconnectTimer = setTimeout(() => {
-      this.#reconnectTimer = undefined;
-      if (this.#opening) {
-        this.#armTimer(jittered(1000));
-        return;
-      }
-      this.reconnectNow();
-    }, wait);
-  }
-
-  /** Leaves the line for a slot. A slot taken stays with its connect. */
-  #leaveLine(): void {
-    for (const [key, queue] of waiting) {
-      const at = queue.indexOf(this.#turn);
-      if (at >= 0) queue.splice(at, 1);
-      if (queue.length === 0) waiting.delete(key);
-    }
-  }
-
-  /**
-   * The window came back to the front, or the network did. A pane waiting
-   * to reconnect tries now, without using up a try; a running one checks
-   * its link, which a sleep may have killed. At most once per
-   * {@link WAKE_MS}, as focus comes and goes all day.
-   */
-  #wake(type: string): void {
-    const now = Date.now();
-    if (now - this.#lastWake < WAKE_MS || this.#disposed) return;
-    if (this.#status.kind === "reconnecting") {
-      this.#lastWake = now;
-      this.#wakeTry = true;
-      this.#attempt();
-    } else if (
-      this.#status.kind === "running" &&
-      reconnects(this.spec) &&
-      // A quick look away is no sleep: keepalives cover it. It does not
-      // use up the throttle either, so `online` right after still checks.
-      (type === "online" || now - windowBlurredAt >= AWAY_MS)
-    ) {
-      this.#lastWake = now;
-      this.#session?.probe().catch(ignoreEndedSession);
-    }
-  }
-
-  #giveUp(message: string, code: ErrorCode | undefined): void {
-    clearTimeout(this.#reconnectTimer);
-    this.#reconnectTimer = undefined;
-    this.#reconnects = 0;
-    this.#setStatus({ kind: "failed", message, code, afterLoss: true });
-  }
-
-  /**
-   * Waits, then connects again: 1, 2, 5, 10, 15, then every 30 s, for
-   * about ten minutes. The terminal keeps what it showed; a tmux session
-   * draws itself again.
-   */
-  #reconnectLater(): void {
-    this.#reconnects += 1;
-    if (this.#reconnects > MAX_RECONNECTS) {
-      this.#giveUp("the connection was lost", "connect_failed");
-      return;
-    }
-    // Spread out, so panes that lost one network do not all knock at once.
-    const wait = jittered(
-      RECONNECT_DELAYS[Math.min(this.#reconnects - 1, RECONNECT_DELAYS.length - 1)] ?? 30_000,
+  #inputLocked(): boolean {
+    return (
+      this.#afterLoss ||
+      this.#status.kind === "cached" ||
+      (this.spec.kind === "tmux" && this.spec.reattach !== undefined && this.#session === undefined)
     );
-    this.#armTimer(wait);
-    this.#setStatus({
-      kind: "reconnecting",
-      attempt: this.#reconnects,
-      retryAt: Date.now() + wait,
-    });
   }
 
   /** Hears what the user types here, for broadcast input. */
@@ -832,7 +598,7 @@ export class TerminalController {
 
   /** Types the rest of suggestion `index`, and a space, without Enter. */
   acceptCompletion(index?: number): void {
-    if (this.#status.kind === "cached") return;
+    if (this.#inputLocked()) return;
     const open = this.#completion;
     const item = open?.items[index ?? open.selected];
     this.#closeCompletion();
@@ -949,6 +715,7 @@ export class TerminalController {
    */
   get canSendFromTrigger(): boolean {
     return !(
+      this.#inputLocked() ||
       this.terminal.buffer.active.type === "alternate" ||
       this.atSecretPrompt ||
       this.#typing
@@ -990,7 +757,7 @@ export class TerminalController {
 
   /** Ctrl+C at once, ahead of input the prod guard holds for a check. */
   interrupt(): void {
-    if (this.#status.kind === "cached") return;
+    if (this.#inputLocked()) return;
     if (this.#guard) {
       this.#guard.interrupt();
     } else {
@@ -1005,7 +772,7 @@ export class TerminalController {
    * history as the user's own input would go.
    */
   type(data: string): void {
-    if (this.#status.kind === "cached") return;
+    if (this.#inputLocked()) return;
     // Broadcast keys and snippets type on the line as the user's own do.
     this.#noteTyping(data);
     this.#checkFill();
@@ -1320,9 +1087,9 @@ export class TerminalController {
     // through as many retries as it takes.
     this.#afterLoss = this.#status.afterLoss === true;
     if (!this.#afterLoss) this.terminal.reset();
-    this.#reconnects = 0;
     this.#setStatus({ kind: "starting" });
     this.#open();
+    this.focus();
   }
 
   /** What to call this terminal before a program sets a title. */
@@ -1424,7 +1191,16 @@ export class TerminalController {
     this.#observer.observe(host);
     if (!this.#started) {
       this.#started = true;
-      this.#open();
+      if (this.spec.kind === "tmux" && this.spec.reattach) {
+        this.#setStatus({
+          kind: "failed",
+          code: undefined,
+          message:
+            "Reattach checks the currently configured tmux session. It may differ from the session this tab showed.",
+        });
+      } else {
+        this.#open();
+      }
     }
   }
 
@@ -1454,12 +1230,8 @@ export class TerminalController {
     this.#stopZmodem?.();
     this.detach();
     clearTimeout(this.#ackRetry);
-    clearTimeout(this.#reconnectTimer);
-    globalThis.removeEventListener?.("online", this.#onWake);
-    globalThis.removeEventListener?.("focus", this.#onWake);
     this.#openEpoch += 1;
     this.#openingAbort?.abort();
-    this.#leaveLine();
     this.#retireWebgl();
     this.#guard?.dispose();
     this.#highlighter?.dispose();
@@ -1485,7 +1257,7 @@ export class TerminalController {
   /** The session to send input to, waiting for one that is still opening. */
   async #writable(): Promise<TerminalSession | undefined> {
     // Keys typed at a lost session were meant for it, not for the next.
-    if (this.#status.kind === "reconnecting" || this.#status.kind === "cached") return undefined;
+    if (this.#inputLocked()) return undefined;
     const epoch = this.#openEpoch;
     const pending = this.#opening ? this.#opened : undefined;
     const session = this.#session ?? (await pending);
@@ -1495,14 +1267,10 @@ export class TerminalController {
   }
 
   #open(): void {
-    // Only a settled open confirms that its reconnect slot is free.
-    const slot = this.#slot;
-    this.#slot = undefined;
     const abort = new AbortController();
     this.#openingAbort = abort;
     const release = () => {
       if (this.#openingAbort === abort) this.#openingAbort = undefined;
-      if (slot !== undefined) freeSlot(slot);
     };
     const epoch = ++this.#openEpoch;
     const current = () => epoch === this.#openEpoch && !this.#disposed;
@@ -1530,9 +1298,13 @@ export class TerminalController {
           if (!current()) return;
           this.#session = undefined;
           this.#recorder?.flush();
-          if (lost && (this.#savedLinkHost || reconnects(this.spec))) {
+          if (
+            lost &&
+            (this.#savedLinkHost || this.spec.kind === "ssh" || this.spec.kind === "telnet")
+          ) {
             this.#lost();
           } else {
+            this.#afterLoss = false;
             this.#setStatus({ kind: "exited", code });
           }
         },
@@ -1546,27 +1318,18 @@ export class TerminalController {
         }
         this.#opening = false;
         if (ended) {
-          // Lost or exited before `open` returned; that was handled, but a
-          // try that came due meanwhile found this one still opening.
+          // The exit callback already handled this session.
           this.#settleOpened?.(undefined);
-          if (this.#status.kind === "reconnecting" && this.#reconnectTimer === undefined) {
-            this.#armTimer(jittered(1000));
-          }
           return;
         }
         this.#session = opened;
         this.#settleOpened?.(opened);
         this.#watchLink();
-        if (this.#status.kind === "starting" || this.#status.kind === "reconnecting") {
-          if (this.#reconnects > 0) {
-            this.terminal.write("\u001b[2m[connected again]\u001b[0m\r\n");
-          }
-          refusals.delete(reconnectKey(this.spec));
-          this.#wakeTry = false;
-          this.#connectedAt = Date.now();
+        if (this.#afterLoss) {
+          this.terminal.write("\u001b[2m[connected again]\u001b[0m\r\n");
           this.#afterLoss = false;
-          this.#setStatus({ kind: "running" });
         }
+        this.#setStatus({ kind: "running" });
         this.#flushAcknowledgements();
         // The grid may have changed while the session was opening.
         this.#resizeSession();
@@ -1580,23 +1343,6 @@ export class TerminalController {
         for (const pending of this.#prompts.splice(0)) pending.resolve(CANCEL);
         const code = error instanceof SessionCommandError ? error.code : undefined;
         const message = errorMessage(error);
-        if (this.#status.kind === "reconnecting") {
-          // Still offline: try again later. A refusal would only be asked
-          // again, of this pane and of the others on the host, so it stops.
-          if (code === "connect_failed") {
-            const wake = this.#wakeTry;
-            this.#wakeTry = false;
-            if (!(wake && this.#reconnectTimer !== undefined)) this.#reconnectLater();
-            return;
-          }
-          // Declining a question decides for this pane only.
-          if (code !== "cancelled") {
-            refusals.set(reconnectKey(this.spec), { at: Date.now(), message, code });
-          }
-          this.#giveUp(message, code);
-          return;
-        }
-        this.#reconnects = 0;
         this.#setStatus({
           kind: "failed",
           message,
@@ -1606,14 +1352,7 @@ export class TerminalController {
       });
   }
 
-  /**
-   * The link went away. The screen stays; what the old session left open
-   * (a control string, a link, the alternate screen, mouse reports, paste
-   * brackets) is closed, a question for it is withdrawn, and the next
-   * connect is planned. A link that had stayed up a while starts the tries
-   * over; one that drops right after connecting keeps counting, so a
-   * flapping host is given up on.
-   */
+  /** Keep the screen and close terminal modes and pending work from the old stream. */
   #lost(): void {
     // Leaving the alternate screen also restores the cursor saved on
     // entering it; on the normal screen that would jump to the top.
@@ -1633,16 +1372,13 @@ export class TerminalController {
       this.#setStatus({ kind: "cached", since: now, link: this.#link, error: this.#linkError });
       return;
     }
-    this.#losses = [...this.#losses.filter((at) => now - at < LOSS_WINDOW_MS), now];
-    // A link that keeps dropping, however long each session lasts, is
-    // given up on.
-    if (this.#losses.length > MAX_LOSSES) {
-      this.#losses = [];
-      this.#giveUp("the connection keeps dropping", "connect_failed");
-      return;
-    }
-    if (now - this.#connectedAt >= STABLE_MS) this.#reconnects = 0;
-    this.#reconnectLater();
+    this.#afterLoss = true;
+    this.#setStatus({
+      kind: "failed",
+      message: "The connection was lost.",
+      code: "connect_failed",
+      afterLoss: true,
+    });
   }
 
   /** Output is whatever a remote program printed: open only what passes. */
@@ -1816,7 +1552,7 @@ export class TerminalController {
 
   #setStatus(status: TerminalStatus): void {
     this.#status = status;
-    this.terminal.options.disableStdin = status.kind === "cached";
+    this.terminal.options.disableStdin = this.#inputLocked();
     // A recording ends with the session it records.
     if (status.kind !== "running") {
       this.#recording = undefined;

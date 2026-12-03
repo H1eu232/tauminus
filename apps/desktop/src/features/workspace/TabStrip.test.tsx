@@ -441,18 +441,18 @@ describe("TabStrip", () => {
     expect(tabIds(app)).toEqual([]);
   });
 
-  it("asks before closing a tab whose Telnet link is reconnecting", async () => {
+  it("asks before discarding a lost Telnet screen", async () => {
     const { app } = await setup();
     const router = connect(app, "router");
     await show(app);
     await running(app, router);
     const terminal = focusedOf(app, router);
     terminal.type("drop\r");
-    await vi.waitFor(() => expect(terminal.getStatus().kind).toBe("reconnecting"));
+    await vi.waitFor(() => expect(terminal.getStatus().kind).toBe("failed"));
     app.commands.run("tab.close");
     const dialog = page.getByRole("dialog", { name: "Close router?" });
     await expect
-      .element(dialog.getByText("This is a Telnet session. Closing ends what runs on the device."))
+      .element(dialog.getByText("Closing this tab discards its cached terminal screen."))
       .toBeVisible();
     await dialog.getByRole("button", { name: "Cancel" }).click();
     expect(tabIds(app)).toEqual([router]);

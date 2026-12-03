@@ -23,7 +23,6 @@ const COMMANDS: &[&str] = &[
     "zmodem_reveal",
     "session_write_bytes",
     "session_resize",
-    "session_probe",
     "session_acknowledge",
     "session_close",
     "ssh_open",

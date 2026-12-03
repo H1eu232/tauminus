@@ -10,7 +10,7 @@ import type { SessionSpec } from "@/ipc/index.ts";
 /** One pane as the close question sees it. */
 export interface ClosingPane {
   readonly spec: SessionSpec | undefined;
-  /** Whether a session runs, starts or reconnects in it. */
+  /** Whether a session runs or starts in it. */
   readonly live: boolean;
   /** A lost pane can still have screen contents worth keeping. */
   readonly cached?: boolean;
@@ -21,7 +21,7 @@ export type Closing = "tab" | "pane";
 
 /**
  * Whether a pane in `status` still holds a session the close would end or
- * detach. A connection in the legacy reconnect loop still counts. O(1).
+ * detach. O(1).
  */
 export function isLive(status: string | undefined): boolean {
   return status !== undefined && status !== "exited" && status !== "failed" && status !== "cached";

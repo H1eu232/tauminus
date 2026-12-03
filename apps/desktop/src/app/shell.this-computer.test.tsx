@@ -391,14 +391,13 @@ describe("This computer and the Home project", () => {
     const rows = app.hosts.getSnapshot().view.hosts;
     expect(rows.map((h) => h.label)).toEqual(["router"]);
 
-    // A lost link to the saved host reconnects; This computer's shell ends
-    // and offers nothing to reconnect.
+    // A lost Telnet link offers a retry; This computer's shell ends.
     app.connectHost(rows[0]!);
     const remote = app.workspace.terminal(app.workspace.activeTab!.focused)!;
     await show(app);
     await vi.waitFor(() => expect(remote.getStatus().kind).toBe("running"));
     remote.type("drop\r");
-    await vi.waitFor(() => expect(remote.getStatus().kind).toBe("reconnecting"));
+    await vi.waitFor(() => expect(remote.getStatus().kind).toBe("failed"));
 
     await app.newLocalTerminal();
     const local = app.workspace.terminal(app.workspace.activeTab!.focused)!;
@@ -408,7 +407,6 @@ describe("This computer and the Home project", () => {
     local.type("drop\r");
     await vi.waitFor(() => expect(local.getStatus().kind).toBe("exited"));
     expect(view.container.textContent).toContain("Process exited");
-    expect(view.container.querySelector("[data-testid=reconnecting]")).toBeNull();
     expect(
       [...view.container.querySelectorAll("button")].filter((b) =>
         /reconnect|retry|try again/iu.test(b.textContent ?? ""),

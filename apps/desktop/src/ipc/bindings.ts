@@ -49,7 +49,7 @@ export const commands = {
 	 *  (before 3.2, a split window, not UTF-8): the view joins it the plain
 	 *  way instead.
 	 */
-	tmuxOpen: (id: string, attempt: number, size: GridSize, onTopology: Channel<TopologyView>, onPrompt: Channel<PromptRequest>) => typedError<TmuxOpenedView, CommandError>(__TAURI_INVOKE("tmux_open", { id, attempt, size, onTopology, onPrompt })),
+	tmuxOpen: (id: string, attempt: number, attachExisting: boolean | null, size: GridSize, onTopology: Channel<TopologyView>, onPrompt: Channel<PromptRequest>) => typedError<TmuxOpenedView, CommandError>(__TAURI_INVOKE("tmux_open", { id, attempt, attachExisting, size, onTopology, onPrompt })),
 	/**  Shows `pane` of control client `control` in a session of its own. */
 	tmuxPaneAttach: (control: number, pane: number, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("tmux_pane_attach", { control, pane, size, onOutput, onExit })),
 	/**  A new tmux window; it comes back as a topology event. */
@@ -76,11 +76,6 @@ export const commands = {
 	/**  Sends bytes that are not valid UTF-8, such as legacy mouse reports. */
 	sessionWriteBytes: (id: SessionHandle, data: number[]) => typedError<null, CommandError>(__TAURI_INVOKE("session_write_bytes", { id, data })),
 	sessionResize: (id: SessionHandle, size: GridSize) => typedError<null, CommandError>(__TAURI_INVOKE("session_resize", { id, size })),
-	/**
-	 *  Asks a session to check that its link still answers, after a wake or a
-	 *  network change; a dead one ends with `lost`. Returns at once.
-	 */
-	sessionProbe: (id: SessionHandle) => typedError<null, CommandError>(__TAURI_INVOKE("session_probe", { id })),
 	/**  Reports bytes the terminal view has finished parsing, for flow control. */
 	sessionAcknowledge: (id: SessionHandle, bytes: number) => typedError<null, CommandError>(__TAURI_INVOKE("session_acknowledge", { id, bytes })),
 	sessionClose: (id: SessionHandle) => typedError<null, CommandError>(__TAURI_INVOKE("session_close", { id })),

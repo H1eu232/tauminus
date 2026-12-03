@@ -180,8 +180,6 @@ class FakeShell implements TerminalSession {
 
   async acknowledge(): Promise<void> {}
 
-  async probe(): Promise<void> {}
-
   async close(): Promise<void> {
     this.#exit(null);
   }
@@ -431,6 +429,7 @@ async function fakeTmuxBanner(
   if (spec.pane !== undefined) return `tmux pane %${spec.pane}\r\n`;
   const { fakeHostAddress } = await import("./fake-hosts.ts");
   if (fakeHostAddress(spec.hostId) !== "tmux.test") {
+    if (spec.reattach) throw fail("not_found", "No existing tmux session has the configured name.");
     events.tmux?.fellBack(
       "tmux 3.1c is too old to show its windows as tabs: 3.2 or later is needed",
     );

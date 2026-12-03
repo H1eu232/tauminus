@@ -79,11 +79,6 @@ pub trait Terminator: Send + Sync + 'static {
     fn kill(&self) {
         self.terminate();
     }
-
-    /// Checks that the link still answers, as after a wake or a network
-    /// change; one that does not ends the stream with
-    /// [`TerminalEvent::Lost`]. A stream with no link to check ignores it.
-    fn probe(&self) {}
 }
 
 /// One interactive byte stream: a local shell on a PTY, or a shell channel on

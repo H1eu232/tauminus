@@ -77,7 +77,6 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         zmodem::zmodem_reveal,
         commands::session_write_bytes,
         commands::session_resize,
-        commands::session_probe,
         commands::session_acknowledge,
         commands::session_close,
         ssh::ssh_open,
@@ -382,6 +381,7 @@ fn manage_projects<R: tauri::Runtime>(
         gate: app.state::<sync::Gate>().inner().clone(),
     });
     let saved = Arc::new(tauminus_app::SshHosts::new(logins, connections));
+    app.manage(Arc::clone(&saved));
     let access = Arc::new(tauminus_app::Routed {
         local: Arc::new(LocalHost::new()),
         saved: Arc::clone(&saved),

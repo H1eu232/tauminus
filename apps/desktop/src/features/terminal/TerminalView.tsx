@@ -38,6 +38,7 @@ export function TerminalView({
   const completion = useSyncExternalStore(controller.subscribe, controller.getCompletion);
   const receive = useSyncExternalStore(controller.subscribe, controller.getZmodem);
   const remote = controller.spec.kind !== "local";
+  const reattach = controller.spec.kind === "tmux" && controller.spec.reattach !== undefined;
 
   useEffect(() => {
     const host = hostRef.current;
@@ -68,16 +69,6 @@ export function TerminalView({
           Connecting to {controller.defaultTitle}…
         </output>
       )}
-      {status.kind === "reconnecting" && (
-        <Reconnecting
-          target={controller.defaultTitle}
-          attempt={status.attempt}
-          retryAt={status.retryAt}
-          queued={status.queued === true}
-          onNow={() => controller.reconnectNow()}
-          onStop={() => controller.stopReconnecting()}
-        />
-      )}
       {status.kind === "cached" && <CachedPane status={status} controller={controller} />}
       {status.kind === "exited" && (
         <output className="block border-t border-line bg-surface-1 px-3 py-1.5 text-xs text-muted">
@@ -98,6 +89,9 @@ export function TerminalView({
             target={controller.defaultTitle}
             code={status.code}
             message={status.message}
+            docked={reattach || status.afterLoss === true}
+            reattach={reattach}
+            {...(reattach && controller.openFresh ? { onOpenFresh: controller.openFresh } : {})}
             onRetry={() => controller.retry()}
             {...(onUnlockVault ? { onUnlockVault } : {})}
             {...(onReview
@@ -307,7 +301,7 @@ function names(list: string[], more: number): string {
   return more > 0 ? `${list.join(", ")} and ${more} more` : list.join(", ");
 }
 
-/** The connection is gone; a new one is tried, counting down to it. */
+/** A cached screen and its supervised host state. */
 function CachedPane({
   status,
   controller,
@@ -385,50 +379,6 @@ function cachedConnectionText(link: Extract<TerminalStatus, { kind: "cached" }>[
     default:
       return "The previous connection was lost.";
   }
-}
-
-function Reconnecting({
-  target,
-  attempt,
-  retryAt,
-  queued,
-  onNow,
-  onStop,
-}: {
-  target: string;
-  attempt: number;
-  retryAt: number;
-  queued: boolean;
-  onNow: () => void;
-  onStop: () => void;
-}) {
-  // `retryAt` is wall-clock time (`Date.now()`), so `now` must be too:
-  // `performance.now()` counts from page load and puts the try decades away.
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
-  const seconds = Math.max(0, Math.ceil((retryAt - now) / 1000));
-  return (
-    <output
-      data-testid="reconnecting"
-      className="flex items-center gap-2 border-t border-line bg-surface-1 px-3 py-1 text-xs"
-    >
-      <span className="min-w-0 flex-1">
-        Connection to {target} lost.{" "}
-        {queued
-          ? "Waiting for other panes of this host to connect first."
-          : `Connecting again ${seconds > 0 ? `in ${seconds} s` : "now"}${attempt > 1 ? ` (try ${attempt})` : ""}.`}
-      </span>
-      <button type="button" className="btn btn-ghost btn-xs" onClick={onNow}>
-        Reconnect now
-      </button>
-      <button type="button" className="btn btn-ghost btn-xs" onClick={onStop}>
-        Stop
-      </button>
-    </output>
-  );
 }
 
 /**

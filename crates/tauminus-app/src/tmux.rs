@@ -31,6 +31,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::connections::{DialPermit, Login};
+use crate::host_access::{SshHosts, verified_tmux_attach};
 use crate::ports::{
     ConnectError, OutputSink, Prompter, SinkClosed, TerminalEvent, TerminalInput, TerminalStream,
     Terminator,
@@ -73,6 +74,8 @@ pub enum TmuxError {
     NotStarted,
     #[error("no such tmux pane")]
     NoSuchPane,
+    #[error("{0}")]
+    AttachUnavailable(String),
 }
 
 /// A window shown as a tab, and the pane it shows.
@@ -171,6 +174,16 @@ struct Control {
     started: AtomicBool,
 }
 
+struct StartingControl<'a>(Option<&'a dyn Terminator>);
+
+impl Drop for StartingControl<'_> {
+    fn drop(&mut self) {
+        if let Some(terminator) = self.0 {
+            terminator.terminate();
+        }
+    }
+}
+
 #[derive(Default)]
 struct Pane {
     state: StdMutex<PaneState>,
@@ -246,6 +259,64 @@ impl TmuxSessions {
             .connect(login, prompter, Arc::clone(&login.credentials), false)
             .await?;
         let stream = connection.open_control(&tmux.control_command()).await?;
+        self.open_client(login, size, topology, stream, false).await
+    }
+
+    /// Attaches an explicitly selected existing default-socket session.
+    /// The private SSH lease is authorized before the read and kept for
+    /// the conditional attach. No command starts a server or session.
+    pub async fn open_existing(
+        &self,
+        dial: DialPermit<'_>,
+        login: &Login,
+        size: TerminalSize,
+        prompter: Arc<dyn Prompter>,
+        topology: impl TopologySink,
+        access: &SshHosts,
+    ) -> Result<Opened, TmuxError> {
+        let name = login
+            .target
+            .session
+            .tmux
+            .as_ref()
+            .ok_or(TmuxError::NoSession)?;
+        if login.target.session.encoding != Encoding::Utf8 {
+            return Err(TmuxError::Encoding);
+        }
+        let revoked = dial.revoked();
+        let connection = dial
+            .connect(login, prompter, Arc::clone(&login.credentials), false)
+            .await?;
+        let attach = async {
+            let identity = access
+                .verify_named_tmux(&login.host, &connection, name)
+                .await
+                .map_err(|error| TmuxError::AttachUnavailable(error.to_string()))?;
+            let unavailable = || {
+                TmuxError::AttachUnavailable("The tmux session could not be verified.".to_owned())
+            };
+            let command = verified_tmux_attach(&identity).ok_or_else(unavailable)?;
+            let stream = tokio::time::timeout(ANSWER, connection.open_control(&command))
+                .await
+                .map_err(|_| unavailable())??;
+            self.open_client(login, size, topology, stream, true).await
+        };
+        tokio::select! {
+            biased;
+            () = revoked => Err(ConnectError::HostDisabled.into()),
+            () = login.sign_in_changed() => Err(ConnectError::LoginChanged.into()),
+            result = attach => result,
+        }
+    }
+
+    async fn open_client(
+        &self,
+        login: &Login,
+        size: TerminalSize,
+        topology: impl TopologySink,
+        stream: TerminalStream,
+        verify_attach: bool,
+    ) -> Result<Opened, TmuxError> {
         let (outgoing, requests) = mpsc::channel(256);
         let control = Arc::new(Control {
             outgoing,
@@ -256,6 +327,7 @@ impl TmuxSessions {
             shown: AtomicBool::new(false),
             started: AtomicBool::new(false),
         });
+        let mut cancellation = StartingControl(Some(control.terminator.as_ref()));
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (lines, mut to_write) = mpsc::unbounded_channel::<Zeroizing<String>>();
         let channel = stream.input;
@@ -267,38 +339,53 @@ impl TmuxSessions {
                 }
             }
         });
+        let mut fifo = VecDeque::from([Pending::Ignore]);
+        // The conditional sends one reply before attach-session (or the
+        // mismatch message). Account for both before asking for windows.
+        let attached = verify_attach.then(|| {
+            let (tx, rx) = oneshot::channel();
+            fifo.push_back(Pending::Reply(tx));
+            rx
+        });
         tokio::spawn(
             Reader {
                 input: lines,
                 broken: None,
                 parser: ControlParser::default(),
-                // The reply to the `new-session` the command line ran.
-                fifo: VecDeque::from([Pending::Ignore]),
+                fifo,
                 control: Arc::downgrade(&control),
                 topology: Box::new(topology),
             }
             .run(stream.events, requests),
         );
+        if let Some(attached) = attached
+            && !matches!(
+                tokio::time::timeout(ANSWER, attached).await,
+                Ok(Ok(Reply { ok: true, lines })) if lines.is_empty()
+            )
+        {
+            return Err(TmuxError::AttachUnavailable(
+                "The tmux session changed or disappeared before attachment.".into(),
+            ));
+        }
         let started = match self.start(&control, size).await {
             Err(TmuxError::Ended) => Err(TmuxError::NotStarted),
             other => other,
         };
-        match started {
-            Ok(windows) => {
-                lock(&self.controls).insert(id, control);
-                Ok(Opened {
-                    control: id,
-                    windows,
-                })
-            }
-            Err(error) => {
-                let _ = control
-                    .outgoing
-                    .send(Outgoing::Command(TmuxCommand::Detach, None))
-                    .await;
-                Err(error)
-            }
+        if started.is_err() {
+            let _ = control
+                .outgoing
+                .send(Outgoing::Command(TmuxCommand::Detach, None))
+                .await;
         }
+        cancellation.0 = None;
+        drop(cancellation);
+        let windows = started?;
+        lock(&self.controls).insert(id, control);
+        Ok(Opened {
+            control: id,
+            windows,
+        })
     }
 
     async fn start(
@@ -884,12 +971,6 @@ impl Terminator for PaneTerminator {
             } else {
                 control.send(TmuxCommand::Detach);
             }
-        }
-    }
-
-    fn probe(&self) {
-        if let Some(control) = self.control.upgrade() {
-            control.terminator.probe();
         }
     }
 }

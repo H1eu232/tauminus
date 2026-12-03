@@ -537,6 +537,10 @@ async fn manual_reconnect_skips_backoff_and_cancel_leaves_the_failure_visible() 
     rig.links.wake();
     tick(Duration::from_secs(180)).await;
     assert_eq!(rig.targets(), [ADDRESS, ADDRESS]);
+    assert!(rig.links.start(&rig.host).await);
+    rig.wait_for(|status| *status == LinkStatus::Connected)
+        .await;
+    assert_eq!(rig.targets(), [ADDRESS, ADDRESS, ADDRESS]);
 }
 
 #[tokio::test(start_paused = true)]

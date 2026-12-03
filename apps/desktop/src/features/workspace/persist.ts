@@ -16,7 +16,7 @@ import type {
   WorkspacesClient,
 } from "@/ipc/index.ts";
 
-import type { LayoutNode, PaneId, Template } from "./layout.ts";
+import { type LayoutNode, type PaneId, type Template, paneIds } from "./layout.ts";
 import type { WorkspaceSnapshot } from "./workspace.ts";
 
 /** What a pane opened over a typed-in connection is called once kept. */
@@ -35,7 +35,9 @@ export function launchOf(spec: SessionSpec | undefined): PaneLaunchSpec {
     case "mosh":
       return { kind: "host", hostId: spec.hostId, transport: "mosh" };
     case "tmux":
-      return { kind: "host", hostId: spec.hostId, transport: "tmux" };
+      return spec.control === undefined
+        ? { kind: "host", hostId: spec.hostId, transport: spec.reattach ?? "tmux" }
+        : { kind: "unavailable", label: spec.label, reason: "notRestorable" };
     case "serial":
       return { kind: "serial", port: spec.port };
     case "ssh":
@@ -47,14 +49,19 @@ export function launchOf(spec: SessionSpec | undefined): PaneLaunchSpec {
   }
 }
 
-function treeOf(root: LayoutNode, specOf: (pane: PaneId) => SessionSpec | undefined): PaneTreeSpec {
-  if (root.kind === "pane") return { kind: "pane", launch: launchOf(specOf(root.id)) };
+function treeOf(root: LayoutNode, launch: (pane: PaneId) => PaneLaunchSpec): PaneTreeSpec {
+  if (root.kind === "pane") return { kind: "pane", launch: launch(root.id) };
   return {
     kind: "split",
     direction: root.direction,
     sizes: [...root.sizes],
-    children: root.children.map((child) => treeOf(child, specOf)),
+    children: root.children.map((child) => treeOf(child, launch)),
   };
+}
+
+function tmuxWindow(spec: SessionSpec | undefined) {
+  if (spec?.kind !== "tmux" || spec.control === undefined) return undefined;
+  return { hostId: spec.hostId, control: spec.control, primaryPane: spec.primaryPane };
 }
 
 /**
@@ -65,7 +72,35 @@ export function workspaceSpecOf(
   snapshot: WorkspaceSnapshot,
   specOf: (pane: PaneId) => SessionSpec | undefined,
 ): WorkspaceSpec {
-  const tabs = snapshot.tabs;
+  const paneTabs = new Map<PaneId, string>();
+  const windows = new Map<PaneId, NonNullable<ReturnType<typeof tmuxWindow>>>();
+  const active = snapshot.tabs.find((tab) => tab.id === snapshot.activeTabId);
+  for (const tab of snapshot.tabs) {
+    for (const pane of paneIds(tab.root)) {
+      paneTabs.set(pane, tab.id);
+      const window = tmuxWindow(specOf(pane));
+      if (window) windows.set(pane, window);
+    }
+  }
+  // A control client's windows are listed again on attach. Keep one way back
+  // to that session even after its first pane closes.
+  const anchors = new Map<number, PaneId>();
+  for (const [pane, window] of windows) {
+    const primary = window.primaryPane;
+    if (primary !== undefined && paneTabs.has(primary)) {
+      anchors.set(window.control, primary);
+    } else if (pane === active?.focused || !anchors.has(window.control)) {
+      anchors.set(window.control, pane);
+    }
+  }
+  const tabs = snapshot.tabs.filter(({ root }) => {
+    if (root.kind !== "pane") return true;
+    const window = windows.get(root.id);
+    return !window || anchors.get(window.control) === root.id;
+  });
+  const activeWindow = active?.root.kind === "pane" ? windows.get(active.root.id) : undefined;
+  const activeAnchor = activeWindow && anchors.get(activeWindow.control);
+  const activeTab = (activeAnchor && paneTabs.get(activeAnchor)) ?? active?.id;
   return {
     tabs: tabs.map((tab) => {
       return {
@@ -77,12 +112,15 @@ export function workspaceSpecOf(
         projectId: tab.project,
         kind: tab.kind,
         folder: null,
-        tree: treeOf(tab.root, specOf),
+        tree: treeOf(tab.root, (pane) => {
+          const window = windows.get(pane);
+          return window && anchors.get(window.control) === pane
+            ? { kind: "host", hostId: window.hostId, transport: "tmux" }
+            : launchOf(specOf(pane));
+        }),
       };
     }),
-    activeTab: tabs.some((t) => t.id === snapshot.activeTabId)
-      ? (snapshot.activeTabId ?? null)
-      : null,
+    activeTab: tabs.some((tab) => tab.id === activeTab) ? (activeTab ?? null) : null,
     selections: [],
   };
 }

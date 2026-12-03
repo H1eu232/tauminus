@@ -57,3 +57,59 @@ test("a host whose tmux cannot show tabs joins as one terminal, and says why", a
   await expect(screen(page)).toContainText("Connected to old box, in tmux");
   await expect(page.getByText(/too old to show its windows as tabs/u)).toBeVisible();
 });
+
+test("reattaches an existing tmux session in its restored tab on request", async ({ page }) => {
+  const workspace = frame(page);
+  await page.addInitScript(() => {
+    globalThis.tauminusSeed = {
+      groups: [],
+      hosts: [
+        {
+          id: "tmux-restore",
+          label: "restored box",
+          address: "tmux.test",
+          settings: { tmux: "work", tmuxTabs: true },
+        },
+      ],
+      projects: [],
+    };
+  });
+  await page.reload();
+  await workspace.connectHost("restored box");
+  await expect(tabs(page)).toHaveCount(2);
+  await expect(screen(page)).toContainText("tmux pane %1");
+  await tabs(page).nth(1).click();
+  await expect(screen(page)).toContainText("tmux pane %2");
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const raw = sessionStorage.getItem("tauminus.e2e.workspace");
+        return raw === null ? null : JSON.parse(raw).activeTab;
+      }),
+    )
+    .not.toBeNull();
+
+  await page.reload();
+  const attach = page.getByRole("button", { name: "Reattach", exact: true });
+  await expect(attach).toBeVisible();
+  await expect(tabs(page)).toHaveCount(1);
+  await expect(screen(page)).not.toContainText("tmux pane %1");
+  const restoredPane = await workspace.focusedPaneId();
+  await attach.click();
+  await expect(attach).toHaveCount(0);
+  await expect(screen(page)).toContainText("tmux pane %1");
+  expect(await workspace.focusedPaneId()).toBe(restoredPane);
+  await expect(tabs(page)).toHaveCount(2);
+  await expect(tabs(page).nth(0)).toHaveAttribute("aria-selected", "true");
+  await tabs(page).nth(1).click();
+  await expect(screen(page)).toContainText("tmux pane %2");
+
+  await page.getByRole("button", { name: "Close restored box", exact: true }).click();
+  await workspace.closeTabDialog.getByRole("button", { name: "Close tab" }).click();
+  await expect(tabs(page)).toHaveCount(1);
+  await page.reload();
+  await expect(attach).toBeVisible();
+  await expect(tabs(page)).toHaveCount(1);
+  await attach.click();
+  await expect(tabs(page)).toHaveCount(2);
+});

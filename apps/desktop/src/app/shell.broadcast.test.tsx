@@ -263,8 +263,8 @@ describe("AppShell broadcast", () => {
 
     // The router's link drops mid-secret, and it comes back at a plain prompt.
     two.type("\rdrop\r");
-    await vi.waitFor(() => expect(two.getStatus().kind).toBe("reconnecting"));
-    two.reconnectNow();
+    await vi.waitFor(() => expect(two.getStatus().kind).toBe("failed"));
+    two.retry();
     await vi.waitFor(() => expect(two.getStatus().kind).toBe("running"));
     asks.mockReturnValue(false);
     one.terminal.input("w");

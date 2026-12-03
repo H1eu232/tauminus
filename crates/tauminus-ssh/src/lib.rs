@@ -387,8 +387,7 @@ fn client_config(known: &KnownHosts, hop: &Endpoint) -> client::Config {
     client::Config {
         preferred: preferred(&recorded, certificates),
         // A quiet link is checked every 15 s and given up after about a
-        // minute: each keepalive wakes the radio, so they stay rare. A wake
-        // or a network change asks for a check at once instead (a probe).
+        // minute: each keepalive wakes the radio, so they stay rare.
         keepalive_interval: Some(Duration::from_secs(15)),
         keepalive_max: 3,
         inactivity_timeout: None,

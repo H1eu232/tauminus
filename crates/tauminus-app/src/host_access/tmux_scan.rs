@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use tauminus_domain::{HostRef, RuntimeId, RuntimeInstance, SessionKey};
+use tauminus_domain::{HostRef, RuntimeId, RuntimeInstance, SessionKey, TmuxSession};
 
 use crate::host_links::{TmuxSessionIdentity, TmuxSessionScan};
 
@@ -49,40 +49,99 @@ impl SshHosts {
                 "tmux scanning is unavailable on Windows hosts".into(),
             ));
         }
-        let mut request = ExecRequest::new(
-            [
-                "sh",
-                "-c",
-                // -L creates the default socket directory even for a listing.
-                r#"uid=$(id -u) || exit; exec tmux -S "${TMUX_TMPDIR:-/tmp}/tmux-$uid/default" "$@" 2>&1"#,
-                "sh",
-                "list-sessions",
-                "-F",
-                IDENTITY_FORMAT,
-            ]
-            .map(str::to_owned)
-            .to_vec(),
-        );
-        request.env = vec![("LC_ALL".into(), "C".into())];
-        request.env_remove = [
-            "TMUX",
-            "TMUX_PANE",
-            "HC_SESSION",
-            "HC_SOCKET",
-            "HC_TERMINAL_ID",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        let output = run_command(
-            &slots,
-            connection,
-            &remote_command(&request),
-            MAX_OUTPUT,
-            SCAN_TIMEOUT,
-        )
-        .await?;
+        let command = default_tmux_command(["list-sessions", "-F", IDENTITY_FORMAT]);
+        let output = run_command(&slots, connection, &command, MAX_OUTPUT, SCAN_TIMEOUT).await?;
         parse(host, &output)
     }
+
+    /// Gives an explicit selection of the configured name a current key on
+    /// the same private lease that will attach. The name itself is no witness.
+    pub(crate) async fn verify_named_tmux(
+        &self,
+        host: &HostId,
+        connection: &Arc<dyn SshConnection>,
+        name: &TmuxSession,
+    ) -> Result<TmuxSessionIdentity, ExecError> {
+        let slots = self.slots(host, connection);
+        let name = name.as_str().replace('.', "_");
+        let filter = format!("#{{==:#{{session_name}},{name}}}");
+        let command = default_tmux_command(["list-sessions", "-f", &filter, "-F", IDENTITY_FORMAT]);
+        let output = tokio::time::timeout(
+            SCAN_TIMEOUT,
+            run_command(&slots, connection, &command, 4096, SCAN_TIMEOUT),
+        )
+        .await
+        .unwrap_or(Err(ExecError::TimedOut))?;
+        match parse(host, &output)? {
+            TmuxSessionScan::Sessions(mut sessions) if sessions.len() == 1 => {
+                Ok(sessions.swap_remove(0))
+            }
+            TmuxSessionScan::NotInstalled => Err(ExecError::Spawn(
+                "Tmux is not installed or is unavailable on PATH.".into(),
+            )),
+            _ => Err(ExecError::Spawn(
+                "No existing tmux session has the configured name.".into(),
+            )),
+        }
+    }
+}
+
+fn default_tmux_command<'a>(args: impl IntoIterator<Item = &'a str>) -> String {
+    let mut request = ExecRequest::new(
+        [
+            "sh",
+            "-c",
+            // -L creates the default socket directory even for a listing.
+            r#"uid=$(id -u) || exit 125; exec tmux -S "${TMUX_TMPDIR:-/tmp}/tmux-$uid/default" "$@" 2>&1"#,
+            "sh",
+        ]
+        .into_iter()
+        .chain(args)
+        .map(str::to_owned)
+        .collect(),
+    );
+    request.env = vec![("LC_ALL".into(), "C".into())];
+    request.env_remove = [
+        "TMUX",
+        "TMUX_PANE",
+        "HC_SESSION",
+        "HC_SOCKET",
+        "HC_TERMINAL_ID",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    remote_command(&request)
+}
+
+pub(crate) fn verified_tmux_attach(identity: &TmuxSessionIdentity) -> Option<String> {
+    let (pid, start) = identity
+        .key
+        .instance
+        .as_str()
+        .strip_prefix("tmux:")?
+        .split_once(':')?;
+    let id = identity.key.runtime_id.as_str();
+    if !tmux_id(id) {
+        return None;
+    }
+    let created = identity.created_seconds;
+    // Check and attach in one server queue, including if a restarted server
+    // reused the old ID between the listing and this channel's open.
+    let server = format!("#{{&&:#{{==:#{{pid}},{pid}}},#{{==:#{{start_time}},{start}}}}}");
+    let session =
+        format!("#{{&&:#{{==:#{{session_id}},{id}}},#{{==:#{{session_created}},{created}}}}}");
+    let guard = format!("#{{&&:{server},{session}}}");
+    Some(default_tmux_command([
+        "-u",
+        "-C",
+        "if-shell",
+        "-F",
+        "-t",
+        &format!("{id}:"),
+        &guard,
+        &format!("attach-session -t '{id}'"),
+        "display-message -p MISMATCH",
+    ]))
 }
 
 fn parse(host: &HostId, output: &ExecOutput) -> Result<TmuxSessionScan, ExecError> {
@@ -94,10 +153,11 @@ fn parse(host: &HostId, output: &ExecOutput) -> Result<TmuxSessionScan, ExecErro
     let text = std::str::from_utf8(&output.stdout).map_err(|_| invalid_listing())?;
     match output.code {
         Some(1) if no_server(text) => return Ok(TmuxSessionScan::NotRunning),
+        Some(127) => return Ok(TmuxSessionScan::NotInstalled),
         Some(0) => {}
         _ => {
             return Err(ExecError::Spawn(
-                "the default tmux server could not be checked".into(),
+                "The default tmux server could not be checked.".into(),
             ));
         }
     }
@@ -227,7 +287,11 @@ mod tests {
         ] {
             assert!(parse(&host, &reply(text, Some(1))).is_err(), "{text}");
         }
-        assert!(parse(&host, &reply("sh: tmux: not found\n", Some(127))).is_err());
+        assert_eq!(
+            parse(&host, &reply("sh: tmux: not found\n", Some(127))).unwrap(),
+            TmuxSessionScan::NotInstalled
+        );
+        assert!(parse(&host, &reply("sh: id: not found\n", Some(125))).is_err());
     }
 
     #[test]

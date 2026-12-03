@@ -8,6 +8,9 @@ interface ConnectFailureProps {
   code: ErrorCode | undefined;
   message: string;
   onRetry: () => void;
+  docked?: boolean;
+  reattach?: boolean;
+  onOpenFresh?: () => void;
   /** Opens the vault, then retries; for a host whose identity is in it. */
   onUnlockVault?: (retry: () => void) => void;
   /** Shows what another device changed, then retries once it is accepted. */
@@ -20,20 +23,35 @@ export function ConnectFailure({
   code,
   message,
   onRetry,
+  docked = false,
+  reattach = false,
+  onOpenFresh,
   onUnlockVault,
   onReview,
 }: ConnectFailureProps) {
   const danger = code === "host_key_changed" || code === "host_key_revoked";
+  const showGuidance =
+    !reattach || (code !== undefined && code !== "not_found" && code !== "unsupported");
   return (
-    <div className="absolute inset-0 flex items-center justify-center bg-background p-4">
+    <div
+      className={
+        docked
+          ? "border-t border-line bg-background p-2"
+          : "absolute inset-0 flex items-center justify-center bg-background p-4"
+      }
+    >
       <div
         role="alert"
         className={`w-[min(560px,100%)] rounded-lg border p-4 text-sm ${
           danger ? "border-red-500/60 bg-red-500/10" : "border-current/15"
         }`}
       >
-        <h2 className="mb-2 font-semibold">{heading(code, target)}</h2>
-        <p className="mb-2 opacity-80">{advice(code)}</p>
+        {showGuidance && (
+          <>
+            <h2 className="mb-2 font-semibold">{heading(code, target)}</h2>
+            <p className="mb-2 opacity-80">{advice(code)}</p>
+          </>
+        )}
         <p className="mb-4 font-mono text-xs break-words opacity-70">{message}</p>
         {code === "vault_locked" && onUnlockVault && (
           <button
@@ -51,7 +69,12 @@ export function ConnectFailure({
         )}
         {!danger && (
           <button type="button" onClick={onRetry} className="btn">
-            Try again
+            {reattach ? "Reattach" : "Try again"}
+          </button>
+        )}
+        {reattach && onOpenFresh && (
+          <button type="button" onClick={onOpenFresh} className="btn btn-ghost ml-2">
+            New terminal
           </button>
         )}
       </div>

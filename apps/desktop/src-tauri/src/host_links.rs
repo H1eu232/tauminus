@@ -194,7 +194,7 @@ impl LinkSource for SavedSource {
             let tmux = access
                 .scan_tmux(host, connection)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| format!("Could not read tmux session state: {error}"))?;
             self.gate
                 .check_in(&self.hosts, host)
                 .await
@@ -205,6 +205,9 @@ impl LinkSource for SavedSource {
                     .into());
             }
             let tmux_status = match &tmux {
+                TmuxSessionScan::NotInstalled => {
+                    "Tmux is not installed or is unavailable on PATH".to_owned()
+                }
                 TmuxSessionScan::NotRunning => "No default tmux server is running".to_owned(),
                 TmuxSessionScan::Sessions(sessions) => format!(
                     "Read the default tmux server's session identities ({})",

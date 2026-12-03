@@ -1639,9 +1639,19 @@ async fn a_thirty_second_outage_is_survived_by_reconnecting_to_tmux() {
     .unwrap();
     target.session.tmux = Some(tauminus_domain::TmuxSession::parse("work").unwrap());
 
-    let mut first = client
+    let connection = client
         .connector
-        .connect(&target, SIZE(), prompter(&ScriptedPrompter::trust()))
+        .connection(
+            &target,
+            prompter(&ScriptedPrompter::trust()),
+            Arc::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let link = connection.link().unwrap();
+    let mut first = connection
+        .open_shell(SIZE(), &target.session)
         .await
         .unwrap();
     // Typed only once tmux has drawn its screen: tmux 3.2 drops what
@@ -1654,21 +1664,18 @@ async fn a_thirty_second_outage_is_survived_by_reconnecting_to_tmux() {
         .await
         .unwrap();
     output_until(&mut first, "MARK-42").await;
-    // A probe of a live link changes nothing.
-    first.terminator.probe();
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    first
-        .input
-        .send(TerminalInput::Text("echo LIVE-$((1+1))\r".into()))
-        .await
-        .unwrap();
-    output_until(&mut first, "LIVE-2").await;
-
+    let live = tokio::time::timeout(Duration::from_secs(5), link.ping()).await;
+    assert_eq!(live, Ok(true));
     proxy.set_cut(true);
     let cut_at = std::time::Instant::now();
-    // As on waking: the app probes, and the dead link is found within the
-    // probe's deadline, long before the network returns.
-    first.terminator.probe();
+    // The link-level probe remains pending across the cut. The host supervisor
+    // gives the probe a deadline before retiring that transport.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), link.ping())
+            .await
+            .is_err()
+    );
+    link.disconnect();
     let lost = tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             match first.events.recv().await {
@@ -1744,10 +1751,9 @@ async fn a_server_that_drops_before_its_banner_is_unreachable_not_broken() {
     assert!(matches!(error, ConnectError::Io(_)), "{error:?}");
 }
 
-/// A probe while output backs up: the answer waits behind megabytes the
-/// pane has not read yet, and the session is not lost for it.
+/// A slow pane can resume and shut down the shell after output backs up.
 #[tokio::test]
-async fn a_probe_behind_unread_output_does_not_lose_a_live_link() {
+async fn unread_output_does_not_lose_a_live_shell() {
     let Some(sshd_bin) = sshd_binary() else {
         return;
     };
@@ -1771,8 +1777,7 @@ async fn a_probe_behind_unread_output_does_not_lose_a_live_link() {
         .await
         .unwrap();
     output_until(&mut stream, "flood\r\nflood").await;
-    stream.terminator.probe();
-    // The pane stops reading for longer than the probe's deadline.
+    // The pane stops reading long enough for the shell's output to back up.
     tokio::time::sleep(Duration::from_secs(6)).await;
     let read = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -1808,4 +1813,133 @@ async fn a_probe_behind_unread_output_does_not_lose_a_live_link() {
         matches!(ended, Some(TerminalEvent::Exited { .. })),
         "{ended:?}"
     );
+}
+
+struct PrivateTmux {
+    program: std::path::PathBuf,
+    sockets: std::path::PathBuf,
+}
+impl PrivateTmux {
+    fn command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.program);
+        command
+            .args(["-f", "/dev/null", "-L", "default"])
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .env("TMUX_TMPDIR", &self.sockets);
+        command
+    }
+
+    async fn run(&self, args: &[&str]) {
+        let output = tokio::process::Command::from(self.command())
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+}
+impl Drop for PrivateTmux {
+    fn drop(&mut self) {
+        let _ = self
+            .command()
+            .arg("kill-server")
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+#[tokio::test]
+async fn explicit_tmux_restore_attaches_only_the_configured_existing_session() {
+    use tauminus_app::ports::{BoxFuture, SinkClosed};
+    use tauminus_app::{
+        Connections, Login, LoginSource, SessionConfig, SessionManager, SshHosts, TmuxError,
+        TmuxSessions, TopologyEvent, TopologySink,
+    };
+    use tauminus_domain::{HostId, TmuxSession};
+
+    struct NoBackground;
+    impl LoginSource for NoBackground {
+        fn login<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<Login, String>> {
+            Box::pin(async { Err("the verification must use the private lease".into()) })
+        }
+    }
+
+    struct NoTopology;
+    impl TopologySink for NoTopology {
+        fn send(&self, _: TopologyEvent) -> Result<(), SinkClosed> {
+            Ok(())
+        }
+    }
+
+    let Some(sshd_bin) = sshd_binary() else {
+        return;
+    };
+    let Some(program) = which("tmux") else {
+        assert!(
+            std::env::var_os("CI").is_none() || !cfg!(target_os = "linux"),
+            "CI needs tmux"
+        );
+        return;
+    };
+    let client = Client::new("");
+    let sockets = client.scratch.path("tmux-restore");
+    std::fs::create_dir(&sockets).unwrap();
+    let isolated = PrivateTmux { program, sockets };
+    let key = client.user_key("id", "");
+    let sshd = Sshd::start(
+        &sshd_bin,
+        &[&client.scratch.path("id.pub")],
+        None,
+        SshdOptions {
+            extra: vec![format!("SetEnv TMUX_TMPDIR={}", isolated.sockets.display())],
+            ..SshdOptions::default()
+        },
+    );
+    let mut target = target(sshd.endpoint(), vec![], Route::Direct, key_auth(&[key]));
+    target.session.tmux = Some(TmuxSession::parse("work").unwrap());
+    let host = HostId::parse("restore-host").unwrap();
+    let login = Login::new(host.clone(), target, None, Arc::default());
+    let connections = Arc::new(Connections::new(Arc::new(client.connector)));
+    let access = SshHosts::new(Arc::new(NoBackground), Arc::clone(&connections));
+    let tmux = TmuxSessions::new(Arc::new(SessionManager::new(SessionConfig::default())));
+    let attach = || async {
+        tmux.open_existing(
+            connections.reserve_dial(&host).await.unwrap(),
+            &login,
+            SIZE(),
+            prompter(&ScriptedPrompter::trust()),
+            NoTopology,
+            &access,
+        )
+        .await
+    };
+
+    assert!(matches!(
+        attach().await,
+        Err(TmuxError::AttachUnavailable(_))
+    ));
+    assert_eq!(std::fs::read_dir(&isolated.sockets).unwrap().count(), 0);
+    isolated
+        .run(&["new-session", "-d", "-s", "work-other"])
+        .await;
+    assert!(matches!(
+        attach().await,
+        Err(TmuxError::AttachUnavailable(_))
+    ));
+
+    isolated
+        .run(&["new-session", "-d", "-s", "work", "-n", "editor"])
+        .await;
+    isolated
+        .run(&["new-window", "-t", "work:", "-n", "logs"])
+        .await;
+    let opened = attach().await.unwrap();
+    let names = opened
+        .windows
+        .iter()
+        .map(|window| window.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["editor", "logs"]);
+    tmux.detach(opened.control).unwrap();
 }

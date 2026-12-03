@@ -112,7 +112,6 @@ struct SessionControl {
     acked_bytes: AtomicUsize,
     acked: Notify,
     closed: Notify,
-    probe: Notify,
     /// A recording and an agent screen model listening to the output.
     tap: TapSlot,
     /// Bytes of output the session has shown.
@@ -522,14 +521,6 @@ impl SessionManager {
         Ok(std::mem::replace(taps.slot(kind), tap))
     }
 
-    /// Asks the stream to check its link; a dead one ends the session as
-    /// lost. Never waits: it goes around the input queue, which a dead link
-    /// may have filled.
-    pub fn probe(&self, id: SessionId) -> Result<(), SessionError> {
-        self.control(id)?.probe.notify_one();
-        Ok(())
-    }
-
     /// Ends the session. The stream is terminated even while output is
     /// paused; output already in flight and the exit notification still
     /// reach the sink.
@@ -664,10 +655,6 @@ impl<S: OutputSink> Pump<S> {
                     self.terminator.kill();
                     self.finish(None);
                     Step::Stop
-                }
-                () = self.control.probe.notified(), if !self.closing => {
-                    self.terminator.probe();
-                    Step::Continue
                 }
                 () = self.control.transfer_answered.notified(), if self.offered() => {
                     let answer = lock(&self.control.transfer_answer).take();

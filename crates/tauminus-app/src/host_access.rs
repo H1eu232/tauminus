@@ -603,3 +603,4 @@ impl<L: HostFolders, S: HostFolders> HostFolders for Routed<L, S> {
 mod tests;
 
 mod tmux_scan;
+pub(crate) use tmux_scan::verified_tmux_attach;

@@ -36,7 +36,6 @@ class FakeSessions implements SessionClient {
     writeBytes: vi.fn<TerminalSession["writeBytes"]>(async () => {}),
     resize: vi.fn<TerminalSession["resize"]>(async () => {}),
     acknowledge: vi.fn<TerminalSession["acknowledge"]>(async () => {}),
-    probe: vi.fn<TerminalSession["probe"]>(async () => {}),
     close: vi.fn<TerminalSession["close"]>(async () => {}),
   } satisfies TerminalSession;
   #resolve: ((session: TerminalSession) => void) | undefined;
@@ -298,257 +297,67 @@ describe("TerminalController with TerminalView", () => {
   describe("after a lost connection", () => {
     beforeEach(() => {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
-      // No jitter: each wait is the listed one.
-      vi.spyOn(Math, "random").mockReturnValue(0.5);
     });
-    afterEach(() => {
-      vi.useRealTimers();
-      vi.restoreAllMocks();
-    });
+    afterEach(() => vi.useRealTimers());
 
-    it("tries again later while offline, and stops on a refusal", async () => {
+    it("waits for an explicit retry through focus, network recovery and time passing", async () => {
       const { sessions, controller } = await running("a1");
-      vi.setSystemTime(Date.now() + 120_000);
       sessions.events.onExit(null, true);
-      expect(controller.status).toMatchObject({ kind: "reconnecting", attempt: 1 });
-      expect(await wholeScreen(controller)).toContain("[connection lost]");
-      await vi.advanceTimersByTimeAsync(1000);
+      expect(controller.status).toMatchObject({ kind: "failed", afterLoss: true });
+      globalThis.dispatchEvent(new Event("focus"));
+      globalThis.dispatchEvent(new Event("online"));
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(sessions.opened).toHaveLength(1);
+
+      controller.retry();
+      controller.retry();
       expect(sessions.opened).toHaveLength(2);
       sessions.rejectOpen(offline());
-      await vi.waitFor(() =>
-        expect(controller.status).toMatchObject({ kind: "reconnecting", attempt: 2 }),
-      );
-      await vi.advanceTimersByTimeAsync(2000);
-      expect(sessions.opened).toHaveLength(3);
-      sessions.resolveOpen();
-      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
-      expect(await wholeScreen(controller)).toContain("[connected again]");
-
-      // Up a while, lost again: the tries start over. A refusal ends them.
-      vi.setSystemTime(Date.now() + 120_000);
-      sessions.events.onExit(null, true);
-      expect(controller.status).toMatchObject({ kind: "reconnecting", attempt: 1 });
-      controller.reconnectNow();
-      sessions.rejectOpen(new SessionCommandError({ code: "auth_failed", message: "denied" }));
       await vi.waitFor(() =>
         expect(controller.status).toMatchObject({ kind: "failed", afterLoss: true }),
       );
-      // Trying again keeps the screen.
-      controller.retry();
       expect(await wholeScreen(controller)).toContain("[connection lost]");
-      sessions.resolveOpen();
-      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
-      sessions.events.onExit(0, false);
-      expect(controller.status).toEqual({ kind: "exited", code: 0 });
     });
 
-    it("counts down in seconds to the next try", async () => {
-      const { sessions, controller } = setup({ spec: sshTo("a9") });
-      const screen = await mount(controller);
-      sessions.resolveOpen();
-      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
-      vi.setSystemTime(Date.now() + 120_000);
-      sessions.events.onExit(null, true);
-      expect(controller.status).toMatchObject({ kind: "reconnecting", attempt: 1 });
-      await vi.waitFor(() =>
-        expect(screen.getByTestId("reconnecting").element().textContent).toContain(
-          "Connecting again in 1 s.",
-        ),
-      );
-    });
-
-    it("keeps counting for a link that drops right after connecting", async () => {
-      const { sessions, controller } = await running("a2");
-      vi.setSystemTime(Date.now() + 120_000);
-      sessions.events.onExit(null, true);
-      controller.reconnectNow();
-      sessions.resolveOpen();
-      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
-      // Lost again within a second: that was the second try, not a first.
-      sessions.events.onExit(null, true);
-      expect(controller.status).toMatchObject({ kind: "reconnecting", attempt: 2 });
-    });
-
-    it("stays reconnecting when the loss beats the open's reply", async () => {
-      const { sessions, controller } = await running("a3");
-      sessions.events.onExit(null, true);
-      controller.reconnectNow();
-      sessions.events.onExit(null, true);
-      sessions.resolveOpen();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(controller.status.kind).toBe("reconnecting");
-      await vi.advanceTimersByTimeAsync(5000);
-      expect(sessions.opened.length).toBeGreaterThan(2);
-    });
-
-    it("closes a session that opens after Stop, and types nothing into it", async () => {
-      const { sessions, controller } = await running("a4");
-      sessions.events.onExit(null, true);
-      controller.reconnectNow();
-      controller.stopReconnecting();
-      expect(controller.status).toEqual({ kind: "exited", code: null });
-      sessions.session.close.mockClear();
-      sessions.resolveOpen();
-      await vi.waitFor(() => expect(sessions.session.close).toHaveBeenCalled());
-      controller.type("rm -rf x\r");
-      await vi.advanceTimersByTimeAsync(10);
-      expect(sessions.session.write).not.toHaveBeenCalledWith("rm -rf x\r");
-      expect(controller.status).toEqual({ kind: "exited", code: null });
-    });
-
-    it("drops keys typed while the session is gone", async () => {
+    it("keeps the screen and drops keys typed before an explicit retry is running", async () => {
       const { sessions, controller } = await running("a5");
       sessions.events.onExit(null, true);
+      expect(controller.terminal.options.disableStdin).toBe(true);
       controller.type("ls\r");
-      controller.reconnectNow();
+      controller.retry();
+      controller.type("pwd\r");
       sessions.resolveOpen();
       await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      expect(controller.terminal.options.disableStdin).toBe(false);
       await vi.advanceTimersByTimeAsync(10);
-      expect(sessions.session.write).not.toHaveBeenCalledWith("ls\r");
+      expect(sessions.session.write).not.toHaveBeenCalled();
+      const screen = await wholeScreen(controller);
+      expect(screen).toMatch(/\[connection lost\][\s\S]*\[connected again\]/u);
     });
 
-    it("lets six panes of a host connect at a time, in turn, and stops them all on a refusal", async () => {
-      const panes: Awaited<ReturnType<typeof running>>[] = [];
-      for (let i = 0; i < 8; i += 1) {
-        // oxlint-disable-next-line no-await-in-loop -- each pane connects before the next
-        panes.push(await running("b1"));
-      }
-      for (const { sessions } of panes) sessions.events.onExit(null, true);
-      for (const { controller } of panes) controller.reconnectNow();
-      expect(panes.map(({ sessions }) => sessions.opened.length)).toEqual([2, 2, 2, 2, 2, 2, 1, 1]);
-      expect(panes[7]?.controller.status).toMatchObject({ kind: "reconnecting", queued: true });
-      // One connects: the first in line takes its slot, at once.
-      panes[0]?.sessions.resolveOpen();
-      await vi.waitFor(() => expect(panes[0]?.controller.status.kind).toBe("running"));
-      await vi.advanceTimersByTimeAsync(0);
-      expect(panes[6]?.sessions.opened).toHaveLength(2);
-      expect(panes[6]?.controller.status).not.toHaveProperty("queued");
-      expect(panes[7]?.sessions.opened).toHaveLength(1);
-      // One is refused: the pane next in line does not ask again.
-      panes[1]?.sessions.rejectOpen(
-        new SessionCommandError({ code: "auth_failed", message: "denied" }),
-      );
-      await vi.waitFor(() => expect(panes[1]?.controller.status.kind).toBe("failed"));
-      await vi.advanceTimersByTimeAsync(0);
-      expect(panes[7]?.sessions.opened).toHaveLength(1);
-      expect(panes[7]?.controller.status).toMatchObject({ kind: "failed", code: "auth_failed" });
-    });
-
-    it("keeps a stopped pane's slot until its connect is over", async () => {
-      const panes: Awaited<ReturnType<typeof running>>[] = [];
-      for (let i = 0; i < 7; i += 1) {
-        // oxlint-disable-next-line no-await-in-loop -- each pane connects before the next
-        panes.push(await running("b7"));
-      }
-      for (const { sessions } of panes) sessions.events.onExit(null, true);
-      for (const { controller } of panes) controller.reconnectNow();
-      const signal = panes[0]?.sessions.events.signal;
-      expect(signal?.aborted).toBe(false);
-      panes[0]?.controller.stopReconnecting();
-      expect(signal?.aborted).toBe(true);
-      // The slot is held until the backend settles the open.
-      await vi.advanceTimersByTimeAsync(0);
-      expect(panes[6]?.sessions.opened).toHaveLength(1);
-      panes[0]?.sessions.resolveOpen();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(panes[6]?.sessions.opened).toHaveLength(2);
-    });
-
-    it("lets one pane decline a question without stopping the others", async () => {
-      const one = await running("b2");
-      const two = await running("b2");
-      for (const { sessions } of [one, two]) sessions.events.onExit(null, true);
-      one.controller.reconnectNow();
-      one.sessions.rejectOpen(new SessionCommandError({ code: "cancelled", message: "declined" }));
-      await vi.waitFor(() => expect(one.controller.status.kind).toBe("failed"));
-      two.controller.reconnectNow();
-      expect(two.sessions.opened).toHaveLength(2);
-    });
-
-    it("keeps the screen through retries that fail after a loss", async () => {
-      const { sessions, controller } = await running("b3");
+    it("stays failed when the loss beats the retry's reply", async () => {
+      const { sessions, controller } = await running("a3");
       sessions.events.onExit(null, true);
-      controller.reconnectNow();
-      sessions.rejectOpen(new SessionCommandError({ code: "auth_failed", message: "denied" }));
-      await vi.waitFor(() => expect(controller.status.kind).toBe("failed"));
-      for (let i = 0; i < 2; i += 1) {
-        controller.retry();
-        sessions.rejectOpen(offline());
-        // oxlint-disable-next-line no-await-in-loop -- one retry after the other
-        await vi.waitFor(() =>
-          expect(controller.status).toMatchObject({ kind: "failed", afterLoss: true }),
-        );
-      }
-      expect(await wholeScreen(controller)).toContain("[connection lost]");
+      controller.retry();
+      sessions.events.onExit(null, true);
+      sessions.resolveOpen();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(controller.status).toMatchObject({ kind: "failed", afterLoss: true });
+      expect(sessions.opened).toHaveLength(2);
     });
 
-    it("withdraws a connect question on Stop", async () => {
+    it("withdraws a question and closes a session that opens after tab close", async () => {
       const { sessions, controller } = await running("b4");
       sessions.events.onExit(null, true);
-      controller.reconnectNow();
+      controller.retry();
       const answer = sessions.events.onPrompt?.({ kind: "password", endpoint: "ops@b4" });
+      const signal = sessions.events.signal;
       expect(controller.getPrompt()).toBeDefined();
-      controller.stopReconnecting();
-      expect(controller.getPrompt()).toBeUndefined();
+      controller.dispose();
+      expect(signal?.aborted).toBe(true);
       await expect(answer).resolves.toEqual({ kind: "cancel" });
-    });
-
-    it("tries again when a loss beat the open's reply past the next try", async () => {
-      const { sessions, controller } = await running("b5");
-      sessions.events.onExit(null, true);
-      controller.reconnectNow();
-      sessions.events.onExit(null, true);
-      // The next try comes due while the first is still opening.
-      await vi.advanceTimersByTimeAsync(3000);
       sessions.resolveOpen();
-      await vi.advanceTimersByTimeAsync(2000);
-      expect(sessions.opened.length).toBeGreaterThan(2);
-    });
-
-    it("gives up on a link that keeps dropping, however long each session lasts", async () => {
-      const { sessions, controller } = await running("b6");
-      for (let i = 0; i < 10; i += 1) {
-        vi.setSystemTime(Date.now() + 90_000);
-        sessions.events.onExit(null, true);
-        expect(controller.status.kind).toBe("reconnecting");
-        controller.reconnectNow();
-        sessions.resolveOpen();
-        // oxlint-disable-next-line no-await-in-loop -- one drop after the other
-        await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
-      }
-      vi.setSystemTime(Date.now() + 90_000);
-      sessions.events.onExit(null, true);
-      expect(controller.status).toMatchObject({ kind: "failed", afterLoss: true });
-    });
-
-    it("tries at once on waking without using up a try, and probes a running link", async () => {
-      const { sessions, controller } = await running("c1");
-      // A quick look away: no probe.
-      globalThis.dispatchEvent(new Event("blur"));
-      vi.setSystemTime(Date.now() + 6000);
-      globalThis.dispatchEvent(new Event("focus"));
-      expect(sessions.session.probe).not.toHaveBeenCalled();
-      // Away a while, as across a sleep: the link is checked, once.
-      globalThis.dispatchEvent(new Event("blur"));
-      vi.setSystemTime(Date.now() + 60_000);
-      globalThis.dispatchEvent(new Event("focus"));
-      await vi.waitFor(() => expect(sessions.session.probe).toHaveBeenCalledTimes(1));
-      globalThis.dispatchEvent(new Event("focus"));
-      expect(sessions.session.probe).toHaveBeenCalledTimes(1);
-      // A quick look away, then the network: the network still checks.
-      vi.setSystemTime(Date.now() + 6000);
-      globalThis.dispatchEvent(new Event("blur"));
-      globalThis.dispatchEvent(new Event("focus"));
-      globalThis.dispatchEvent(new Event("online"));
-      expect(sessions.session.probe).toHaveBeenCalledTimes(2);
-
-      sessions.events.onExit(null, true);
-      vi.setSystemTime(Date.now() + 6000);
-      globalThis.dispatchEvent(new Event("online"));
-      expect(sessions.opened).toHaveLength(2);
-      sessions.rejectOpen(offline());
-      await vi.advanceTimersByTimeAsync(0);
-      expect(controller.status).toMatchObject({ kind: "reconnecting", attempt: 1 });
+      await vi.waitFor(() => expect(sessions.session.close).toHaveBeenCalledOnce());
     });
 
     it("leaves what the lost program set: the alternate screen, mouse reports, paste brackets", async () => {
@@ -564,7 +373,6 @@ describe("TerminalController with TerminalView", () => {
       expect(controller.terminal.modes.mouseTrackingMode).toBe("none");
       expect(controller.terminal.modes.bracketedPasteMode).toBe(false);
       expect(screen).toMatch(/kept[\s\S]*\[connection lost\]/u);
-      controller.stopReconnecting();
     });
 
     it("does not reconnect a serial line", async () => {
@@ -1516,7 +1324,6 @@ describe("saved panes with a host link", () => {
       await expect.element(view.getByText("SSH is available.", { exact: false })).toBeVisible();
       publish?.({ kind: "connected" });
       globalThis.dispatchEvent(new Event("online"));
-      expect(sessions.session.probe).not.toHaveBeenCalled();
       expect(sessions.opened).toHaveLength(1);
       expect(sessions.session.write.mock.calls).toEqual([["before\r"]]);
       expect(controller.status.kind).toBe("cached");

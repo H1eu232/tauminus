@@ -21,7 +21,6 @@
     "allow-zmodem-reveal",
     "allow-session-write-bytes",
     "allow-session-resize",
-    "allow-session-probe",
     "allow-session-acknowledge",
     "allow-session-close",
     "allow-ssh-open",

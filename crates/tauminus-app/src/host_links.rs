@@ -30,6 +30,7 @@ pub struct TmuxSessionIdentity {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TmuxSessionScan {
+    NotInstalled,
     NotRunning,
     Sessions(Vec<TmuxSessionIdentity>),
 }
@@ -210,7 +211,7 @@ impl HostLinks {
     }
 
     /// Starts monitoring after an explicit open, without prompting or
-    /// resetting a worker that has already handled a start or control.
+    /// resetting a link already in use or waiting to retry.
     pub fn start(&self, host: &HostId) -> impl Future<Output = bool> + use<> {
         self.command(host, Command::Start)
     }
@@ -393,7 +394,11 @@ impl Worker {
     fn control(&mut self, command: Command) {
         let status = self.status.borrow().clone();
         match command {
-            Command::Start if status == LinkStatus::Idle => self.begin(None),
+            Command::Start
+                if matches!(status, LinkStatus::Idle | LinkStatus::Unreachable { .. }) =>
+            {
+                self.begin(None);
+            }
             Command::Reconnect(prompter) if status != LinkStatus::Disabled => {
                 self.begin(Some(prompter));
             }

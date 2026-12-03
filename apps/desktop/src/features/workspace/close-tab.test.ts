@@ -108,8 +108,13 @@ describe("closeImpact", () => {
 });
 
 describe("isLive", () => {
-  it("counts every status but exited and failed, so a reconnecting session asks", () => {
-    expect(["starting", "running", "reconnecting"].map(isLive)).toEqual([true, true, true]);
-    expect(["exited", "failed", undefined].map(isLive)).toEqual([false, false, false]);
+  it("counts starting and running sessions as live", () => {
+    expect(["starting", "running"].map(isLive)).toEqual([true, true]);
+    expect(["exited", "failed", "cached", undefined].map(isLive)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
   });
 });
