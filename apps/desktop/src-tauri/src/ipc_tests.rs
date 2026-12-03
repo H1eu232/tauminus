@@ -1114,6 +1114,23 @@ fn settings_commands_run_against_the_managed_state() {
     );
 }
 
+/// Recent projects reach `state.db` through the managed state, newest
+/// first; an id the store would not take is refused before it is written.
+#[test]
+fn recent_projects_round_trip_through_state_db() {
+    let (app, _dir) = app("recents");
+    assert_eq!(call(&app, "recent_projects", json!({})).unwrap(), json!([]));
+    for project in ["api", "web", "api", "home"] {
+        call(&app, "recent_project_note", json!({"project": project})).unwrap();
+    }
+    assert_eq!(
+        call(&app, "recent_projects", json!({})).unwrap(),
+        json!(["api", "web"])
+    );
+    let refused = call(&app, "recent_project_note", json!({"project": "../etc"})).unwrap_err();
+    assert_eq!(refused["code"], "invalid_argument");
+}
+
 /// First launch in an empty config directory, through the real composition
 /// root and the real adapters. Nothing is faked: `state.db` is a SQLite file,
 /// the other two are the JSON stores' files. ADR 0042 keeps the ADR 0005

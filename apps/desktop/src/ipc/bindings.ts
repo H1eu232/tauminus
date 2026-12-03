@@ -212,6 +212,13 @@ export const commands = {
 } | null, CommandError>(__TAURI_INVOKE("layout_sidebar")),
 	/**  Saves the sidebar of this device. A width out of range is clamped. */
 	layoutSaveSidebar: (sidebar: SidebarSpec) => typedError<null, CommandError>(__TAURI_INVOKE("layout_save_sidebar", { sidebar })),
+	/**
+	 *  The ids of the projects used last on this device, newest first, at
+	 *  most 50. Home is never listed.
+	 */
+	recentProjects: () => typedError<string[], CommandError>(__TAURI_INVOKE("recent_projects")),
+	/**  Puts a project first among the recent ones. Home is not kept. */
+	recentProjectNote: (project: string) => typedError<null, CommandError>(__TAURI_INVOKE("recent_project_note", { project })),
 	/**  The sets every session gets, in precedence order. */
 	triggerDefaultsSave: (ids: string[]) => typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_defaults_save", { ids })),
 	/**

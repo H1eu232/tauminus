@@ -26,6 +26,7 @@ mod mosh;
 pub mod ports;
 mod preview;
 mod projects;
+pub mod recents;
 pub mod recording;
 mod serial;
 mod session;

@@ -2503,3 +2503,52 @@ fn the_open_tree_branches_survive_a_restart() {
         saved
     );
 }
+
+#[test]
+fn recents_past_the_cap_or_their_bounds_still_read_and_a_note_trims_them() {
+    use tauminus_app::recents::{PROJECT_KIND, Recents};
+    use tauminus_app::state::{MAX_PATH_BYTES, MAX_RECENTS_PER_KIND};
+    use tauminus_domain::ProjectId;
+
+    let dir = Dir::new("recents-over");
+    seeded(&dir);
+    {
+        // Written by hand or by a newer build: one row more than a read allows.
+        let conn = raw(&dir);
+        for n in 0..=MAX_RECENTS_PER_KIND {
+            conn.execute(
+                "INSERT INTO recents (kind, item, used_ms) VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    PROJECT_KIND,
+                    format!("p{n}"),
+                    100 + i64::try_from(n).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+    }
+    {
+        // And one item past its bound, newest of all.
+        let conn = raw(&dir);
+        conn.execute(
+            "INSERT INTO recents (kind, item, used_ms) VALUES (?1, ?2, 1000000)",
+            rusqlite::params![PROJECT_KIND, "x".repeat(MAX_PATH_BYTES + 1)],
+        )
+        .unwrap();
+    }
+    let store: Arc<dyn StateStore> = Arc::new(open(&dir).store);
+    let recents = Recents::new(Arc::clone(&store));
+    // The read skips the long row and stops at the cap: the newest 50.
+    let before = futures_block(recents.projects()).unwrap();
+    assert_eq!(before.len(), MAX_RECENTS_PER_KIND);
+    assert_eq!(before[0].as_str(), format!("p{MAX_RECENTS_PER_KIND}"));
+    futures_block(recents.note_project(&ProjectId::parse("api").unwrap())).unwrap();
+    let kept = futures_block(recents.projects()).unwrap();
+    assert_eq!(kept.len(), MAX_RECENTS_PER_KIND);
+    assert_eq!(kept[0].as_str(), "api");
+    // The note trimmed the table back to the cap.
+    let rows: i64 = raw(&dir)
+        .query_row("SELECT COUNT(*) FROM recents", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(usize::try_from(rows).unwrap(), MAX_RECENTS_PER_KIND);
+}

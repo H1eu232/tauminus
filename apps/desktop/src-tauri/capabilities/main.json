@@ -53,6 +53,8 @@
     "allow-layout-save-open-branches",
     "allow-layout-sidebar",
     "allow-layout-save-sidebar",
+    "allow-recent-projects",
+    "allow-recent-project-note",
     "allow-trigger-defaults-save",
     "allow-trigger-pattern-check",
     "allow-trigger-prepare",

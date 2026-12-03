@@ -21,6 +21,7 @@ mod mosh;
 mod notices;
 mod preview;
 mod projects;
+mod recents;
 mod recordings;
 mod secrets;
 mod serial;
@@ -116,6 +117,8 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         layout::layout_save_open_branches,
         layout::layout_sidebar,
         layout::layout_save_sidebar,
+        recents::recent_projects,
+        recents::recent_project_note,
         triggers::trigger_defaults_save,
         triggers::trigger_pattern_check,
         triggers::trigger_prepare,
@@ -368,6 +371,15 @@ fn manage_workspaces<R: tauri::Runtime>(app: &tauri::App<R>) {
     app.manage(workspaces::CloseGate::default());
 }
 
+/// The projects used last on this device, in `state.db`.
+fn manage_recents<R: tauri::Runtime>(app: &tauri::App<R>) {
+    let store = app.state::<settings::StateDb>().store.clone();
+    app.manage(match store {
+        Ok(state) => recents::RecentsState::Ready(tauminus_app::recents::Recents::new(state)),
+        Err(why) => recents::RecentsState::Unavailable(why),
+    });
+}
+
 /// The device layout in `state.db`: the open branches of the sidebar tree
 /// and the sidebar's form and width.
 fn manage_layouts<R: tauri::Runtime>(app: &tauri::App<R>) {
@@ -508,6 +520,7 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     }
     manage_workspaces(app);
     manage_layouts(app);
+    manage_recents(app);
     let vault = open_vault(app, &config_dir);
     manage_history(app, &vault, &config_dir);
     app.manage(Arc::new(tauminus_app::recording::Recordings::new(

@@ -1621,10 +1621,16 @@ impl StateStore for SqliteStateStore {
                      ON CONFLICT (kind, item) DO UPDATE SET used_ms = excluded.used_ms",
                     params![recent.kind, recent.item, recent.used_ms],
                 ))?;
-                db(tx.execute(
+                // Keeps the newest rows a read returns; the rest, rows over
+                // their bounds among them, go.
+                let trim = format!(
                     "DELETE FROM recents WHERE kind = ?1 AND item NOT IN (
-                        SELECT item FROM recents WHERE kind = ?1
+                        SELECT item FROM recents WHERE kind = ?1 AND NOT {}
                         ORDER BY used_ms DESC, item ASC LIMIT ?2)",
+                    over(&[("kind", MAX_ID_BYTES), ("item", MAX_PATH_BYTES)]),
+                );
+                db(tx.execute(
+                    &trim,
                     params![
                         recent.kind,
                         i64::try_from(MAX_RECENTS_PER_KIND).unwrap_or(i64::MAX)
@@ -1637,23 +1643,25 @@ impl StateStore for SqliteStateStore {
 
     fn recents(&self, kind: String) -> BoxFuture<'_, Result<Vec<RecentRecord>, StateError>> {
         early!(check_lookup("key", &kind));
+        // Recents are a hint, not a record: a row over its bound (written by
+        // hand or by a newer build) is skipped, and rows past the cap are
+        // left for the next push to trim, so a read never fails on them.
         self.run_sized(len(&kind), move |conn| {
             let sql = format!(
-                "SELECT kind, item, used_ms, {} FROM recents WHERE kind = ?1
+                "SELECT kind, item, used_ms FROM recents WHERE kind = ?1 AND NOT {}
                  ORDER BY used_ms DESC, item LIMIT {}",
                 over(&[("kind", MAX_ID_BYTES), ("item", MAX_PATH_BYTES)]),
-                MAX_RECENTS_PER_KIND + 1
+                MAX_RECENTS_PER_KIND
             );
             let mut statement = db(conn.prepare_cached(&sql))?;
             let rows = db(statement.query_map([&kind], |r| {
-                check_over(r, 3)?;
                 Ok(RecentRecord {
                     kind: r.get(0)?,
                     item: r.get(1)?,
                     used_ms: r.get(2)?,
                 })
             }))?;
-            capped(rows, MAX_RECENTS_PER_KIND, "recents")
+            rows.map(db).collect()
         })
     }
 
