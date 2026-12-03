@@ -79,6 +79,20 @@ It fetches GitHub owner avatars over HTTPS and caches them on disk (issue
 between adapters. `deny.toml` lists it as the second crate that may use
 `reqwest`.
 
+### The guard helper is a host binary, outside the adapters
+
+Amended 2026-12-03, when issue #165 added `tauminus-guard`
+([ADR 0045](0045-guard-helper.md)).
+
+`tauminus-guard` builds the helper that runs on a guarded host. It is a
+binary of its own, copied to hosts, and is neither an adapter nor a part of
+the desktop. It depends on `tauminus-domain` for the guard rules and on no
+other workspace crate: no `tauminus-app`, no adapter and no async runtime.
+Its normal dependencies are allowlisted in `LAYER_RULES` like those of the
+domain and app crates: `nix`, `serde`, `serde_json`, `sha2` and
+`tauminus-domain`. No crate depends on it; the desktop installs its built
+binary and talks to it over the wire format of ADR 0045.
+
 ### Frontend tooling
 
 - pnpm 12 workspace, versions pinned exactly.
