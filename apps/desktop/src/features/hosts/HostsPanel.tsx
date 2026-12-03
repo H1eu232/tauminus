@@ -56,12 +56,8 @@ import type { HostNode } from "./host-tree.ts";
 import { HostTree } from "./HostTree.tsx";
 import { messageOf } from "./hosts-store.ts";
 import { ImportMenu } from "./ImportMenu.tsx";
-import {
-  NEEDS_HOST_LINK,
-  NEEDS_PROJECT_DIALOG,
-  ProjectRowMenu,
-  RemoveProjectDialog,
-} from "./ProjectRowMenu.tsx";
+import { ProjectDialog, type ProjectDialogMode } from "./ProjectDialog.tsx";
+import { NEEDS_HOST_LINK, ProjectRowMenu, RemoveProjectDialog } from "./ProjectRowMenu.tsx";
 import { orderHosts } from "./reorder.ts";
 import { searchHosts } from "./search.ts";
 
@@ -120,6 +116,11 @@ export function HostsPanel({
   const [editing, setEditing] = useState<Editing | undefined>();
   const [cloud, setCloud] = useState(false);
   const [removing, setRemoving] = useState<{ project: ProjectView; host: string }>();
+  const [projectDialog, setProjectDialog] = useState<ProjectDialogMode>();
+  // Until the list is in, a new project could not be told from one it holds.
+  const projectsReady = projects.status === "ready";
+  const NOT_READY =
+    projects.status === "failed" ? "Projects are unavailable" : "The projects are loading";
   const deferred = useDeferredValue(query);
   // Clearing the search shows every host at once, so a reveal finds its row.
   const deferredQuery = query.trim() ? deferred : "";
@@ -209,7 +210,13 @@ export function HostsPanel({
       ...(shell.settings.client ? { run: openSettings } : { reason: "Settings are unavailable" }),
     };
     const entries: MenuEntry[] = [
-      { label: "Add project…", icon: <FolderPlus />, reason: NEEDS_PROJECT_DIALOG },
+      {
+        label: "Add project…",
+        icon: <FolderPlus />,
+        ...(projectsReady
+          ? { run: () => setProjectDialog({ kind: "add", host: host.id }) }
+          : { reason: NOT_READY }),
+      },
       {
         label: "New terminal",
         icon: <TerminalMark />,
@@ -389,7 +396,7 @@ export function HostsPanel({
         tree={shell.tree}
         avatars={shell.avatars}
         tmuxTabs={tmuxTabs}
-        addProject={projects.status === "ready"}
+        addProject={projectsReady}
         missingReason={
           projects.status === "ready"
             ? "The project of these tabs was removed"
@@ -417,6 +424,7 @@ export function HostsPanel({
           onDone();
         }}
         onNewTerminal={newTerminal}
+        onAddProject={(host) => setProjectDialog({ kind: "add", host: host.id })}
         onRevealStart={() => setQuery("")}
         onRevealMissed={() => store.notify(NO_TAB_ROW)}
         renderHostMenu={(host, props) => <Menu {...props} items={hostMenuEntries(host)} />}
@@ -427,6 +435,8 @@ export function HostsPanel({
             project={project}
             menu={props}
             onOpenTerminal={() => newTerminal(project)}
+            onRename={() => setProjectDialog({ kind: "rename", project })}
+            onChangePath={() => setProjectDialog({ kind: "path", project })}
             onRemove={() => setRemoving({ project, host: host.label })}
           />
         )}
@@ -532,6 +542,20 @@ export function HostsPanel({
             requestAnimationFrame(() =>
               aside.current?.querySelector<HTMLElement>('[role="treeitem"][tabindex="0"]')?.focus(),
             );
+          }}
+        />
+      )}
+      {projectDialog && (
+        <ProjectDialog
+          shell={shell}
+          mode={projectDialog}
+          onClose={() => {
+            setProjectDialog(undefined);
+            // A dialog opened from a menu has no opener left to go back to.
+            requestAnimationFrame(() => {
+              if (aside.current?.contains(document.activeElement)) return;
+              aside.current?.querySelector<HTMLElement>('[role="treeitem"][tabindex="0"]')?.focus();
+            });
           }}
         />
       )}

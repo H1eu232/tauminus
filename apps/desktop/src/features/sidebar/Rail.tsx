@@ -19,6 +19,7 @@ import { type MenuEntry, Menu, useMenu } from "@/design/Menu.tsx";
 import { hostNodes, useTabRefs } from "@/features/hosts/host-nodes.ts";
 import { displayChord } from "@/features/keymap/keymap.ts";
 import { indexTree } from "@/features/hosts/host-tree.ts";
+import { ProjectDialog, type ProjectDialogMode } from "@/features/hosts/ProjectDialog.tsx";
 import { ProjectRowMenu, RemoveProjectDialog } from "@/features/hosts/ProjectRowMenu.tsx";
 import { tabActions } from "@/features/workspace/TabActions.tsx";
 import { useKeymap } from "@/app/use-keymap.ts";
@@ -98,6 +99,7 @@ export function Rail({ shell, toggleChord, searchChord }: RailProps) {
         : undefined;
 
   const [removing, setRemoving] = useState<{ project: ProjectView; host: string }>();
+  const [editing, setEditing] = useState<ProjectDialogMode>();
   const [fly, setFly] = useState<{ key: string; opener: HTMLElement } | null>(null);
   // The button whose flyout is open, read when it closes.
   const opener = useRef<HTMLElement | null>(null);
@@ -330,6 +332,14 @@ export function Rail({ shell, toggleChord, searchChord }: RailProps) {
               onOpenTerminal={() => {
                 if (shell.newTerminalIn(project).ok) close(false);
               }}
+              onRename={() => {
+                close(true);
+                setEditing({ kind: "rename", project });
+              }}
+              onChangePath={() => {
+                close(true);
+                setEditing({ kind: "path", project });
+              }}
               onRemove={() => {
                 close(true);
                 setRemoving({ project, host: flyHost.label });
@@ -353,6 +363,9 @@ export function Rail({ shell, toggleChord, searchChord }: RailProps) {
           onClose={close}
           onFocusLost={focusFirst}
         />
+      )}
+      {editing && (
+        <ProjectDialog shell={shell} mode={editing} onClose={() => setEditing(undefined)} />
       )}
       {removing && (
         <RemoveProjectDialog

@@ -13,13 +13,7 @@ import type { HostMoveTarget, HostView, ProjectForge, ProjectView } from "@/ipc/
 
 import { AvatarStore, RECHECK_MS } from "./avatar-store.ts";
 import type { HostNode, TabRef } from "./host-tree.ts";
-import {
-  HostTree,
-  type HostTreeProps,
-  NO_ADD_PROJECT,
-  PLACE_LABEL,
-  VIRTUAL_AT,
-} from "./HostTree.tsx";
+import { HostTree, type HostTreeProps, PLACE_LABEL, VIRTUAL_AT } from "./HostTree.tsx";
 import { type MoveOutcome, reorder } from "./reorder.ts";
 import { TreeState, hostKey, projectKey } from "./tree-state.ts";
 
@@ -65,11 +59,12 @@ interface Calls {
   selected: string[];
   activated: string[];
   newTerminal: string[];
+  addProject: (string | null)[];
 }
 
 async function show(overrides: Partial<HostTreeProps> = {}) {
   const tree = overrides.tree ?? new TreeState();
-  const calls: Calls = { selected: [], activated: [], newTerminal: [] };
+  const calls: Calls = { selected: [], activated: [], newTerminal: [], addProject: [] };
   const screen = await render(
     <div style={{ width: 280, height: 600, display: "flex", flexDirection: "column" }}>
       <HostTree
@@ -85,6 +80,7 @@ async function show(overrides: Partial<HostTreeProps> = {}) {
         onSelectProject={(p) => calls.selected.push(p.id)}
         onActivateTab={(id) => calls.activated.push(id)}
         onNewTerminal={(p) => calls.newTerminal.push(p.id)}
+        onAddProject={(host) => calls.addProject.push(host.id)}
         renderHostMenu={(host, props) => (
           <Menu {...props} items={[{ label: `Connect ${host.label}`, run: () => {} }]} />
         )}
@@ -250,8 +246,11 @@ describe("HostTree", () => {
     tree.setOpen(projectKey("ui"), true);
     const { calls } = await show({ tree });
     const add = item("Add project");
-    await expect.element(add).toHaveAttribute("aria-disabled", "true");
-    await expect.element(add).toHaveAccessibleDescription(NO_ADD_PROJECT);
+    await expect.element(add).not.toHaveAttribute("aria-disabled");
+    await add.click();
+    add.element().focus();
+    await userEvent.keyboard("{Enter}");
+    expect(calls.addProject).toEqual(["db", "db"]);
     const fresh = item("New terminal");
     await fresh.click();
     expect(calls.newTerminal).toEqual(["ui"]);
@@ -279,7 +278,7 @@ describe("HostTree", () => {
   });
 
   it("shows a prod tag, a neutral status and the row buttons on hover or focus", async () => {
-    await show();
+    const { calls } = await show();
     const web = item("web");
     await expect.element(web.getByText("prod", { exact: true })).toBeVisible();
     expect(web.element().querySelector("[data-status]")?.getAttribute("data-status")).toBe(
@@ -296,8 +295,9 @@ describe("HostTree", () => {
     await page.getByText("db", { exact: true }).hover();
     expect(actions()).toBe("0");
     const addProject = page.getByRole("button", { name: "Add project on web" });
-    await expect.element(addProject).toHaveAttribute("aria-disabled", "true");
-    await expect.element(addProject).toHaveAccessibleDescription(NO_ADD_PROJECT);
+    await expect.element(addProject).not.toHaveAttribute("aria-disabled");
+    await addProject.click();
+    expect(calls.addProject).toEqual(["web"]);
     await page.getByRole("button", { name: "More actions for web" }).click();
     await expect.element(page.getByRole("menuitem", { name: "Connect web" })).toBeVisible();
     // The host stays open: the button is not a click on the row.
@@ -779,6 +779,7 @@ function StatefulTree({
         onSelectProject={() => {}}
         onActivateTab={() => {}}
         onNewTerminal={() => {}}
+        onAddProject={() => {}}
         onMoveHost={onMoveHost}
         onMoveProject={onMoveProject}
         renderHostMenu={(_host, props) => <Menu {...props} items={[]} />}
@@ -1078,6 +1079,7 @@ describe("HostTree reordering", () => {
             onSelectProject={() => {}}
             onActivateTab={() => {}}
             onNewTerminal={() => {}}
+            onAddProject={() => {}}
             onStepHost={() =>
               new Promise<MoveOutcome>((resolve) => {
                 resolveMove = resolve;
@@ -1125,6 +1127,7 @@ describe("HostTree reordering", () => {
           onSelectProject={() => {}}
           onActivateTab={() => {}}
           onNewTerminal={() => {}}
+          onAddProject={() => {}}
           onStepHost={() =>
             new Promise<MoveOutcome>((resolve) => {
               resolveMove = resolve;

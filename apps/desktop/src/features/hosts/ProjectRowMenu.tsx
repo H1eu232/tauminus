@@ -23,7 +23,6 @@ import type { MenuPresentation } from "./HostTree.tsx";
 import { messageOf } from "./hosts-store.ts";
 
 export const NEEDS_HOST_LINK = "Available after hosts are connected through the new link";
-export const NEEDS_PROJECT_DIALOG = "Available with the project dialog";
 const HOME_STAYS = "Home holds This computer's shells";
 
 export function ProjectRowMenu({
@@ -31,12 +30,16 @@ export function ProjectRowMenu({
   project,
   menu,
   onOpenTerminal,
+  onRename,
+  onChangePath,
   onRemove,
 }: {
   shell: AppShell;
   project: ProjectView;
   menu: MenuPresentation;
   onOpenTerminal: () => void;
+  onRename: () => void;
+  onChangePath: () => void;
   onRemove: () => void;
 }) {
   const local = project.host === null;
@@ -101,12 +104,12 @@ export function ProjectRowMenu({
         {
           label: "Rename…",
           icon: <Pencil />,
-          reason: project.home ? HOME_STAYS : NEEDS_PROJECT_DIALOG,
+          ...(project.home ? { reason: HOME_STAYS } : { run: onRename }),
         },
         {
           label: "Change path…",
           icon: <Refresh />,
-          reason: project.home ? HOME_STAYS : NEEDS_PROJECT_DIALOG,
+          ...(project.home ? { reason: HOME_STAYS } : { run: onChangePath }),
         },
         {
           label: "Remove from workspace…",
