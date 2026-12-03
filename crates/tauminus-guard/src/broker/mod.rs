@@ -355,7 +355,7 @@ impl Runtime {
             }
             Event::Closed(conn) => {
                 self.replies.remove(&conn);
-                self.core.closed(conn);
+                self.core.closed(now, conn);
             }
             Event::Evaluated {
                 id,
@@ -366,7 +366,7 @@ impl Runtime {
                 .evaluated(now, id, revision, result.as_ref().map_err(|f| *f)),
             Event::Drained(batch) => self.core.drained(batch),
             Event::Acknowledged(remaining) => self.core.acknowledged(remaining),
-            Event::HelperChecked => self.core.helper_checked(),
+            Event::HelperChecked => self.core.helper_checked(now),
             Event::HelperChanged => self.core.exit(Exit::Error("helper-changed")),
         }
     }

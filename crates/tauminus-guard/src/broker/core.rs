@@ -359,7 +359,6 @@ impl Core {
         }
     }
 
-    /// A request read from connection `conn` at `read_at`.
     /// A request read at `read_at`, handled at `now`. Deadlines that passed
     /// by `now` run first, so no probe or call is answered after the loss
     /// deadline.
@@ -444,8 +443,11 @@ impl Core {
         }
     }
 
-    /// The check's connection closed before its verdict.
-    pub(crate) fn closed(&mut self, conn: ConnId) {
+    /// The check's connection closed before its verdict, seen at `now`.
+    /// Deadlines run first, so a call whose own deadline had passed ends
+    /// with that reason and not with `client-gone`.
+    pub(crate) fn closed(&mut self, now: Instant, conn: ConnId) {
+        self.tick(now);
         if let Some(&id) = self.by_conn.get(&conn) {
             self.deny(id, Reason::ClientGone);
             self.dispatch();
@@ -461,8 +463,12 @@ impl Core {
         }
     }
 
-    /// The comparison of the helper binary finished and found it unchanged.
-    pub(crate) fn helper_checked(&mut self) {
+    /// The comparison of the helper binary finished and found it unchanged,
+    /// and the report was handled at `now`. Deadlines run first: a report
+    /// that comes at or after the comparison's own deadline, before the
+    /// timer ran, still ends the broker.
+    pub(crate) fn helper_checked(&mut self, now: Instant) {
+        self.tick(now);
         self.helper_pending = None;
     }
 

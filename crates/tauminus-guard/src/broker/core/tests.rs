@@ -86,7 +86,7 @@ impl Rig {
         self.core.desktop(self.now, frame);
         let outputs = self.core.take();
         if !self.helper_stalled && asks_for_a_helper_check(&outputs) > 0 {
-            self.core.helper_checked();
+            self.core.helper_checked(self.now);
         }
         outputs
     }
@@ -499,9 +499,61 @@ fn a_finished_helper_comparison_clears_the_deadline_and_the_next_heartbeat_asks_
     let mut rig = Rig::new();
     rig.helper_stalled = true;
     assert_eq!(asks_for_a_helper_check(&beat(&mut rig, 1)), 1);
-    rig.core.helper_checked();
+    rig.core.helper_checked(rig.now);
     rig.now += HELPER_CHECK;
     assert!(rig.advance(Duration::ZERO).is_empty());
+    assert_eq!(asks_for_a_helper_check(&beat(&mut rig, 2)), 1);
+}
+
+#[test]
+fn a_close_at_the_hold_deadline_ends_the_call_with_its_own_reason() {
+    let mut rig = Rig::new();
+    let (conn, _) = rig.hold();
+    // Heartbeats keep the broker up while the call waits.
+    for seq in 1..30 {
+        rig.now += Duration::from_secs(10);
+        beat(&mut rig, seq);
+    }
+    rig.now += Duration::from_secs(10);
+    // The close is dequeued before any timer tick.
+    rig.core.closed(rig.now, conn);
+    let outputs = rig.core.take();
+    assert_eq!(records(&outputs), [(Outcome::Denied, "no-answer")]);
+    assert_eq!(reply(&outputs, conn), denied(Reason::NoAnswer));
+}
+
+#[test]
+fn a_report_at_the_helper_deadline_still_ends_the_broker() {
+    for late in [HELPER_CHECK, HELPER_CHECK + Duration::from_millis(1)] {
+        let mut rig = Rig::new();
+        rig.helper_stalled = true;
+        let (held_conn, _) = rig.hold();
+        assert_eq!(asks_for_a_helper_check(&beat(&mut rig, 1)), 1);
+        // The report is dequeued before any timer tick.
+        rig.now += late;
+        rig.core.helper_checked(rig.now);
+        let outputs = rig.core.take();
+        assert_eq!(
+            exit(&outputs),
+            Some(Exit::Error("helper-changed")),
+            "{late:?}"
+        );
+        assert_eq!(reply(&outputs, held_conn), None);
+        assert!(rig.core.exited());
+    }
+}
+
+#[test]
+fn a_report_just_before_the_helper_deadline_clears_the_pending_check() {
+    let mut rig = Rig::new();
+    rig.helper_stalled = true;
+    assert_eq!(asks_for_a_helper_check(&beat(&mut rig, 1)), 1);
+    rig.now += HELPER_CHECK.checked_sub(Duration::from_millis(1)).unwrap();
+    rig.core.helper_checked(rig.now);
+    assert!(rig.core.take().is_empty());
+    // Cleared: nothing expires 1 ms later, and the next heartbeat asks again.
+    assert!(rig.advance(Duration::from_millis(1)).is_empty());
+    assert!(!rig.core.exited());
     assert_eq!(asks_for_a_helper_check(&beat(&mut rig, 2)), 1);
 }
 
@@ -719,7 +771,7 @@ fn a_failed_evaluation_denies() {
 fn a_gone_client_gets_no_verdict_and_frees_its_slot() {
     let mut rig = Rig::new();
     let held: Vec<(ConnId, u64)> = (0..MAX_HELD).map(|_| rig.hold()).collect();
-    rig.core.closed(held[0].0);
+    rig.core.closed(rig.now, held[0].0);
     let outputs = rig.core.take();
     assert_eq!(reply(&outputs, held[0].0), None);
     assert_eq!(records(&outputs), [(Outcome::Denied, "client-gone")]);
@@ -898,7 +950,7 @@ fn property_every_call_ends_once_and_counts_return_to_zero() {
                 },
             }),
             4 => {
-                rig.core.closed(1 + next(rig.next_conn));
+                rig.core.closed(rig.now, 1 + next(rig.next_conn));
                 rig.core.take()
             }
             5 if next(20) == 0 => {
