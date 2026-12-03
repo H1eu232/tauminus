@@ -243,7 +243,7 @@ impl HostFolders for LocalHost {
             }
             let path = PathBuf::from(path.as_str());
             bounded_blocking(Arc::clone(&self.slots), PROBE_TIMEOUT, move || {
-                probe_dir(&path, SHARES).map(drop)
+                probe_dir(&path, &host_links()).map(drop)
             })
             .await
         })
@@ -277,7 +277,7 @@ impl HostFolders for LocalHost {
             }
             let path = PathBuf::from(path.as_str());
             bounded_blocking(Arc::clone(&self.slots), LIST_TIMEOUT, move || {
-                list_dir(&path, MAX_SCAN, SHARES)
+                list_dir(&path, MAX_SCAN, &host_links())
             })
             .await
         })
@@ -286,11 +286,11 @@ impl HostFolders for LocalHost {
 
 /// The folders inside `path`, reading at most `cap` entries. A symlink is
 /// followed as a shell opening it would; one that leads to a file or
-/// nowhere is left out, and one whose chain reaches a target `share` names
+/// nowhere is left out, and one whose chain reaches a target `links` names
 /// is shown with [`SHARE_LINK`] and not opened. O(entries * (components +
 /// [`MAX_HOPS`])) system calls, bounded by `cap`.
-fn list_dir(path: &Path, cap: usize, share: Shares) -> Result<FolderScan, FolderProblem> {
-    let path = probe_dir(path, share)?;
+fn list_dir(path: &Path, cap: usize, links: &Links) -> Result<FolderScan, FolderProblem> {
+    let path = probe_dir(path, links)?;
     let entries = std::fs::read_dir(&path).map_err(|e| FolderProblem::Unreadable(e.to_string()))?;
     let mut scan = FolderScan {
         folders: Vec::new(),
@@ -314,7 +314,7 @@ fn list_dir(path: &Path, cap: usize, share: Shares) -> Result<FolderScan, Folder
         // chain is walked by reading link text only, and the final local
         // target is the only path asked for its kind.
         let (to_share, is_dir) = if link {
-            match resolve_links(&full, share) {
+            match resolve_links(&full, links) {
                 Ok(target) => (false, std::fs::metadata(target).is_ok_and(|m| m.is_dir())),
                 Err(Unsafe::Share) => (true, true),
                 Err(_) => (false, false),
@@ -346,16 +346,68 @@ fn list_dir(path: &Path, cap: usize, share: Shares) -> Result<FolderScan, Folder
 /// Why a link to a network share is shown but not followed.
 const SHARE_LINK: &str = "this link leads to a network share, which is not opened from here";
 
-/// Tells whether a link's target names a network share.
-type Shares = fn(&Path) -> bool;
+/// How a path is resolved. Windows asks its links one part at a time so
+/// that a target which is a share is refused before it is touched; elsewhere
+/// the system resolves the path itself, which is what a shell does.
+struct Links<'a> {
+    /// Walk the path here instead of leaving it to the system.
+    walk: bool,
+    /// Tells whether a link's target names a network share.
+    share: &'a dyn Fn(&Path) -> bool,
+}
 
 /// Shares are refused on Windows, where opening one signs in to it. On
 /// Unix, `//server/share` is a local path.
-const SHARES: Shares = if cfg!(windows) {
-    leads_to_share
-} else {
-    |_| false
-};
+fn host_links() -> Links<'static> {
+    Links {
+        walk: cfg!(windows),
+        share: &host_share,
+    }
+}
+
+fn host_share(target: &Path) -> bool {
+    cfg!(windows) && names_remote(target, &drive_kind)
+}
+
+/// What the system says a drive letter is. A drive that is not local, or
+/// whose kind cannot be told, is not opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drive {
+    Local,
+    NotLocal,
+}
+
+/// The kind of `letter:`, from the system's own table of drives: it does
+/// not contact the server a mapped drive points to.
+#[cfg(windows)]
+fn drive_kind(letter: char) -> Drive {
+    #[allow(unsafe_code, reason = "one read-only Win32 call; see the SAFETY note")]
+    mod ffi {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            pub(super) fn GetDriveTypeW(root: *const u16) -> u32;
+        }
+    }
+    const DRIVE_NO_ROOT_DIR: u32 = 1;
+    const DRIVE_REMOTE: u32 = 4;
+    let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain([0]).collect();
+    #[allow(unsafe_code, reason = "one read-only Win32 call; see the SAFETY note")]
+    // SAFETY: `root` is a NUL-terminated UTF-16 string that lives through the call, and
+    // GetDriveTypeW only reads it.
+    let kind = unsafe { ffi::GetDriveTypeW(root.as_ptr()) };
+    match kind {
+        // No such drive: nothing to contact.
+        DRIVE_NO_ROOT_DIR => Drive::Local,
+        // DRIVE_UNKNOWN (0) cannot be told either way: refused with the remote.
+        0 | DRIVE_REMOTE => Drive::NotLocal,
+        _ => Drive::Local,
+    }
+}
+
+#[cfg(not(windows))]
+fn drive_kind(_letter: char) -> Drive {
+    Drive::Local
+}
 
 /// Links followed in one path before it is given up as a loop. Windows
 /// stops at 63 and Linux at 40.
@@ -370,6 +422,8 @@ enum Unsafe {
     Missing,
     /// More than [`MAX_HOPS`] links: a loop, or too deep to follow.
     TooDeep,
+    /// A part of the path that has more after it is not a folder.
+    NotFolder,
     /// A part of the path could not be read.
     Unreadable(String),
 }
@@ -399,33 +453,78 @@ fn steps(path: &Path) -> Vec<Step> {
     out
 }
 
+/// The local path `path` leads to with every link in it followed. Off
+/// Windows the system resolves it, so a path the system refuses (a part
+/// that is a file with more after it, a loop) is refused here for the same
+/// reason. On Windows it is walked by [`walk_links`].
+fn resolve_links(path: &Path, links: &Links) -> Result<PathBuf, Unsafe> {
+    if links.walk {
+        return walk_links(path, links.share);
+    }
+    std::fs::canonicalize(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Unsafe::Missing;
+        }
+        native_refusal(&e).unwrap_or_else(|| Unsafe::Unreadable(e.to_string()))
+    })
+}
+
+/// The refusals of a Unix path lookup that `std` gives no kind to.
+#[cfg(unix)]
+fn native_refusal(e: &std::io::Error) -> Option<Unsafe> {
+    use nix::errno::Errno;
+    match Errno::from_raw(e.raw_os_error()?) {
+        Errno::ENOTDIR => Some(Unsafe::NotFolder),
+        Errno::ELOOP => Some(Unsafe::TooDeep),
+        _ => None,
+    }
+}
+
+#[cfg(not(unix))]
+fn native_refusal(_e: &std::io::Error) -> Option<Unsafe> {
+    None
+}
+
 /// The local path `path` leads to with every link in it followed, found
 /// one part at a time. Each part is asked for its own kind without
 /// following it, and a link's text is checked by `share` before anything
 /// it names is touched, so no file call ever reaches a share. Stops after
 /// [`MAX_HOPS`] links. O(parts + hops) system calls.
-fn resolve_links(path: &Path, share: Shares) -> Result<PathBuf, Unsafe> {
-    if share(path) {
+fn walk_links(path: &Path, share: &dyn Fn(&Path) -> bool) -> Result<PathBuf, Unsafe> {
+    // The path itself was chosen, so only a share is refused, as before.
+    if is_unc(path) {
         return Err(Unsafe::Share);
     }
     let mut todo = steps(path);
     todo.reverse();
     let mut at = PathBuf::new();
+    let mut at_folder = true;
     let mut hops = 0;
     while let Some(step) = todo.pop() {
         match step {
-            Step::Root(root) => at = root,
-            // `at` holds no link, so `..` is its parent, as the system reads it.
+            Step::Root(root) => {
+                at = root;
+                at_folder = true;
+            }
+            // `at` holds no link, so `..` is its parent, as the system reads it,
+            // when `at` is a folder. A file has no parent to step to.
             Step::Parent => {
+                if !at_folder {
+                    return Err(Unsafe::NotFolder);
+                }
                 at.pop();
             }
             Step::Name(name) => {
+                if !at_folder {
+                    return Err(Unsafe::NotFolder);
+                }
                 let next = at.join(name);
                 let meta = std::fs::symlink_metadata(&next).map_err(|e| match e.kind() {
                     std::io::ErrorKind::NotFound => Unsafe::Missing,
                     _ => Unsafe::Unreadable(e.to_string()),
                 })?;
                 if !meta.file_type().is_symlink() {
+                    at_folder = meta.is_dir();
                     at = next;
                     continue;
                 }
@@ -449,9 +548,9 @@ fn resolve_links(path: &Path, share: Shares) -> Result<PathBuf, Unsafe> {
     Ok(at)
 }
 
-/// Whether a link's target names a network share: `\\server\share`,
+/// Whether a path is written as a share: `\\server\share`,
 /// `//server/share`, or the `\\?\UNC\` form.
-fn leads_to_share(target: &Path) -> bool {
+fn is_unc(target: &Path) -> bool {
     let text = target.to_string_lossy();
     let b = text.as_bytes();
     b.len() > 2
@@ -461,6 +560,25 @@ fn leads_to_share(target: &Path) -> bool {
             || text
                 .get(4..8)
                 .is_some_and(|s| s.eq_ignore_ascii_case("UNC\\")))
+}
+
+/// Whether a link's target names a network share: a UNC spelling, or a
+/// drive letter (also after `\\?\`) that `drive` says is not local. The
+/// text is all that is read, so no file call is made on the way.
+fn names_remote(target: &Path, drive: &dyn Fn(char) -> Drive) -> bool {
+    if is_unc(target) {
+        return true;
+    }
+    let text = target.to_string_lossy();
+    let rest = ["\\\\?\\", "//?/", "\\\\?/", "//?\\"]
+        .iter()
+        .find_map(|p| text.strip_prefix(p))
+        .unwrap_or(&text);
+    let b = rest.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && drive(char::from(b[0])) == Drive::NotLocal
 }
 
 /// Why the account cannot list and enter `path`, or `None` when it can.
@@ -511,14 +629,17 @@ async fn bounded_blocking<T: Send + 'static>(
 /// Follows symlinks, as a shell opening the folder would, and gives the
 /// folder they lead to. A chain that reaches a share is refused before the
 /// share is touched.
-fn probe_dir(path: &Path, share: Shares) -> Result<PathBuf, FolderProblem> {
-    let path = resolve_links(path, share).map_err(|why| match why {
+fn probe_dir(path: &Path, links: &Links) -> Result<PathBuf, FolderProblem> {
+    let path = resolve_links(path, links).map_err(|why| match why {
         Unsafe::Share => FolderProblem::Unreadable(
             "a link in this path leads to a network share, which is not opened from here"
                 .to_owned(),
         ),
         Unsafe::Missing => FolderProblem::Missing,
         Unsafe::TooDeep => FolderProblem::Unreadable("too many levels of links".to_owned()),
+        Unsafe::NotFolder => {
+            FolderProblem::Unreadable("a part of this path is not a folder".to_owned())
+        }
         Unsafe::Unreadable(why) => FolderProblem::Unreadable(why),
     })?;
     let meta = std::fs::metadata(&path).map_err(|e| match e.kind() {
@@ -965,9 +1086,8 @@ mod tests {
 
     #[test]
     fn a_link_to_a_network_share_is_known_by_its_target() {
-        use Path;
         for share in [r"\\server\share", "//server/share", r"\\?\UNC\server\share"] {
-            assert!(leads_to_share(Path::new(share)), "{share}");
+            assert!(is_unc(Path::new(share)), "{share}");
         }
         for local in [
             r"C:\Work",
@@ -977,8 +1097,134 @@ mod tests {
             "app",
             r"\\",
         ] {
-            assert!(!leads_to_share(Path::new(local)), "{local}");
+            assert!(!is_unc(Path::new(local)), "{local}");
         }
+    }
+
+    /// A walk with the shares of Windows and a table of drives: the letters
+    /// listed are mapped network drives, any other is local.
+    fn walking(remote: &'static [char]) -> Links<'static> {
+        Links {
+            walk: true,
+            share: Box::leak(Box::new(move |p: &Path| {
+                names_remote(p, &|letter| {
+                    if remote.contains(&letter.to_ascii_uppercase()) {
+                        Drive::NotLocal
+                    } else {
+                        Drive::Local
+                    }
+                })
+            })),
+        }
+    }
+
+    #[test]
+    fn a_target_on_a_mapped_network_drive_is_known_by_the_drive_table() {
+        let table = |letter: char| match letter.to_ascii_uppercase() {
+            'Z' | 'Y' => Drive::NotLocal,
+            _ => Drive::Local,
+        };
+        for remote in [
+            r"Z:\data",
+            "z:/data",
+            r"Z:",
+            r"Z:data",
+            r"\\?\Z:\data",
+            "//?/y:/data",
+            r"\\server\share",
+        ] {
+            assert!(names_remote(Path::new(remote), &table), "{remote}");
+        }
+        for local in [
+            r"C:\Work",
+            r"\\?\C:\Work",
+            "Zed",
+            "ZZ:/x",
+            r"data\Z:",
+            "/srv/Z:",
+            "",
+            "Z",
+        ] {
+            assert!(!names_remote(Path::new(local), &table), "{local}");
+        }
+        // The table is asked only for a drive letter, once per target.
+        let asked = std::cell::RefCell::new(Vec::new());
+        names_remote(Path::new(r"X:\a\Z:"), &|l| {
+            asked.borrow_mut().push(l);
+            Drive::Local
+        });
+        assert_eq!(asked.into_inner(), ['X']);
+    }
+
+    #[test]
+    fn a_chain_of_links_to_a_mapped_drive_is_shown_and_never_followed() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("mapped");
+        std::fs::create_dir(dir.join("real")).unwrap();
+        // far -> near -> Z:\data, with Z mapped to a share. On Unix that text is
+        // a plain relative name, so nothing here can leave the machine.
+        symlink(r"Z:\data", dir.join("near")).unwrap();
+        symlink("near", dir.join("far")).unwrap();
+        symlink(r"C:\data", dir.join("local")).unwrap();
+        let links = walking(&['Z']);
+        let mut scan = list_dir(&dir, 100, &links).unwrap();
+        scan.folders.sort_by(|a, b| a.name.cmp(&b.name));
+        let rows: Vec<_> = scan
+            .folders
+            .iter()
+            .map(|f| (f.name.as_str(), f.denied.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("far", Some(SHARE_LINK)),
+                ("near", Some(SHARE_LINK)),
+                ("real", None),
+            ]
+        );
+        assert_eq!(resolve_links(&dir.join("far"), &links), Err(Unsafe::Share));
+        // With no drive mapped to a share the same text is a local name that
+        // is not there.
+        assert_eq!(
+            resolve_links(&dir.join("far"), &walking(&[])),
+            Err(Unsafe::Missing)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_link_through_a_file_is_not_a_folder_to_offer() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("viafile");
+        std::fs::create_dir(dir.join("real")).unwrap();
+        std::fs::write(dir.join("file"), b"x").unwrap();
+        // The system refuses `file/..`, so a link written with it leads nowhere.
+        symlink("file/../real", dir.join("bad")).unwrap();
+        symlink("real", dir.join("good")).unwrap();
+        for links in [host_links(), walking(&[])] {
+            assert_eq!(
+                resolve_links(&dir.join("bad"), &links),
+                Err(Unsafe::NotFolder)
+            );
+            assert_eq!(
+                resolve_links(&dir.join("good"), &links),
+                Ok(dir.join("real"))
+            );
+            let names: Vec<_> = list_dir(&dir, 100, &links)
+                .unwrap()
+                .folders
+                .into_iter()
+                .map(|f| f.name)
+                .collect();
+            assert!(!names.contains(&"bad".to_owned()), "{names:?}");
+            assert!(names.contains(&"good".to_owned()));
+            // The same path typed is refused with the reason.
+            assert!(matches!(
+                probe_dir(&dir.join("file").join("..").join("real"), &links),
+                Err(FolderProblem::Unreadable(why)) if why.contains("not a folder")
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -998,7 +1244,8 @@ mod tests {
         symlink("loop", dir.join("back")).unwrap();
         // The share check runs as on Windows. On Unix `//server/share` is a
         // local path that does not exist, so nothing leaves this machine.
-        let mut scan = list_dir(&dir, 100, leads_to_share).unwrap();
+        let links = walking(&[]);
+        let mut scan = list_dir(&dir, 100, &links).unwrap();
         scan.folders.sort_by(|a, b| a.name.cmp(&b.name));
         let rows: Vec<_> = scan
             .folders
@@ -1017,22 +1264,19 @@ mod tests {
             ]
         );
         assert_eq!(
-            resolve_links(&dir.join("abs"), leads_to_share),
+            resolve_links(&dir.join("abs"), &links),
             Ok(dir.join("real"))
         );
         assert_eq!(
-            resolve_links(&dir.join("loop"), leads_to_share),
+            resolve_links(&dir.join("loop"), &links),
             Err(Unsafe::TooDeep)
         );
         // A typed path through the chain is refused the same way.
         assert!(matches!(
-            probe_dir(&dir.join("far").join("x"), leads_to_share),
+            probe_dir(&dir.join("far").join("x"), &links),
             Err(FolderProblem::Unreadable(why)) if why.contains("network share")
         ));
-        assert_eq!(
-            probe_dir(&dir.join("abs"), leads_to_share),
-            Ok(dir.join("real"))
-        );
+        assert_eq!(probe_dir(&dir.join("abs"), &links), Ok(dir.join("real")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1042,10 +1286,10 @@ mod tests {
         for i in 0..5 {
             std::fs::create_dir(dir.join(i.to_string())).unwrap();
         }
-        let scan = list_dir(&dir, 3, SHARES).unwrap();
+        let scan = list_dir(&dir, 3, &host_links()).unwrap();
         assert_eq!(scan.folders.len(), 3);
         assert!(!scan.complete);
-        let scan = list_dir(&dir, 5, SHARES).unwrap();
+        let scan = list_dir(&dir, 5, &host_links()).unwrap();
         assert_eq!(scan.folders.len(), 5);
         assert!(scan.complete);
         let _ = std::fs::remove_dir_all(&dir);
