@@ -124,7 +124,10 @@ journal of ADR 0037, and the broker does not change its mode.
   frames: it answers `heartbeat`, applies `policy` and answers `register`, so
   the desktop's 15 s loss timer does not fire. Holding the lock proves no
   other broker uses this name, so the broker then removes a leftover `.sock`,
-  binds a new one and sends `bound`. A lock still held after 16 s makes the
+  binds a new one and sends `bound`. It removes the path only when `lstat`
+  shows a socket of its own user with mode 0600; anything else there, a link
+  included, stays and the broker exits with `folder-unsafe` (amended
+  2026-12-03, issue #165). A lock still held after 16 s makes the
   broker exit with `broker-busy`.
 - Socket: bound under umask 0177, so it has mode 0600 from creation. A path
   longer than the platform's `sun_path` allows (107 bytes on Linux, 103 on
@@ -264,7 +267,7 @@ reconnects."
 | `cancelled` | `id`, `reason` | A held call ended without an answer: policy change, deadline, agent ended, client gone. The desktop closes its dialog with the reason. |
 | `call` | `id`, `revision`, `agent`, `session`, `cwd`, `command`, `findings`, `outcome` (`allowed` or `denied`), `reason` | One record per finished call, for the sealed event of ADR 0038 (`M6-09`). |
 | `probe` | `agent` | The agent's `SessionStart` hook reached the broker. |
-| `spooled` | `epoch`, `records` (at most 1024, all of that epoch), `dropped` (`null` for an older epoch), `upto` | Denials the check wrote to the spool that no `call` record holds. See "The spool of denials made without a broker". |
+| `spooled` | `epoch`, `records` (at most 1024, all of that epoch), `dropped` (`null` for an older epoch), `upto` | Denials the check, or a broker whose queue to the desktop overflowed, wrote to the spool that no `call` record holds. See "The spool of denials made without a broker". |
 | `error` | `code`: `broker-busy`, `folder-unsafe`, `socket-path-too-long`, `protocol-error`, `heartbeat-lost`, `queue-full` or `helper-changed` | Sent once before the broker exits on a failure it can name. |
 
 `id` counts up from 1 for each broker run. An answer travels on the same
@@ -275,7 +278,11 @@ channel closes, the desktop drops every dialog of that host with the reason
 
 Frames to the desktop wait in one queue of at most 64 frames and 4 MiB. A
 frame that does not fit ends the broker with `queue-full`, as a lost link
-does.
+does. From that frame on the broker gives no allow: an allow becomes
+`check-failed`, since its `call` record cannot reach the desktop. The broker
+writes the denial of each `call` record it could not queue to the spool, an
+allowed call as `check-failed`, all within one 1 s deadline (amended
+2026-12-03, issue #165).
 
 ### Messages from the check to the broker
 
@@ -428,7 +435,9 @@ what would unblock it. `M6-06` reopens the decision when all three are met.
 A denial the broker never saw cannot reach the desktop as a `call` record.
 The check writes each such denial to its spool. These are every denial the
 check makes itself and every `verdict` deny with `broker-full` or
-`bad-request`, the two reasons the broker gives without a `call` record. The `--spool` path names the
+`bad-request`, the two reasons the broker gives without a `call` record. The
+broker adds the denials whose `call` record did not fit its queue to the
+desktop (see "Messages from the broker to the desktop"). The `--spool` path names the
 data file, `~/.local/state/tauminus/guard-spool/<device>-<host>.jsonl`.
 Beside it sit the counter file `<device>-<host>.seq` and the lock file
 `<device>-<host>.lock`. The broker creates the folder with mode 0700 at
