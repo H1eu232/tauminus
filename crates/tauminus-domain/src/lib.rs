@@ -18,6 +18,7 @@ pub mod git_status;
 mod guard;
 mod history;
 pub mod host_install;
+mod host_status;
 mod hosts;
 pub mod inspector;
 mod keys;
@@ -67,6 +68,11 @@ pub use guard::{
 pub use history::{
     EXCERPT_FROM, ExitFilter, HistoryEntry, HistoryHit, HistoryQuery, HistoryQueryError,
     MAX_COMMAND, MAX_OUTPUT, MAX_RESULTS, Retention, invisible,
+};
+pub use host_status::{
+    Connection as HostConnection, ErrorClass as ConnectionErrorClass, ExitCause, FixAction,
+    Freshness, HostStatus, Known, PaneInput, Process as ProcessState, Runtime as HostRuntime,
+    Survival, offline_and_reconnecting,
 };
 pub use hosts::{
     Exposed, ForwardId, Group, GroupId, Hop, Host, HostId, HostMoveTarget, HostsError, IdentityId,
