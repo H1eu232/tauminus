@@ -593,18 +593,18 @@ All deadlines use the monotonic clock.
 
 | Deadline | Value | Who enforces it | On expiry |
 |---|---|---|---|
-| Connect | 2 s | check: from the hook input read to the request written, including the folder and owner checks | deny `connect-timeout` |
+| Connect | 2 s | check: from the hook input read to the request written. The folder and owner checks and the `connect` run in one thread under this deadline, so a slow folder cannot pass it | deny `connect-timeout` |
 | Request read | 2 s | broker: from accept to the full request read | the broker writes `verdict` deny `bad-request` and closes; the check spools it (see the `bad-request` row of the failure table) |
 | Evaluation | 3 s | broker: from the request read to the verdict sent or the `held` frame written, queue time and a second evaluation included | deny `check-timeout` |
 | Hold | 300 s | broker: from the `held` frame written | deny `no-answer` |
 | Check total | 310 s | check: from start to the verdict read | deny `no-verdict` |
-| Spool write | 1 s | check: from the deny decision. The write runs in a thread, and the check stops waiting for it at 1 s, so a hung home folder cannot hold the denial back | the record is lost uncounted; the check still prints its denial and exits 2 |
+| Spool write | 1 s | check: from the deny decision. The write runs in a thread, and the check stops waiting for it at 1 s, so a hung home folder cannot hold the denial back. A denial made before the verdict was awaited stops waiting at the connect deadline at the latest, so the check exits by 2 s after the input read whatever the lookup and the spool did | the record is lost uncounted; the check still prints its denial and exits 2 |
 | CLI hook timeout | 330 s | Claude Code, from the hook's `timeout` | the CLI blocks the call (`"onFailure": "block"`, see "Claude Code on a guarded host") |
 | Heartbeat | 5 s | desktop sends `heartbeat` every 5 s | none on its own |
 | Loss | 15 s | broker: no frame from the desktop; desktop: no frame from the broker | broker denies every held call and exits; desktop closes the channel |
 | Policy applied | 5 s | desktop: from the `policy` frame written to `applied` | desktop closes the channel |
 | Spool lock in a drain | 1 s | broker | the drain waits for its next trigger |
-| Helper comparison | 5 s | broker: from the heartbeat that asked for it to the report of the watch thread, which does the `stat` | exit `helper-changed`, as for a changed binary; checks see the connection close and deny `no-verdict` |
+| Helper comparison | 5 s | broker: from the heartbeat that asked for it to the report of the watch thread, which does the `stat`. A report handled at or after 5 s still ends the broker: every deadline runs before the event is handled | exit `helper-changed`, as for a changed binary; checks see the connection close and deny `no-verdict` |
 | Lock wait | 16 s | broker: from `hello` sent to `bound` sent; heartbeats are answered meanwhile | exit `broker-busy` |
 | Broker ready | 20 s | desktop: from the exec to `bound`, `applied` for the first policy and `registered` for the launching agent | launch refused |
 
