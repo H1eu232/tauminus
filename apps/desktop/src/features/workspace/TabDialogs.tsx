@@ -122,6 +122,8 @@ export function statusText(status: TerminalStatus): string {
       return status.code === null ? "Ended" : `Ended with code ${status.code}`;
     case "reconnecting":
       return "Reconnecting";
+    case "cached":
+      return "Cached";
     case "failed":
     default:
       return `Failed: ${status.message}`;

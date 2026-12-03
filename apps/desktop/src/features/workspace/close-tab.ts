@@ -12,6 +12,8 @@ export interface ClosingPane {
   readonly spec: SessionSpec | undefined;
   /** Whether a session runs, starts or reconnects in it. */
   readonly live: boolean;
+  /** A lost pane can still have screen contents worth keeping. */
+  readonly cached?: boolean;
 }
 
 /** What the question closes: a whole tab, or one pane of it. */
@@ -19,11 +21,10 @@ export type Closing = "tab" | "pane";
 
 /**
  * Whether a pane in `status` still holds a session the close would end or
- * detach: every status but exited and failed, so a connection that is
- * reconnecting counts. O(1).
+ * detach. A connection in the legacy reconnect loop still counts. O(1).
  */
 export function isLive(status: string | undefined): boolean {
-  return status !== undefined && status !== "exited" && status !== "failed";
+  return status !== undefined && status !== "exited" && status !== "failed" && status !== "cached";
 }
 
 /** What closing a tab would do. */
@@ -43,10 +44,14 @@ export interface CloseImpact {
 
 /** What closing does to one live pane, and whether its process ends. O(1). */
 function effectOf(
-  spec: SessionSpec | undefined,
+  pane: ClosingPane,
   what: Closing,
 ): { line: string; ends: boolean; closesPort?: true } | undefined {
-  switch (spec?.kind) {
+  if (pane.cached) {
+    return { line: `Closing this ${what} discards its cached terminal screen.`, ends: false };
+  }
+  if (!pane.live) return undefined;
+  switch (pane.spec?.kind) {
     case undefined:
     case "local":
       return { line: `This is a local shell. Closing the ${what} ends its process.`, ends: true };
@@ -90,7 +95,7 @@ export function closeImpact(panes: readonly ClosingPane[], what: Closing = "tab"
   let ends = false;
   let port = false;
   for (const pane of panes) {
-    const effect = pane.live ? effectOf(pane.spec, what) : undefined;
+    const effect = effectOf(pane, what);
     if (!effect) continue;
     ends ||= effect.ends;
     port ||= effect.closesPort === true;

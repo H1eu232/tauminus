@@ -47,7 +47,7 @@ fn sync_removal_retires_the_old_worker_and_stream_before_recreation() {
     let links = saved.links().unwrap();
     let mut old_status = links.status(&removed);
     let retained_status = links.status(&retained);
-    let has_stream = |id| saved.streams.lock().unwrap().contains_key(id);
+    let has_stream = |id| saved.streams.lock().unwrap().tasks.contains_key(id);
     assert!(has_stream(&removed) && has_stream(&retained));
 
     let (previous, original, next) = tauri::async_runtime::block_on(async {
@@ -116,4 +116,64 @@ fn a_disabled_host_refuses_new_shell_and_tmux_opens_before_sign_in() {
         .unwrap_err();
         assert_eq!(error["code"], "not_allowed", "{command}: {error}");
     }
+}
+
+#[test]
+fn releasing_an_old_status_subscription_keeps_the_new_one() {
+    let (app, _scratch) = app("link-status-release");
+    let inventory = call(
+        &app,
+        "host_save",
+        json!({
+            "host": {"label": "database", "address": "db.invalid"}
+        }),
+    )
+    .unwrap();
+    let host = inventory["hosts"][0]["id"].as_str().unwrap();
+    let subscribe = |channel: &str| {
+        call(
+            &app,
+            "link_status",
+            json!({
+                "id": host,
+                "onStatus": channel,
+            }),
+        )
+        .unwrap()
+    };
+    let old = subscribe("__CHANNEL__:1");
+    let current = subscribe("__CHANNEL__:2");
+    assert_ne!(old, current);
+    let release = |id| {
+        call(
+            &app,
+            "link_status_release",
+            json!({
+                "id": host,
+                "subscription": id,
+            }),
+        )
+        .unwrap()
+    };
+    release(old.clone());
+    release(old);
+
+    let saved = app.state::<Arc<SavedLinks>>();
+    let host = HostId::parse(host).unwrap();
+    let has_current = || {
+        saved
+            .streams
+            .lock()
+            .unwrap()
+            .tasks
+            .get(&host)
+            .is_some_and(|tasks| {
+                tasks
+                    .keys()
+                    .any(|id| current.as_u64() == Some(u64::from(*id)))
+            })
+    };
+    assert!(has_current());
+    saved.clear_streams();
+    assert!(!has_current());
 }

@@ -86,6 +86,7 @@
     "allow-update-install",
     "allow-host-connect",
     "allow-link-status",
+    "allow-link-status-release",
     "allow-link-reconnect",
     "allow-link-cancel",
     "allow-link-disable",

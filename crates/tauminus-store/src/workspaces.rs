@@ -57,6 +57,7 @@ enum DirectionRecord {
 #[serde(rename_all = "camelCase")]
 enum TransportRecord {
     Ssh,
+    PlainSsh,
     Telnet,
     Mosh,
     Tmux,
@@ -147,6 +148,7 @@ fn launch_of(launch: &PaneLaunch) -> Launch {
             host: host.clone(),
             transport: match transport {
                 Transport::Ssh => TransportRecord::Ssh,
+                Transport::PlainSsh => TransportRecord::PlainSsh,
                 Transport::Telnet => TransportRecord::Telnet,
                 Transport::Mosh => TransportRecord::Mosh,
                 Transport::Tmux => TransportRecord::Tmux,
@@ -202,6 +204,7 @@ fn launch_from(launch: Launch) -> Result<PaneLaunch, String> {
             host,
             transport: match transport {
                 TransportRecord::Ssh => Transport::Ssh,
+                TransportRecord::PlainSsh => Transport::PlainSsh,
                 TransportRecord::Telnet => Transport::Telnet,
                 TransportRecord::Mosh => Transport::Mosh,
                 TransportRecord::Tmux => Transport::Tmux,

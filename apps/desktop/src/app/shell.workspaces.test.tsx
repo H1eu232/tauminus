@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { render } from "vitest-browser-react";
 
+import { TerminalView } from "@/features/terminal/TerminalView.tsx";
 import { HOME_TERMINAL } from "@/features/workspace/workspace.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
@@ -10,7 +12,8 @@ import { fakeSnippets } from "@/ipc/fake-snippets.ts";
 import { fakeSync } from "@/ipc/fake-sync.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
-import type { WorkspacesClient } from "@/ipc/index.ts";
+import type { SessionClient, WorkspacesClient } from "@/ipc/index.ts";
+import "@/app/styles.css";
 
 import { AppShell } from "./shell.ts";
 
@@ -19,9 +22,9 @@ afterEach(() => {
   for (const made of shells.splice(0)) made.dispose();
 });
 
-function shell(hosts = fakeHosts()): AppShell {
+function shell(hosts = fakeHosts(), sessions: SessionClient = fakeSessions): AppShell {
   const made = new AppShell({
-    sessions: fakeSessions,
+    sessions,
     hosts,
     vault: fakeVault(),
     snippets: fakeSnippets(() => []),
@@ -85,6 +88,63 @@ describe("AppShell workspaces", () => {
       ],
     });
   });
+
+  it.each(["tmux", "ssh"] as const)(
+    "keeps a saved %s pane when its named tmux session has no verification witness",
+    async (transport) => {
+      const hosts = fakeHosts();
+      await hosts.saveHost({
+        label: "work",
+        address: "reconnect.test",
+        settings: { tmux: "work", tmuxTabs: transport === "tmux" },
+      });
+      const store = fakeWorkspace();
+      const first = shell(hosts);
+      await first.restoreWorkspace(store);
+      const { id, label, target } = first.hosts.getSnapshot().view.hosts[0]!;
+      first.workspace.newTab(
+        HOME_TERMINAL,
+        transport === "tmux"
+          ? { kind: "tmux", hostId: id, label, control: 1, window: 7, pane: 2 }
+          : { kind: "host", hostId: id, label, target: target! },
+      );
+      await settle();
+
+      const open = vi.fn<SessionClient["open"]>((...args) => fakeSessions.open(...args));
+      const fresh = shell(hosts, { open });
+      await fresh.restoreWorkspace(store);
+      const tab = fresh.workspace.activeTab!;
+      expect(fresh.workspace.getSnapshot().tabs).toHaveLength(2);
+      expect(fresh.workspace.focusedSpec()).toMatchObject({
+        kind: "unavailable",
+        saved: { kind: "host", hostId: id, transport },
+      });
+      const controller = fresh.workspace.terminal(tab.focused)!;
+      const view = await render(
+        <TerminalView controller={controller} className="h-[300px] w-[600px]" />,
+      );
+      await expect
+        .element(view.getByText("The previous tmux session cannot be verified."))
+        .toBeVisible();
+      expect(open.mock.calls.map(([spec]) => spec.kind)).toEqual(["unavailable"]);
+      await view.getByRole("button", { name: "New terminal" }).click();
+      expect(fresh.workspace.getSnapshot().tabs.map(({ id: tabId }) => tabId)).toContain(tab.id);
+      expect(fresh.workspace.focusedSpec()).toMatchObject({
+        kind: "host",
+        hostId: id,
+        plain: true,
+      });
+      await settle();
+      const again = shell(hosts);
+      await again.restoreWorkspace(store);
+      expect(again.workspace.getSnapshot().tabs).toHaveLength(3);
+      expect(again.workspace.focusedSpec()).toMatchObject({
+        kind: "host",
+        hostId: id,
+        plain: true,
+      });
+    },
+  );
 
   it("keeps a renamed tab's name and the tab order across a restart", async () => {
     const store = fakeWorkspace();

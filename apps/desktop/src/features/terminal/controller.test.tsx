@@ -7,6 +7,8 @@ import { render } from "vitest-browser-react";
 
 import {
   type GridSize,
+  type HostLinkClient,
+  type LinkView,
   type SessionClient,
   SessionCommandError,
   type SessionEvents,
@@ -1456,6 +1458,72 @@ describe("TerminalController completing the command being typed", () => {
     await new Promise<void>((resolve) => plain.controller.terminal.write("", resolve));
     expect(await plain.controller.complete()).toBe(false);
   });
+});
+
+describe("saved panes with a host link", () => {
+  const SSH: SessionSpec = {
+    kind: "host",
+    hostId: "db",
+    label: "Database",
+    target: { destination: { user: "ops", host: "db", port: 22 }, route: { kind: "direct" } },
+  };
+  const TMUX: SessionSpec = {
+    kind: "tmux",
+    hostId: "db",
+    label: "Database",
+    control: 1,
+    window: 1,
+    pane: 1,
+  };
+
+  it.each([SSH, TMUX])(
+    "keeps lost $kind panes cached without reopening or replaying input",
+    async (spec) => {
+      let publish: ((value: LinkView) => void) | undefined;
+      const unsubscribe = vi.fn<() => void>();
+      const reconnect = vi.fn<HostLinkClient["reconnect"]>(async () => {});
+      const cancel = vi.fn<HostLinkClient["cancel"]>(async () => {});
+      const hostLinks: HostLinkClient = {
+        subscribe(_id, status) {
+          publish = status;
+          return unsubscribe;
+        },
+        reconnect,
+        cancel,
+        async disable() {},
+      };
+      const { sessions, controller } = setup({ spec, hostLinks });
+      const view = await mount(controller);
+      sessions.resolveOpen();
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      controller.type("before\r");
+      await vi.waitFor(() => expect(sessions.session.write).toHaveBeenCalledWith("before\r"));
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        sessions.events.onExit(null, true);
+        await vi.advanceTimersByTimeAsync(120_000);
+      } finally {
+        vi.useRealTimers();
+      }
+      publish?.({ kind: "reconnecting", attempt: 1, retryAtMs: Date.now() + 1000 });
+      await expect.element(view.getByTestId("cached-terminal")).toBeVisible();
+      controller.type("while lost\r");
+      controller.stopReconnecting();
+      expect(cancel).toHaveBeenCalledWith("db");
+      controller.reconnectNow();
+      expect(reconnect).toHaveBeenCalledWith("db", expect.any(Function));
+      publish?.({ kind: "stateUnavailable", reason: "Remote sessions could not be verified." });
+      await expect.element(view.getByText("SSH is available.", { exact: false })).toBeVisible();
+      publish?.({ kind: "connected" });
+      globalThis.dispatchEvent(new Event("online"));
+      expect(sessions.session.probe).not.toHaveBeenCalled();
+      expect(sessions.opened).toHaveLength(1);
+      expect(sessions.session.write.mock.calls).toEqual([["before\r"]]);
+      expect(controller.status.kind).toBe("cached");
+      controller.dispose();
+      expect(unsubscribe).toHaveBeenCalledOnce();
+    },
+  );
 });
 
 describe("TerminalController showing a tmux pane", () => {

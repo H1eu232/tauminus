@@ -29,16 +29,13 @@ export function launchOf(spec: SessionSpec | undefined): PaneLaunchSpec {
     case "local":
       return { kind: "local" };
     case "host":
-      return { kind: "host", hostId: spec.hostId, transport: "ssh" };
+      return { kind: "host", hostId: spec.hostId, transport: spec.plain ? "plainSsh" : "ssh" };
     case "telnet":
       return { kind: "host", hostId: spec.hostId, transport: "telnet" };
     case "mosh":
       return { kind: "host", hostId: spec.hostId, transport: "mosh" };
     case "tmux":
-      // A window of a session shown as tabs comes back with its first.
-      return spec.control === undefined
-        ? { kind: "host", hostId: spec.hostId, transport: "tmux" }
-        : { kind: "unavailable", label: spec.label, reason: "notRestorable" };
+      return { kind: "host", hostId: spec.hostId, transport: "tmux" };
     case "serial":
       return { kind: "serial", port: spec.port };
     case "ssh":
@@ -60,13 +57,6 @@ function treeOf(root: LayoutNode, specOf: (pane: PaneId) => SessionSpec | undefi
   };
 }
 
-/** A tab that is one window of a tmux session shown as tabs. */
-function isTmuxWindow(root: LayoutNode, specOf: (pane: PaneId) => SessionSpec | undefined) {
-  if (root.kind !== "pane") return false;
-  const spec = specOf(root.id);
-  return spec?.kind === "tmux" && spec.control !== undefined;
-}
-
 /**
  * The open tabs as the backend keeps them, each with its placement. No
  * project's selection is kept yet. O(P) for P panes.
@@ -75,7 +65,7 @@ export function workspaceSpecOf(
   snapshot: WorkspaceSnapshot,
   specOf: (pane: PaneId) => SessionSpec | undefined,
 ): WorkspaceSpec {
-  const tabs = snapshot.tabs.filter((tab) => !isTmuxWindow(tab.root, specOf));
+  const tabs = snapshot.tabs;
   return {
     tabs: tabs.map((tab) => {
       return {

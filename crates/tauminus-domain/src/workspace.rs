@@ -62,6 +62,8 @@ pub enum Direction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transport {
     Ssh,
+    /// A plain SSH shell, even when the host is configured to join tmux.
+    PlainSsh,
     Telnet,
     Mosh,
     /// The host's tmux session, shown as tabs (ADR 0024).

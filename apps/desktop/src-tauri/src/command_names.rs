@@ -31,6 +31,7 @@ const COMMANDS: &[&str] = &[
     "host_open_cancel",
     "hosts_list",
     "link_status",
+    "link_status_release",
     "link_reconnect",
     "link_cancel",
     "link_disable",

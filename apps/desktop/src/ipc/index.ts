@@ -3,6 +3,7 @@
 
 // The only entry point to the backend. Lint forbids importing @tauri-apps/*
 // anywhere else, so every IPC call goes through a typed port here.
+import type { HostLinkClient } from "./host-links.ts";
 import type { TextClipboard } from "./clipboard.ts";
 import type { FilesClient } from "./files.ts";
 import type { FakeRules, ForwardsClient } from "./forwards.ts";
@@ -227,11 +228,13 @@ export {
  */
 export async function sessionClient(): Promise<SessionClient> {
   if (import.meta.env.MODE === "e2e") {
-    const [{ fakeSessionsOver }, { fakeSeededProjects }] = await Promise.all([
-      import("./fake.ts"),
-      import("./fake-seed.ts"),
-    ]);
-    return fakeSessionsOver(await fakeSeededProjects());
+    const [{ fakeSessionsOver }, { fakeSeededProjects }, { observeFakeSessions }] =
+      await Promise.all([
+        import("./fake.ts"),
+        import("./fake-seed.ts"),
+        import("./fake-host-links.ts"),
+      ]);
+    return observeFakeSessions(fakeSessionsOver(await fakeSeededProjects()));
   }
   globalThis.addEventListener?.("online", wakeHostLinks);
   return (await import("./sessions.ts")).tauriSessions;
@@ -239,6 +242,15 @@ export async function sessionClient(): Promise<SessionClient> {
 
 function wakeHostLinks(): void {
   void import("./bindings.ts").then(({ commands }) => commands.linkWake()).catch(() => undefined);
+}
+
+export type { HostLinkClient, LinkView } from "./host-links.ts";
+
+export async function hostLinksClient(): Promise<HostLinkClient> {
+  if (import.meta.env.MODE === "e2e") {
+    return (await import("./fake-host-links.ts")).fakeHostLinks;
+  }
+  return (await import("./host-links.ts")).tauriHostLinks;
 }
 
 /** The hosts client for this build; the `e2e` build keeps hosts in memory. */

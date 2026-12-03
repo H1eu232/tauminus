@@ -552,10 +552,15 @@ pub(crate) async fn ssh_open(
 /// Connects to a saved host, with its settings and its groups' applied.
 #[tauri::command]
 #[specta::specta]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri passes each IPC argument separately"
+)]
 pub(crate) async fn host_connect<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     id: String,
     attempt: u32,
+    plain: Option<bool>,
     size: GridSize,
     on_output: Channel<OutputChunk>,
     on_exit: Channel<SessionExit>,
@@ -574,6 +579,8 @@ pub(crate) async fn host_connect<R: tauri::Runtime>(
     let broker = app.state::<Arc<PromptBroker>>();
     let ssh = app.state::<SshSessions>();
     let sessions = app.state::<Arc<SessionManager>>();
+    let links = app.state::<Arc<crate::host_links::SavedLinks>>();
+    let monitor = crate::host_links::start_after_open(&hosts, &links, &host).await;
     let (session, login, mark, prompter) = opening
         .run(
             async {
@@ -583,7 +590,10 @@ pub(crate) async fn host_connect<R: tauri::Runtime>(
                     .await
                     .map_err(SshOpenError::from)?;
                 let mark = forwards.host_mark(&host);
-                let login = login(&hosts, &vault, &gate, &id).await?;
+                let mut login = login(&hosts, &vault, &gate, &id).await?;
+                if plain == Some(true) {
+                    login.target.session.tmux = None;
+                }
                 let prompter = prompter(&broker, on_prompt);
                 let sink = ChannelSink {
                     output: on_output,
@@ -600,6 +610,9 @@ pub(crate) async fn host_connect<R: tauri::Runtime>(
         )
         .await?;
     crate::forwards::start_with_host(&hosts, &gate, &forwards, login, mark, prompter);
+    if let Some(monitor) = monitor {
+        let _ = monitor.await;
+    }
     SessionHandle::try_from(session)
 }
 

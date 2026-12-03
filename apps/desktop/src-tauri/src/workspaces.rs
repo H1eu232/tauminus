@@ -96,6 +96,7 @@ pub(crate) enum TabKindSpec {
 #[serde(rename_all = "camelCase")]
 pub(crate) enum TransportSpec {
     Ssh,
+    PlainSsh,
     Telnet,
     Mosh,
     Tmux,
@@ -262,6 +263,7 @@ fn launch_of(spec: PaneLaunchSpec) -> Result<PaneLaunch, CommandError> {
             host: host_id,
             transport: match transport {
                 TransportSpec::Ssh => Transport::Ssh,
+                TransportSpec::PlainSsh => Transport::PlainSsh,
                 TransportSpec::Telnet => Transport::Telnet,
                 TransportSpec::Mosh => Transport::Mosh,
                 TransportSpec::Tmux => Transport::Tmux,
@@ -346,6 +348,7 @@ fn launch_spec(launch: PaneLaunch) -> PaneLaunchSpec {
             host_id: host,
             transport: match transport {
                 Transport::Ssh => TransportSpec::Ssh,
+                Transport::PlainSsh => TransportSpec::PlainSsh,
                 Transport::Telnet => TransportSpec::Telnet,
                 Transport::Mosh => TransportSpec::Mosh,
                 Transport::Tmux => TransportSpec::Tmux,

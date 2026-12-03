@@ -122,6 +122,7 @@ impl Drop for AuthorizationEdit {
 }
 
 enum Command {
+    Start,
     Reconnect(Arc<dyn Prompter>),
     Cancel,
     Disable(bool),
@@ -133,14 +134,27 @@ struct Control {
 }
 
 struct Link {
+    status: watch::Sender<LinkStatus>,
+    runner: Option<Runner>,
+}
+
+impl Default for Link {
+    fn default() -> Self {
+        Self {
+            status: watch::Sender::new(LinkStatus::Idle),
+            runner: None,
+        }
+    }
+}
+
+struct Runner {
     commands: mpsc::Sender<Control>,
     wake: Arc<Notify>,
-    status: watch::Receiver<LinkStatus>,
     active: Arc<Mutex<bool>>,
     worker: tokio::task::JoinHandle<()>,
 }
 
-impl Drop for Link {
+impl Drop for Runner {
     fn drop(&mut self) {
         self.worker.abort();
     }
@@ -170,7 +184,13 @@ impl HostLinks {
     }
 
     pub fn status(&self, host: &HostId) -> watch::Receiver<LinkStatus> {
-        self.entry(host, |link| link.status.clone())
+        self.entry(host, |link| link.status.subscribe())
+    }
+
+    /// Starts monitoring after an explicit open, without prompting or
+    /// resetting a worker that has already handled a start or control.
+    pub fn start(&self, host: &HostId) -> impl Future<Output = bool> + use<> {
+        self.command(host, Command::Start)
     }
 
     /// Selects the current worker now, then waits for it to apply the control
@@ -193,8 +213,8 @@ impl HostLinks {
 
     pub fn wake(&self) {
         let links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
-        for link in links.values() {
-            link.wake.notify_one();
+        for runner in links.values().filter_map(|link| link.runner.as_ref()) {
+            runner.wake.notify_one();
         }
     }
 
@@ -202,53 +222,57 @@ impl HostLinks {
     /// consumers keep their leases until their own operations end.
     pub fn remove(&self, host: &HostId) {
         let mut links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(link) = links.remove(host) {
+        if let Some(runner) = links.remove(host).and_then(|link| link.runner) {
             // Serialize retirement with the worker's disconnect and mode
             // updates before allowing a replacement under the same ID.
-            *link.active.lock().unwrap_or_else(PoisonError::into_inner) = false;
+            *runner.active.lock().unwrap_or_else(PoisonError::into_inner) = false;
         }
         self.connections.retire_host(host);
     }
 
     fn command(&self, host: &HostId, command: Command) -> impl Future<Output = bool> + use<> {
-        let commands = self.entry(host, |link| link.commands.clone());
+        let commands = self.entry(host, |link| {
+            link.runner
+                .get_or_insert_with(|| self.spawn(host, link.status.clone()))
+                .commands
+                .clone()
+        });
         async move {
             let (handled, applied) = oneshot::channel();
             commands.send(Control { command, handled }).await.is_ok() && applied.await.is_ok()
         }
     }
 
-    fn entry<T>(&self, host: &HostId, get: impl FnOnce(&Link) -> T) -> T {
+    fn entry<T>(&self, host: &HostId, get: impl FnOnce(&mut Link) -> T) -> T {
         let mut links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
-        let link = links.entry(host.clone()).or_insert_with(|| {
-            let (commands, receiver) = mpsc::channel(8);
-            let (status, subscribed) = watch::channel(LinkStatus::Idle);
-            let wake = Arc::new(Notify::new());
-            let worker = Worker {
-                host: host.clone(),
-                connections: Arc::clone(&self.connections),
-                source: Arc::clone(&self.source),
-                status,
-                work: Box::pin(pending()),
-                heartbeat: Box::pin(pending()),
-                lease: None,
-                probe: Arc::new(Notify::new()),
-                ladder: Ladder::default(),
-                started: Instant::now(),
-                random: RandomState::new(),
-                last_error: None,
-            };
-            let active = Arc::new(Mutex::new(true));
-            let worker = tokio::spawn(worker.run(receiver, Arc::clone(&wake), Arc::clone(&active)));
-            Link {
-                commands,
-                wake,
-                status: subscribed,
-                active,
-                worker,
-            }
-        });
-        get(link)
+        get(links.entry(host.clone()).or_default())
+    }
+
+    fn spawn(&self, host: &HostId, status: watch::Sender<LinkStatus>) -> Runner {
+        let (commands, receiver) = mpsc::channel(8);
+        let wake = Arc::new(Notify::new());
+        let worker = Worker {
+            host: host.clone(),
+            connections: Arc::clone(&self.connections),
+            source: Arc::clone(&self.source),
+            status,
+            work: Box::pin(pending()),
+            heartbeat: Box::pin(pending()),
+            lease: None,
+            probe: Arc::new(Notify::new()),
+            ladder: Ladder::default(),
+            started: Instant::now(),
+            random: RandomState::new(),
+            last_error: None,
+        };
+        let active = Arc::new(Mutex::new(true));
+        let worker = tokio::spawn(worker.run(receiver, Arc::clone(&wake), Arc::clone(&active)));
+        Runner {
+            commands,
+            wake,
+            active,
+            worker,
+        }
     }
 }
 
@@ -340,6 +364,7 @@ impl Worker {
     fn control(&mut self, command: Command) {
         let status = self.status.borrow().clone();
         match command {
+            Command::Start if status == LinkStatus::Idle => self.begin(None),
             Command::Reconnect(prompter) if status != LinkStatus::Disabled => {
                 self.begin(Some(prompter));
             }

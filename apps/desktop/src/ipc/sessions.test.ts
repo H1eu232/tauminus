@@ -53,7 +53,7 @@ vi.mock("./bindings.ts", () => ({
 
 const { promptChannel, tauriSessions } = await import("./sessions.ts");
 
-const SAVED: SessionSpec = {
+const SAVED: Extract<SessionSpec, { kind: "host" }> = {
   kind: "host",
   hostId: "db",
   label: "DB",
@@ -131,6 +131,15 @@ describe("opening a saved host", () => {
     abort.abort();
     expect(commands.hostOpenCancel).not.toHaveBeenCalled();
     expect(commands.sessionClose).not.toHaveBeenCalled();
+  });
+
+  it("uses the normal saved-host ticket for an explicit plain shell", async () => {
+    commands.hostOpenBegin.mockResolvedValueOnce(ok(19));
+    commands.hostConnect.mockResolvedValueOnce(ok(51));
+    const { opened } = savedOpen({ ...SAVED, plain: true });
+    await expect(opened).resolves.toMatchObject({ id: 51 });
+    expect(commands.hostOpenBegin).toHaveBeenCalledWith("db", "shell");
+    expect(commands.hostConnect.mock.calls[0]?.slice(0, 4)).toEqual(["db", 19, true, SIZE]);
   });
 
   it("detaches a late tmux control without publishing windows or opening a pane", async () => {

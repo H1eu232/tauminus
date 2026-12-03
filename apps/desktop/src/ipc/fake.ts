@@ -362,6 +362,7 @@ async function fakeSsh(
   const ask = events.onPrompt ?? (async () => ({ kind: "cancel" }) as const);
   const { host, port } = spec.target.destination;
   const endpoint = `${spec.target.destination.user || "me"}@${host}`;
+  if (host === "reconnect.test") return `Welcome to ${host}\r\n`;
   if (host === "changed.test") {
     throw fail(
       "host_key_changed",

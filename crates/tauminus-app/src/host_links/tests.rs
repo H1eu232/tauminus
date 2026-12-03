@@ -382,6 +382,45 @@ async fn tick(duration: Duration) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn observing_saved_hosts_does_not_start_workers() {
+    let mut rig = Rig::new(Snapshot::Fresh);
+    let other = HostId::parse("other").unwrap();
+    let status = rig.links.status(&other);
+    assert_eq!(*status.borrow(), LinkStatus::Idle);
+    let running = || {
+        rig.links
+            .links
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|link| link.runner.is_some())
+            .count()
+    };
+    assert_eq!(running(), 0);
+    assert!(rig.links.start(&rig.host).await);
+    assert_eq!(running(), 1);
+    rig.wait_for(|status| *status == LinkStatus::Connected)
+        .await;
+    assert_eq!(rig.targets(), [ADDRESS]);
+    assert_eq!(*status.borrow(), LinkStatus::Idle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn implicit_start_only_monitors_an_idle_host_without_a_prompt() {
+    let mut rig = Rig::new(Snapshot::Fresh);
+    *rig.connector.reply.lock().unwrap() = DialReply::Password;
+    assert!(rig.links.start(&rig.host).await);
+    rig.wait_for(|status| matches!(status, LinkStatus::NeedsAttention { .. }))
+        .await;
+    assert!(rig.links.start(&rig.host).await);
+    assert_eq!(rig.targets(), [ADDRESS]);
+    rig.links.disable(&rig.host, true).await;
+    assert!(rig.links.start(&rig.host).await);
+    assert_eq!(*rig.status.borrow(), LinkStatus::Disabled);
+    assert_eq!(rig.targets(), [ADDRESS]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_a_successful_refresh_publishes_connected() {
     let mut rig = Rig::new(Snapshot::Pending);
     let mut second = rig.links.status(&rig.host);

@@ -11,6 +11,7 @@ import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeSnippets } from "@/ipc/fake-snippets.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
+import type { SessionClient } from "@/ipc/index.ts";
 
 import { AppShell } from "./shell.ts";
 
@@ -19,9 +20,9 @@ afterEach(() => {
   for (const made of shells.splice(0)) made.dispose();
 });
 
-function shell(hosts = fakeHosts()): AppShell {
+function shell(hosts = fakeHosts(), sessions: SessionClient = fakeSessions): AppShell {
   const made = new AppShell({
-    sessions: fakeSessions,
+    sessions,
     hosts,
     vault: fakeVault(),
     snippets: fakeSnippets(() => []),
@@ -75,6 +76,50 @@ describe("AppShell broadcast", () => {
     // A closed pane leaves at once.
     app.workspace.closePane(right);
     expect(app.broadcast.has(right!)).toBe(false);
+  });
+
+  it("drops held and new broadcast input from a lost saved pane", async () => {
+    let drop: (() => void) | undefined;
+    const app = shell(undefined, {
+      open(spec, size, events) {
+        if (spec.kind === "host") drop = () => events.onExit(null, true);
+        return fakeSessions.open(spec, size, events);
+      },
+    });
+    app.workspace.newTab(HOME_TERMINAL, {
+      kind: "host",
+      hostId: "db",
+      label: "Database",
+      target: {
+        destination: { user: "ops", host: "reconnect.test", port: 22 },
+        route: { kind: "direct" },
+      },
+    });
+    app.workspace.split("row", { kind: "local", project: "home" });
+    const [left, right] = paneIds(app.workspace.activeTab!.root);
+    await show(app);
+    const source = app.workspace.terminal(left!)!;
+    const target = app.workspace.terminal(right!)!;
+    await vi.waitFor(() => expect(source.getStatus().kind).toBe("running"));
+    await vi.waitFor(() => expect(target.getStatus().kind).toBe("running"));
+    const typed = vi.spyOn(target, "typeShared");
+    const interrupted = vi.spyOn(target, "interrupt");
+    app.commands.run("broadcast.tab");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      source.terminal.input("before\r");
+      source.terminal.input("pending");
+      expect(typed.mock.calls).toEqual([["before\r"]]);
+      drop?.();
+      expect(source.getStatus().kind).toBe("cached");
+      source.terminal.input("must stay local\r", true);
+      source.terminal.input("\u0003", true);
+      await vi.advanceTimersByTimeAsync(600);
+      expect(typed.mock.calls).toEqual([["before\r"]]);
+      expect(interrupted).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps the keys a click or wheel makes in their pane", async () => {

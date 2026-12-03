@@ -89,7 +89,8 @@ export const commands = {
 	hostOpenBegin: (hostId: string, kind: HostOpenKind) => typedError<number, CommandError>(__TAURI_INVOKE("host_open_begin", { hostId, kind })),
 	hostOpenCancel: (attempt: number) => __TAURI_INVOKE<boolean>("host_open_cancel", { attempt }),
 	hostsList: () => typedError<HostsView, CommandError>(__TAURI_INVOKE("hosts_list")),
-	linkStatus: (id: string, onStatus: Channel<LinkView>) => typedError<null, CommandError>(__TAURI_INVOKE("link_status", { id, onStatus })),
+	linkStatus: (id: string, onStatus: Channel<LinkView>) => typedError<number, CommandError>(__TAURI_INVOKE("link_status", { id, onStatus })),
+	linkStatusRelease: (id: string, subscription: number) => typedError<null, CommandError>(__TAURI_INVOKE("link_status_release", { id, subscription })),
 	linkReconnect: (id: string, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("link_reconnect", { id, onPrompt })),
 	linkCancel: (id: string) => typedError<null, CommandError>(__TAURI_INVOKE("link_cancel", { id })),
 	linkDisable: (id: string, disabled: boolean) => typedError<null, CommandError>(__TAURI_INVOKE("link_disable", { id, disabled })),
@@ -327,7 +328,7 @@ export const commands = {
 	 */
 	updateInstall: (onProgress: Channel<number>) => typedError<null, CommandError>(__TAURI_INVOKE("update_install", { onProgress })),
 	/**  Connects to a saved host, with its settings and its groups' applied. */
-	hostConnect: (id: string, attempt: number, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("host_connect", { id, attempt, size, onOutput, onExit, onPrompt })),
+	hostConnect: (id: string, attempt: number, plain: boolean | null, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("host_connect", { id, attempt, plain, size, onOutput, onExit, onPrompt })),
 	/**
 	 *  Starts a saved rule, reusing a live connection to its host or logging
 	 *  in, with any question on `on_prompt`. Returns the port listening. A
@@ -1209,7 +1210,7 @@ export type LegacySkipView = {
 	why: string,
 };
 
-export type LinkView = { kind: "idle" } | { kind: "connecting" } | { kind: "syncing" } | { kind: "connected" } | { kind: "stateUnavailable"; reason: string } | { kind: "reconnecting"; attempt: number; retryAtMs: number | null } | { kind: "needsAttention"; reason: string; retryAtMs: number | null } | { kind: "unreachable"; sinceMs: number | null; reason: string } | { kind: "disabled" };
+export type LinkView = { kind: "idle" } | { kind: "connecting" } | { kind: "syncing" } | { kind: "connected" } | { kind: "stateUnavailable"; reason: string } | { kind: "reconnecting"; attempt: number; retryAtMs: number | null } | { kind: "needsAttention"; reason: string; retryAtMs: number | null } | { kind: "unreachable"; sinceMs: number | null; reason: string } | { kind: "disabled" } | { kind: "removed" };
 
 /**  A folder's entries and where it is, so the view can go up. */
 export type Listing = {
@@ -1824,7 +1825,7 @@ export type TransferView = {
 	revision: number,
 };
 
-export type TransportSpec = "ssh" | "telnet" | "mosh" | "tmux";
+export type TransportSpec = "ssh" | "plainSsh" | "telnet" | "mosh" | "tmux";
 
 /**  A branch of the sidebar tree. A host with no id is This computer. */
 export type TreeNodeSpec = { kind: "host"; id: string | null } | { kind: "project"; id: string };

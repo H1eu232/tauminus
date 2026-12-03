@@ -134,6 +134,7 @@ export interface HostTreeProps {
   /** A reveal asked for a tab that has no row. */
   onRevealMissed?: (tabId: string) => void;
   renderHostMenu: (host: HostNode, menu: MenuPresentation) => ReactNode;
+  renderHostStatus?: (host: HostNode) => ReactNode;
   renderProjectMenu?: (project: ProjectView, host: HostNode, menu: MenuPresentation) => ReactNode;
   renderTabMenu?: (tabId: string, menu: MenuPresentation, rename: () => void) => ReactNode;
   onRenameTab?: (id: string, name: string, unchanged: boolean) => void;
@@ -185,6 +186,7 @@ export function HostTree({
   onRevealStart = noop,
   onRevealMissed = noop,
   renderHostMenu,
+  renderHostStatus,
   renderProjectMenu,
   renderTabMenu,
   onRenameTab,
@@ -385,6 +387,7 @@ export function HostTree({
             localOs={localOs}
             addProject={addProject}
             menu={renderHostMenu}
+            status={renderHostStatus?.(row.host)}
             onToggle={() => tree.toggle(row.key)}
           />,
         );
@@ -731,6 +734,7 @@ function HostRow({
   localOs,
   addProject,
   menu,
+  status,
   onToggle,
   ...rest
 }: RowProps & {
@@ -740,6 +744,7 @@ function HostRow({
   /** Whether the row offers Add project; off while the projects are not in. */
   addProject: boolean;
   menu: HostTreeProps["renderHostMenu"];
+  status: ReactNode;
   onToggle: () => void;
 }) {
   const { host } = row;
@@ -782,13 +787,14 @@ function HostRow({
           prod
         </Pill>
       )}
-      {host.saved && (
-        <span
-          aria-hidden="true"
-          data-status="unknown"
-          className="size-1.5 shrink-0 rounded-full bg-faint"
-        />
-      )}
+      {status ??
+        (host.saved && (
+          <span
+            aria-hidden="true"
+            data-status="unknown"
+            className="size-1.5 shrink-0 rounded-full bg-faint"
+          />
+        ))}
     </Item>
   );
 }

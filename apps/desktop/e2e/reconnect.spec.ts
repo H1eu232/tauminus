@@ -37,3 +37,48 @@ test("a dropped connection comes back by itself", async ({ page }) => {
   await page.keyboard.press("Enter");
   await expect(screen(page)).toContainText("after$");
 });
+
+test("a saved SSH pane stays selected and cached after the host link returns", async ({ page }) => {
+  const window = frame(page);
+  await page.goto("/");
+  await expect(screen(page)).toContainText("$");
+  await window.addHostButton.click();
+  const editor = dialogs(page).named("New host");
+  await editor.getByLabel("Name").fill("build box");
+  await editor.getByLabel("Address").fill("reconnect.test");
+  await editor.getByRole("button", { name: "Save" }).click();
+  await window.connectHost("build box");
+  await expect(screen(page)).toContainText("Welcome to reconnect.test");
+
+  const pane = await window.focusedPaneId();
+  const selectedTab = window.tabs.filter({ hasText: "build box" });
+  await expect(selectedTab).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.type("echo before");
+  await page.keyboard.press("Enter");
+  await expect(screen(page)).toContainText("before$");
+
+  await page.keyboard.type("drop");
+  await page.keyboard.press("Enter");
+  const cached = page.getByTestId("cached-terminal");
+  await expect(cached).toContainText("SSH is available");
+  await expect(cached).toContainText("Current remote state is unavailable");
+  await expect(window.host("build box").locator("[data-status=stateUnavailable]")).toBeVisible();
+  expect(await window.focusedPaneId()).toBe(pane);
+  await expect(selectedTab).toHaveAttribute("aria-selected", "true");
+  await expect(window.tabs).toHaveCount(1);
+  await expect(screen(page)).toContainText("before$");
+  await expect(screen(page)).not.toContainText("[connected again]");
+  await window.terminalInput.focus();
+  await page.keyboard.type("echo while cached");
+  await page.keyboard.press("Enter");
+  await expect(screen(page)).not.toContainText("while cached");
+
+  await window.hostAction("build box", "Disable host");
+  await expect(cached).toContainText("This host is disabled.");
+  await expect(cached.getByRole("button", { name: "New terminal" })).toHaveCount(0);
+  await window.hostAction("build box", "Enable host");
+  await cached.getByRole("button", { name: "New terminal" }).click();
+  await expect(screen(page)).toContainText("Welcome to reconnect.test");
+  await expect(window.tabs).toHaveCount(2);
+  expect(await window.focusedPaneId()).not.toBe(pane);
+});

@@ -16,7 +16,12 @@ import { formatEndpoint } from "@/features/ssh/destination.ts";
 import type { RendererPreference } from "@/features/terminal/renderer.ts";
 import { Broadcast, typedByUser } from "@/features/workspace/broadcast.ts";
 import { WorkspaceSaver, templateOf, workspaceSpecOf } from "@/features/workspace/persist.ts";
-import { type CloseImpact, closeImpact, isLive } from "@/features/workspace/close-tab.ts";
+import {
+  type ClosingPane,
+  type CloseImpact,
+  closeImpact,
+  isLive,
+} from "@/features/workspace/close-tab.ts";
 import { TabNames } from "@/features/workspace/tab-names.ts";
 import { type Direction, type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import {
@@ -54,6 +59,7 @@ import type {
   ForwardsClient,
   HistoryClient,
   HostView,
+  HostLinkClient,
   HostsClient,
   LayoutClient,
   LinkOpener,
@@ -175,6 +181,7 @@ export class AppShell {
   /** What each tab is called in the strip and the host tree. */
   readonly tabNames: TabNames<TerminalController, SessionSpec>;
   readonly hosts: HostsStore;
+  readonly hostLinks: HostLinkClient | undefined;
   /** The projects the host tree shows. */
   readonly projects: ProjectsStore;
   /** Which branches of the host tree are open on this device. */
@@ -266,6 +273,7 @@ export class AppShell {
   constructor(options: {
     sessions: SessionClient;
     hosts: HostsClient;
+    hostLinks?: HostLinkClient;
     vault: VaultClient;
     links?: LinkOpener;
     userAgent: string;
@@ -309,6 +317,7 @@ export class AppShell {
     }
     this.keymap = keymap;
     this.hosts = new HostsStore(options.hosts);
+    this.hostLinks = options.hostLinks;
     this.projects = new ProjectsStore(options.projects);
     this.tree = new TreeState(options.layout, (message) => this.hosts.notify(message));
     this.localOs = localOsOf(options.userAgent);
@@ -390,9 +399,27 @@ export class AppShell {
     this.workspace = new Workspace<TerminalController, SessionSpec>(
       (paneId, spec) => {
         const links = options.links;
+        const saved =
+          spec?.kind === "host" || spec?.kind === "tmux" || spec?.kind === "unavailable"
+            ? sessionHost(spec)
+            : undefined;
         // Set once the controller exists: triggers fire only after output.
         let created: TerminalController | undefined;
         const controller = new TerminalController(options.sessions, {
+          ...(this.hostLinks ? { hostLinks: this.hostLinks } : {}),
+          ...(saved && {
+            openFresh: () => {
+              const host = this.hosts
+                .getSnapshot()
+                .view.hosts.find((current) => current.id === saved.id);
+              const fresh = host && plainSshSpec(host);
+              if (fresh) {
+                this.connect(fresh);
+              } else {
+                this.hosts.notify(`${saved.label}: a new SSH terminal is unavailable`);
+              }
+            },
+          }),
           ...(options.renderer ? { renderer: options.renderer } : {}),
           ...(spec ? { spec } : {}),
           ...(savedHostId(spec) ? { guard: this.hosts.guardFor(savedHostId(spec) ?? "") } : {}),
@@ -1317,6 +1344,19 @@ export class AppShell {
               launch,
             );
           }
+          if (launch.transport === "plainSsh") {
+            return (
+              plainSshSpec(host) ??
+              unavailablePane(host.label, "This host has no SSH target.", launch)
+            );
+          }
+          if (launch.transport === "tmux" || (host.protocol === "ssh" && host.joinsTmux)) {
+            return unavailablePane(
+              host.label,
+              "The previous tmux session cannot be verified.",
+              launch,
+            );
+          }
           const spec = specFor(host);
           return typeof spec === "string" ? unavailablePane(host.label, spec, launch) : spec;
         }
@@ -1565,9 +1605,10 @@ export class AppShell {
   }
 
   /** One pane as the close question sees it. O(1). */
-  #closingPane(paneId: PaneId): { spec: SessionSpec | undefined; live: boolean } {
+  #closingPane(paneId: PaneId): ClosingPane {
     const terminal = this.workspace.terminal(paneId);
-    return { spec: terminal?.spec, live: isLive(terminal?.getStatus().kind) };
+    const status = terminal?.getStatus().kind;
+    return { spec: terminal?.spec, live: isLive(status), cached: status === "cached" };
   }
 
   /** Answers the close question: `close` ends the tab or pane, else it stays. */
@@ -1960,6 +2001,11 @@ export function specFor(host: HostView): SessionSpec | string {
     label: host.label,
     target: host.target,
   };
+}
+
+function plainSshSpec(host: HostView): SessionSpec | undefined {
+  if (host.protocol !== "ssh" || !host.target) return undefined;
+  return { kind: "host", hostId: host.id, label: host.label, target: host.target, plain: true };
 }
 
 /** The saved host a pane opened, whatever its protocol. */

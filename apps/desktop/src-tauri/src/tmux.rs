@@ -131,6 +131,8 @@ pub(crate) async fn tmux_open<R: tauri::Runtime>(
     let vault = app.state::<Arc<tauminus_app::vault::Vault>>();
     let gate = app.state::<crate::sync::Gate>();
     let forwards = app.state::<Arc<Forwards>>();
+    let links = app.state::<Arc<crate::host_links::SavedLinks>>();
+    let monitor = crate::host_links::start_after_open(&hosts, &links, &host).await;
     let (Opened { control, windows }, login, mark, prompter) = opening
         .run(
             async {
@@ -170,6 +172,9 @@ pub(crate) async fn tmux_open<R: tauri::Runtime>(
         )
         .await?;
     crate::forwards::start_with_host(&hosts, &gate, &forwards, login, mark, prompter);
+    if let Some(monitor) = monitor {
+        let _ = monitor.await;
+    }
     Ok(TmuxOpenedView {
         control: u32::try_from(control)
             .map_err(|_| CommandError::new(ErrorCode::Internal, "control id space exhausted"))?,

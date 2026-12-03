@@ -15,6 +15,7 @@ import {
   forwardsClient,
   historyClient,
   hostsClient,
+  hostLinksClient,
   layoutClient,
   linkOpener,
   projectsClient,
@@ -59,6 +60,7 @@ const storage = await openSettingsStorage(safeLocalStorage(), settingsStore);
 const shell = new AppShell({
   sessions: await sessionClient(),
   hosts: await hostsClient(),
+  hostLinks: await hostLinksClient(),
   vault: await vaultClient(),
   history: await historyClient(),
   projects: await projectsClient(),

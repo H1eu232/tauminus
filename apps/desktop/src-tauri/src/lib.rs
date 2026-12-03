@@ -85,6 +85,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         host_opens::host_open_cancel,
         hosts::hosts_list,
         host_links::link_status,
+        host_links::link_status_release,
         host_links::link_reconnect,
         host_links::link_cancel,
         host_links::link_disable,

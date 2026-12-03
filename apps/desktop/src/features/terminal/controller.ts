@@ -19,6 +19,8 @@ import {
   type AnswerSpec,
   type ErrorCode,
   type GridSize,
+  type HostLinkClient,
+  type LinkView,
   type PromptKind,
   type SessionClient,
   SessionCommandError,
@@ -127,6 +129,7 @@ export function mostUrgent(activities: Iterable<Activity>): Activity {
 export type TerminalStatus =
   | { kind: "starting" }
   | { kind: "running" }
+  | { kind: "cached"; since: number; link: LinkView | undefined; error: string | undefined }
   | { kind: "exited"; code: number | null }
   /** The connection was lost; a new one is tried at `retryAt` (ms since epoch). */
   | {
@@ -201,7 +204,7 @@ const refusals = new Map<string, { at: number; message: string; code: ErrorCode 
  * server is gone.
  */
 function reconnects(spec: SessionSpec): boolean {
-  return spec.kind === "ssh" || spec.kind === "host" || spec.kind === "telnet";
+  return spec.kind === "ssh" || spec.kind === "telnet";
 }
 
 /** Which host a reconnect knocks on. */
@@ -244,6 +247,13 @@ export class TerminalController {
   readonly terminal: Terminal;
   readonly spec: SessionSpec;
   readonly #sessions: SessionClient;
+  readonly #hostLinks: HostLinkClient | undefined;
+  readonly #savedLinkHost: string | undefined;
+  readonly openFresh: (() => void) | undefined;
+  #stopLink: (() => void) | undefined;
+  #link: LinkView | undefined;
+  #linkError: string | undefined;
+
   readonly #fit = new FitAddon();
   readonly #search = new SearchAddon();
   readonly #acks = new AckBatcher(ACK_THRESHOLD_BYTES);
@@ -359,6 +369,8 @@ export class TerminalController {
     sessions: SessionClient,
     options: {
       renderer?: RendererPreference;
+      hostLinks?: HostLinkClient;
+      openFresh?: () => void;
       spec?: SessionSpec;
       /** Opens a link the user Ctrl+clicked (Cmd+clicked on macOS). */
       openLink?: (url: string) => void;
@@ -383,6 +395,10 @@ export class TerminalController {
     this.#zmodem = options.zmodem;
     this.#stopZmodem = options.zmodem?.subscribe(() => this.#notify());
     this.spec = options.spec ?? LOCAL;
+    this.#savedLinkHost =
+      this.spec.kind === "host" || this.spec.kind === "tmux" ? this.spec.hostId : undefined;
+    this.#hostLinks = options.hostLinks;
+    this.openFresh = options.openFresh;
     this.#tmux = options.tmux;
     this.#openLink = options.openLink;
     this.#mac = options.mac ?? false;
@@ -426,10 +442,17 @@ export class TerminalController {
 
     this.#input = new InputQueue(
       {
-        writeText: async (data) => (await this.#writable())?.write(data),
-        writeBytes: async (data) => (await this.#writable())?.writeBytes(data),
+        writeText: async (data) => {
+          const session = await this.#writable();
+          if (session === this.#session) await session?.write(data);
+        },
+        writeBytes: async (data) => {
+          const session = await this.#writable();
+          if (session === this.#session) await session?.writeBytes(data);
+        },
         fillPassword: async (seen) => {
           const session = await this.#writable();
+          if (session !== this.#session) return;
           if (!session?.fillPassword) throw new Error("this session has no saved host");
           await session.fillPassword(seen);
         },
@@ -512,9 +535,12 @@ export class TerminalController {
     });
     this.terminal.onBell(() => this.#mark("waiting"));
     // Back from sleep, or on a network again: no need to wait for the timer.
-    globalThis.addEventListener?.("online", this.#onWake);
-    globalThis.addEventListener?.("focus", this.#onWake);
+    if (reconnects(this.spec)) {
+      globalThis.addEventListener?.("online", this.#onWake);
+      globalThis.addEventListener?.("focus", this.#onWake);
+    }
     this.terminal.onData((raw) => {
+      if (this.#status.kind === "cached") return;
       // tmux answers its panes' queries itself: an answer from here would
       // reach the program twice.
       if (this.spec.kind === "tmux" && this.#isReply(raw)) return;
@@ -534,9 +560,11 @@ export class TerminalController {
       if (data === "\u0003") this.interrupt();
       else this.type(data);
     });
-    this.terminal.onBinary((data) =>
-      this.#input.push({ kind: "bytes", data: binaryStringToBytes(data) }),
-    );
+    this.terminal.onBinary((data) => {
+      if (this.#status.kind !== "cached") {
+        this.#input.push({ kind: "bytes", data: binaryStringToBytes(data) });
+      }
+    });
   }
 
   /** What happened here while it was off screen. For `useSyncExternalStore`. */
@@ -557,14 +585,50 @@ export class TerminalController {
     this.#notify();
   }
 
+  #watchLink(): void {
+    const host = this.#savedLinkHost;
+    if (!host || this.#stopLink || !this.#hostLinks) return;
+    this.#stopLink = this.#hostLinks.subscribe(
+      host,
+      (link) => {
+        this.#link = link;
+        this.#linkError = undefined;
+        this.#refreshCached();
+      },
+      (error) => this.#linkFailed(error),
+    );
+  }
+
+  #linkFailed(error: unknown): void {
+    this.#linkError = errorMessage(error);
+    this.#refreshCached();
+  }
+
+  #refreshCached(): void {
+    if (this.#disposed || this.#status.kind !== "cached") return;
+    this.#setStatus({ ...this.#status, link: this.#link, error: this.#linkError });
+  }
+
   /** Connects again at once instead of waiting for the next try. */
   reconnectNow(): void {
+    if (this.#status.kind === "cached" && this.#savedLinkHost && this.#hostLinks) {
+      void this.#hostLinks
+        .reconnect(this.#savedLinkHost, (prompt, withdrawn) => this.#ask(prompt, withdrawn))
+        .catch((error: unknown) => this.#linkFailed(error));
+      return;
+    }
     this.#wakeTry = false;
     this.#attempt();
   }
 
   /** Gives up connecting again; the pane shows the connection closed. */
   stopReconnecting(): void {
+    if (this.#status.kind === "cached" && this.#savedLinkHost && this.#hostLinks) {
+      void this.#hostLinks
+        .cancel(this.#savedLinkHost)
+        .catch((error: unknown) => this.#linkFailed(error));
+      return;
+    }
     if (this.#status.kind !== "reconnecting") return;
     clearTimeout(this.#reconnectTimer);
     this.#reconnectTimer = undefined;
@@ -768,6 +832,7 @@ export class TerminalController {
 
   /** Types the rest of suggestion `index`, and a space, without Enter. */
   acceptCompletion(index?: number): void {
+    if (this.#status.kind === "cached") return;
     const open = this.#completion;
     const item = open?.items[index ?? open.selected];
     this.#closeCompletion();
@@ -925,6 +990,7 @@ export class TerminalController {
 
   /** Ctrl+C at once, ahead of input the prod guard holds for a check. */
   interrupt(): void {
+    if (this.#status.kind === "cached") return;
     if (this.#guard) {
       this.#guard.interrupt();
     } else {
@@ -939,6 +1005,7 @@ export class TerminalController {
    * history as the user's own input would go.
    */
   type(data: string): void {
+    if (this.#status.kind === "cached") return;
     // Broadcast keys and snippets type on the line as the user's own do.
     this.#noteTyping(data);
     this.#checkFill();
@@ -1382,6 +1449,7 @@ export class TerminalController {
       return;
     }
     this.#disposed = true;
+    this.#stopLink?.();
     this.#marks.dispose();
     this.#stopZmodem?.();
     this.detach();
@@ -1417,8 +1485,13 @@ export class TerminalController {
   /** The session to send input to, waiting for one that is still opening. */
   async #writable(): Promise<TerminalSession | undefined> {
     // Keys typed at a lost session were meant for it, not for the next.
-    if (this.#status.kind === "reconnecting") return undefined;
-    return this.#session ?? (this.#opening ? this.#opened : undefined);
+    if (this.#status.kind === "reconnecting" || this.#status.kind === "cached") return undefined;
+    const epoch = this.#openEpoch;
+    const pending = this.#opening ? this.#opened : undefined;
+    const session = this.#session ?? (await pending);
+    return epoch === this.#openEpoch && !this.#disposed && session === this.#session
+      ? session
+      : undefined;
   }
 
   #open(): void {
@@ -1457,7 +1530,7 @@ export class TerminalController {
           if (!current()) return;
           this.#session = undefined;
           this.#recorder?.flush();
-          if (lost && reconnects(this.spec)) {
+          if (lost && (this.#savedLinkHost || reconnects(this.spec))) {
             this.#lost();
           } else {
             this.#setStatus({ kind: "exited", code });
@@ -1483,6 +1556,7 @@ export class TerminalController {
         }
         this.#session = opened;
         this.#settleOpened?.(opened);
+        this.#watchLink();
         if (this.#status.kind === "starting" || this.#status.kind === "reconnecting") {
           if (this.#reconnects > 0) {
             this.terminal.write("\u001b[2m[connected again]\u001b[0m\r\n");
@@ -1551,8 +1625,14 @@ export class TerminalController {
     this.#guardRequest?.resolve(false);
     this.#guardRequest = undefined;
     this.#guard?.reset();
+    this.#closeCompletion();
     this.#input.clear();
     const now = Date.now();
+    if (this.#savedLinkHost) {
+      this.#watchLink();
+      this.#setStatus({ kind: "cached", since: now, link: this.#link, error: this.#linkError });
+      return;
+    }
     this.#losses = [...this.#losses.filter((at) => now - at < LOSS_WINDOW_MS), now];
     // A link that keeps dropping, however long each session lasts, is
     // given up on.
@@ -1736,6 +1816,7 @@ export class TerminalController {
 
   #setStatus(status: TerminalStatus): void {
     this.#status = status;
+    this.terminal.options.disableStdin = status.kind === "cached";
     // A recording ends with the session it records.
     if (status.kind !== "running") {
       this.#recording = undefined;

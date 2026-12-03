@@ -56,6 +56,17 @@ fn the_text_is_versioned_and_tagged() {
 }
 
 #[test]
+fn an_explicit_plain_ssh_pane_round_trips_without_a_tmux_join() {
+    let plain = PaneTree::Pane(PaneLaunch::Host {
+        host: "web".into(),
+        transport: Transport::PlainSsh,
+    });
+    let text = JsonPaneTrees.encode(&plain);
+    assert!(text.contains("plainSsh"));
+    assert_eq!(JsonPaneTrees.decode(&text).unwrap(), plain);
+}
+
+#[test]
 fn unknown_text_does_not_decode() {
     for text in [
         "",

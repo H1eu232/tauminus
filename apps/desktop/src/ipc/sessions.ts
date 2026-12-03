@@ -44,7 +44,7 @@ export type SessionSpec =
   /** `project` is a project of This computer; `home` is Home. */
   | { kind: "local"; project: string }
   | { kind: "ssh"; target: SshTargetSpec }
-  | { kind: "host"; hostId: string; label: string; target: SshTargetSpec }
+  | { kind: "host"; hostId: string; label: string; target: SshTargetSpec; plain?: boolean }
   /** A saved Telnet host: clear text, no host key, no prompts. */
   | { kind: "telnet"; hostId: string; label: string }
   /** A saved host signed in to over SSH, its terminal carried by Mosh. */
@@ -258,7 +258,14 @@ export const tauriSessions: SessionClient = {
       opening = commands.moshConnect(spec.hostId, size, ...channels(), prompts());
     } else if (spec.kind === "host") {
       opening = withHostOpen(spec.hostId, "shell", events.signal, (attempt) =>
-        commands.hostConnect(spec.hostId, attempt, size, ...channels(), prompts()),
+        commands.hostConnect(
+          spec.hostId,
+          attempt,
+          spec.plain ?? null,
+          size,
+          ...channels(),
+          prompts(),
+        ),
       );
     } else {
       opening = commands.sshOpen(spec.target, size, ...channels(), prompts());
@@ -317,7 +324,7 @@ async function openTmux(
     if (opened.error.code !== "unsupported") return opened;
     tmux?.fellBack(opened.error.message);
     return withHostOpen(hostId, "shell", signal, (attempt) =>
-      commands.hostConnect(hostId, attempt, size, ...channels(), promptChannel(onPrompt)),
+      commands.hostConnect(hostId, attempt, null, size, ...channels(), promptChannel(onPrompt)),
     );
   }
   const { control, windows } = opened.data;

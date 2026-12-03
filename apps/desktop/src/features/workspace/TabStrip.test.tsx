@@ -414,7 +414,7 @@ describe("TabStrip", () => {
     );
     await expect.poll(tabNames).toEqual(["three", "one", "two"]);
   });
-  it("asks before closing a tab whose SSH connection is reconnecting", async () => {
+  it("asks before discarding a cached SSH screen", async () => {
     const { app } = await setup();
     const vault = sharedFakeVault();
     if (!vault.unlocked()) await vault.create("correct horse");
@@ -423,17 +423,17 @@ describe("TabStrip", () => {
     await running(app, secure);
     const terminal = focusedOf(app, secure);
     terminal.type("drop\r");
-    await vi.waitFor(() => expect(terminal.getStatus().kind).toBe("reconnecting"));
+    await vi.waitFor(() => expect(terminal.getStatus().kind).toBe("cached"));
     await strip().getByRole("button", { name: "Close secure" }).click();
     const dialog = page.getByRole("dialog", { name: "Close secure?" });
     await expect.element(dialog).toBeVisible();
     await expect
-      .element(dialog.getByText("This is a plain SSH session. Closing ends the remote process."))
+      .element(dialog.getByText("Closing this tab discards its cached terminal screen."))
       .toBeVisible();
     await expect
       .element(dialog.getByRole("button", { name: "End process" }))
-      .toHaveClass(/tm-btn-danger/u);
-    await dialog.getByRole("button", { name: "End process" }).click();
+      .not.toBeInTheDocument();
+    await dialog.getByRole("button", { name: "Close tab" }).click();
     await expect.element(dialog).not.toBeInTheDocument();
     expect(tabIds(app)).toEqual([]);
   });

@@ -22,8 +22,22 @@ use crate::{ssh, sync};
 #[derive(Default)]
 pub(crate) struct SavedLinks {
     links: Option<HostLinks>,
-    streams: Mutex<HashMap<HostId, tauri::async_runtime::JoinHandle<()>>>,
+    streams: Mutex<StatusStreams>,
     away_since: Mutex<Option<std::time::Instant>>,
+}
+
+const MAX_STATUS_STREAMS_PER_HOST: usize = 16;
+
+#[derive(Default)]
+struct StatusStreams {
+    generation: u64,
+    next_id: u32,
+    tasks: HashMap<HostId, HashMap<u32, StatusStream>>,
+}
+
+struct StatusStream {
+    task: tauri::async_runtime::JoinHandle<()>,
+    channel: Channel<LinkView>,
 }
 
 impl SavedLinks {
@@ -55,8 +69,11 @@ impl SavedLinks {
     }
     pub(crate) fn clear_streams(&self) {
         let mut streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
-        for (_, task) in streams.drain() {
-            task.abort();
+        streams.generation = streams.generation.wrapping_add(1);
+        for (_, tasks) in streams.tasks.drain() {
+            for (_, stream) in tasks {
+                stream.task.abort();
+            }
         }
     }
 
@@ -68,13 +85,17 @@ impl SavedLinks {
             if let Some(links) = &self.links {
                 links.remove(&host.id);
             }
-            if let Some(task) = self
+            let removed = self
                 .streams
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .remove(&host.id)
-            {
-                task.abort();
+                .tasks
+                .remove(&host.id);
+            if let Some(tasks) = removed {
+                for (_, stream) in tasks {
+                    stream.task.abort();
+                    let _ = stream.channel.send(LinkView::Removed);
+                }
             }
         }
     }
@@ -213,6 +234,16 @@ async fn with_ssh_host<T>(
     register(id)
 }
 
+pub(crate) async fn start_after_open(
+    hosts: &Hosts,
+    links: &SavedLinks,
+    id: &HostId,
+) -> Option<impl Future<Output = bool> + use<>> {
+    with_ssh_host(hosts, id.as_str(), |id| Ok(links.links()?.start(&id)))
+        .await
+        .ok()
+}
+
 async fn control_link<F: Future<Output = bool>>(
     hosts: &Hosts,
     links: &SavedLinks,
@@ -257,6 +288,7 @@ pub(crate) enum LinkView {
         reason: String,
     },
     Disabled,
+    Removed,
 }
 
 #[expect(
@@ -305,10 +337,33 @@ pub(crate) async fn link_status(
     links: State<'_, Arc<SavedLinks>>,
     id: String,
     on_status: Channel<LinkView>,
-) -> Result<(), CommandError> {
+) -> Result<u32, CommandError> {
+    let generation = links
+        .streams
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .generation;
     with_ssh_host(&hosts, &id, |id| {
+        let mut streams = links.streams.lock().unwrap_or_else(PoisonError::into_inner);
+        if streams.generation != generation {
+            return Err(CommandError::new(ErrorCode::Cancelled, "The view reloaded"));
+        }
+        if let Some(tasks) = streams.tasks.get_mut(&id) {
+            tasks.retain(|_, stream| !stream.task.inner().is_finished());
+            if tasks.len() >= MAX_STATUS_STREAMS_PER_HOST {
+                return Err(CommandError::new(
+                    ErrorCode::NotAllowed,
+                    "Too many link status subscriptions",
+                ));
+            }
+        }
+        let subscription = streams.next_id;
+        streams.next_id = subscription.checked_add(1).ok_or_else(|| {
+            CommandError::new(ErrorCode::Internal, "Link status id space exhausted")
+        })?;
         let mut status = links.links()?.status(&id);
-        let stream = tauri::async_runtime::spawn(async move {
+        let channel = on_status.clone();
+        let task = tauri::async_runtime::spawn(async move {
             loop {
                 let current = status.borrow_and_update().clone();
                 if on_status.send(current.into()).is_err() || status.changed().await.is_err() {
@@ -316,13 +371,36 @@ pub(crate) async fn link_status(
                 }
             }
         });
-        let mut streams = links.streams.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(previous) = streams.insert(id, stream) {
-            previous.abort();
-        }
-        Ok(())
+        streams
+            .tasks
+            .entry(id)
+            .or_default()
+            .insert(subscription, StatusStream { task, channel });
+        Ok(subscription)
     })
     .await
+}
+
+#[tauri::command]
+#[specta::specta]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
+pub(crate) fn link_status_release(
+    links: State<'_, Arc<SavedLinks>>,
+    id: String,
+    subscription: u32,
+) -> Result<(), CommandError> {
+    let id = HostId::parse(&id)
+        .map_err(|error| CommandError::new(ErrorCode::InvalidArgument, error.to_string()))?;
+    let mut streams = links.streams.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(tasks) = streams.tasks.get_mut(&id) {
+        if let Some(stream) = tasks.remove(&subscription) {
+            stream.task.abort();
+        }
+        if tasks.is_empty() {
+            streams.tasks.remove(&id);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
