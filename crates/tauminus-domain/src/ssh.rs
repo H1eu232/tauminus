@@ -13,6 +13,8 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+use crate::HostPath;
+
 /// A DNS name, an IPv4 address, or an IPv6 literal.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HostName(String);
@@ -559,6 +561,8 @@ pub struct SessionOptions {
     pub encoding: Encoding,
     /// Runs this tmux session instead of the login shell.
     pub tmux: Option<TmuxSession>,
+    /// The saved POSIX project folder for a plain login shell.
+    pub folder: Option<HostPath>,
 }
 
 /// A complete connection: jump hosts in order, then the target.

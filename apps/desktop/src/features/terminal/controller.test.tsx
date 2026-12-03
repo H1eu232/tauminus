@@ -378,6 +378,16 @@ describe("TerminalController with TerminalView", () => {
       expect(screen).toMatch(/kept[\s\S]*\[connection lost\]/u);
     });
 
+    it.each(["mosh", "tmux"] as const)("keeps the lost host link on a %s exit", async (kind) => {
+      const { sessions, controller } = setup({ spec: { kind, hostId: "web", label: "web" } });
+      await mount(controller);
+      sessions.resolveOpen();
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      sessions.events.onExit(null, true);
+      expect(controller.status).toEqual({ kind: "exited", code: null, lost: true });
+      expect(sessions.opened).toHaveLength(1);
+    });
+
     it("does not reconnect a serial line", async () => {
       const { sessions, controller } = setup({
         spec: {

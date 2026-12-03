@@ -7,6 +7,9 @@ import { type RefObject, useEffect, useEffectEvent, useState } from "react";
 export const FOCUSABLE =
   'a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
 
+/** Marks a control that focuses its own input when pressed, such as a terminal. */
+export const PRESS_FOCUS_ATTR = "data-tm-press-focus";
+
 /** Marks the root of a dialog, sheet, menu or listbox: focus inside any layer is never pulled back. */
 export const LAYER_ATTR = "data-tm-layer";
 

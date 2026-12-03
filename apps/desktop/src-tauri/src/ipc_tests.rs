@@ -1131,6 +1131,78 @@ fn shell_for(
 }
 
 #[test]
+fn ssh_project_folder_is_resolved_from_the_selected_saved_host() {
+    use tauminus_domain::{AuthOptions, Endpoint, HostId, HostName, Route, SshTarget, UserName};
+
+    let dir = Scratch(
+        std::env::temp_dir().join(format!("tauminus-300-ssh-project-{}", std::process::id())),
+    );
+    let config = dir.0.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let path = r"/srv/team's \ work";
+    std::fs::write(
+        config.join("projects.json"),
+        json!({"version": 1, "projects": [
+            {"id": "api", "host": "web", "path": path, "name": "API", "origin": {"kind": "manual"}, "order": 0},
+            {"id": "reports", "host": "windows", "path": "C:\\work\\reports", "name": "Reports", "origin": {"kind": "manual"}, "order": 0}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let app = projects_with(&dir.0, None);
+    let projects = tauri::Manager::state::<crate::projects::ProjectsState>(&app);
+    let login = |host: &str| {
+        tauminus_app::Login::new(
+            HostId::parse(host).unwrap(),
+            SshTarget::new(
+                Endpoint::new(
+                    UserName::parse("ops").unwrap(),
+                    HostName::parse("host.test").unwrap(),
+                    22,
+                )
+                .unwrap(),
+                vec![],
+                Route::Direct,
+                AuthOptions::default(),
+            )
+            .unwrap(),
+            None,
+            Arc::default(),
+        )
+    };
+    let web = login("web");
+    let in_project = |saved, id| crate::ssh::login_in_project(&projects, saved, id);
+    assert_eq!(
+        in_project(&web, "api")
+            .unwrap()
+            .target
+            .session
+            .folder
+            .unwrap()
+            .as_str(),
+        path
+    );
+    assert!(web.target.session.folder.is_none());
+    let windows = login("windows");
+    assert!(
+        in_project(&windows, "reports")
+            .unwrap()
+            .target
+            .session
+            .folder
+            .is_none()
+    );
+    assert!(matches!(
+        in_project(&windows, "api").unwrap_err().code,
+        crate::ipc::ErrorCode::InvalidArgument
+    ));
+    assert!(matches!(
+        in_project(&web, "missing").unwrap_err().code,
+        crate::ipc::ErrorCode::NotFound
+    ));
+}
+
+#[test]
 fn home_opens_a_shell_when_the_projects_cannot_be_read() {
     let dir = std::env::temp_dir().join(format!("tauminus-ipc-noprojects-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

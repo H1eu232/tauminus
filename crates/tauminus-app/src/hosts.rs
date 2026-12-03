@@ -118,10 +118,7 @@ impl HostBook {
 
     /// The version the list came from. Call with the list's lock held.
     fn version(&self) -> StoreVersion {
-        *self
-            .version
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        *self.version.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Takes `inventory` as the list at `version`, and returns the list
@@ -134,10 +131,7 @@ impl HostBook {
         version: StoreVersion,
     ) -> Inventory {
         let before = std::mem::replace(current, inventory);
-        *self
-            .version
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = version;
+        *self.version.lock().unwrap_or_else(PoisonError::into_inner) = version;
         self.publish(&before, current);
         before
     }

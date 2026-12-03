@@ -36,8 +36,7 @@ import { Menu, useMenu } from "@/design/Menu.tsx";
 import { Pill } from "@/design/Pill.tsx";
 import { displayChord } from "@/features/keymap/keymap.ts";
 import { type Activity, mostUrgent } from "@/features/terminal/controller.ts";
-import type { AppShell, LaunchPlace } from "@/app/shell.ts";
-import type { LocalShellView } from "@/ipc/index.ts";
+import type { AppShell } from "@/app/shell.ts";
 
 import { Launcher } from "./Launcher.tsx";
 import { paneIds } from "./layout.ts";
@@ -101,14 +100,12 @@ export function TabStrip({ shell }: TabStripProps) {
     workspace.getSnapshot,
   );
   const names = useSyncExternalStore(shell.tabNames.subscribe, shell.tabNames.getSnapshot);
-  const { maximized } = useSyncExternalStore(shell.subscribe, shell.getState);
+  const { maximized, tabLauncher } = useSyncExternalStore(shell.subscribe, shell.getState);
   const active = all.find((t) => t.id === activeTabId);
   // Read from `all`, so a change to any tab of the strip renders it again.
   const group = active ? workspace.groupKey(active) : undefined;
   const tabs = group === undefined ? [] : all.filter((t) => workspace.groupKey(t) === group);
   const [renaming, setRenaming] = useState<string | undefined>();
-  const launcher = useMenu();
-  const [launch, setLaunch] = useState<{ place: LaunchPlace; shells: LocalShellView[] }>();
   const [dragged, setDragged] = useState<string | undefined>();
   const list = useRef<HTMLDivElement>(null);
 
@@ -208,33 +205,11 @@ export function TabStrip({ shell }: TabStripProps) {
           {...(newTabHint
             ? { kbd: `${displayChord(newTabHint, shell.platform)} for a local terminal` }
             : {})}
-          {...launcher.buttonProps}
-          onClick={(event) => {
-            const button = event.currentTarget;
-            // The same button closes it again.
-            if (launcher.at) {
-              launcher.openAt(button);
-              return;
-            }
-            void shell.localShells().then((shells) => {
-              setLaunch({ place: shell.launchPlace(), shells });
-              launcher.openAt(button);
-            });
-          }}
+          aria-haspopup="menu"
+          aria-expanded={tabLauncher?.fromStrip ?? false}
+          onClick={(event) => shell.openTabLauncher(event.currentTarget)}
         />
-        {launcher.at && launch ? (
-          <Launcher
-            at={launcher.at}
-            place={launch.place}
-            shells={launch.shells}
-            actions={{
-              openShell: (path) => void shell.newTabHere(path),
-              openHostSettings: () => shell.openHostSettings(launch.place.hostId),
-              settings: shell.settings.available,
-            }}
-            onClose={launcher.close}
-          />
-        ) : null}
+        {tabLauncher ? <Launcher shell={shell} launcher={tabLauncher} /> : null}
         <IconButton
           size="sm"
           label="Split pane"

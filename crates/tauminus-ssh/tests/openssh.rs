@@ -16,7 +16,7 @@ use support::*;
 use tauminus_app::ports::{
     Answer, ConnectError, Prompt, Prompter, SshConnector, TerminalEvent, TerminalInput,
 };
-use tauminus_domain::{AuthMethod, AuthOptions, IdentityAgent, Route, TerminalSize};
+use tauminus_domain::{AuthMethod, AuthOptions, HostPath, IdentityAgent, Route, TerminalSize};
 use tauminus_ssh::{AgentSource, HostKeyStore, RusshConnector};
 
 struct Client {
@@ -65,6 +65,94 @@ fn prompter(p: &Arc<ScriptedPrompter>) -> Arc<dyn Prompter> {
 }
 
 const SIZE: fn() -> TerminalSize = || TerminalSize::new(100, 30).unwrap();
+
+#[tokio::test]
+async fn project_shell_starts_in_its_saved_folder() {
+    let Some(sshd_bin) = sshd_binary() else {
+        return;
+    };
+    let client = Client::new("");
+    let key = client.user_key("id", "");
+    let sshd = Sshd::start(
+        &sshd_bin,
+        &[&client.scratch.path("id.pub")],
+        None,
+        SshdOptions::default(),
+    );
+    let mut target = target(sshd.endpoint(), vec![], Route::Direct, key_auth(&[key]));
+    let folder = client.scratch.path(r"team's \ $ review project");
+    std::fs::create_dir(&folder).unwrap();
+    let folder = folder.canonicalize().unwrap();
+    let folder = folder.to_str().unwrap();
+    target.session.folder = Some(HostPath::parse_stored(folder).unwrap());
+
+    let mut stream = client
+        .connector
+        .connect(&target, SIZE(), prompter(&ScriptedPrompter::trust()))
+        .await
+        .unwrap();
+    let (output, code) = run_shell(&mut stream, "printf '\\n'; pwd -P; exit 0\n").await;
+    assert_eq!(code, Some(0), "{output}");
+    assert!(output.lines().any(|line| line == folder), "{output}");
+
+    let missing = client.scratch.path("missing project");
+    target.session.folder = Some(HostPath::parse_stored(missing.to_str().unwrap()).unwrap());
+    let mut stream = client
+        .connector
+        .connect(&target, SIZE(), prompter(&ScriptedPrompter::new(vec![])))
+        .await
+        .unwrap();
+    let (output, code) = collect(&mut stream).await;
+    assert_eq!(code, Some(1), "{output}");
+    assert!(
+        output.contains("Could not open the project folder"),
+        "{output}"
+    );
+}
+
+#[tokio::test]
+async fn tmux_session_takes_precedence_over_a_project_folder() {
+    let Some(sshd_bin) = sshd_binary() else {
+        return;
+    };
+    let Some(tmux) = which("tmux") else {
+        assert!(
+            std::env::var_os("CI").is_none() || !cfg!(target_os = "linux"),
+            "CI needs tmux"
+        );
+        return;
+    };
+    let client = Client::new("");
+    let key = client.user_key("id", "");
+    let sockets = client.scratch.path("tmux");
+    std::fs::create_dir(&sockets).unwrap();
+    let sshd = Sshd::start(
+        &sshd_bin,
+        &[&client.scratch.path("id.pub")],
+        None,
+        SshdOptions {
+            extra: vec![format!(
+                "SetEnv PATH={}:/usr/bin:/bin TMUX_TMPDIR={}",
+                tmux.parent().unwrap().display(),
+                sockets.display(),
+            )],
+            ..SshdOptions::default()
+        },
+    );
+    let mut target = target(sshd.endpoint(), vec![], Route::Direct, key_auth(&[key]));
+    let folder = client.scratch.path("missing project");
+    target.session.folder = Some(HostPath::parse_stored(folder.to_str().unwrap()).unwrap());
+    target.session.tmux = Some(tauminus_domain::TmuxSession::parse("proj").unwrap());
+
+    let mut stream = client
+        .connector
+        .connect(&target, SIZE(), prompter(&ScriptedPrompter::trust()))
+        .await
+        .unwrap();
+    output_until(&mut stream, "[proj]").await;
+    let (output, code) = run_shell(&mut stream, "exit\r").await;
+    assert_eq!(code, Some(0), "{output}");
+}
 
 #[tokio::test]
 async fn key_login_asks_about_the_host_once_then_remembers_it() {

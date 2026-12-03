@@ -318,6 +318,28 @@ describe("promptChannel", () => {
 });
 
 describe("tauriSessions", () => {
+  it("passes the saved host and project ids when opening an SSH shell", async () => {
+    commands.hostConnect.mockClear();
+    commands.hostOpenBegin.mockResolvedValueOnce(ok(23)).mockResolvedValueOnce(ok(24));
+    const events = { onOutput: () => {}, onExit: () => {} };
+    const size = { cols: 80, rows: 24 };
+    const host: SessionSpec = {
+      kind: "host",
+      hostId: "web",
+      label: "Web",
+      target: {
+        destination: { host: "web.test", port: 22, user: "me" },
+        route: { kind: "direct" },
+      },
+    };
+    await tauriSessions.open({ ...host, project: "api" }, size, events);
+    await tauriSessions.open(host, size, events);
+    expect(commands.hostConnect.mock.calls.map((args) => args.slice(0, 5))).toEqual([
+      ["web", 23, null, size, "api"],
+      ["web", 24, null, size, null],
+    ]);
+  });
+
   it("opens a shell of This computer in its project's folder", async () => {
     shells.length = 0;
     const events = { onOutput: () => {}, onExit: () => {} };

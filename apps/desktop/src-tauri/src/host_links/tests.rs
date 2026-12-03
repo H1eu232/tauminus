@@ -56,7 +56,7 @@ fn sync_removal_retires_the_old_worker_and_stream_before_recreation() {
     let has_stream = |id| saved.streams.lock().unwrap().tasks.contains_key(id);
     assert!(has_stream(&removed) && has_stream(&retained));
 
-    let (previous, original, next) = tauri::async_runtime::block_on(async {
+    let (previous, original, after_removal) = tauri::async_runtime::block_on(async {
         let previous = with_ssh_host(&hosts, removed.as_str(), |id| Ok(links.disable(&id, true)))
             .await
             .unwrap();
@@ -66,15 +66,15 @@ fn sync_removal_retires_the_old_worker_and_stream_before_recreation() {
         let mut edit = next.host(&retained).unwrap().clone();
         edit.label = Label::parse("new label").unwrap();
         next.put_host(edit).unwrap();
-        assert!(book.replace_if(&original, next.clone()).await.unwrap());
-        (previous, original, next)
+        assert!(book.replace_if(&original, next).await.unwrap());
+        (previous, original, book.snapshot().await)
     });
     assert!(!has_stream(&removed));
     assert!(has_stream(&retained));
     assert!(retained_status.has_changed().is_ok());
     assert_eq!(subscribe(&removed).unwrap_err()["code"], "not_found");
 
-    assert!(tauri::async_runtime::block_on(book.replace_if(&next, original)).unwrap());
+    assert!(tauri::async_runtime::block_on(book.replace_if(&after_removal, original)).unwrap());
     subscribe(&removed).unwrap();
     assert!(!tauri::async_runtime::block_on(previous));
     assert_eq!(*links.status(&removed).borrow(), LinkStatus::Idle);

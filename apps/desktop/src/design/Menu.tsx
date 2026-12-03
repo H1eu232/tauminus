@@ -14,7 +14,7 @@ import {
 import { createPortal } from "react-dom";
 
 import { cx, uniqueKeys } from "./cx.ts";
-import { composing, LAYER_ATTR } from "./focus.ts";
+import { composing, FOCUSABLE, LAYER_ATTR, PRESS_FOCUS_ATTR } from "./focus.ts";
 import { clampToWindow } from "./position.ts";
 import { describedBy } from "./reason.tsx";
 
@@ -46,11 +46,20 @@ export interface MenuProps {
   onClose: (refocus: boolean) => void;
   /** The element that opened the menu. A press on it is not "outside": the opener toggles the menu. */
   opener?: HTMLElement;
+  /** Return to the opener for outside presses that cannot take focus. */
+  refocusOnOutside?: boolean;
   /** Shown above the items, such as where a launcher opens; it describes the menu. */
   head?: ReactNode;
 }
 
 const ITEM = '[role="menuitem"]';
+const PRESS_FOCUSABLE = `:is(${FOCUSABLE},[tabindex],[contenteditable]:not([contenteditable="false"]),summary,[${PRESS_FOCUS_ATTR}]):not(:disabled)`;
+const pressesRestoringFocus = new WeakSet<PointerEvent>();
+
+/** A parent flyout should stay open when its menu returns focus to an opener inside it. */
+export function menuRestoredFocus(event: PointerEvent): boolean {
+  return pressesRestoringFocus.has(event);
+}
 
 const entryKey = (it: MenuEntry): string =>
   it === "sep" ? "\u0000sep" : "heading" in it ? `\u0000${it.heading}` : it.label;
@@ -70,19 +79,27 @@ export function Menu({
   items,
   onClose,
   opener,
+  refocusOnOutside = false,
   focusDisabled = false,
   head,
 }: MenuProps) {
   const ref = useRef<HTMLDivElement>(null);
+  const lastAnchor = useRef<{ x: number; y: number }>(undefined);
   const baseId = useId();
   const focusable = focusDisabled ? ITEM : `${ITEM}:not([aria-disabled="true"])`;
   const keys = uniqueKeys(items.map(entryKey));
 
+  // The rendered contents can resize the menu even when its anchor stays put.
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
+    const moved = lastAnchor.current?.x !== x || lastAnchor.current.y !== y;
+    lastAnchor.current = { x, y };
     // Cut to the window so a long menu scrolls instead of overflowing it.
     el.style.maxHeight = `${window.innerHeight - 16}px`;
+    // Measure away from the right edge, where an auto width could shrink.
+    el.style.left = "0px";
+    el.style.top = "0px";
     // The used size keeps its fraction of a pixel, which offsetWidth rounds away
     // (text is fractionally wide on some platforms), and ignores the pop-in
     // transform, which getBoundingClientRect would include.
@@ -96,14 +113,23 @@ export function Menu({
     el.style.left = `${at.left}px`;
     el.style.top = `${at.top}px`;
     el.style.visibility = "visible";
-    (el.querySelector<HTMLElement>(focusable) ?? el).focus();
-  }, [focusable, x, y]);
+    if (moved || document.activeElement === document.body) {
+      (el.querySelector<HTMLElement>(focusable) ?? el).focus();
+    }
+  });
 
   useEffect(() => {
     const away = (e: PointerEvent) => {
       const t = e.target;
       if (t instanceof Node && (ref.current?.contains(t) || opener?.contains(t))) return;
-      onClose(false);
+      const takesFocus = t instanceof Element && t.closest(PRESS_FOCUSABLE);
+      const control = t instanceof Element ? t.closest("label")?.control : null;
+      const refocus = refocusOnOutside && !takesFocus && !control?.matches(PRESS_FOCUSABLE);
+      if (refocus) {
+        pressesRestoringFocus.add(e);
+        e.preventDefault();
+      }
+      onClose(refocus);
     };
     const blur = () => onClose(false);
     document.addEventListener("pointerdown", away);
@@ -114,7 +140,7 @@ export function Menu({
       window.removeEventListener("resize", blur);
       window.removeEventListener("blur", blur);
     };
-  }, [onClose, opener]);
+  }, [onClose, opener, refocusOnOutside]);
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (composing(e.nativeEvent)) return;

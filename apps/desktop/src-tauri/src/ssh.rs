@@ -16,7 +16,8 @@ use tauminus_app::{
     Connections, Forwards, Login, LoginError, SessionManager, SshOpenError, SshSessions,
 };
 use tauminus_domain::{
-    AuthMethod, AuthOptions, Endpoint, HostName, IdentityAgent, Route, SshTarget, UserName,
+    AuthMethod, AuthOptions, Endpoint, HostId, HostName, HostRef, IdentityAgent, OsFamily,
+    ProjectId, Route, SshTarget, UserName,
 };
 use tauri::State;
 use tauri::ipc::Channel;
@@ -27,6 +28,7 @@ use crate::host_opens::{HostOpenKind, PendingOpens, check_saved_host, parse_host
 use crate::ipc::{
     ChannelSink, CommandError, ErrorCode, GridSize, OutputChunk, SessionExit, SessionHandle,
 };
+use crate::projects::ProjectsState;
 
 /// `user@host:port` as the view sends it.
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -562,6 +564,7 @@ pub(crate) async fn host_connect<R: tauri::Runtime>(
     attempt: u32,
     plain: Option<bool>,
     size: GridSize,
+    project: Option<String>,
     on_output: Channel<OutputChunk>,
     on_exit: Channel<SessionExit>,
     on_prompt: Channel<PromptRequest>,
@@ -594,13 +597,23 @@ pub(crate) async fn host_connect<R: tauri::Runtime>(
                 if plain == Some(true) {
                     login.target.session.tmux = None;
                 }
+                let project_login = project
+                    .as_deref()
+                    .map(|id| login_in_project(&app.state::<ProjectsState>(), &login, id))
+                    .transpose()?;
                 let prompter = prompter(&broker, on_prompt);
                 let sink = ChannelSink {
                     output: on_output,
                     exit: on_exit,
                 };
                 let session = ssh
-                    .open_saved(dial, &login, size, sink, Arc::clone(&prompter))
+                    .open_saved(
+                        dial,
+                        project_login.as_ref().unwrap_or(&login),
+                        size,
+                        sink,
+                        Arc::clone(&prompter),
+                    )
                     .await?;
                 Ok((session, login, mark, prompter))
             },
@@ -616,6 +629,26 @@ pub(crate) async fn host_connect<R: tauri::Runtime>(
     SessionHandle::try_from(session)
 }
 
+/// Applies the stored folder to one terminal. Forward restoration keeps the saved login.
+pub(crate) fn login_in_project(
+    projects: &ProjectsState,
+    login: &Login,
+    project: &str,
+) -> Result<Login, CommandError> {
+    let id = ProjectId::parse(project).map_err(crate::projects::invalid)?;
+    let project = projects.projects()?.find(&id)?;
+    if project.host != HostRef::Saved(login.host.clone()) {
+        return Err(CommandError::new(
+            ErrorCode::InvalidArgument,
+            "This project belongs to another host",
+        ));
+    }
+    let mut for_shell = login.clone();
+    for_shell.target.session.folder =
+        (project.path.family() == OsFamily::Posix).then_some(project.path);
+    Ok(for_shell)
+}
+
 /// A saved host resolved for one login. A host with an identity needs the
 /// vault open: the view asks to unlock on `vault_locked` and tries again.
 pub(crate) async fn login(
@@ -626,7 +659,7 @@ pub(crate) async fn login(
 ) -> Result<Login, CommandError> {
     let invalid =
         |e: &dyn std::fmt::Display| CommandError::new(ErrorCode::InvalidArgument, e.to_string());
-    let id = tauminus_domain::HostId::parse(id).map_err(|e| invalid(&e))?;
+    let id = HostId::parse(id).map_err(|e| invalid(&e))?;
     let me = UserName::parse(&local_user()?).map_err(|e| invalid(&e))?;
     let login = Login::resolve(hosts.book()?, vault, &id, &me)
         .await

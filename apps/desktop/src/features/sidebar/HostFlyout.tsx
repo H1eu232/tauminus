@@ -16,7 +16,7 @@ import { IconButton } from "@/design/Button.tsx";
 import { cx } from "@/design/cx.ts";
 import { composing, trapTab } from "@/design/focus.ts";
 import { Folder, More, PanelLeft, TerminalMark, Warning } from "@/design/icons.tsx";
-import { useMenu } from "@/design/Menu.tsx";
+import { menuRestoredFocus, useMenu } from "@/design/Menu.tsx";
 import { EDGE, clampToWindow } from "@/design/position.ts";
 import type { HostNode } from "@/features/hosts/host-tree.ts";
 import { type MenuPresentation, PLACE_LABEL } from "@/features/hosts/HostTree.tsx";
@@ -143,15 +143,15 @@ export function HostFlyout({
       !opener.contains(t) &&
       !(t instanceof Element && t.closest('[role="menu"]')?.id === menuId);
     const away = (e: PointerEvent) => {
-      if (outside(e.target)) close(false);
+      if (!menuRestoredFocus(e) && outside(e.target)) close(false);
     };
     const left = (e: FocusEvent) => {
       if (outside(e.relatedTarget)) close(false);
     };
-    document.addEventListener("pointerdown", away);
+    window.addEventListener("pointerdown", away);
     root?.addEventListener("focusout", left);
     return () => {
-      document.removeEventListener("pointerdown", away);
+      window.removeEventListener("pointerdown", away);
       root?.removeEventListener("focusout", left);
     };
   }, [menuId, opener]);

@@ -7,6 +7,7 @@
 //! disconnect innermost first, on the runtime the connection was made on,
 //! so a tunnel closes before the hop that carries it.
 
+use std::fmt::Write as _;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use tauminus_app::ports::{
     BoxFuture, ConnectError, ControlChannel, ForwardHandle, SftpPort, SshConnection, SshLink,
     TerminalStream, TunnelError,
 };
-use tauminus_domain::{Encoding, Forward, SessionOptions, TerminalSize};
+use tauminus_domain::{Encoding, Forward, HostPath, SessionOptions, TerminalSize};
 use tokio::sync::watch;
 
 use crate::transport::LinkState;
@@ -130,13 +131,17 @@ impl Connection {
         if self.forward_agent && options.forward_agent {
             channel.agent_forward(false).await.map_err(protocol)?;
         }
-        match &options.tmux {
+        match (&options.tmux, &options.folder) {
             // The session survives the connection: the next connect joins it.
-            Some(tmux) => channel
+            (Some(tmux), _) => channel
                 .exec(true, tmux.command(options.encoding == Encoding::Utf8))
                 .await
                 .map_err(protocol)?,
-            None => channel.request_shell(true).await.map_err(protocol)?,
+            (None, Some(folder)) => channel
+                .exec(true, project_shell(folder))
+                .await
+                .map_err(protocol)?,
+            (None, None) => channel.request_shell(true).await.map_err(protocol)?,
         }
         Ok(bridge::spawn(channel, self.lease(), options.encoding))
     }
@@ -276,4 +281,68 @@ impl Drop for Alarm {
     fn drop(&mut self) {
         self.0.send_replace(true);
     }
+}
+
+fn project_shell(folder: &HostPath) -> String {
+    // The login shell parses the exec request first. Only the inner sh decodes the path.
+    let mut encoded = String::new();
+    for byte in folder.as_str().bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-') {
+            encoded.push(char::from(byte));
+        } else {
+            write!(encoded, "\\0{byte:03o}").expect("formatting a String cannot fail");
+        }
+    }
+    format!(
+        r#"sh -c 'if cd -- "$(printf %b "$1")"; then exec "${{SHELL:-/bin/sh}}" -l; fi; printf "%s\n" "Could not open the project folder." >&2; exit 1' sh '{encoded}'"#
+    )
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn project_shell_keeps_the_folder_literal_across_login_shells() {
+    use std::io::{ErrorKind, Write as _};
+    use std::process::{Command, Stdio};
+    use tauminus_domain::OsFamily;
+
+    let folder = std::env::temp_dir().join(format!(
+        r"tauminus-300-{}'s \ review project [draft] café",
+        std::process::id()
+    ));
+    std::fs::create_dir(&folder).unwrap();
+    let path = HostPath::parse(OsFamily::Posix, folder.to_str().unwrap()).unwrap();
+    let canonical = folder.canonicalize().unwrap();
+    for (outer, args) in [
+        ("/bin/sh", &[][..]),
+        ("fish", &["--no-config"][..]),
+        ("tcsh", &["-f"][..]),
+        ("zsh", &["-f"][..]),
+    ] {
+        let mut child = match Command::new(outer)
+            .args(args)
+            .args(["-c", &project_shell(&path)])
+            .env("SHELL", "/bin/sh")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) if outer != "/bin/sh" && error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => panic!("could not start {outer}: {error}"),
+        };
+        child.stdin.take().unwrap().write_all(b"pwd -P\n").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{outer}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim_end(),
+            canonical.display().to_string(),
+            "{outer}"
+        );
+    }
+    std::fs::remove_dir(folder).unwrap();
 }

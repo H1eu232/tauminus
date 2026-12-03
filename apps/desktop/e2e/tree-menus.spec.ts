@@ -209,3 +209,41 @@ test("opens the same project and tab actions from the collapsed sidebar", async 
   await expect(flyout).toHaveCount(0);
   await expect(host).toBeFocused();
 });
+
+test("opens New tab for the project row in the tree and the rail flyout", async ({ page }) => {
+  const sidebar = frame(page);
+  const launcher = page.getByRole("menu", { name: "New tab on This computer" });
+  const openFrom = async (project: Locator) => {
+    await project.press("Shift+F10");
+    await page.getByRole("menuitem", { name: "New tab…", exact: true }).click();
+    await expect(launcher).toHaveAccessibleDescription(/work\\tauminus/u);
+  };
+
+  const treeProject = sidebar.project("tauminus");
+  await openFrom(treeProject);
+  await page.keyboard.press("Escape");
+  await expect(launcher).toHaveCount(0);
+  await expect(treeProject).toBeFocused();
+
+  await page.keyboard.press("Control+Shift+H");
+  const rail = page.getByRole("navigation", { name: "Hosts (collapsed)" });
+  await rail.getByRole("button", { name: "This computer, local", exact: true }).click();
+  const flyout = page.getByRole("dialog", { name: "This computer projects and tabs" });
+  const flyoutProject = flyout.getByRole("button", { name: "tauminus", exact: true });
+  await openFrom(flyoutProject);
+  await expect(flyout).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(launcher).toHaveCount(0);
+  await expect(flyoutProject).toBeFocused();
+
+  await openFrom(flyoutProject);
+  await sidebar.sidebarEdge.click();
+  await expect(launcher).toHaveCount(0);
+  await expect(flyout).toHaveCount(0);
+  await rail.getByRole("button", { name: "This computer, local", exact: true }).click();
+  await openFrom(flyoutProject);
+  await launcher.getByRole("menuitem", { name: "zsh", exact: true }).click();
+  await expect(sidebar.tabs).toHaveCount(1);
+  await expect(sidebar.screenOf(sidebar.focusedPane)).toContainText("Started /bin/zsh");
+  await expect(launcher).toHaveCount(0);
+});

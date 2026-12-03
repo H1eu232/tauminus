@@ -8,9 +8,11 @@
 // Unavailable rows stay, and Up, Down, Home and End stop on them so their
 // reasons are read (24-R4).
 
-import type { LaunchPlace } from "@/app/shell.ts";
+import { useEffect, useState, useSyncExternalStore } from "react";
+
+import { type AppShell, type LaunchPlace, type TabLauncher, sessionHost } from "@/app/shell.ts";
 import { AgentMark, Settings, TerminalMark, WebPage } from "@/design/icons.tsx";
-import { Menu, type MenuAnchor, type MenuEntry } from "@/design/Menu.tsx";
+import { Menu, type MenuEntry } from "@/design/Menu.tsx";
 import type { LocalShellView } from "@/ipc/index.ts";
 
 /** Why the Coding agents rows wait: agents start from New tab with M5-07 (#154). */
@@ -76,19 +78,49 @@ export function launcherEntries(
   ];
 }
 
-export interface LauncherProps {
-  at: MenuAnchor;
-  place: LaunchPlace;
-  shells: readonly LocalShellView[];
-  actions: LaunchActions;
-  /** `refocus` is true when focus goes back to the New tab button. */
-  onClose: (refocus: boolean) => void;
-}
+/** The same launcher opens under the tab strip button or a project row's opener. */
+export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLauncher }) {
+  const { at, target, menuId } = launcher;
+  useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
+  useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
+  const { workspace } = shell;
+  useSyncExternalStore(workspace.subscribe, workspace.getSnapshot);
+  const place = shell.launchPlace(target);
+  const { hostId } = place;
+  const windowsProject = hostId !== null && place.path !== undefined && !place.path.startsWith("/");
+  const subscribe = (listener: () => void) => {
+    const stops: (() => void)[] = [];
+    if (hostId !== null) {
+      workspace.forEachTerminal((terminal) => {
+        if (sessionHost(terminal.spec)?.id === hostId) stops.push(terminal.subscribe(listener));
+      });
+    }
+    return () => stops.forEach((stop) => stop());
+  };
+  useSyncExternalStore(subscribe, () =>
+    hostId === null ? undefined : shell.disconnectedReason(hostId),
+  );
 
-/** The launcher, open under the button `at` names. */
-export function Launcher({ at, place, shells, actions, onClose }: LauncherProps) {
+  const [shells, setShells] = useState<LocalShellView[]>([]);
+  useEffect(() => {
+    if (hostId !== null) return undefined;
+    let current = true;
+    void shell.localShells().then((found) => {
+      if (current) setShells(found);
+    });
+    return () => {
+      current = false;
+    };
+  }, [hostId, shell]);
+
+  const actions = {
+    openShell: (path: string | undefined) => void shell.openLauncherShell(target, path),
+    openHostSettings: () => shell.openHostSettings(hostId),
+    settings: shell.settings.available,
+  };
   return (
     <Menu
+      {...(menuId === undefined ? {} : { id: menuId })}
       x={at.x}
       y={at.y}
       opener={at.opener}
@@ -97,11 +129,13 @@ export function Launcher({ at, place, shells, actions, onClose }: LauncherProps)
         <>
           <strong>{place.host}</strong>
           <span>{place.path ?? "No project"}</span>
+          {windowsProject && <span>Terminals start in the host's default folder</span>}
         </>
       }
       items={launcherEntries(place, shells, actions)}
       focusDisabled
-      onClose={onClose}
+      refocusOnOutside
+      onClose={(refocus) => shell.closeTabLauncher(refocus)}
     />
   );
 }

@@ -838,6 +838,7 @@ impl Inventory {
                 .iter()
                 .find_map(|s| s.tmux.as_ref())
                 .and_then(|t| t.session().cloned()),
+            folder: None,
         })
     }
 

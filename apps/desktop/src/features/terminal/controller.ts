@@ -130,7 +130,7 @@ export type TerminalStatus =
   | { kind: "starting" }
   | { kind: "running" }
   | { kind: "cached"; since: number; link: LinkView | undefined; error: string | undefined }
-  | { kind: "exited"; code: number | null }
+  | { kind: "exited"; code: number | null; lost?: true }
   | {
       kind: "failed";
       message: string;
@@ -293,7 +293,9 @@ export class TerminalController {
     this.#stopZmodem = options.zmodem?.subscribe(() => this.#notify());
     this.spec = options.spec ?? LOCAL;
     this.#savedLinkHost =
-      this.spec.kind === "host" || this.spec.kind === "tmux" ? this.spec.hostId : undefined;
+      this.spec.kind === "host" || (this.spec.kind === "tmux" && options.hostLinks)
+        ? this.spec.hostId
+        : undefined;
     this.#hostLinks = options.hostLinks;
     this.openFresh = options.openFresh;
     this.#tmux = options.tmux;
@@ -1305,7 +1307,8 @@ export class TerminalController {
             this.#lost();
           } else {
             this.#afterLoss = false;
-            this.#setStatus({ kind: "exited", code });
+            const hostLinkLost = lost && (this.spec.kind === "mosh" || this.spec.kind === "tmux");
+            this.#setStatus({ kind: "exited", code, ...(hostLinkLost ? { lost: true } : {}) });
           }
         },
       })

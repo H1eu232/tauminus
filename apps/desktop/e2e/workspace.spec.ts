@@ -207,6 +207,13 @@ test("opens the launcher under New tab and starts the shell picked there", async
   await expect(launcher).toBeHidden();
   await expect(button).toBeFocused();
 
+  const pane = focusedPane(page);
+  await button.click();
+  await expect(launcher).toBeVisible();
+  await pane.locator(".xterm-screen").click();
+  await expect(launcher).toBeHidden();
+  await expect(pane.locator(".xterm-helper-textarea")).toBeFocused();
+
   await button.click();
   await launcher.getByRole("menuitem", { name: "zsh", exact: true }).click();
   await expect(tabs(page)).toHaveCount(2);

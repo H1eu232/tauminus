@@ -77,7 +77,7 @@ export function ProjectRowMenu({
         {
           label: "New tab…",
           icon: <Plus />,
-          reason: local ? "Available with the New tab launcher" : NEEDS_HOST_LINK,
+          run: () => shell.openTabLauncher(menu.opener, project, menu.id),
         },
         "sep",
         { label: "Files", icon: <Folder />, reason: "Available with the Files view" },

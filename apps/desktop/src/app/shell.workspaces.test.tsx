@@ -218,6 +218,46 @@ describe("AppShell workspaces", () => {
     expect(tabs.map((t) => t.name)).toEqual(["build", undefined]);
   });
 
+  it.each([false, true])(
+    "restores the saved project for SSH panes on its host, plain %s",
+    async (plain) => {
+      const hosts = fakeHosts();
+      await hosts.saveHost({ label: "db", address: "db.test" });
+      await hosts.saveHost({ label: "web", address: "web.test" });
+      const store = fakeWorkspace();
+      const first = shell(hosts);
+      await first.restoreWorkspace(store);
+      const [db, web] = first.hosts.getSnapshot().view.hosts;
+      const project = "api";
+      const dbSpec = {
+        kind: "host",
+        hostId: db!.id,
+        label: db!.label,
+        target: db!.target!,
+        ...(plain ? { plain: true } : {}),
+      } as const;
+      const webSpec = {
+        kind: "host",
+        hostId: web!.id,
+        label: web!.label,
+        target: web!.target!,
+      } as const;
+      first.workspace.newTab({ host: db!.id, project, kind: "terminal" }, { ...dbSpec, project });
+      first.workspace.split("row", webSpec);
+      await settle();
+
+      const fresh = shell(hosts);
+      await fresh.restoreWorkspace(store);
+      expect(fresh.workspace.templates().at(-1)).toMatchObject({
+        kind: "split",
+        children: [{ spec: { ...dbSpec, project } }, { spec: webSpec }],
+      });
+      expect(fresh.workspace.templates().at(-1)).not.toMatchObject({
+        children: [{ spec: dbSpec }, { spec: { ...webSpec, project } }],
+      });
+    },
+  );
+
   it("restores tabs without openers, so closing one shows the last tab", async () => {
     const store = fakeWorkspace();
     const app = shell();
