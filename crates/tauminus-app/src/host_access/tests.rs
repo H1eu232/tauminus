@@ -494,6 +494,38 @@ async fn the_family_comes_from_the_login_directory_and_is_asked_once() {
 }
 
 #[tokio::test]
+async fn a_folder_the_shell_enters_but_sftp_cannot_open_is_unreadable() {
+    let r = rig();
+    // The shell may enter and read it; SFTP, which the browser lists
+    // through, refuses it (a chroot, a ForceCommand, an ACL on sftp-server).
+    r.reply("cd --", Reply::Out("/srv/api\n", 0));
+    r.dir("/srv/api");
+    r.conn
+        .sftp
+        .lists
+        .lock()
+        .unwrap()
+        .insert("/srv/api".into(), "Permission denied");
+    let out = r
+        .hosts
+        .probe(&r.web, &path(OsFamily::Posix, "/srv/api"))
+        .await;
+    assert!(
+        matches!(&out, Err(FolderProblem::Unreadable(m)) if m.contains("Permission denied")),
+        "{out:?}"
+    );
+    assert!(
+        r.conn
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.contains("cd --")),
+        "the shell was asked first"
+    );
+}
+
+#[tokio::test]
 async fn a_folder_is_missing_a_file_unreadable_or_fine() {
     let r = rig();
     r.reply("cd --", Reply::Out("/srv/api\n", 0));
@@ -1865,6 +1897,73 @@ async fn a_remote_listing_marks_the_folders_the_account_cannot_open() {
         .filter(|c| c.contains("id -u"))
         .count();
     assert_eq!(asked, 1);
+}
+
+/// A connection that lists `/srv/team`, owned by uid 2000 with mode 0700,
+/// and answers `id` with `id`.
+fn team_conn(id: &'static str) -> Arc<FakeConn> {
+    let conn = Arc::new(FakeConn::default());
+    *conn.sftp.home.lock().unwrap() = "/home/ops".to_owned();
+    let stats = [("/srv", EntryKind::Dir), ("/srv/team", EntryKind::Dir)];
+    for (p, kind) in stats {
+        conn.sftp
+            .stats
+            .lock()
+            .unwrap()
+            .insert(p.to_owned(), Ok(kind));
+    }
+    conn.sftp
+        .entries
+        .lock()
+        .unwrap()
+        .insert("/srv".to_owned(), vec![("team".to_owned(), EntryKind::Dir)]);
+    conn.sftp
+        .perms
+        .lock()
+        .unwrap()
+        .insert("/srv/team".to_owned(), (0o700, 2000, 2000));
+    conn.reply_with("id -u", Reply::Out(id, 0));
+    conn
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_login_as_another_account_is_asked_again_after_the_idle_drop() {
+    let r = rig();
+    let first = team_conn("1000\n1000\n");
+    *r.connector.conn.lock().unwrap() = Arc::clone(&first);
+    let srv = path(OsFamily::Posix, "/srv");
+    let scan = r.hosts.list(&r.web, &srv).await.unwrap();
+    assert!(scan.folders[0].denied.is_some(), "uid 1000 cannot open it");
+    // The held connection is let go; the next login is uid 2000.
+    tokio::time::sleep(HOLD_IDLE + Duration::from_secs(1)).await;
+    assert!(r.hosts.held.lock().unwrap().is_empty());
+    first.ended.store(true, Ordering::SeqCst);
+    let second = team_conn("2000\n2000\n");
+    *r.connector.conn.lock().unwrap() = Arc::clone(&second);
+    let scan = r.hosts.list(&r.web, &srv).await.unwrap();
+    assert_eq!(r.connector.logins.load(Ordering::SeqCst), 2);
+    assert_eq!(scan.folders[0].denied, None, "uid 2000 owns it");
+    let asked = |c: &FakeConn| {
+        c.commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.contains("id -u"))
+            .count()
+    };
+    assert_eq!((asked(&first), asked(&second)), (1, 1));
+}
+
+#[tokio::test]
+async fn a_new_connection_reads_the_os_family_again() {
+    let r = rig();
+    assert_eq!(r.hosts.family(&r.web).await, Ok(OsFamily::Posix));
+    // The host is repointed at a Windows machine.
+    let fresh = Arc::new(FakeConn::default());
+    *fresh.sftp.home.lock().unwrap() = "/C:/Users/me".to_owned();
+    r.conn.ended.store(true, Ordering::SeqCst);
+    *r.connector.conn.lock().unwrap() = Arc::clone(&fresh);
+    assert_eq!(r.hosts.family(&r.web).await, Ok(OsFamily::Windows));
 }
 
 #[tokio::test]

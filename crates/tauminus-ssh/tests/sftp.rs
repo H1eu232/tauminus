@@ -190,6 +190,27 @@ fn upload(setup: &Setup, local: &str, remote: &str) -> Upload {
 }
 
 #[tokio::test]
+async fn a_folder_opens_for_listing_only_when_the_account_may_read_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(setup) = setup().await else { return };
+    let open = setup.remote("open");
+    let shut = setup.remote("shut");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::create_dir(&shut).unwrap();
+    for i in 0..3 {
+        std::fs::create_dir(format!("{open}/d{i}")).unwrap();
+    }
+    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o300)).unwrap();
+    setup.sftp.open_dir(&open).await.unwrap();
+    // A root account reads it anyway.
+    if std::fs::read_dir(&shut).is_err() {
+        assert!(setup.sftp.open_dir(&shut).await.is_err());
+    }
+    assert!(setup.sftp.open_dir(&setup.remote("nothing")).await.is_err());
+    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[tokio::test]
 async fn files_are_listed_made_moved_and_changed() {
     let Some(setup) = setup().await else { return };
     let dir = setup.remote("tree");

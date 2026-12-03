@@ -1227,6 +1227,12 @@ pub trait SftpPort: Send + Sync + 'static {
             }
         })
     }
+    /// Opens `dir` for listing and closes it, reading no entry: the
+    /// server refuses a folder its account cannot read. The default lists
+    /// the folder; an adapter overrides it with one open and one close.
+    fn open_dir<'a>(&'a self, dir: &'a str) -> BoxFuture<'a, Result<(), SftpError>> {
+        Box::pin(async move { self.list_partial(dir).await.map(drop) })
+    }
     /// Follows links; `name` is the last component.
     fn stat<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<RemoteEntry, SftpError>>;
     /// The absolute form of `path`; `.` is the login directory.

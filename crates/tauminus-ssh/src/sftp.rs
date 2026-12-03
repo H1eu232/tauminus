@@ -265,6 +265,13 @@ impl Sftp {
         outcome.map(|()| (entries, !capped))
     }
 
+    /// One OPENDIR and one CLOSE: O(1) whatever the folder holds.
+    async fn open_close(&self, dir: &str) -> Result<(), SftpError> {
+        let handle = self.raw.opendir(dir).await.map_err(server_error)?.handle;
+        let _ = self.raw.close(handle).await;
+        Ok(())
+    }
+
     async fn stat_path(&self, path: &str) -> Result<RemoteEntry, SftpError> {
         let attrs = self.raw.stat(path).await.map_err(server_error)?.attrs;
         Ok(entry(base_name(path).to_owned(), &attrs))
@@ -306,6 +313,10 @@ impl SftpPort for Sftp {
         dir: &'a str,
     ) -> BoxFuture<'a, Result<(Vec<RemoteEntry>, bool), SftpError>> {
         Box::pin(self.list_some(dir))
+    }
+
+    fn open_dir<'a>(&'a self, dir: &'a str) -> BoxFuture<'a, Result<(), SftpError>> {
+        Box::pin(self.open_close(dir))
     }
 
     fn stat<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<RemoteEntry, SftpError>> {

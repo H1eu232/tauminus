@@ -42,7 +42,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -65,7 +65,7 @@ use tokio::sync::{Semaphore, oneshot, watch};
 const OPENS_PER_HOST: usize = 4;
 /// The open slots of one connection, with the connection they belong to.
 struct Opens {
-    connection: std::sync::Weak<dyn SshConnection>,
+    connection: Weak<dyn SshConnection>,
     slots: Arc<Semaphore>,
 }
 
@@ -177,12 +177,50 @@ pub enum HostLoginError {
 pub struct SshHosts {
     logins: Arc<dyn LoginSource>,
     connections: Arc<Connections>,
-    families: Mutex<HashMap<HostId, OsFamily>>,
+    families: Mutex<HashMap<HostId, Learnt<OsFamily>>>,
     opens: Mutex<HashMap<HostId, Vec<Opens>>>,
     held: Arc<Mutex<HashMap<HostId, Held>>>,
     refused: Mutex<HashMap<HostId, (Instant, String)>>,
     /// `None` inside: the host runs no commands, so it is not known.
-    accounts: Mutex<HashMap<HostId, Option<Account>>>,
+    accounts: Mutex<HashMap<HostId, Learnt<Option<Account>>>>,
+}
+
+/// What one connection told about its host. It holds for that connection
+/// only: a later login, after the old one closed or the host was repointed,
+/// may be another account or another machine. The weak pointer keeps the
+/// old connection's address from being reused while the entry exists.
+struct Learnt<T> {
+    connection: Weak<dyn SshConnection>,
+    value: T,
+}
+
+/// What `connection` told about host `id`, if it was asked. O(1).
+fn learnt<T: Clone>(
+    map: &Mutex<HashMap<HostId, Learnt<T>>>,
+    id: &HostId,
+    connection: &Arc<dyn SshConnection>,
+) -> Option<T> {
+    let map = map.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = map.get(id)?;
+    let from = known.connection.upgrade()?;
+    same_connection(&from, connection).then(|| known.value.clone())
+}
+
+/// Remembers what `connection` told about host `id`, replacing what an
+/// earlier connection told. O(1).
+fn learn<T>(
+    map: &Mutex<HashMap<HostId, Learnt<T>>>,
+    id: &HostId,
+    connection: &Arc<dyn SshConnection>,
+    value: T,
+) {
+    map.lock().unwrap_or_else(PoisonError::into_inner).insert(
+        id.clone(),
+        Learnt {
+            connection: Arc::downgrade(connection),
+            value,
+        },
+    );
 }
 
 impl std::fmt::Debug for SshHosts {
@@ -285,11 +323,6 @@ impl SshHosts {
         let now = Instant::now();
         if let Some(known) = held.get_mut(id) {
             if !same_connection(&known.connection, &connection) {
-                // Another login: what was learnt of the old one is stale.
-                self.accounts
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(id);
                 known.connection = connection;
             }
             known.used = now;
@@ -333,13 +366,8 @@ impl SshHosts {
         slots: &Arc<Semaphore>,
         connection: &Arc<dyn SshConnection>,
     ) -> Option<Account> {
-        if let Some(known) = self
-            .accounts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(id)
-        {
-            return known.clone();
+        if let Some(known) = learnt(&self.accounts, id, connection) {
+            return known;
         }
         let account = run_command(
             slots,
@@ -352,10 +380,7 @@ impl SshHosts {
         .ok()
         .filter(|out| out.code == Some(0))
         .and_then(|out| parse_account(&String::from_utf8_lossy(&out.stdout)));
-        self.accounts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.clone(), account.clone());
+        learn(&self.accounts, id, connection, account.clone());
         account
     }
 
@@ -390,27 +415,19 @@ impl SshHosts {
     }
 
     /// Windows when the login directory has a drive (OpenSSH for Windows
-    /// answers `/C:/Users/me`), else POSIX. Remembered per host.
+    /// answers `/C:/Users/me`), else POSIX. Remembered per connection.
     async fn family_of(
         &self,
         id: &HostId,
         connection: &Arc<dyn SshConnection>,
     ) -> Result<OsFamily, String> {
-        if let Some(family) = self
-            .families
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(id)
-        {
-            return Ok(*family);
+        if let Some(family) = learnt(&self.families, id, connection) {
+            return Ok(family);
         }
         let sftp = open_sftp(&self.slots(id, connection), connection).await?;
         let home = sftp.canonicalize(".").await.map_err(|e| e.to_string())?;
         let family = family_of_login_dir(&home);
-        self.families
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.clone(), family);
+        learn(&self.families, id, connection, family);
         Ok(family)
     }
 
@@ -426,28 +443,27 @@ impl SshHosts {
         }
         if path.family() == OsFamily::Posix && shell_safe(path.as_str()) {
             // A shell proves both permissions in one round trip: search to
-            // enter, read to list. O(1) whatever the folder holds.
+            // enter, read to list. O(1) whatever the folder holds. SFTP is
+            // asked too below: the browser lists through it, and a server
+            // can allow the shell and refuse SFTP the folder.
             let command = format!(
                 "sh -c 'cd -- \"$1\" && test -r . && pwd' sh {}",
                 sh_quote(path.as_str())
             );
             match run_command(&slots, &connection, &command, 4096, Duration::from_secs(10)).await {
-                Ok(out) if out.code == Some(0) => return Ok(()),
+                Ok(out) if out.code == Some(0) => {}
                 Ok(out) if out.code.is_some() => {
                     return Err(FolderProblem::Unreadable(
                         "the folder cannot be opened (no read or search permission)".to_owned(),
                     ));
                 }
-                // No commands here (an SFTP-only account): list instead.
+                // No commands here (an SFTP-only account): SFTP alone decides.
                 _ => {}
             }
         }
-        // Listing needs read permission. A folder too big to list in full
-        // still lists.
-        sftp.list_partial(&remote)
-            .await
-            .map(|_| ())
-            .map_err(|e| sftp_problem(&e))
+        // Opening the folder for a listing needs read permission. Nothing is
+        // read from it, so a huge folder costs the same as an empty one.
+        sftp.open_dir(&remote).await.map_err(|e| sftp_problem(&e))
     }
 }
 
