@@ -186,6 +186,15 @@ const LAYER_RULES: &[(&str, &[&str])] = &[
             "zeroize",
         ],
     ),
+    // The helper that runs on a guarded host (ADR 0045): a binary of its
+    // own that reuses the domain's guard and depends on no adapter, the app
+    // crate or an async runtime. nix: peer credentials, flock and umask
+    // through safe wrappers. serde and serde_json: the strict wire format.
+    // sha2: the spool's command digests and the helper's own hash.
+    (
+        "tauminus-guard",
+        &["nix", "serde", "serde_json", "sha2", "tauminus-domain"],
+    ),
 ];
 
 /// `cargo metadata` for the workspace members, without their dependencies.
@@ -281,9 +290,15 @@ const COMPOSITION_EDGES: &[(&str, &str)] = &[
     ("tauminus-sync", "tauminus-store"),
 ];
 
-/// Crates that are not adapters: the two inner layers, which `LAYER_RULES`
-/// checks, and the composition root, which may depend on any of them.
-const NOT_ADAPTERS: &[&str] = &["tauminus-domain", "tauminus-app", "tauminus-desktop"];
+/// Crates that are not adapters: the two inner layers and the host helper,
+/// which `LAYER_RULES` checks, and the composition root, which may depend on
+/// any of them.
+const NOT_ADAPTERS: &[&str] = &[
+    "tauminus-domain",
+    "tauminus-app",
+    "tauminus-desktop",
+    "tauminus-guard",
+];
 
 /// An adapter may depend on the app and domain crates, the leaf crates, and its
 /// composition edges. O(p * d) for p workspace packages with d dependencies
@@ -377,6 +392,10 @@ mod tests {
                 { "name": "tauminus-domain", "kind": null },
                 { "name": "tokio", "kind": null },
             ] },
+            { "name": "tauminus-guard", "dependencies": [
+                { "name": "tauminus-domain", "kind": null },
+                { "name": "nix", "kind": null },
+            ] },
         ] })
     }
 
@@ -424,9 +443,25 @@ mod tests {
     }
 
     #[test]
+    fn the_guard_helper_may_not_reach_the_app_or_a_runtime() {
+        let mut metadata = metadata(&[]);
+        metadata["packages"][2]["dependencies"] = serde_json::json!([
+            { "name": "tauminus-app", "kind": null },
+            { "name": "tokio", "kind": null },
+        ]);
+        assert_eq!(
+            layer_violations(&metadata),
+            [
+                "tauminus-guard must not depend on tauminus-app",
+                "tauminus-guard must not depend on tokio"
+            ]
+        );
+    }
+
+    #[test]
     fn missing_crate_is_reported() {
         let found = layer_violations(&serde_json::json!({ "packages": [] }));
-        assert_eq!(found.len(), 2);
+        assert_eq!(found.len(), super::LAYER_RULES.len());
     }
 
     /// A workspace of the real adapters plus the inner crates, with `extra`
@@ -548,7 +583,7 @@ mod tests {
         fn new(name: &str, deps: &[(&str, &str)], extra_crates: &[&str]) -> Self {
             let root = std::env::temp_dir().join(format!("xtask-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
-            let crates: Vec<&str> = ["tauminus-domain", "tauminus-app"]
+            let crates: Vec<&str> = ["tauminus-domain", "tauminus-app", "tauminus-guard"]
                 .into_iter()
                 .chain(ADAPTERS.iter().copied())
                 .chain(extra_crates.iter().copied())

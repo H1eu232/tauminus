@@ -1,0 +1,546 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The helper binary end to end: a broker driven over its stdin and stdout
+//! as the desktop drives it, and checks run as a hook runs them.
+
+#![cfg(unix)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the tests run the helper as a child process and wait on it"
+)]
+#![allow(
+    clippy::assert_is_empty,
+    reason = "assert_eq! on bytes needs a typed empty slice; is_empty reads better"
+)]
+
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+const HELPER: &str = env!("CARGO_BIN_EXE_tauminus-guard");
+const STEM: &str = "0011223344556677-8899aabbccddeeff";
+const FLAGGED: &str = "rm -rf /srv/app";
+const CLEAN: &str = "git status";
+
+fn key(n: usize) -> String {
+    format!("{n:032x}")
+}
+
+/// A private folder under /tmp, short enough for a socket path.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new() -> Self {
+        let mut bytes = [0_u8; 8];
+        fs::File::open("/dev/urandom")
+            .unwrap()
+            .read_exact(&mut bytes)
+            .unwrap();
+        let name = u64::from_be_bytes(bytes);
+        let path = PathBuf::from(format!("/tmp/tgi-{name:016x}"));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn frame(value: &Value) -> Vec<u8> {
+    let body = serde_json::to_vec(value).unwrap();
+    let mut bytes = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+    bytes.extend(body);
+    bytes
+}
+
+fn read_frame(reader: &mut impl Read) -> Option<Value> {
+    let mut prefix = [0_u8; 4];
+    reader.read_exact(&mut prefix).ok()?;
+    let mut body = vec![0_u8; u32::from_be_bytes(prefix) as usize];
+    reader.read_exact(&mut body).ok()?;
+    serde_json::from_slice(&body).ok()
+}
+
+/// A broker process and the desktop's end of its channel.
+struct Broker {
+    dir: Dir,
+    child: Child,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    frames: Receiver<Value>,
+    socket: PathBuf,
+    spool: PathBuf,
+    home: PathBuf,
+    beating: Arc<Mutex<bool>>,
+}
+
+impl Broker {
+    /// Starts a broker, says hello, waits for `bound`, sends policy
+    /// revision 1 and registers agents 1 to `agents`.
+    fn start(agents: usize) -> Self {
+        let dir = Dir::new();
+        let home = dir.0.join("home");
+        fs::create_dir(&home).unwrap();
+        let socket = dir.0.join(format!("run/tauminus/guard/{STEM}.sock"));
+        let mut child = Command::new(HELPER)
+            .args(["broker", "--socket"])
+            .arg(&socket)
+            .env_clear()
+            .env("HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let (send, frames) = mpsc::channel();
+        thread::spawn(move || {
+            while let Some(value) = read_frame(&mut stdout) {
+                if send.send(value).is_err() {
+                    return;
+                }
+            }
+        });
+        let stdin = Arc::new(Mutex::new(child.stdin.take()));
+        let spool = home.join(format!(".local/state/tauminus/guard-spool/{STEM}.jsonl"));
+        let broker = Self {
+            dir,
+            child,
+            stdin,
+            frames,
+            socket,
+            spool,
+            home,
+            beating: Arc::new(Mutex::new(false)),
+        };
+        broker.send(&json!({"type": "hello", "protocol": 1}));
+        let hello = broker.expect("hello");
+        assert_eq!(hello["protocol"], 1);
+        assert_eq!(hello["spool"], broker.spool.to_str().unwrap());
+        assert_eq!(hello["helper"]["sha256"].as_str().unwrap().len(), 64);
+        broker.expect("bound");
+        broker.send(&json!({
+            "type": "policy", "revision": 1, "active": true, "allow": [], "deny": []
+        }));
+        broker.expect("applied");
+        for n in 1..=agents {
+            broker.send(&json!({
+                "type": "register", "agent": key(n), "session": null, "name": "agent"
+            }));
+            broker.expect("registered");
+        }
+        broker
+    }
+
+    fn send(&self, value: &Value) {
+        if let Some(stdin) = self.stdin.lock().unwrap().as_mut() {
+            let _ = stdin.write_all(&frame(value));
+            let _ = stdin.flush();
+        }
+    }
+
+    /// Sends a heartbeat every second until `stop_beating`.
+    fn beat(&self) {
+        *self.beating.lock().unwrap() = true;
+        let stdin = Arc::clone(&self.stdin);
+        let beating = Arc::clone(&self.beating);
+        thread::spawn(move || {
+            let mut seq = 0;
+            while *beating.lock().unwrap() {
+                seq += 1;
+                let beat = json!({"type": "heartbeat", "seq": seq, "revision": 1});
+                if let Some(stdin) = stdin.lock().unwrap().as_mut() {
+                    let _ = stdin.write_all(&frame(&beat));
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+        });
+    }
+
+    fn stop_beating(&self) {
+        *self.beating.lock().unwrap() = false;
+    }
+
+    /// The next frame of `kind`, skipping heartbeats.
+    fn expect(&self, kind: &str) -> Value {
+        self.expect_within(kind, Duration::from_secs(10))
+    }
+
+    fn expect_within(&self, kind: &str, within: Duration) -> Value {
+        let deadline = Instant::now() + within;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let value = self
+                .frames
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("no {kind} frame"));
+            if value["type"] == "heartbeat" && kind != "heartbeat" {
+                continue;
+            }
+            assert_eq!(value["type"], kind, "{value}");
+            return value;
+        }
+    }
+
+    /// Frames until none arrives for `quiet`.
+    fn drain(&self, quiet: Duration) -> Vec<Value> {
+        let mut values = Vec::new();
+        while let Ok(value) = self.frames.recv_timeout(quiet) {
+            if value["type"] != "heartbeat" {
+                values.push(value);
+            }
+        }
+        values
+    }
+
+    fn check(&self, agent: usize, command: &str) -> Child {
+        check(&self.socket, &self.spool, agent, command)
+    }
+
+    /// Closes stdin and waits for the process.
+    fn finish(mut self) -> (Output, Dir) {
+        self.stop_beating();
+        self.stdin.lock().unwrap().take();
+        let stderr = {
+            let mut text = Vec::new();
+            self.child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_end(&mut text)
+                .unwrap();
+            text
+        };
+        let status = self.child.wait().unwrap();
+        (
+            Output {
+                status,
+                stdout: Vec::new(),
+                stderr,
+            },
+            self.dir,
+        )
+    }
+}
+
+fn hook_input(command: &str) -> Vec<u8> {
+    json!({"cwd": "/srv", "tool_name": "Bash", "tool_input": {"command": command}})
+        .to_string()
+        .into_bytes()
+}
+
+fn check(socket: &Path, spool: &Path, agent: usize, command: &str) -> Child {
+    let mut child = Command::new(HELPER)
+        .args(["check", "--socket"])
+        .arg(socket)
+        .arg("--spool")
+        .arg(spool)
+        .env_clear()
+        .env("TAUMINUS_AGENT", key(agent))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&hook_input(command)).unwrap();
+    drop(stdin);
+    child
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn version_prints_the_protocol() {
+    let output = Command::new(HELPER).arg("version").output().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.starts_with("tauminus-guard ") && text.trim_end().ends_with("protocol 1"));
+}
+
+#[test]
+fn unknown_arguments_exit_with_usage() {
+    let output = Command::new(HELPER).arg("brokr").output().unwrap();
+    assert_eq!(output.status.code(), Some(64));
+}
+
+#[test]
+fn check_with_no_socket_says_policy_unavailable_within_two_seconds() {
+    let dir = Dir::new();
+    let folder = dir.0.join("guard");
+    let spool = dir.0.join(format!("spool/{STEM}.jsonl"));
+    let run = || {
+        let start = Instant::now();
+        let output = check(&folder.join(format!("{STEM}.sock")), &spool, 1, CLEAN)
+            .wait_with_output()
+            .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            stderr(&output).contains("policy unavailable"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(output.stdout.is_empty());
+    };
+    // No folder yet, then a folder with no socket in it.
+    run();
+    fs::DirBuilder::new().mode(0o700).create(&folder).unwrap();
+    run();
+    assert_eq!(fs::read_to_string(&spool).unwrap().lines().count(), 2);
+}
+
+#[test]
+fn a_closed_stderr_still_denies_with_exit_2() {
+    let dir = Dir::new();
+    let socket = dir.0.join(format!("guard/{STEM}.sock"));
+    let spool = dir.0.join(format!("spool/{STEM}.jsonl"));
+    let mut child = Command::new(HELPER)
+        .args(["check", "--socket"])
+        .arg(&socket)
+        .arg("--spool")
+        .arg(&spool)
+        .env_clear()
+        .env("TAUMINUS_AGENT", key(1))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The read end closes before the deny line is written.
+    drop(child.stderr.take());
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&hook_input(CLEAN)).unwrap();
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(2), "{status:?}");
+}
+
+#[test]
+fn a_clean_command_is_allowed_without_asking_the_desktop() {
+    let broker = Broker::start(1);
+    let output = broker.check(1, CLEAN).wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(output.stderr.is_empty() && output.stdout.is_empty());
+    let call = broker.expect("call");
+    assert_eq!(call["outcome"], "allowed");
+    assert_eq!(call["command"], CLEAN);
+    assert!(broker.drain(Duration::from_millis(200)).is_empty());
+    let (output, _dir) = broker.finish();
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
+fn a_flagged_command_waits_for_its_answer() {
+    let broker = Broker::start(1);
+    let child = broker.check(1, FLAGGED);
+    let held = broker.expect("held");
+    assert_eq!(held["revision"], 1);
+    assert_eq!(held["findings"][0]["rule"], "recursive-delete");
+    // An answer for another id leaves it held.
+    broker.send(&json!({"type": "answer", "id": 999, "revision": 1, "decision": "allow"}));
+    thread::sleep(Duration::from_millis(300));
+    broker.send(&json!({"type": "answer", "id": held["id"], "revision": 1, "decision": "allow"}));
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(broker.expect("call")["outcome"], "allowed");
+
+    let child = broker.check(1, FLAGGED);
+    let held = broker.expect("held");
+    broker.send(&json!({"type": "answer", "id": held["id"], "revision": 1, "decision": "deny"}));
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).starts_with("denied-by-user: "));
+    broker.finish();
+}
+
+#[test]
+fn an_answer_for_an_older_revision_is_rejected() {
+    let broker = Broker::start(1);
+    broker.send(&json!({
+        "type": "policy", "revision": 2, "active": true, "allow": [], "deny": []
+    }));
+    broker.expect("applied");
+    let child = broker.check(1, FLAGGED);
+    let held = broker.expect("held");
+    assert_eq!(held["revision"], 2);
+    broker.send(&json!({"type": "answer", "id": held["id"], "revision": 1, "decision": "allow"}));
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).starts_with("policy-changed: "),
+        "{}",
+        stderr(&output)
+    );
+    let cancelled = broker.expect("cancelled");
+    assert_eq!(cancelled["reason"], "policy-changed");
+    broker.finish();
+}
+
+#[test]
+fn the_17th_concurrent_held_call_is_denied() {
+    let broker = Broker::start(17);
+    broker.beat();
+    let mut children: Vec<Child> = (1..=16).map(|n| broker.check(n, FLAGGED)).collect();
+    let ids: Vec<Value> = (0..16)
+        .map(|_| broker.expect("held")["id"].clone())
+        .collect();
+    let output = broker.check(17, FLAGGED).wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).starts_with("too-many-held: "),
+        "{}",
+        stderr(&output)
+    );
+    for id in ids {
+        broker.send(&json!({"type": "answer", "id": id, "revision": 1, "decision": "allow"}));
+    }
+    for child in children.drain(..) {
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    }
+    broker.finish();
+}
+
+#[test]
+fn past_32_connections_a_check_is_refused_unread() {
+    let broker = Broker::start(1);
+    let idle: Vec<UnixStream> = (0..32)
+        .map(|_| UnixStream::connect(&broker.socket).unwrap())
+        .collect();
+    thread::sleep(Duration::from_millis(200));
+    let output = broker.check(1, CLEAN).wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).starts_with("broker-full: "),
+        "{}",
+        stderr(&output)
+    );
+    // Idle connections get `bad-request` at the 2 s read deadline.
+    let mut first = &idle[0];
+    first
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let verdict = read_frame(&mut first).unwrap();
+    assert_eq!(verdict["reason"], "bad-request");
+    drop(idle);
+    thread::sleep(Duration::from_millis(300));
+    let output = broker.check(1, CLEAN).wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    broker.finish();
+}
+
+#[test]
+fn a_frame_over_the_socket_limit_is_a_bad_request() {
+    let broker = Broker::start(1);
+    let mut stream = UnixStream::connect(&broker.socket).unwrap();
+    stream
+        .write_all(&(512_u32 * 1024 + 1).to_be_bytes())
+        .unwrap();
+    let verdict = read_frame(&mut stream).unwrap();
+    assert_eq!(
+        verdict,
+        json!({"type": "verdict", "decision": "deny", "reason": "bad-request"})
+    );
+    broker.finish();
+}
+
+#[test]
+fn a_missed_heartbeat_ends_the_broker_and_denies_every_call() {
+    let broker = Broker::start(1);
+    let start = Instant::now();
+    let held = broker.check(1, FLAGGED);
+    broker.expect("held");
+    let error = broker.expect_within("error", Duration::from_secs(20));
+    let elapsed = start.elapsed();
+    assert_eq!(error["code"], "heartbeat-lost");
+    assert!(
+        elapsed >= Duration::from_secs(14) && elapsed < Duration::from_secs(17),
+        "{elapsed:?}"
+    );
+    let output = held.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).starts_with("no-verdict: "),
+        "{}",
+        stderr(&output)
+    );
+    let late = broker.check(1, CLEAN).wait_with_output().unwrap();
+    assert_eq!(late.status.code(), Some(2));
+    assert!(
+        stderr(&late).contains("policy unavailable"),
+        "{}",
+        stderr(&late)
+    );
+    assert!(!broker.socket.exists());
+    let (output, _dir) = broker.finish();
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn the_helper_never_writes_the_command_outside_the_desktop_link() {
+    let canary = "echo tg-canary-5d1e secret-token";
+    let broker = Broker::start(1);
+    let allowed = broker.check(1, canary).wait_with_output().unwrap();
+    assert_eq!(broker.expect("call")["outcome"], "allowed");
+    let flagged = format!("rm -rf /srv && {canary}");
+    let child = broker.check(1, &flagged);
+    let held = broker.expect("held");
+    broker.send(&json!({"type": "answer", "id": held["id"], "revision": 1, "decision": "deny"}));
+    let denied = child.wait_with_output().unwrap();
+    let unknown = broker.check(9, canary).wait_with_output().unwrap();
+    let home = broker.home.clone();
+    let socket = broker.socket.clone();
+    let (output, dir) = broker.finish();
+    // With the broker gone, the check spools its own denial.
+    let spooled = check(
+        &socket,
+        &home.join(format!(".local/state/tauminus/guard-spool/{STEM}.jsonl")),
+        1,
+        canary,
+    )
+    .wait_with_output()
+    .unwrap();
+    assert_eq!(spooled.status.code(), Some(2));
+    let mut written = Vec::new();
+    for out in [&allowed, &denied, &unknown, &spooled, &output] {
+        written.extend_from_slice(&out.stdout);
+        written.extend_from_slice(&out.stderr);
+    }
+    let mut stack = vec![dir.0.clone()];
+    let mut files = 0;
+    while let Some(path) = stack.pop() {
+        for entry in fs::read_dir(&path).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                files += 1;
+                written.extend(fs::read(entry.path()).unwrap());
+            }
+        }
+    }
+    assert!(files >= 2, "the spool was not written");
+    let text = String::from_utf8_lossy(&written);
+    assert!(!text.contains("tg-canary-5d1e"), "{text}");
+    assert!(!text.contains("secret-token"));
+}

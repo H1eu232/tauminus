@@ -3141,6 +3141,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases 0.2.2",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -5662,6 +5663,17 @@ dependencies = [
  "tauminus-domain",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "tauminus-guard"
+version = "0.0.0"
+dependencies = [
+ "nix 0.31.3",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tauminus-domain",
 ]
 
 [[package]]
