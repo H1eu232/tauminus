@@ -84,6 +84,8 @@ enum Event {
     },
     Drained(Option<Batch>),
     Acknowledged(Option<bool>),
+    /// The helper binary is no longer the one the broker started from.
+    HelperChanged,
     WriteFailed,
 }
 
@@ -206,6 +208,9 @@ pub(crate) fn run(socket: &Path) -> i32 {
     spawn_stdin(events.clone());
     spawn_stdout(Arc::clone(&outbox), events.clone());
     let jobs = spawn_worker(events.clone());
+    let helper_checks = exe
+        .zip(helper.clone())
+        .map(|(exe, helper)| spawn_helper_watch(exe, helper, events.clone()));
     let spool_jobs = spool
         .clone()
         .map(|spool| spawn_spool(spool, events.clone()));
@@ -222,11 +227,10 @@ pub(crate) fn run(socket: &Path) -> i32 {
         lock: None,
         bound: false,
         events,
-        exe,
-        helper,
+        helper_checks,
         link_lost: false,
         spool,
-        spool_deadline: None,
+        lost: None,
     };
     runtime.run(&inbox)
 }
@@ -265,15 +269,48 @@ struct Runtime {
     lock: Option<sys::Lock>,
     bound: bool,
     events: SyncSender<Event>,
-    exe: Option<PathBuf>,
-    helper: Option<HelperId>,
+    /// Asks the helper watch for a check. `None` when the binary was not
+    /// identified at start.
+    helper_checks: Option<SyncSender<()>>,
     /// A frame to the desktop could not be queued, so the broker is ending
     /// and no `call` record of a later verdict would reach the desktop.
     link_lost: bool,
     /// Where denials go whose `call` record could not be queued.
     spool: Option<Spool>,
-    /// The one deadline all those writes share, set at the first.
-    spool_deadline: Option<Instant>,
+    /// The thread that writes them, started at the first.
+    lost: Option<LostSpool>,
+}
+
+impl LostSpool {
+    /// Waits for the writer to finish, until the deadline at the latest.
+    /// A write stuck on a slow folder is left behind when the process
+    /// exits.
+    fn finish(self) {
+        let Self {
+            jobs,
+            done,
+            deadline,
+        } = self;
+        drop(jobs);
+        let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    }
+}
+
+/// A denial whose `call` record did not fit the queue to the desktop.
+struct Lost {
+    agent: Key,
+    reason: Reason,
+    command: String,
+}
+
+/// The writer of [`Lost`] records. It runs off the main thread, so a slow
+/// home folder delays neither a verdict nor the removal of the socket.
+struct LostSpool {
+    jobs: SyncSender<Lost>,
+    /// Gets one message when the writer has written every record.
+    done: Receiver<()>,
+    /// When shutdown stops waiting for the writer.
+    deadline: Instant,
 }
 
 impl Runtime {
@@ -327,6 +364,7 @@ impl Runtime {
                 .evaluated(now, id, revision, result.as_ref().map_err(|f| *f)),
             Event::Drained(batch) => self.core.drained(batch),
             Event::Acknowledged(remaining) => self.core.acknowledged(remaining),
+            Event::HelperChanged => self.core.exit(Exit::Error("helper-changed")),
         }
     }
 
@@ -418,7 +456,14 @@ impl Runtime {
                         self.spool_job(SpoolJob::Acknowledge(epoch, upto));
                     }
                     Output::CheckHelper => {
-                        if !self.helper_unchanged() {
+                        // A full queue means a check is already pending.
+                        let watched = self.helper_checks.as_ref().is_some_and(|checks| {
+                            !matches!(
+                                checks.try_send(()),
+                                Err(mpsc::TrySendError::Disconnected(()))
+                            )
+                        });
+                        if !watched {
                             self.core.exit(Exit::Error("helper-changed"));
                         }
                     }
@@ -428,32 +473,33 @@ impl Runtime {
         }
     }
 
-    /// Writes the denial of a `call` record that could not be queued to the
-    /// spool, which the desktop reads at its next connection. An allowed
-    /// call goes in as `check-failed`, the verdict its client gets once the
-    /// link is lost. The writes share one deadline of 1 s, since the broker
-    /// is ending.
+    /// Hands the denial of a `call` record that could not be queued to the
+    /// lost-record writer, which puts it in the spool for the desktop's next
+    /// connection. An allowed call goes in as `check-failed`, the verdict
+    /// its client gets once the link is lost. The hand-over never waits.
     fn spool_lost(&mut self, frame: &ToDesktop) {
-        let (
-            ToDesktop::Call {
-                call,
-                outcome,
-                reason,
-            },
-            Some(spool),
-        ) = (frame, &self.spool)
+        let ToDesktop::Call {
+            call,
+            outcome,
+            reason,
+        } = frame
         else {
+            return;
+        };
+        let Some(spool) = self.spool.clone() else {
             return;
         };
         let reason = match outcome {
             Outcome::Allowed => Reason::CheckFailed,
             Outcome::Denied => Reason::from_id(reason).unwrap_or(Reason::CheckFailed),
         };
-        let deadline = *self
-            .spool_deadline
-            .get_or_insert_with(|| Instant::now() + SPOOL_LOCK);
-        // A failed write loses the record; the verdict stands either way.
-        let _ = spool.append(Some(&call.agent), reason, Some(&call.command), deadline);
+        let lost = self.lost.get_or_insert_with(|| spawn_lost_spool(spool));
+        // A full queue loses the record; the verdict stands either way.
+        let _ = lost.jobs.try_send(Lost {
+            agent: call.agent.clone(),
+            reason,
+            command: call.command.clone(),
+        });
     }
 
     fn spool_job(&mut self, job: SpoolJob) {
@@ -466,20 +512,6 @@ impl Runtime {
         }
     }
 
-    /// Inode and modification time still those of the start (ADR 0045,
-    /// case (b)).
-    fn helper_unchanged(&self) -> bool {
-        let (Some(exe), Some(helper)) = (&self.exe, &self.helper) else {
-            return false;
-        };
-        fs::metadata(exe).is_ok_and(|meta| {
-            meta.ino().to_string() == helper.inode && stamp(&meta) == helper.mtime
-        })
-    }
-
-    /// Removes the socket, so a later call finds none, sends the `error`
-    /// frame and waits up to 1 s for the queue to reach the desktop. Held
-    /// checks see their connection close when the process exits.
     fn shutdown(&mut self, exit: Exit) -> i32 {
         if self.bound
             && let Some(paths) = &self.paths
@@ -496,6 +528,11 @@ impl Runtime {
             }
         };
         self.outbox.drain(Instant::now() + Duration::from_secs(1));
+        // The lost records are written beside the drain. A write stuck on a
+        // slow folder is left behind when the process exits.
+        if let Some(lost) = self.lost.take() {
+            lost.finish();
+        }
         code
     }
 }
@@ -563,6 +600,58 @@ fn spawn_worker(events: SyncSender<Event>) -> SyncSender<Job> {
         }
     });
     jobs
+}
+
+/// Starts the writer of lost records. All its writes share one deadline of
+/// `SPOOL_LOCK` from now, which also caps how long shutdown waits for it.
+fn spawn_lost_spool(spool: Spool) -> LostSpool {
+    let deadline = Instant::now() + SPOOL_LOCK;
+    lost_writer(deadline, move |lost| {
+        // A failed write loses the record; the verdict stands either way.
+        let _ = spool.append(
+            Some(&lost.agent),
+            lost.reason,
+            Some(&lost.command),
+            deadline,
+        );
+    })
+}
+
+/// A thread that runs `write` for each [`Lost`] sent to it.
+fn lost_writer(deadline: Instant, mut write: impl FnMut(Lost) + Send + 'static) -> LostSpool {
+    let (jobs, receive) = mpsc::sync_channel::<Lost>(64);
+    let (finished, done) = mpsc::sync_channel::<()>(1);
+    thread::spawn(move || {
+        while let Ok(lost) = receive.recv() {
+            write(lost);
+        }
+        let _ = finished.send(());
+    });
+    LostSpool {
+        jobs,
+        done,
+        deadline,
+    }
+}
+
+/// Starts the thread that compares the helper binary with the one the broker
+/// started from, each time it is asked. The `stat` runs here, so a slow
+/// folder cannot stop the broker's loop. Inode and modification time are
+/// those of ADR 0045, case (b).
+fn spawn_helper_watch(exe: PathBuf, helper: HelperId, events: SyncSender<Event>) -> SyncSender<()> {
+    let (checks, receive) = mpsc::sync_channel::<()>(1);
+    thread::spawn(move || {
+        while receive.recv().is_ok() {
+            let same = fs::metadata(&exe).is_ok_and(|meta| {
+                meta.ino().to_string() == helper.inode && stamp(&meta) == helper.mtime
+            });
+            if !same {
+                let _ = events.send(Event::HelperChanged);
+                return;
+            }
+        }
+    });
+    checks
 }
 
 fn spawn_spool(spool: Spool, events: SyncSender<Event>) -> SyncSender<SpoolJob> {
@@ -817,6 +906,94 @@ mod tests {
         drop(bind(&socket).unwrap());
         assert!(sys::check_socket(&socket, sys::euid()).is_ok());
         drop(bind(&socket).unwrap());
+    }
+
+    fn lost(n: u8) -> Lost {
+        Lost {
+            agent: Key::new(&format!("{n:02x}").repeat(16)).unwrap(),
+            reason: Reason::CheckFailed,
+            command: "echo".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_stuck_lost_record_write_neither_blocks_the_sender_nor_shutdown() {
+        let (_hold, stuck) = mpsc::channel::<()>();
+        let stuck = Mutex::new(stuck);
+        let started = Instant::now();
+        let writer = lost_writer(started + Duration::from_millis(300), move |_| {
+            // Blocks until the test ends: nothing is ever sent.
+            let _ = stuck.lock().unwrap().recv();
+        });
+        for n in 0..3 {
+            assert!(writer.jobs.try_send(lost(n)).is_ok());
+        }
+        assert!(started.elapsed() < Duration::from_millis(100));
+        writer.finish();
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(250), "{waited:?}");
+        assert!(waited < Duration::from_secs(1), "{waited:?}");
+    }
+
+    #[test]
+    fn finish_returns_as_soon_as_every_record_is_written() {
+        let (written, seen) = mpsc::channel::<()>();
+        let started = Instant::now();
+        let writer = lost_writer(started + Duration::from_secs(5), move |_| {
+            let _ = written.send(());
+        });
+        assert!(writer.jobs.try_send(lost(1)).is_ok());
+        writer.finish();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(seen.try_iter().count(), 1);
+    }
+
+    /// A helper binary of the broker's, with the id it would have taken.
+    fn watched(dir: &TestDir) -> (PathBuf, HelperId) {
+        let exe = dir.path().join("helper");
+        fs::write(&exe, b"binary").unwrap();
+        let meta = fs::metadata(&exe).unwrap();
+        let id = HelperId {
+            inode: meta.ino().to_string(),
+            mtime: stamp(&meta),
+            sha256: "0".repeat(64),
+        };
+        (exe, id)
+    }
+
+    #[test]
+    fn the_helper_watch_stays_quiet_while_the_binary_is_the_same() {
+        let dir = TestDir::new();
+        let (exe, id) = watched(&dir);
+        let (events, inbox) = mpsc::sync_channel::<Event>(4);
+        let checks = spawn_helper_watch(exe, id, events);
+        for _ in 0..3 {
+            checks.send(()).unwrap();
+        }
+        assert!(inbox.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    #[test]
+    fn the_helper_watch_reports_a_binary_that_changed_or_went_away() {
+        let dir = TestDir::new();
+        let (exe, id) = watched(&dir);
+        let file = fs::File::options().write(true).open(&exe).unwrap();
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
+            .unwrap();
+        let (events, inbox) = mpsc::sync_channel::<Event>(4);
+        let checks = spawn_helper_watch(exe, id, events);
+        checks.send(()).unwrap();
+        let event = inbox.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(event, Event::HelperChanged));
+
+        let other = TestDir::new();
+        let (exe, id) = watched(&other);
+        let (events, inbox) = mpsc::sync_channel::<Event>(4);
+        let checks = spawn_helper_watch(exe.clone(), id, events);
+        fs::remove_file(&exe).unwrap();
+        checks.send(()).unwrap();
+        let event = inbox.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(event, Event::HelperChanged));
     }
 
     #[test]

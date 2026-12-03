@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nix::fcntl::{Flock, FlockArg};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -441,6 +442,50 @@ fn no_allow_is_given_without_its_record_queued_for_the_desktop() {
     assert_eq!(spooled.len(), 1, "{spooled:?}");
     assert_eq!(spooled[0]["r"], "check-failed");
     assert_eq!(spooled[0]["d"], digest.as_str());
+}
+
+#[test]
+fn a_busy_spool_delays_neither_the_denial_nor_the_socket_removal() {
+    let broker = Broker::start(1);
+    broker.beat();
+    // Another process holds the spool's lock for the whole test, as a slow
+    // home folder would hold the broker's write.
+    let lock_path = broker.spool.with_extension("lock");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    let _lock = Flock::lock(file, FlockArg::LockExclusiveNonblock)
+        .map_err(|(_, e)| e)
+        .unwrap();
+    broker.paused.store(true, Ordering::Release);
+    thread::sleep(Duration::from_millis(1500));
+    broker.stop_beating();
+    let command = format!("echo {}", "a".repeat(60_000));
+    let mut taken = None;
+    for _ in 0..200 {
+        let started = Instant::now();
+        let output = broker.check(1, &command).wait_with_output().unwrap();
+        if output.status.code() != Some(0) {
+            taken = Some((started.elapsed(), stderr(&output)));
+            break;
+        }
+    }
+    let (elapsed, denied) = taken.expect("the queue never filled");
+    assert!(denied.starts_with("check-failed: "), "{denied}");
+    // The write waits up to 1 s for the lock; the denial must not.
+    assert!(elapsed < Duration::from_millis(900), "{elapsed:?}");
+    let gone = Instant::now() + Duration::from_millis(900);
+    while broker.socket.exists() && Instant::now() < gone {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!broker.socket.exists(), "the socket outlived the denial");
+    broker.paused.store(false, Ordering::Release);
+    let (output, _dir) = broker.finish();
+    assert_eq!(output.status.code(), Some(1));
 }
 
 #[test]
