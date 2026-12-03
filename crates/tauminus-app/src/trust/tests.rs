@@ -60,6 +60,7 @@ impl Fixture {
             hosts: self.hosts.snapshot().await,
             snippets: self.snippets.snapshot().await,
             identities: Vec::new(),
+            ..SyncData::default()
         }
     }
 

@@ -183,6 +183,26 @@ describe("buildKeymap", () => {
   });
 });
 
+describe("owner", () => {
+  it("names the action a chord runs, and nothing for a free chord", () => {
+    const { keymap } = buildKeymap(defaultBindings("other"), { "tab.new": ["ctrl+alt+n"] });
+    expect(keymap.owner("ctrl+alt+n")).toBe("tab.new");
+    expect(keymap.owner("ctrl+shift+t")).toBeUndefined();
+    expect(keymap.owner("ctrl+shift+p")).toBe("palette.open");
+  });
+});
+
+describe("punctuation keys", () => {
+  it("names backslash, semicolon, quote and backquote by key and by code", () => {
+    expect(chordOf(event("Backslash", "\\", { ctrl: true, alt: true }))).toBe("ctrl+alt+backslash");
+    expect(chordOf(event("Semicolon", "ж", { ctrl: true, alt: true }))).toBe("ctrl+alt+semicolon");
+    expect(chordOf(event("Quote", "'", { alt: true }))).toBe("alt+quote");
+    expect(chordOf(event("Backquote", "`", { ctrl: true }))).toBe("ctrl+backquote");
+    expect(displayChord("ctrl+alt+backslash", "other")).toBe("Ctrl+Alt+\\");
+    expect(displayChord("ctrl+backquote", "other")).toBe("Ctrl+`");
+  });
+});
+
 describe("platform helpers", () => {
   it("detects macOS from the user agent", () => {
     expect(

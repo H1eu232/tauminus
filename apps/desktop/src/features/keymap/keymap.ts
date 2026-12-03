@@ -268,6 +268,10 @@ const NAMED_KEYS = new Set([
   "slash",
   "minus",
   "equal",
+  "backslash",
+  "semicolon",
+  "quote",
+  "backquote",
   ...Array.from({ length: 12 }, (_, i) => `f${i + 1}`),
 ]);
 
@@ -317,6 +321,8 @@ export interface Keymap {
   match(event: Parameters<typeof chordOf>[0]): Action | undefined;
   /** Chords bound to an action, for display in menus and the palette. */
   chords(action: string): readonly string[];
+  /** The action a normalized chord runs, if any. O(1). */
+  owner(chord: string): Action | undefined;
 }
 
 export interface KeymapProblem {
@@ -386,6 +392,7 @@ export function buildKeymap(
         return chord ? byChord.get(chord) : undefined;
       },
       chords: (action) => byAction.get(action) ?? [],
+      owner: (chord) => byChord.get(chord),
     },
     problems,
   };
@@ -422,6 +429,10 @@ const KEY_LABELS: Record<string, string> = {
   slash: "/",
   minus: "-",
   equal: "=",
+  backslash: "\\",
+  semicolon: ";",
+  quote: "'",
+  backquote: "`",
 };
 
 function validOverrides(overrides: unknown, problems: KeymapProblem[]): Bindings {
@@ -454,7 +465,7 @@ function validOverrides(overrides: unknown, problems: KeymapProblem[]): Bindings
   return valid;
 }
 
-function isAction(value: string): value is Action {
+export function isAction(value: string): value is Action {
   return (ACTIONS as readonly string[]).includes(value);
 }
 
@@ -535,5 +546,9 @@ const CODE_NAMES: Record<string, string> = {
   Slash: "slash",
   Minus: "minus",
   Equal: "equal",
+  Backslash: "backslash",
+  Semicolon: "semicolon",
+  Quote: "quote",
+  Backquote: "backquote",
   ...Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`F${i + 1}`, `f${i + 1}`])),
 };

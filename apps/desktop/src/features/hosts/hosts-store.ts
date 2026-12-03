@@ -7,12 +7,15 @@ import type {
   CloudPreview,
   GroupInput,
   HostInput,
+  HostMoveTarget,
   HostView,
   HostsClient,
   HostsView,
   ImportKind,
   ImportResult,
 } from "@/ipc/index.ts";
+
+import { type MoveOutcome, orderHosts } from "./reorder.ts";
 
 export interface HostsState {
   readonly view: HostsView;
@@ -25,7 +28,7 @@ export interface HostsState {
   readonly notice: string | undefined;
 }
 
-const EMPTY: HostsView = { groups: [], hosts: [] };
+const EMPTY: HostsView = { groups: [], hosts: [], order: [] };
 
 /** The tag that marks a production host, as the domain's `PROD_TAG` names it. */
 export const PROD_TAG = "prod";
@@ -74,9 +77,16 @@ export class HostsStore {
   #groupNames = new Map<string, string>();
   #guarded = new Map<string, boolean>();
   #hosts = new Map<string, HostView>();
+  #epoch = 0;
+  #moveQueue: Promise<unknown> = Promise.resolve();
 
   constructor(client: HostsClient) {
     this.#client = client;
+  }
+
+  /** Saved hosts in display order (saved `order` first, locale-sorted tail after). */
+  orderedHosts(): readonly HostView[] {
+    return orderHosts(this.#state.view.hosts, this.#state.view.order);
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -87,6 +97,7 @@ export class HostsStore {
   getSnapshot = (): HostsState => this.#state;
 
   async load(): Promise<void> {
+    const epoch = ++this.#epoch;
     try {
       const [view, configAliases] = await Promise.all([
         this.#client.list(),
@@ -96,8 +107,15 @@ export class HostsStore {
           return 0;
         }),
       ]);
-      this.#setView(view, { status: "ready", error: undefined, configAliases });
+      // A mutation or newer load already landed while aliases were probing;
+      // keep the newer host list and update only the alias count.
+      if (epoch !== this.#epoch) {
+        this.#set({ ...this.#state, configAliases });
+        return;
+      }
+      this.#setView(view, { status: "ready", error: undefined, configAliases }, false);
     } catch (error) {
+      if (epoch !== this.#epoch) return;
       this.#set({ ...this.#state, status: "failed", error: messageOf(error) });
     }
   }
@@ -147,6 +165,54 @@ export class HostsStore {
 
   async deleteHost(id: string): Promise<void> {
     this.#setView(await this.#client.deleteHost(id));
+  }
+
+  /**
+   * Moves saved host `id` to `target`, serialized so rapid moves apply in
+   * order. Returns the new 0-based index among saved hosts and total saved
+   * hosts when the order changed, or `undefined` on a no-op.
+   */
+  moveHost(id: string, target: HostMoveTarget): Promise<MoveOutcome | undefined> {
+    return this.#enqueueMove(async () => {
+      const fallback = this.orderedHosts().map((h) => h.id);
+      const result = await this.#client.moveHost(id, target, fallback);
+      this.#setView(result.view);
+      if (!result.moved) return undefined;
+      const updated = this.orderedHosts();
+      const index = updated.findIndex((h) => h.id === id);
+      return index < 0 ? undefined : { index, total: updated.length };
+    });
+  }
+
+  /**
+   * Moves saved host `id` one slot up (`-1`) or down (`1`), sending the
+   * direction through IPC so the backend resolves the adjacent host under the
+   * inventory lock. Returns the new 0-based index among saved hosts and total
+   * saved hosts, or `undefined` when already at the boundary or unchanged.
+   */
+  stepHost(id: string, delta: -1 | 1): Promise<MoveOutcome | undefined> {
+    return this.#enqueueMove(async () => {
+      const ordered = this.orderedHosts();
+      if (!ordered.some((h) => h.id === id)) return undefined;
+      const fallback = ordered.map((h) => h.id);
+      const target: HostMoveTarget = delta < 0 ? { kind: "stepUp" } : { kind: "stepDown" };
+      const result = await this.#client.moveHost(id, target, fallback);
+      this.#setView(result.view);
+      if (!result.moved) return undefined;
+      const updated = this.orderedHosts();
+      const index = updated.findIndex((h) => h.id === id);
+      return index < 0 ? undefined : { index, total: updated.length };
+    });
+  }
+
+  #enqueueMove<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.#moveQueue.then(task, task);
+    // Keep the queue alive even if one save fails.
+    this.#moveQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   async saveGroup(group: GroupInput): Promise<void> {
@@ -200,7 +266,8 @@ export class HostsStore {
     if (this.#state.notice !== undefined) this.#set({ ...this.#state, notice: undefined });
   }
 
-  #setView(view: HostsView, extra: Partial<HostsState> = {}): void {
+  #setView(view: HostsView, extra: Partial<HostsState> = {}, bumpEpoch = true): void {
+    if (bumpEpoch) this.#epoch += 1;
     this.#groupNames = new Map(view.groups.map((g) => [g.id, g.name]));
     this.#guarded = new Map(view.hosts.map((h) => [h.id, h.guarded]));
     this.#hosts = new Map(view.hosts.map((h) => [h.id, h]));

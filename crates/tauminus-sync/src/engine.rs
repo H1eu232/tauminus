@@ -28,11 +28,13 @@ use tauminus_app::ports::{
 use tauminus_store::interchange;
 
 use crate::doc::{Clash, Doc, Record, clashes, keep_legacy_fields, stamp_with};
-use crate::flat::{Flat, flatten, unflatten};
+use crate::flat::{Flat, HOST_ORDER_FIELD, HOST_ORDER_KEY, HOST_ORDER_RECORD, flatten, unflatten};
 use crate::identities;
 use crate::seal::SyncKey;
 use crate::stamp::Clock;
 use crate::target::{KEY, MAX_KEY_FILE, MAX_OBJECT, Target, object_name, parse_object};
+
+mod projects;
 
 /// The payload format this build writes and the newest it reads.
 const SCHEMA: u32 = 1;
@@ -84,15 +86,19 @@ pub const MIN_PASSPHRASE: usize = 12;
 const HOST_KINDS: [(&str, &str); 2] = [("groups", "group"), ("hosts", "host")];
 const SNIPPET_KINDS: [(&str, &str); 1] = [("snippets", "snippet")];
 /// The parts a sync saves and adopts one by one: the identities, the
-/// hosts, the snippets.
-const PARTS: usize = 3;
+/// hosts, the projects, the snippets.
+const PARTS: usize = 4;
 
-/// The lowest hosts version that holds `doc`'s hosts (ADR 0030): the wire's
-/// base version while no live rule has a project, the version that adds it
-/// from the first one. An older device then reads the object while it holds
-/// nothing it cannot read, and stops with a notice once it does. One pass
-/// over the live host records, O(F) for F fields.
+/// The lowest hosts version that holds the document (ADR 0030). A clear
+/// still needs the host-order version so older writers cannot delete it.
 fn hosts_wire_version(doc: &Doc) -> u32 {
+    if doc
+        .records
+        .get(HOST_ORDER_RECORD)
+        .is_some_and(Record::alive)
+    {
+        return interchange::HOSTS_WIRE_VERSION_ORDER;
+    }
     let has_project = doc
         .records
         .iter()
@@ -113,6 +119,25 @@ fn hosts_wire_version(doc: &Doc) -> u32 {
     }
 }
 
+/// An empty local order omits the field on disk, but its CRDT record must
+/// stay alive. A staged nonempty order may never have reached the disk.
+fn carry_empty_host_order(flat: &mut Flat, base: &Doc, staged: Option<&Doc>) {
+    let previously_live = base
+        .records
+        .get(HOST_ORDER_RECORD)
+        .is_some_and(Record::alive);
+    let staged_empty = staged
+        .and_then(|d| d.records.get(HOST_ORDER_RECORD))
+        .filter(|r| r.alive())
+        .and_then(|r| r.fields.get(HOST_ORDER_FIELD))
+        .is_some_and(|cell| matches!(&cell.value, Value::Array(ids) if ids.is_empty()));
+    if previously_live || staged_empty {
+        flat.entry(HOST_ORDER_RECORD.to_owned()).or_insert_with(|| {
+            BTreeMap::from([(HOST_ORDER_FIELD.to_owned(), Value::Array(Vec::new()))])
+        });
+    }
+}
+
 /// What one object holds, as written: borrowed, so the doc is not copied.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -126,6 +151,8 @@ struct PayloadOut<'a> {
     /// When it was written, in wall-clock milliseconds.
     written: u64,
     doc: &'a Doc,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    documents: Option<projects::DocumentsOut<'a>>,
     clashes: &'a [Clash],
 }
 
@@ -139,6 +166,7 @@ impl<'a> PayloadOut<'a> {
             seq: state.seq,
             written: now,
             doc: &state.doc,
+            documents: projects::DocumentsOut::of(&state.projects),
             clashes: &state.untold,
         }
     }
@@ -152,6 +180,8 @@ struct Payload {
     #[serde(default)]
     written: u64,
     doc: Doc,
+    #[serde(default)]
+    documents: projects::DocumentsIn,
     /// Clashes this device settled in the sync that wrote this object,
     /// so the device whose value lost is told too.
     #[serde(default)]
@@ -172,6 +202,10 @@ struct State {
     /// (`.doc` beside this one), read only when a sync merges.
     #[serde(skip)]
     doc: Doc,
+    #[serde(skip)]
+    projects: Doc,
+    #[serde(default)]
+    project_sync: projects::Metadata,
     /// Whether the target has this device's part of `doc`: false between
     /// a sync that saved edits of its own here and the publish after it.
     #[serde(default = "yes")]
@@ -227,6 +261,7 @@ impl State {
             && self.published
             && !self.staged
             && self.reread.is_empty()
+            && self.project_sync.retry.is_empty()
             && self.untold.is_empty()
             && self
                 .echo_due
@@ -248,6 +283,8 @@ impl State {
             seq: 0,
             seen: BTreeMap::new(),
             doc: Doc::default(),
+            projects: Doc::default(),
+            project_sync: projects::Metadata::default(),
             published: true,
             fingerprint: String::new(),
             failed: BTreeMap::new(),
@@ -269,6 +306,8 @@ struct Pending {
     state: State,
     /// The merged state, as this device saves it.
     base: Doc,
+    projects: Option<Doc>,
+    project_sync: projects::Metadata,
     /// The clashes this sync settled, for the object it writes.
     clashes: Vec<Clash>,
     /// This device's newest object on the target.
@@ -458,6 +497,7 @@ struct Encoded {
     hosts: Vec<u8>,
     snippets: Vec<u8>,
     identities: zeroize::Zeroizing<Vec<u8>>,
+    projects: Vec<u8>,
 }
 
 impl Encoded {
@@ -468,6 +508,11 @@ impl Encoded {
             hosts: interchange::hosts_to_json(&data.hosts).map_err(invalid)?,
             snippets: interchange::snippets_to_json(&data.snippets).map_err(invalid)?,
             identities: identities::to_json(&data.identities).map_err(invalid)?,
+            projects: if data.projects_unavailable || data.projects.synced().next().is_none() {
+                Vec::new()
+            } else {
+                interchange::projects_to_json(&data.projects).map_err(invalid)?
+            },
         })
     }
 
@@ -480,6 +525,8 @@ impl Encoded {
         hash.update(&self.snippets);
         hash.update([0]);
         hash.update(&*self.identities);
+        hash.update([0]);
+        hash.update(&self.projects);
         hash.finalize()
             .iter()
             .fold(String::with_capacity(64), |mut hex, b| {
@@ -490,14 +537,16 @@ impl Encoded {
 
     /// Their flat records. O(H + S).
     fn flat(&self) -> Result<Flat, SyncError> {
-        let parse = |bytes: &[u8]| {
-            serde_json::from_slice::<Value>(bytes).map_err(|e| SyncError::Invalid(e.to_string()))
-        };
-        let mut flat = flatten(&parse(&self.hosts)?, &HOST_KINDS);
-        flat.extend(flatten(&parse(&self.snippets)?, &SNIPPET_KINDS));
-        flat.extend(flatten(&parse(&self.identities)?, &identities::KINDS));
+        let mut flat = json_flat(&self.hosts, &HOST_KINDS)?;
+        flat.extend(json_flat(&self.snippets, &SNIPPET_KINDS)?);
+        flat.extend(json_flat(&self.identities, &identities::KINDS)?);
         Ok(flat)
     }
+}
+
+fn json_flat(bytes: &[u8], kinds: &[(&str, &str)]) -> Result<Flat, SyncError> {
+    let file = serde_json::from_slice(bytes).map_err(|e| SyncError::Invalid(e.to_string()))?;
+    Ok(flatten(&file, kinds))
 }
 
 /// The lists a doc holds, repaired where the merge broke them.
@@ -506,6 +555,13 @@ impl Encoded {
 /// as every device does: the union of two devices' tags can pass 32.
 fn cut_to_limits(lists: &mut Map<String, Value>) -> Vec<String> {
     let mut cut = Vec::new();
+    let max = tauminus_domain::MAX_HOSTS;
+    if let Some(Value::Array(order)) = lists.get_mut(HOST_ORDER_KEY)
+        && order.len() > max
+    {
+        order.truncate(max);
+        cut.push(format!("Host order: kept the first {max} entries"));
+    }
     for list in ["groups", "hosts"] {
         for record in lists
             .get_mut(list)
@@ -582,15 +638,68 @@ fn lists_of(doc: &Doc) -> Result<(SyncData, Vec<tauminus_domain::Repair>, Vec<St
             hosts,
             snippets,
             identities,
+            ..SyncData::default()
         },
         repairs,
         cut,
     ))
 }
 
+struct LegacyMerge {
+    base: Doc,
+    data: SyncData,
+    repairs: Vec<tauminus_domain::Repair>,
+    found: Vec<Clash>,
+    edited: bool,
+}
+
+fn merge_legacy(
+    state: &mut State,
+    theirs: &Doc,
+    encoded: &Encoded,
+    staged: Option<&Doc>,
+    now: u64,
+    notices: &mut Vec<String>,
+) -> Result<LegacyMerge, SyncError> {
+    let mut flat = encoded.flat()?;
+    let stamp_base = if state.joined { &state.doc } else { theirs };
+    keep_legacy_fields(&mut flat, stamp_base);
+    carry_empty_host_order(&mut flat, &state.doc, staged);
+    let (merged, found, edited) = join_docs(
+        JoinInput {
+            base: &state.doc,
+            theirs,
+            flat: &flat,
+            staged,
+            first: !state.joined,
+        },
+        &state.device,
+        &mut state.clock,
+        now,
+        notices,
+    );
+    let (data, repairs, cut) = lists_of(&merged)?;
+    notices.extend(cut);
+    // Changes made by legacy list validation and repair also travel to peers.
+    let mut saved = Encoded::of(&data)?.flat()?;
+    keep_legacy_fields(&mut saved, &merged);
+    carry_empty_host_order(&mut saved, &merged, None);
+    let (base, normalized) = stamp_with(merged, None, &saved, &mut state.clock, now, true);
+    Ok(LegacyMerge {
+        base,
+        data,
+        repairs,
+        found,
+        edited: edited || !normalized.is_empty(),
+    })
+}
+
 /// A record's name for the user: a host's label, else its name, else its
 /// id.
 fn record_name(doc: &Doc, key: &str) -> String {
+    if key == HOST_ORDER_RECORD {
+        return "Host order".to_owned();
+    }
     let values = doc.records.get(key).map(Record::values);
     values
         .as_ref()
@@ -643,6 +752,27 @@ impl Inner {
                 .map_err(|e| SyncError::Invalid(format!("the sync state: {e}"))),
             None => Ok(None),
         }
+    }
+
+    fn load_legacy(
+        &self,
+        state: &mut State,
+        on_disk: bool,
+    ) -> Result<(Option<Doc>, bool), SyncError> {
+        if !on_disk {
+            return Ok((None, false));
+        }
+        let base = self.load_doc(&self.doc_path(), "doc")?;
+        let lost_base = base.is_none() && state.joined;
+        // A backup that kept only the state header joins again as a first sync.
+        state.joined &= !lost_base;
+        state.doc = base.unwrap_or_default();
+        let staged = if state.staged {
+            self.load_doc(&self.staged_path(), "staged")?
+        } else {
+            None
+        };
+        Ok((staged, lost_base))
     }
 
     /// A local state file's plaintext, `None` when it is missing or does
@@ -767,6 +897,7 @@ impl Inner {
         if forged.is_empty()
             && own_seq == state.seq
             && state.idle(now)
+            && state.project_sync.enabled != local.projects_unavailable
             && encoded.print() == state.fingerprint
             && nothing_new(&state, &names, now)
         {
@@ -778,27 +909,14 @@ impl Inner {
                 notices: Vec::new(),
             });
         }
-        // A state that was not on disk has no files beside it either: any
-        // there are another state's.
-        let mut lost_base = false;
-        if on_disk {
-            match self.load_doc(&self.doc_path(), "doc")? {
-                Some(doc) => state.doc = doc,
-                // The base went (a backup that kept one file): this device
-                // joins again, as a first sync, taking the target's values.
-                None if state.joined => {
-                    state.joined = false;
-                    lost_base = true;
-                }
-                None => {}
-            }
-        }
-        let staged = if on_disk && state.staged {
-            self.load_doc(&self.staged_path(), "staged")?
-        } else {
-            None
-        };
-        let mut read = self.read_others(&state, &names, now)?;
+        let (staged, lost_base) = self.load_legacy(&mut state, on_disk)?;
+        let files = self.load_project_docs(on_disk, !local.projects_unavailable)?;
+        let mut read = self.read_others(
+            &state,
+            &names,
+            now,
+            !local.projects_unavailable && (!state.project_sync.enabled || files.base.is_none()),
+        )?;
         let mut notices = std::mem::take(&mut read.notices);
         if lost_base {
             notices.push(
@@ -806,64 +924,62 @@ impl Inner {
                     .into(),
             );
         }
-        let (merged, found, edited) = join_docs(
+        let LegacyMerge {
+            base,
+            mut data,
+            repairs,
+            mut found,
+            edited,
+        } = merge_legacy(
             &mut state,
-            &read,
+            &read.theirs,
             &encoded,
             staged.as_ref(),
             now,
             &mut notices,
         )?;
-        drop(staged);
-        let (data, repairs, cut) = lists_of(&merged)?;
-        notices.extend(cut);
-        let saved = Encoded::of(&data)?;
-        // The base is the merged state as saved here: a value the checks
-        // normalized, or a repair, is a change of this device's, stamped
-        // so the others take it too.
-        let mut saved_flat = saved.flat()?;
-        keep_legacy_fields(&mut saved_flat, &merged);
-        let (base, normalized) = stamp_with(merged, None, &saved_flat, &mut state.clock, now, true);
-        let changed = base != state.doc;
-        // An edit of this device's goes out now. A base only the others
-        // changed goes out too, a little later: an object holding what was
-        // deleted or replaced since would keep it on the target.
-        let own = edited || !normalized.is_empty() || !found.is_empty();
-        let echo_set = !own && changed && state.echo_due.is_none();
-        if echo_set {
-            state.echo_due = Some(now.saturating_add(ECHO_DELAY_MS));
-        }
+        data.projects_unavailable = local.projects_unavailable;
+        data.projects = local.projects;
+        let projects = self.prepare_projects(
+            &mut state,
+            &mut read,
+            &encoded.projects,
+            files,
+            &mut data,
+            now,
+        )?;
+        notices.extend(projects.notices);
+        found.extend(projects.clashes);
+        let own = edited || projects.edited || !found.is_empty();
         let told = with_untold(&state.untold, found.into_iter().map(masked).collect());
-        let mut shown_clashes: Vec<SyncClash> = told.iter().map(|c| sync_clash(&base, c)).collect();
-        shown_clashes.extend(read.told.iter().map(|c| sync_clash(&base, c)));
-        // Kept ahead of the lists: a sync stopped after saving them reads
-        // their values as this merge's. A base unchanged needs none.
-        if changed {
-            self.save_local(&self.staged_path(), "staged", &base)?;
-            state.staged = true;
-        }
-        // Owed from now: a base saved without the header after it still
-        // publishes.
-        if own {
-            state.published = false;
-        }
-        self.save_local(&self.state_path, "state", &state)?;
-        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(Pending {
+        let show = |clash: &Clash| {
+            let doc = if projects::is_record(&clash.record) {
+                projects.doc.as_ref().unwrap_or(&state.projects)
+            } else {
+                &base
+            };
+            sync_clash(doc, clash)
+        };
+        let shown_clashes = told.iter().chain(&read.told).map(show).collect();
+        let pending = Pending {
             state,
             base,
+            projects: projects.doc,
+            project_sync: projects.metadata,
             clashes: told,
             own_seq,
             own,
             seen: read.seen,
             failed: read.failed,
             read_from: read.from,
-            echo_set,
+            echo_set: false,
             offered: identity_records(read.theirs),
             reread: BTreeSet::new(),
             forged,
-            fingerprint: saved.print(),
+            fingerprint: Encoded::of(&data)?.print(),
             adopted: BTreeSet::new(),
-        });
+        };
+        self.stage(pending, now)?;
         Ok(Merged {
             data,
             repairs,
@@ -872,13 +988,52 @@ impl Inner {
         })
     }
 
+    fn stage(&self, mut pending: Pending, now: u64) -> Result<(), SyncError> {
+        let legacy_changed = pending.base != pending.state.doc;
+        let project_changed = pending
+            .projects
+            .as_ref()
+            .is_some_and(|doc| *doc != pending.state.projects);
+        // A base changed only by the other devices goes out after edits settle.
+        pending.echo_set =
+            !pending.own && (legacy_changed || project_changed) && pending.state.echo_due.is_none();
+        if pending.echo_set {
+            pending.state.echo_due = Some(now.saturating_add(ECHO_DELAY_MS));
+        }
+        // Keep incoming stamps ahead of the list saves so a restart can recover them.
+        if legacy_changed {
+            self.save_local(&self.staged_path(), "staged", &pending.base)?;
+            pending.state.staged = true;
+        }
+        // A base saved without the header after it remains owed a publish.
+        if pending.own {
+            pending.state.published = false;
+        }
+        self.save_local(&self.state_path, "state", &pending.state)?;
+        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(pending);
+        Ok(())
+    }
+
     /// Each other device's newest readable object, joined; what they told
     /// this device it lost; and what the user should know.
-    fn read_others(&self, state: &State, names: &[String], now: u64) -> Result<Read, SyncError> {
+    fn read_others(
+        &self,
+        state: &State,
+        names: &[String],
+        now: u64,
+        reread_projects: bool,
+    ) -> Result<Read, SyncError> {
         let mut objects = others_objects(&state.device, names);
         let mut read = Read {
             seen: state.seen.clone(),
             failed: still_listed(&state.failed, &objects),
+            newer_projects: state
+                .project_sync
+                .newer
+                .iter()
+                .filter(|d| objects.contains_key(*d))
+                .cloned()
+                .collect(),
             ..Read::default()
         };
         // Told once, then forgotten: its objects, should they return, are
@@ -903,7 +1058,8 @@ impl Inner {
             let (mut failed, mut last_error) = (0, None);
             for (seq, name) in list.iter() {
                 // Read before: what it held is in the base already.
-                if seen == Some(*seq) && !state.reread.contains(device) {
+                let legacy = seen != Some(*seq) || state.reread.contains(device);
+                if !legacy && !reread_projects && !state.project_sync.retry.contains(device) {
                     break;
                 }
                 // An older object than one read before is a rollback.
@@ -935,24 +1091,8 @@ impl Inner {
                         ));
                         break;
                     }
-                    // Read again for what was declined: what it told was
-                    // shown the first time.
-                    Ok(payload) if seen == Some(*seq) => {
-                        read.theirs.merge(&payload.doc);
-                        read.from.insert(device.clone());
-                        break;
-                    }
                     Ok(payload) => {
-                        read.theirs.merge(&payload.doc);
-                        read.told.extend(
-                            payload
-                                .clashes
-                                .into_iter()
-                                .filter(|c| c.loser == state.device)
-                                .take(MAX_CLASHES),
-                        );
-                        read.seen.insert(device.clone(), *seq);
-                        read.from.insert(device.clone());
+                        read.accept(payload, device, &state.device, legacy);
                         break;
                     }
                     Err(newer @ SyncError::Newer(_)) => return Err(newer),
@@ -1026,10 +1166,14 @@ impl Inner {
                 header.schema, header.hosts_version
             )));
         }
-        let payload: Payload = serde_json::from_slice(&plain).map_err(invalid)?;
+        let mut payload: Payload = serde_json::from_slice(&plain).map_err(invalid)?;
         if payload.device != device || payload.seq != seq {
             return Err(SyncError::Sealed(format!("{name} names another object")));
         }
+        payload
+            .doc
+            .records
+            .retain(|key, _| !projects::is_record(key));
         Ok(payload)
     }
 
@@ -1082,7 +1226,13 @@ impl Inner {
         }
         pending.reread.extend(pending.read_from.iter().cloned());
         // Nothing of theirs taken: no echo of it to write.
-        if pending.echo_set && pending.base == pending.state.doc {
+        if pending.echo_set
+            && pending.base == pending.state.doc
+            && pending
+                .projects
+                .as_ref()
+                .is_none_or(|doc| *doc == pending.state.projects)
+        {
             pending.state.echo_due = None;
         }
     }
@@ -1095,13 +1245,21 @@ impl Inner {
             return Ok(());
         };
         let (name, kinds): (&'static str, &[&str]) = match part {
-            SyncPart::Hosts => ("hosts", &["group:", "host:"]),
+            SyncPart::Hosts => ("hosts", &["group:", "host:", "order:"]),
+            SyncPart::Projects => ("projects", &[]),
             SyncPart::Snippets => ("snippets", &["snippet:"]),
             SyncPart::Identities => ("identities", &["identity:"]),
         };
         let of_part = |key: &String| kinds.iter().any(|k| key.starts_with(k));
         pending.adopted.insert(name);
         let whole = pending.adopted.len() == PARTS;
+        if part == SyncPart::Projects
+            && let Some(projects) = &pending.projects
+            && (*projects != pending.state.projects || !self.projects_path("doc").is_file())
+        {
+            self.save_local(&self.projects_path("doc"), "projects.doc", projects)?;
+            pending.state.projects.clone_from(projects);
+        }
         // Compared in place, O(R), no copy.
         let mut doc_changed = !pending
             .state
@@ -1137,6 +1295,7 @@ impl Inner {
             pending.state.failed.clone_from(&pending.failed);
             pending.state.fingerprint.clone_from(&pending.fingerprint);
             pending.state.joined = true;
+            pending.state.project_sync = std::mem::take(&mut pending.project_sync);
             pending.state.staged = false;
             // Those owed a read that this sync could not do stay owed.
             let mut reread = std::mem::take(&mut pending.reread);
@@ -1158,6 +1317,9 @@ impl Inner {
         self.save_local(&self.state_path, "state", &pending.state)?;
         if whole {
             let _ = std::fs::remove_file(self.staged_path());
+            if pending.projects.is_some() {
+                let _ = std::fs::remove_file(self.projects_path("staged"));
+            }
         }
         Ok(())
     }
@@ -1345,6 +1507,9 @@ fn take_theirs(
 #[derive(Default)]
 struct Read {
     theirs: Doc,
+    projects: Doc,
+    project_sources: BTreeSet<String>,
+    newer_projects: BTreeSet<String>,
     told: Vec<Clash>,
     notices: Vec<String>,
     seen: BTreeMap<String, u64>,
@@ -1353,37 +1518,60 @@ struct Read {
     from: BTreeSet<String>,
 }
 
+impl Read {
+    fn accept(&mut self, payload: Payload, device: &str, me: &str, legacy: bool) {
+        if legacy {
+            self.theirs.merge(&payload.doc);
+        }
+        self.merge_projects(device, payload.documents);
+        // What a repeated read told was shown on its first read.
+        if self.seen.insert(device.to_owned(), payload.seq) != Some(payload.seq) {
+            self.told.extend(
+                payload
+                    .clashes
+                    .into_iter()
+                    .filter(|c| c.loser == me)
+                    .take(MAX_CLASHES),
+            );
+        }
+        self.from.insert(device.to_owned());
+    }
+}
+
+#[derive(Clone, Copy)]
+struct JoinInput<'a> {
+    base: &'a Doc,
+    theirs: &'a Doc,
+    flat: &'a Flat,
+    staged: Option<&'a Doc>,
+    first: bool,
+}
+
 /// This device's lists stamped against its base, joined with what the
 /// others hold: the merged doc, and the clashes this device's changes
 /// met. A first sync joins what the target holds: a value both have keeps
 /// the target's stamp, and a record only the target has is not taken for
 /// one deleted here. O(n log n) for n fields.
 fn join_docs(
-    state: &mut State,
-    read: &Read,
-    encoded: &Encoded,
-    staged: Option<&Doc>,
+    input: JoinInput<'_>,
+    device: &str,
+    clock: &mut Clock,
     now: u64,
     notices: &mut Vec<String>,
-) -> Result<(Doc, Vec<Clash>, bool), SyncError> {
-    let first = !state.joined;
-    let base = if first {
-        read.theirs.clone()
-    } else {
-        state.doc.clone()
-    };
-    let mut flat = encoded.flat()?;
-    keep_legacy_fields(&mut flat, &base);
-    let (mut mine, mut changed) = stamp_with(base, staged, &flat, &mut state.clock, now, !first);
+) -> (Doc, Vec<Clash>, bool) {
+    let JoinInput {
+        base,
+        theirs,
+        flat,
+        staged,
+        first,
+    } = input;
+    let original = base;
+    let base = if first { theirs.clone() } else { base.clone() };
+    let (mut mine, mut changed) = stamp_with(base, staged, flat, clock, now, !first);
     let mut found = Vec::new();
     if first {
-        take_theirs(
-            &read.theirs,
-            &mut mine,
-            &mut changed,
-            &state.device,
-            &mut found,
-        );
+        take_theirs(theirs, &mut mine, &mut changed, device, &mut found);
     }
     // What clashes need of this device's side: the records it changed.
     // Each record once: `changed` holds it once per field. O(c + r·s).
@@ -1396,10 +1584,10 @@ fn join_docs(
             .collect(),
     };
     let mut merged = mine;
-    merged.merge(&read.theirs);
+    merged.merge(theirs);
     if first {
         // What a first sync cut short already took in.
-        merged.merge(&state.doc);
+        merged.merge(original);
     }
     // What was deleted leaves the target in time.
     merged.expire(now, TOMBSTONE_MS);
@@ -1410,19 +1598,19 @@ fn join_docs(
                 short(&latest.device)
             ));
         } else {
-            state.clock.observe(latest);
+            clock.observe(latest);
         }
     }
     found.extend(clashes(
-        &state.device,
-        &state.doc,
+        device,
+        original,
         &local_changed,
-        &read.theirs,
+        theirs,
         &merged,
         &changed,
     ));
     drop(local_changed);
-    Ok((merged, found, !changed.is_empty()))
+    (merged, found, !changed.is_empty())
 }
 
 /// Clashes from a sync that never got out, with this one's after them,
@@ -1515,8 +1703,8 @@ fn secret(clash: &Clash) -> bool {
         && identities::SECRET_FIELDS.contains(&clash.field.as_str())
 }
 
-/// `clash` with a secret's values replaced: it is kept here and written
-/// for the others, who need only know it happened.
+/// Keeps pending wire clashes small and hides secret values.
+/// Other devices only need to know what clashed.
 fn masked(mut clash: Clash) -> Clash {
     if secret(&clash) {
         for value in [&mut clash.kept, &mut clash.lost] {
@@ -1524,8 +1712,20 @@ fn masked(mut clash: Clash) -> Clash {
                 *value = Value::from("(secret)");
             }
         }
+    } else if clash.record == HOST_ORDER_RECORD {
+        for value in [&mut clash.kept, &mut clash.lost] {
+            if let Some(order) = order_count(value) {
+                *value = Value::from(order);
+            }
+        }
     }
     clash
+}
+
+fn order_count(value: &Value) -> Option<String> {
+    let count = value.as_array()?.len();
+    let noun = if count == 1 { "host" } else { "hosts" };
+    Some(format!("{count} {noun}"))
 }
 
 fn sync_clash(doc: &Doc, clash: &Clash) -> SyncClash {
@@ -1534,6 +1734,10 @@ fn sync_clash(doc: &Doc, clash: &Clash) -> SyncClash {
     let shown = |value: &Value| {
         if secret && !value.is_null() {
             "(secret)".to_owned()
+        } else if clash.record == HOST_ORDER_RECORD
+            && let Some(order) = order_count(value)
+        {
+            order
         } else {
             shown(value)
         }

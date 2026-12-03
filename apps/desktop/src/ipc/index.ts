@@ -37,6 +37,8 @@ export {
   type GuardSpec,
   type GuardVerdict,
   type HostInput,
+  type HostMoveResult,
+  type HostMoveTarget,
   type HostView,
   type HostsClient,
   type HostsView,
@@ -111,6 +113,8 @@ export {
   type ProblemView,
   type ProjectAddInput,
   type ProjectCheck,
+  type ProjectMoveResult,
+  type ProjectMoveTarget,
   type ProjectOriginView,
   type ProjectView,
   type ProjectsClient,
@@ -258,7 +262,7 @@ export async function hostLinksClient(): Promise<HostLinkClient> {
 /** The hosts client for this build; the `e2e` build keeps hosts in memory. */
 export async function hostsClient(): Promise<HostsClient> {
   if (import.meta.env.MODE === "e2e") {
-    return (await import("./fake-hosts.ts")).fakeHosts();
+    return (await import("./fake-hosts.ts")).fakeHosts(globalThis.sessionStorage);
   }
   return (await import("./hosts.ts")).tauriHosts;
 }

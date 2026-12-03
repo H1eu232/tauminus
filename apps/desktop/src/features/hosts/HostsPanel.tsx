@@ -39,6 +39,7 @@ import {
 import { type MenuEntry, Menu, useMenu } from "@/design/Menu.tsx";
 import { paneIds } from "@/features/workspace/layout.ts";
 import { tabActions } from "@/features/workspace/TabActions.tsx";
+import { useKeymap } from "@/app/use-keymap.ts";
 import { HOME_PROJECT } from "@/features/workspace/workspace.ts";
 import type {
   HostView,
@@ -64,6 +65,7 @@ import {
   ProjectRowMenu,
   RemoveProjectDialog,
 } from "./ProjectRowMenu.tsx";
+import { orderHosts } from "./reorder.ts";
 import { searchHosts } from "./search.ts";
 
 export { THIS_COMPUTER };
@@ -106,6 +108,7 @@ export function HostsPanel({
 }: HostsPanelProps) {
   const store = shell.hosts;
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const keymap = useKeymap(shell);
   const projects = useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
   const { tabs, activeTabId } = useSyncExternalStore(
     shell.workspace.subscribe,
@@ -123,16 +126,17 @@ export function HostsPanel({
   const deferred = useDeferredValue(query);
   // Clearing the search shows every host at once, so a reveal finds its row.
   const deferredQuery = query.trim() ? deferred : "";
-  const { hosts: saved } = state.view;
+  const { hosts: saved, order: hostOrder } = state.view;
+  const canReorder = query.trim() === "";
 
-  // Search narrows the hosts, best match first; without one they go by name.
-  // O(H log H) per change of hosts or query.
+  // Search narrows the hosts, best match first; without one they follow saved order.
+  // O(H) without search, O(H log H) with search.
   const matches = useMemo(
     () =>
       deferredQuery.trim()
         ? searchHosts(saved, deferredQuery, store.groupName).map((m) => m.host)
-        : saved.toSorted((a, b) => a.label.localeCompare(b.label)),
-    [saved, deferredQuery, store],
+        : orderHosts(saved, hostOrder),
+    [saved, hostOrder, deferredQuery, store],
   );
   // Each tab goes where the shell places it (rule H1), the place a
   // project's selection follows too. O(panes).
@@ -461,12 +465,50 @@ export function HostsPanel({
         renderTabMenu={(id, props, rename) => {
           const tab = tabs.find((entry) => entry.id === id);
           return (
-            tab && <Menu {...props} items={tabActions(shell, tab, id === maximized, rename)} />
+            tab && (
+              <Menu {...props} items={tabActions(shell, keymap, tab, id === maximized, rename)} />
+            )
           );
         }}
         onRenameTab={(id, name, unchanged) => {
           if (!unchanged) shell.workspace.renameTab(id, name);
         }}
+        onMoveHost={
+          canReorder
+            ? (id, target) =>
+                store.moveHost(id, target).catch((error: unknown) => {
+                  store.notify(`Could not save host order: ${messageOf(error)}`);
+                  return undefined;
+                })
+            : undefined
+        }
+        onStepHost={
+          canReorder
+            ? (id, delta) =>
+                store.stepHost(id, delta).catch((error: unknown) => {
+                  store.notify(`Could not save host order: ${messageOf(error)}`);
+                  return undefined;
+                })
+            : undefined
+        }
+        onMoveProject={
+          canReorder
+            ? (id, targetId, after) =>
+                shell.projects.moveRelative(id, targetId, after).catch((error: unknown) => {
+                  store.notify(`Could not save project order: ${messageOf(error)}`);
+                  return undefined;
+                })
+            : undefined
+        }
+        onStepProject={
+          canReorder
+            ? (id, delta) =>
+                shell.projects.step(id, delta).catch((error: unknown) => {
+                  store.notify(`Could not save project order: ${messageOf(error)}`);
+                  return undefined;
+                })
+            : undefined
+        }
       />
       {empty && !query.trim() && (
         <div className="px-1.5 pb-2">

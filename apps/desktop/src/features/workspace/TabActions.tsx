@@ -6,7 +6,7 @@ import { useRef, useState } from "react";
 import { cx } from "@/design/cx.ts";
 import { Close, Info, Maximize, Pencil, Restore, Share } from "@/design/icons.tsx";
 import type { MenuEntry } from "@/design/Menu.tsx";
-import { displayChord } from "@/features/keymap/keymap.ts";
+import { type Action, type Keymap, displayChord } from "@/features/keymap/keymap.ts";
 import type { AppShell } from "@/app/shell.ts";
 
 import { MAX_TAB_NAME_BYTES, type Tab } from "./workspace.ts";
@@ -20,13 +20,14 @@ const withHint = (hint: string | undefined) => (hint ? { hint } : {});
 
 export function tabActions(
   shell: AppShell,
+  keymap: Keymap,
   tab: Tab,
   maximized: boolean,
   onRename: () => void,
 ): MenuEntry[] {
   const split = tab.root.kind === "split";
-  const chord = (action: Parameters<typeof shell.keymap.chords>[0]) => {
-    const first = shell.keymap.chords(action)[0];
+  const chord = (action: Action) => {
+    const first = keymap.chords(action)[0];
     return first ? displayChord(first, shell.platform) : undefined;
   };
   const showFirst = (then: () => void) => () => {

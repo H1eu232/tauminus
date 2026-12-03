@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
 
 use tauminus_domain::{
-    EnvVar, ForwardError, ForwardId, ForwardRule, Group, GroupId, Hop, Host, HostId, HostName,
-    HostsError, IdentityAgent, IdentityId, Inventory, Label, MAX_GROUP_DEPTH, MAX_GROUPS,
-    MAX_HOSTS, Policy, PolicyRevision, Route, Settings, SnippetId, SshTarget, TelnetTarget,
-    TriggerSetId, UserName, env_list,
+    EnvVar, ForwardError, ForwardId, ForwardRule, Group, GroupId, Hop, Host, HostId,
+    HostMoveTarget, HostName, HostsError, IdentityAgent, IdentityId, Inventory, Label,
+    MAX_GROUP_DEPTH, MAX_GROUPS, MAX_HOSTS, Policy, PolicyRevision, Route, Settings, SnippetId,
+    SshTarget, TelnetTarget, TriggerSetId, UserName, env_list,
 };
 use thiserror::Error;
 use tokio::sync::{Mutex, watch};
@@ -339,9 +339,50 @@ impl HostBook {
         &self,
         change: impl FnOnce(&mut Inventory) -> Result<(), HostsError>,
     ) -> Result<(Inventory, Inventory), HostBookError> {
+        self.edit_when(|inventory| change(inventory).map(|()| true))
+            .await
+    }
+
+    /// Moves a host relative to an anchor in the current inventory. An
+    /// unchanged order leaves the saved file and revision alone.
+    pub async fn move_host(
+        &self,
+        id: &HostId,
+        target: &HostMoveTarget,
+    ) -> Result<Inventory, HostBookError> {
+        Ok(self
+            .move_host_with_fallback(id, target.clone(), &[])
+            .await?
+            .0)
+    }
+
+    /// Moves a host using the display's fallback order under the inventory lock,
+    /// returning the resulting inventory and whether the order actually changed.
+    pub async fn move_host_with_fallback(
+        &self,
+        id: &HostId,
+        target: HostMoveTarget,
+        fallback: &[HostId],
+    ) -> Result<(Inventory, bool), HostBookError> {
+        let mut moved = false;
+        let (_, after) = self
+            .edit_when(|inventory| {
+                moved = inventory.move_host_with_fallback(id, target, fallback);
+                Ok(moved)
+            })
+            .await?;
+        Ok((after, moved))
+    }
+
+    async fn edit_when(
+        &self,
+        change: impl FnOnce(&mut Inventory) -> Result<bool, HostsError>,
+    ) -> Result<(Inventory, Inventory), HostBookError> {
         let mut current = self.inventory.lock().await;
         let mut next = current.clone();
-        change(&mut next)?;
+        if !change(&mut next)? {
+            return Ok((current.clone(), next));
+        }
         next.carry_policy_revisions(&current)?;
         let version = match self.store.save(&next, self.version()).await {
             Ok(version) => version,

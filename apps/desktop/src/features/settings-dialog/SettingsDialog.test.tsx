@@ -139,7 +139,7 @@ describe("SettingsDialog structure", () => {
 });
 
 describe("one instance", () => {
-  it("opens from every entry point into a single dialog, and Ctrl+comma opens it", async () => {
+  it("opens from every entry point into a single dialog", async () => {
     const controller = new SettingsController();
     await render(<SettingsMount controller={controller} client={fakeSettings()} hosts={HOSTS} />);
     expect(dialogs()).toBe(0);
@@ -149,22 +149,15 @@ describe("one instance", () => {
     await expect.poll(dialogs).toBe(1);
     controller.close();
     await expect.poll(dialogs).toBe(0);
-    await userEvent.keyboard("{Control>},{/Control}");
+    controller.open();
+    controller.open();
     await expect.poll(dialogs).toBe(1);
-    // A second press while it is open does not stack another.
-    await userEvent.keyboard("{Control>},{/Control}");
-    expect(dialogs()).toBe(1);
   });
 
   it("moves an open dialog to the group it is asked for", async () => {
     const controller = new SettingsController();
     const screen = await render(
-      <SettingsMount
-        controller={controller}
-        client={fakeSettings()}
-        hosts={HOSTS}
-        shortcut={false}
-      />,
+      <SettingsMount controller={controller} client={fakeSettings()} hosts={HOSTS} />,
     );
     controller.open();
     await expect.element(screen.getByRole("heading", { name: "Appearance" })).toBeVisible();

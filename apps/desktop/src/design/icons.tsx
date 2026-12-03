@@ -9,6 +9,8 @@
 
 import {
   AppleLogo as PhAppleLogo,
+  AppWindow as PhAppWindow,
+  ArrowCounterClockwise as PhArrowCounterClockwise,
   ArrowLeft as PhArrowLeft,
   ArrowsIn as PhArrowsIn,
   ArrowsOut as PhArrowsOut,
@@ -66,6 +68,8 @@ function adapt(Glyph: PhosphorIcon): (props: IconProps) => React.JSX.Element {
 
 export const ArrowLeft = adapt(PhArrowLeft);
 export const Refresh = adapt(PhArrowsClockwise);
+export const Undo = adapt(PhArrowCounterClockwise);
+export const AppMark = adapt(PhAppWindow);
 export const ChevronDown = adapt(PhCaretDown);
 export const ChevronRight = adapt(PhCaretRight);
 export const Check = adapt(PhCheck);

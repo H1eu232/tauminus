@@ -9,6 +9,8 @@ import {
   type ProblemView,
   type ProjectAddInput,
   type ProjectCheck,
+  type ProjectMoveResult,
+  type ProjectMoveTargetSpec as ProjectMoveTarget,
   type ProjectOriginView,
   type ProjectView,
   commands,
@@ -23,6 +25,8 @@ export type {
   ProblemView,
   ProjectAddInput,
   ProjectCheck,
+  ProjectMoveResult,
+  ProjectMoveTarget,
   ProjectOriginView,
   ProjectView,
 };
@@ -49,6 +53,8 @@ export interface ProjectsClient {
   remove(id: string): Promise<ProjectView[]>;
   /** To `position` among the projects of its own host. */
   move(id: string, position: number): Promise<ProjectView[]>;
+  /** Relative to a sibling anchor or direction on its own host, resolved under the backend lock. */
+  moveRelative(id: string, target: ProjectMoveTarget): Promise<ProjectMoveResult>;
   /** Whether the folder works now (or why not), and its Git root and branch. */
   check(id: string): Promise<ProjectCheck>;
 }
@@ -79,5 +85,6 @@ export const tauriProjects: ProjectsClient = {
   setPath: (id, path) => unwrap(commands.projectSetPath(id, path)),
   remove: (id) => unwrap(commands.projectRemove(id)),
   move: (id, position) => unwrap(commands.projectMove(id, position)),
+  moveRelative: (id, target) => unwrap(commands.projectMoveRelative(id, target)),
   check: (id) => unwrap(commands.projectCheck(id)),
 };

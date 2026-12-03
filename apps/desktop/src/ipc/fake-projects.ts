@@ -16,6 +16,7 @@ import {
   type ProblemKind,
   type ProjectAddInput,
   type ProjectCheck,
+  type ProjectMoveTarget,
   type ProjectView,
   type ProjectsClient,
 } from "./projects.ts";
@@ -50,6 +51,8 @@ export interface FakeProjectsOptions {
   home?: string;
   /** Whether This computer writes Windows paths. */
   localWindows?: boolean;
+  /** Optional storage for persisting project order across e2e reloads. */
+  storage?: Storage;
 }
 
 const reserved = /[<>:"|?*]/u;
@@ -431,7 +434,58 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
       const others = same.filter((p) => p !== project);
       others.splice(position, 0, project);
       stored = [...stored.filter((p) => p.host !== project.host), ...others];
+      if (options.storage) {
+        try {
+          const saved: Record<string, string[]> = JSON.parse(
+            options.storage.getItem("tauminus.e2e.projectOrder") ?? "{}",
+          );
+          saved[project.host ?? ""] = others.map((p) => p.path);
+          options.storage.setItem("tauminus.e2e.projectOrder", JSON.stringify(saved));
+        } catch {
+          // Ignore storage errors in tests.
+        }
+      }
       return list();
+    },
+    moveRelative: async (id, target: ProjectMoveTarget) => {
+      const project = find(id);
+      const same = orderOf(project.host);
+      const from = same.indexOf(project);
+      if (from < 0) return { moved: false, projects: list() };
+      let to: number;
+      if (target.kind === "afterHome") {
+        if (project.host !== null) return { moved: false, projects: list() };
+        to = 0;
+      } else if (target.kind === "stepUp") {
+        if (from === 0) return { moved: false, projects: list() };
+        to = from - 1;
+      } else if (target.kind === "stepDown") {
+        if (from + 1 >= same.length) return { moved: false, projects: list() };
+        to = from + 1;
+      } else if (target.id === "home") {
+        if (project.host !== null) return { moved: false, projects: list() };
+        to = 0;
+      } else {
+        const at = same.findIndex((p) => p.id === target.id);
+        if (at < 0 || at === from) return { moved: false, projects: list() };
+        to = at - (from < at ? 1 : 0) + (target.kind === "after" ? 1 : 0);
+      }
+      if (to === from) return { moved: false, projects: list() };
+      const others = same.filter((p) => p !== project);
+      others.splice(to, 0, project);
+      stored = [...stored.filter((p) => p.host !== project.host), ...others];
+      if (options.storage) {
+        try {
+          const saved: Record<string, string[]> = JSON.parse(
+            options.storage.getItem("tauminus.e2e.projectOrder") ?? "{}",
+          );
+          saved[project.host ?? ""] = others.map((p) => p.path);
+          options.storage.setItem("tauminus.e2e.projectOrder", JSON.stringify(saved));
+        } catch {
+          // Ignore storage errors in tests.
+        }
+      }
+      return { moved: true, projects: list() };
     },
     check: async (id): Promise<ProjectCheck> => {
       const home = id === "home" ? homeView()[0] : undefined;

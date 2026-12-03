@@ -16,12 +16,24 @@ use serde_json::{Map, Value, json};
 pub type Flat = BTreeMap<String, BTreeMap<String, Value>>;
 
 const ENV: &str = "env";
+pub(crate) const HOST_ORDER_KEY: &str = "hostOrder";
+pub(crate) const HOST_ORDER_RECORD: &str = "order:hosts";
+pub(crate) const HOST_ORDER_FIELD: &str = "hosts";
+pub(crate) const PROJECT_KINDS: [(&str, &str); 1] = [("projects", "project")];
 
 /// The records of a `hosts.json` (`groups`, `hosts`) or `snippets.json`
 /// (`snippets`) document, flat. O(n).
 #[must_use]
 pub fn flatten(file: &Value, kinds: &[(&str, &str)]) -> Flat {
     let mut flat = Flat::new();
+    if kinds.iter().any(|(_, kind)| *kind == "host")
+        && let Some(order) = file.get(HOST_ORDER_KEY)
+    {
+        flat.insert(
+            HOST_ORDER_RECORD.to_owned(),
+            BTreeMap::from([(HOST_ORDER_FIELD.to_owned(), order.clone())]),
+        );
+    }
     for (list, kind) in kinds {
         for record in file
             .get(*list)
@@ -86,6 +98,14 @@ pub fn flatten(file: &Value, kinds: &[(&str, &str)]) -> Flat {
 #[must_use]
 pub fn unflatten(flat: &Flat, kinds: &[(&str, &str)]) -> Map<String, Value> {
     let mut lists: Map<String, Value> = Map::new();
+    if kinds.iter().any(|(_, kind)| *kind == "host")
+        && let Some(order) = flat
+            .get(HOST_ORDER_RECORD)
+            .and_then(|r| r.get(HOST_ORDER_FIELD))
+        && !matches!(order, Value::Array(ids) if ids.is_empty())
+    {
+        lists.insert(HOST_ORDER_KEY.to_owned(), order.clone());
+    }
     for (list, kind) in kinds {
         let prefix = format!("{kind}:");
         let mut records = Vec::new();

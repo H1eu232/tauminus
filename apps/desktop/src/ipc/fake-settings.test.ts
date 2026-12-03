@@ -89,6 +89,23 @@ describe("fake settings client", () => {
     await expect(s.resetGroup("nope")).rejects.toThrow(/no group/u);
   });
 
+  it("sets on a compare that matches and refuses one that does not", async () => {
+    const client = fakeSettings(undefined, DEFS);
+    // Nothing saved: the value `list` shows is the default.
+    expect(value(await client.setIf("term.font", 13, 16), "term.font")).toEqual([16, "app"]);
+    // Another writer lands between the read and the conditional write.
+    await client.set("term.font", 20);
+    await expect(client.setIf("term.font", 16, 18)).rejects.toMatchObject({ code: "stale" });
+    await expect(client.setIf("term.font", 16, undefined)).rejects.toMatchObject({
+      code: "stale",
+    });
+    expect(value(await client.list(), "term.font")).toEqual([20, "app"]);
+    // `undefined` removes the App value.
+    const list = await client.setIf("term.font", 20, undefined);
+    expect(value(list, "term.font")).toEqual([13, "default"]);
+    await expect(client.setIf("term.font", 13, 99)).rejects.toThrow(/does not accept/);
+  });
+
   it("keeps its state in storage so a reload finds it", async () => {
     const data = new Map<string, string>();
     const storage: Storage = {

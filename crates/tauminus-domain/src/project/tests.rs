@@ -251,6 +251,64 @@ fn reorder_moves_within_one_host_only() {
 }
 
 #[test]
+fn move_relative_uses_sibling_anchors_and_ignores_cross_host_or_missing_targets() {
+    let mut list = ProjectList::default();
+    let one = saved("one");
+    let two = saved("two");
+    for (id, path) in [("a", "/a"), ("b", "/b"), ("c", "/c"), ("d", "/d")] {
+        add(&mut list, id, &one, path).unwrap();
+    }
+    add(&mut list, "other", &two, "/other").unwrap();
+    add(&mut list, "l1", &HostRef::Local, "/l1").unwrap();
+    add(&mut list, "l2", &HostRef::Local, "/l2").unwrap();
+
+    // Move A after C -> B, C, A, D.
+    assert!(
+        list.move_relative(&pid("a"), &ProjectMoveTarget::After(pid("c")))
+            .unwrap()
+    );
+    let ids = |list: &ProjectList, host: &HostRef| -> Vec<String> {
+        list.on_host(host).map(|p| p.id.to_string()).collect()
+    };
+    assert_eq!(ids(&list, &one), ["b", "c", "a", "d"]);
+
+    // Same placement again is a no-op.
+    assert!(
+        !list
+            .move_relative(&pid("a"), &ProjectMoveTarget::After(pid("c")))
+            .unwrap()
+    );
+    // Cross-host and missing anchors are no-ops.
+    assert!(
+        !list
+            .move_relative(&pid("a"), &ProjectMoveTarget::Before(pid("other")))
+            .unwrap()
+    );
+    assert!(
+        !list
+            .move_relative(&pid("a"), &ProjectMoveTarget::Before(pid("missing")))
+            .unwrap()
+    );
+    // AfterHome moves a local project to position 0, and is a no-op on a saved host.
+    assert!(
+        !list
+            .move_relative(&pid("a"), &ProjectMoveTarget::AfterHome)
+            .unwrap()
+    );
+    assert!(
+        list.move_relative(&pid("l2"), &ProjectMoveTarget::AfterHome)
+            .unwrap()
+    );
+    assert_eq!(ids(&list, &HostRef::Local), ["l2", "l1"]);
+    // Home itself cannot move.
+    assert_eq!(
+        list.move_relative(&ProjectId::home(), &ProjectMoveTarget::AfterHome)
+            .unwrap_err(),
+        ProjectError::Home
+    );
+}
+
+#[test]
 fn the_home_project_is_never_stored_or_changed() {
     let mut list = ProjectList::default();
     assert_eq!(
@@ -544,4 +602,38 @@ fn depth_counts_names_below_the_root() {
     assert_eq!(win("c:/a/b").unwrap().depth(), 2);
     assert_eq!(win(r"\\srv\share").unwrap().depth(), 0);
     assert_eq!(win(r"\\srv\share\x\y").unwrap().depth(), 2);
+}
+
+#[test]
+fn move_relative_steps_up_and_down_against_current_host_order() {
+    let web = saved("web");
+    let mut list = ProjectList::default();
+    add(&mut list, "a", &web, "/a").unwrap();
+    add(&mut list, "b", &web, "/b").unwrap();
+    add(&mut list, "c", &web, "/c").unwrap();
+
+    assert_eq!(
+        list.move_relative(&pid("a"), &ProjectMoveTarget::StepUp),
+        Ok(false)
+    );
+    assert_eq!(
+        list.move_relative(&pid("c"), &ProjectMoveTarget::StepDown),
+        Ok(false)
+    );
+    assert_eq!(
+        list.move_relative(&pid("b"), &ProjectMoveTarget::StepUp),
+        Ok(true)
+    );
+    assert_eq!(
+        order(&list, &web),
+        [("b".into(), 0), ("a".into(), 1), ("c".into(), 2)]
+    );
+    assert_eq!(
+        list.move_relative(&pid("b"), &ProjectMoveTarget::StepDown),
+        Ok(true)
+    );
+    assert_eq!(
+        order(&list, &web),
+        [("a".into(), 0), ("b".into(), 1), ("c".into(), 2)]
+    );
 }

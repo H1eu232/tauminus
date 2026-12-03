@@ -82,10 +82,12 @@ async fn two_devices_sync_through_a_bare_repository_that_holds_only_ciphertext()
         "A has not pushed yet"
     );
     b.adopt(SyncPart::Hosts).await.unwrap();
+    b.adopt(SyncPart::Projects).await.unwrap();
     b.adopt(SyncPart::Snippets).await.unwrap();
     b.adopt(SyncPart::Identities).await.unwrap();
     b.publish().await.unwrap();
     a.adopt(SyncPart::Hosts).await.unwrap();
+    a.adopt(SyncPart::Projects).await.unwrap();
     a.adopt(SyncPart::Snippets).await.unwrap();
     a.adopt(SyncPart::Identities).await.unwrap();
     a.publish().await.unwrap();
@@ -94,11 +96,13 @@ async fn two_devices_sync_through_a_bare_repository_that_holds_only_ciphertext()
     // Both now hold both hosts.
     let on_b = b.merge(merged_b.data.clone()).await.unwrap();
     b.adopt(SyncPart::Hosts).await.unwrap();
+    b.adopt(SyncPart::Projects).await.unwrap();
     b.adopt(SyncPart::Snippets).await.unwrap();
     b.adopt(SyncPart::Identities).await.unwrap();
     b.publish().await.unwrap();
     let on_a = a.merge(merged_a.data.clone()).await.unwrap();
     a.adopt(SyncPart::Hosts).await.unwrap();
+    a.adopt(SyncPart::Projects).await.unwrap();
     a.adopt(SyncPart::Snippets).await.unwrap();
     a.adopt(SyncPart::Identities).await.unwrap();
     a.publish().await.unwrap();
@@ -359,6 +363,7 @@ async fn the_clone_keeps_one_copy_however_many_syncs() {
             .await
             .unwrap();
         remote.adopt(SyncPart::Hosts).await.unwrap();
+        remote.adopt(SyncPart::Projects).await.unwrap();
         remote.adopt(SyncPart::Snippets).await.unwrap();
         remote.adopt(SyncPart::Identities).await.unwrap();
         remote.publish().await.unwrap();
@@ -540,6 +545,7 @@ async fn a_gc_the_users_settings_ask_for_drops_nothing_a_sync_needs() {
             .unwrap();
         for remote in [&b, &a] {
             remote.adopt(SyncPart::Hosts).await.unwrap();
+            remote.adopt(SyncPart::Projects).await.unwrap();
             remote.adopt(SyncPart::Snippets).await.unwrap();
             remote.adopt(SyncPart::Identities).await.unwrap();
             remote.publish().await.unwrap();
@@ -551,7 +557,12 @@ async fn a_gc_the_users_settings_ask_for_drops_nothing_a_sync_needs() {
 /// A merge, saved whole and published.
 async fn sync(remote: &Remote, data: SyncData) -> SyncData {
     let merged = remote.merge(data).await.unwrap();
-    for part in [SyncPart::Hosts, SyncPart::Snippets, SyncPart::Identities] {
+    for part in [
+        SyncPart::Hosts,
+        SyncPart::Projects,
+        SyncPart::Snippets,
+        SyncPart::Identities,
+    ] {
         remote.adopt(part).await.unwrap();
     }
     remote.publish().await.unwrap();

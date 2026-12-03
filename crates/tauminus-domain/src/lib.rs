@@ -58,9 +58,9 @@ pub use history::{
     MAX_COMMAND, MAX_OUTPUT, MAX_RESULTS, Retention, invisible,
 };
 pub use hosts::{
-    Exposed, ForwardId, Group, GroupId, Hop, Host, HostId, HostsError, IdentityId, Inventory,
-    Label, MAX_GROUP_DEPTH, MAX_GROUPS, MAX_HOSTS, MAX_LABEL, MAX_ORIGIN, MAX_STARTUP, MAX_TAGS,
-    Origin, PROD_TAG, Protocol, Repair, Settings, SnippetId, Tag, TriggerSetId,
+    Exposed, ForwardId, Group, GroupId, Hop, Host, HostId, HostMoveTarget, HostsError, IdentityId,
+    Inventory, Label, MAX_GROUP_DEPTH, MAX_GROUPS, MAX_HOSTS, MAX_LABEL, MAX_ORIGIN, MAX_STARTUP,
+    MAX_TAGS, Origin, PROD_TAG, Protocol, Repair, Settings, SnippetId, Tag, TriggerSetId,
 };
 pub use keys::{KeyKind, PublicKeyLine, PublicKeyLineError, install_script, names_another_machine};
 pub use mosh::{MOSH_SERVER_SCRIPT, MoshConnect, MoshError, MoshKey};
@@ -75,7 +75,7 @@ pub use preview::{
 };
 pub use project::{
     HOME_ID, HostPath, HostRef, MAX_PATH, MAX_PROJECTS, MAX_PROJECTS_PER_HOST, OsFamily, PathError,
-    Project, ProjectError, ProjectId, ProjectList, ProjectOrigin, default_name,
+    Project, ProjectError, ProjectId, ProjectList, ProjectMoveTarget, ProjectOrigin, default_name,
 };
 pub use recording::{
     Bookmark, MAX_BOOKMARK_TEXT, MAX_BOOKMARKS, RecordingMeta, Utf8Carry, cast_header, cast_output,

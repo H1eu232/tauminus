@@ -19,6 +19,8 @@ import { Close, Search, Settings } from "@/design/icons.tsx";
 import { composing } from "@/design/focus.ts";
 import { displayChord } from "@/features/keymap/keymap.ts";
 
+import { useKeymap } from "./use-keymap.ts";
+
 import { groupCommands } from "./command-match.ts";
 import { type Command, runCommand } from "./commands.ts";
 import { Icon } from "./icons.tsx";
@@ -70,6 +72,7 @@ function PaletteDialog({
 
   const projects = useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
   const names = useSyncExternalStore(shell.tabNames.subscribe, shell.tabNames.getSnapshot);
+  const keymap = useKeymap(shell);
   const projectStatus =
     projects.status === "loading"
       ? "Loading projects…"
@@ -194,7 +197,7 @@ function PaletteDialog({
               {group}
             </div>
             {items.map(({ command, id, reason: unavailable }) => {
-              const chord = shell.keymap.chords(command.id)[0];
+              const chord = keymap.chords(command.id)[0];
               const active = id === selected?.id;
               return (
                 <button

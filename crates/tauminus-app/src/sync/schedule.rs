@@ -26,6 +26,7 @@ impl SyncService {
         let mut open = self.vault.watch().await;
         let mut hosts = self.hosts.changes();
         let mut snippets = self.snippets.changes();
+        let mut projects = self.projects.as_ref().ok().map(|book| book.changes());
         let mut every = tokio::time::interval_at(Instant::now() + EVERY, EVERY);
         every.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut due: Option<Instant> = None;
@@ -70,6 +71,20 @@ impl SyncService {
                         return;
                     }
                     snippets.borrow_and_update();
+                    if self.revisions() != *self.settled.lock().unwrap_or_else(PoisonError::into_inner) {
+                        due = Some(Instant::now() + SETTLE);
+                    }
+                    continue;
+                }
+                changed = async {
+                    match &mut projects {
+                        Some(revision) => revision.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if changed.is_err() {
+                        return;
+                    }
                     if self.revisions() != *self.settled.lock().unwrap_or_else(PoisonError::into_inner) {
                         due = Some(Instant::now() + SETTLE);
                     }

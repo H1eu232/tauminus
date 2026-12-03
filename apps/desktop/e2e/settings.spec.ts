@@ -70,3 +70,37 @@ test("the sidebar footer opens Settings", async ({ page }) => {
   await expect(dialogs(page).named()).toHaveCount(1);
   await expect(settings(page).search).toBeFocused();
 });
+
+test("a shortcut recorded in Settings runs the action, shows in the palette and survives a reload", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await expect(frame(page).tabs.first()).toBeVisible();
+  const before = await frame(page).tabs.count();
+  await settings(page).openWithShortcut();
+  await settings(page).group("Keyboard shortcuts");
+  await settings(page).record("New local terminal", "Control+Alt+N");
+  await expect(settings(page).shortcutKey("New local terminal")).toHaveText("Ctrl+Alt+N");
+
+  // A key the terminal keeps is refused, and Escape cancels without closing Settings.
+  await settings(page).record("Close tab", "Control+R");
+  await expect(
+    settings(page).dialog.getByText("Ctrl+R stays with the terminal (Reverse search)."),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(settings(page).dialog).toBeVisible();
+  await expect(settings(page).shortcutKey("Close tab")).toHaveText("Ctrl+Shift+W");
+
+  await page.keyboard.press("Escape");
+  await expect(settings(page).dialog).toHaveCount(0);
+  await page.keyboard.press("Control+Shift+T");
+  await expect(frame(page).tabs).toHaveCount(before);
+  await page.keyboard.press("Control+Alt+N");
+  await expect(frame(page).tabs).toHaveCount(before + 1);
+
+  await page.reload();
+  await expect(frame(page).tabs.first()).toBeVisible();
+  await page.keyboard.press("Control+Shift+P");
+  const row = page.getByRole("option", { name: /New local terminal/ });
+  await expect(row.locator("kbd")).toHaveText("Ctrl+Alt+N");
+});

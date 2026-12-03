@@ -226,6 +226,22 @@ fn sample(book: &HostBook, label: &str) -> Host {
 }
 
 #[tokio::test]
+async fn an_unchanged_host_move_does_not_write_or_advance_the_revision() {
+    let (store, book) = book().await;
+    let host = sample(&book, "Alpha");
+    let id = host.id.clone();
+    book.edit(|i| i.put_host(host)).await.unwrap();
+    let revision = *book.changes().borrow();
+    store.fail.store(true, Ordering::Relaxed);
+    let unchanged = book
+        .move_host(&id, &HostMoveTarget::AfterLocal)
+        .await
+        .unwrap();
+    assert_eq!(unchanged.host_order(), []);
+    assert_eq!(*book.changes().borrow(), revision);
+}
+
+#[tokio::test]
 async fn an_edit_is_saved_before_it_is_visible() {
     let (store, book) = book().await;
     let host = sample(&book, "db");
@@ -719,6 +735,17 @@ async fn login_revisions_follow_effective_inheritance_instead_of_inventory_edits
     let user = UserName::parse("ops").unwrap();
     let inherited_changes = book.login_changes(&inherited.id, &user);
     let override_changes = book.login_changes(&override_port.id, &user);
+    let inherited_transport = book.transport_changes(&inherited.id, &user);
+    let override_transport = book.transport_changes(&override_port.id, &user);
+    let order = book.changes();
+    book.move_host(&override_port.id, &HostMoveTarget::AfterLocal)
+        .await
+        .unwrap();
+    assert!(order.has_changed().unwrap());
+    assert!(!inherited_changes.has_changed().unwrap());
+    assert!(!override_changes.has_changed().unwrap());
+    assert!(!inherited_transport.has_changed().unwrap());
+    assert!(!override_transport.has_changed().unwrap());
     inherited.label = Label::parse("Database").unwrap();
     book.edit(|inventory| inventory.put_host(inherited))
         .await

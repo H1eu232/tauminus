@@ -23,7 +23,9 @@ describe("a seeded fake", () => {
   it("lists the reference's saved hosts and groups", async () => {
     globalThis.tauminusSeed = TEN_HOSTS;
     const view = await fakeHosts().list();
-    expect(view.hosts.map((host) => host.label)).toEqual(HOSTS.map((host) => host.label));
+    expect(view.hosts.map((host) => host.label)).toEqual(
+      HOSTS.map((host) => host.label).toSorted(),
+    );
     expect(view.groups.map((group) => group.name).toSorted()).toEqual([
       "Development",
       "Edge",

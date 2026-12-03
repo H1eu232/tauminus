@@ -160,11 +160,13 @@ impl Inventory {
         Ok(changed)
     }
 
-    /// Whether both hold the same groups and hosts, whatever their
-    /// revisions: a list merged by sync carries none until it is saved.
-    /// O(H + G).
+    /// Whether both hold the same groups, hosts, and explicit host order,
+    /// whatever their device-local policy revisions: a list merged by sync
+    /// carries none until it is saved. O(H + G).
     pub fn same_lists(&self, other: &Self) -> bool {
-        self.groups == other.groups && self.hosts == other.hosts
+        self.groups == other.groups
+            && self.hosts == other.hosts
+            && self.host_order == other.host_order
     }
 
     pub(super) fn revision_of(&self, id: &HostId) -> PolicyRevision {

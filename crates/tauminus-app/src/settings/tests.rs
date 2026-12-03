@@ -1161,3 +1161,143 @@ async fn settled_also_answers_when_the_change_failed() {
         ValueSource::Default
     );
 }
+
+#[tokio::test]
+async fn a_conditional_write_applies_when_the_value_is_the_one_read() {
+    let r = rig().await;
+    // Nothing saved: the value read is the default.
+    r.book
+        .write_if("term.font", Value::Int(13), Some(Value::Int(16)))
+        .await
+        .unwrap();
+    assert_eq!(
+        value(&r, "term.font", None),
+        (Value::Int(16), ValueSource::App)
+    );
+    assert_eq!(
+        r.file.contents().app.get("term.font"),
+        Some(&Value::Int(16))
+    );
+    // A device setting compares this device's value.
+    r.book
+        .write_if("files.cache", Value::Bool(true), Some(Value::Bool(false)))
+        .await
+        .unwrap();
+    assert_eq!(
+        value(&r, "files.cache", None),
+        (Value::Bool(false), ValueSource::Device)
+    );
+    // `None` removes the App value.
+    r.book
+        .write_if("term.font", Value::Int(16), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        value(&r, "term.font", None),
+        (Value::Int(13), ValueSource::Default)
+    );
+    r.book
+        .write_if("files.cache", Value::Bool(false), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        value(&r, "files.cache", None),
+        (Value::Bool(true), ValueSource::Default)
+    );
+    assert_eq!(r.state.setting("files.cache".into()).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_conditional_write_after_a_change_it_did_not_read_changes_nothing() {
+    let r = rig().await;
+    // Read 13, then another writer saves 20 before the conditional write.
+    let read = value(&r, "term.font", None).0;
+    r.book
+        .write(&Scope::App, "term.font", Value::Int(20))
+        .await
+        .unwrap();
+    let err = r
+        .book
+        .write_if("term.font", read.clone(), Some(Value::Int(16)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, SettingsBookError::Changed(id) if id == "term.font"),
+        "{err:?}"
+    );
+    assert_eq!(
+        r.file.contents().app.get("term.font"),
+        Some(&Value::Int(20))
+    );
+    let err = r.book.write_if("term.font", read, None).await.unwrap_err();
+    assert!(matches!(err, SettingsBookError::Changed(_)), "{err:?}");
+    assert_eq!(
+        value(&r, "term.font", None),
+        (Value::Int(20), ValueSource::App)
+    );
+
+    // The same for a device value.
+    r.book
+        .write(&Scope::App, "files.cache", Value::Bool(false))
+        .await
+        .unwrap();
+    let err = r
+        .book
+        .write_if("files.cache", Value::Bool(true), Some(Value::Bool(true)))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SettingsBookError::Changed(_)), "{err:?}");
+    assert_eq!(
+        r.state
+            .setting("files.cache".into())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("false")
+    );
+}
+
+#[tokio::test]
+async fn of_two_conditional_writes_from_the_same_read_only_one_lands() {
+    let r = rig().await;
+    let read = value(&r, "term.font", None).0;
+    let (a, b) = tokio::join!(
+        r.book
+            .write_if("term.font", read.clone(), Some(Value::Int(16))),
+        r.book.write_if("term.font", read, Some(Value::Int(18))),
+    );
+    let landed: Vec<i64> = [(a, 16), (b, 18)]
+        .into_iter()
+        .filter_map(|(outcome, v)| match outcome {
+            Ok(()) => Some(v),
+            Err(SettingsBookError::Changed(_)) => None,
+            Err(e) => panic!("unexpected error {e:?}"),
+        })
+        .collect();
+    assert_eq!(landed.len(), 1, "exactly one write lands: {landed:?}");
+    assert_eq!(
+        r.file.contents().app.get("term.font"),
+        Some(&Value::Int(landed[0]))
+    );
+}
+
+#[tokio::test]
+async fn a_conditional_write_checks_the_new_value_before_any_io() {
+    let r = rig().await;
+    let err = r
+        .book
+        .write_if("term.font", Value::Int(13), Some(Value::Int(99)))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SettingsBookError::Settings(_)), "{err:?}");
+    let err = r
+        .book
+        .write_if("no.such", Value::Int(13), None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SettingsBookError::Settings(SettingsError::Unknown(_))),
+        "{err:?}"
+    );
+    assert!(r.file.contents().app.is_empty());
+}

@@ -28,9 +28,11 @@
 
 import {
   type KeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type RefObject,
   useEffect,
+  useEffectEvent,
   useId,
   useLayoutEffect,
   useMemo,
@@ -61,7 +63,7 @@ import {
 import { type MenuProps, useMenu } from "@/design/Menu.tsx";
 import { Pill } from "@/design/Pill.tsx";
 import { TabRenameField } from "@/features/workspace/TabActions.tsx";
-import type { ProjectView } from "@/ipc/index.ts";
+import type { HostMoveTarget, ProjectView } from "@/ipc/index.ts";
 import type { LocalOs } from "@/app/shell.ts";
 
 import {
@@ -72,10 +74,13 @@ import {
   firstVisible,
   indexTree,
   keyAction,
+  projectsOf,
   rowOffsets,
   treeRows,
 } from "./host-tree.ts";
+import { type MoveOutcome, reorderAnnouncement } from "./reorder.ts";
 import type { TreeState } from "./tree-state.ts";
+import { useTreeReorder } from "./use-tree-reorder.ts";
 
 /** Above this many visible rows only the rows in view are in the DOM. */
 export const VIRTUAL_AT = 500;
@@ -138,6 +143,29 @@ export interface HostTreeProps {
   renderProjectMenu?: (project: ProjectView, host: HostNode, menu: MenuPresentation) => ReactNode;
   renderTabMenu?: (tabId: string, menu: MenuPresentation, rename: () => void) => ReactNode;
   onRenameTab?: (id: string, name: string, unchanged: boolean) => void;
+  /** Moves a saved host relative to another host (or after This computer). Absent disables host reorder. */
+  onMoveHost?:
+    | ((
+        id: string,
+        target: HostMoveTarget,
+      ) => Promise<MoveOutcome | undefined> | MoveOutcome | undefined)
+    | undefined;
+  /** Moves a saved host one step up/down by keyboard; falls back to `onMoveHost` when omitted. */
+  onStepHost?:
+    | ((id: string, delta: -1 | 1) => Promise<MoveOutcome | undefined> | MoveOutcome | undefined)
+    | undefined;
+  /** Moves a stored project before/after `targetId` (or after Home when `null`). Absent disables project reorder. */
+  onMoveProject?:
+    | ((
+        id: string,
+        targetId: string | null,
+        after: boolean,
+      ) => Promise<MoveOutcome | undefined> | MoveOutcome | undefined)
+    | undefined;
+  /** Moves a stored project one step up/down by keyboard; falls back to `onMoveProject` when omitted. */
+  onStepProject?:
+    | ((id: string, delta: -1 | 1) => Promise<MoveOutcome | undefined> | MoveOutcome | undefined)
+    | undefined;
 }
 
 const NO_TMUX: ReadonlySet<string> = new Set();
@@ -190,6 +218,10 @@ export function HostTree({
   renderProjectMenu,
   renderTabMenu,
   onRenameTab,
+  onMoveHost,
+  onStepHost,
+  onMoveProject,
+  onStepProject,
 }: HostTreeProps) {
   const open = useSyncExternalStore(tree.subscribe, tree.getSnapshot);
   const index = useMemo(() => indexTree(projects, tabs), [projects, tabs]);
@@ -197,11 +229,44 @@ export function HostTree({
     () => treeRows(hosts, index, (key) => open.isOpen(key), { tmuxTabs, addProject }),
     [hosts, index, open, tmuxTabs, addProject],
   );
-  // Row index by key, for the tab stop and for keys. O(V) per change.
+  // Row index and lookup by key, for the tab stop, keys and drag hit-testing. O(V) per change.
   const at = useMemo(() => new Map(rows.map((row, i) => [row.key, i])), [rows]);
+  const rowsByKey = useMemo(() => new Map(rows.map((row) => [row.key, row])), [rows]);
   const box = useRef<HTMLDivElement>(null);
   const notesId = useId();
   const [view, setView] = useState({ top: 0, height: 0 });
+  const [announcement, setAnnouncement] = useState("");
+  const lastAnnouncement = useRef("");
+  const pendingFocus = useRef<string | null>(null);
+  const [movedSeq, setMovedSeq] = useState(0);
+  const hasLocalHost = hosts.some((host) => host.id === null);
+
+  const announce = (label: string, outcome: MoveOutcome, anchorOffset: number) => {
+    const text = reorderAnnouncement(
+      label,
+      outcome.index + anchorOffset,
+      outcome.total + anchorOffset,
+    );
+    if (text === lastAnnouncement.current) {
+      setAnnouncement("");
+      requestAnimationFrame(() => setAnnouncement(text));
+    } else {
+      lastAnnouncement.current = text;
+      setAnnouncement(text);
+    }
+  };
+
+  const drag = useTreeReorder({
+    scroller: box,
+    rows,
+    rowsByKey,
+    index,
+    onMoveHost,
+    onMoveProject,
+    onAnnounce: announce,
+    hasLocalHost,
+    onMovedKey: noop,
+  });
   // The focused row's key, and its ancestors' keys nearest first, as of
   // when it took the focus.
   const [focus, setFocus] = useState<{ key: string; path: readonly string[] } | undefined>();
@@ -301,6 +366,40 @@ export function HostTree({
   });
   useEffect(() => tree.onReveal((tabId) => onReveal.current(tabId)), [tree]);
 
+  // After a keyboard reorder commits, keep focus on the moved row (even across virtual slices)
+  // unless the user already moved focus to another row or to a control outside the tree.
+  const canRefocusMoved = (key: string): boolean => {
+    const el = box.current;
+    const active = document.activeElement;
+    if (active && active !== document.body) {
+      if (!el?.contains(active)) return false;
+      const activeRow =
+        active instanceof Element ? active.closest<HTMLElement>("[data-key]") : null;
+      if (activeRow) return activeRow.dataset["key"] === key;
+    }
+    return focusKey === undefined || focusKey === key;
+  };
+  const refocusMoved = useEffectEvent(() => {
+    const key = pendingFocus.current;
+    if (!key) return;
+    pendingFocus.current = null;
+    if (!canRefocusMoved(key)) return;
+    const node = box.current?.querySelector<HTMLElement>(`[data-key="${CSS.escape(key)}"]`);
+    if (node) {
+      node.scrollIntoView?.({ block: "nearest" });
+      node.focus();
+      return;
+    }
+    // Outside the virtual slice: bringIntoView uses flushSync, so run it after commit.
+    queueMicrotask(() => {
+      if (canRefocusMoved(key)) bringIntoView(key, true);
+    });
+  });
+  useLayoutEffect(() => {
+    if (movedSeq === 0) return;
+    refocusMoved();
+  }, [movedSeq]);
+
   const moveTo = (to: number) => {
     const row = rows[to];
     if (row) bringIntoView(row.key, true);
@@ -326,14 +425,76 @@ export function HostTree({
     }
   };
 
+  const reorderByKey = (row: Row, delta: -1 | 1): boolean => {
+    if (row.kind === "host" && (onStepHost || onMoveHost)) {
+      if (row.host.id === null || row.host.gone !== undefined) return true;
+      const id = row.host.id;
+      const run = () => {
+        if (onStepHost) return onStepHost(id, delta);
+        const movable = hosts.filter((h) => h.id !== null && h.gone === undefined);
+        const from = movable.findIndex((h) => h.id === id);
+        const neighbor = movable[from + delta];
+        if (!neighbor?.id || !onMoveHost) return undefined;
+        return onMoveHost(
+          id,
+          delta < 0 ? { kind: "before", id: neighbor.id } : { kind: "after", id: neighbor.id },
+        );
+      };
+      void Promise.resolve(run()).then(
+        (outcome) => {
+          if (!outcome) return;
+          pendingFocus.current = row.key;
+          setMovedSeq((n) => n + 1);
+          announce(row.host.label, outcome, hasLocalHost ? 1 : 0);
+        },
+        () => {},
+      );
+      return true;
+    }
+    if (row.kind === "project" && (onStepProject || onMoveProject)) {
+      if (row.project.home) return true;
+      const hostProjects = projectsOf(index, row.project.host);
+      const hasHome = hostProjects.some((p) => p.home);
+      const run = () => {
+        if (onStepProject) return onStepProject(row.project.id, delta);
+        const stored = hostProjects.filter((p) => !p.home);
+        const from = stored.findIndex((p) => p.id === row.project.id);
+        const neighbor = stored[from + delta];
+        if (!neighbor || !onMoveProject) return undefined;
+        return onMoveProject(row.project.id, neighbor.id, delta > 0);
+      };
+      void Promise.resolve(run()).then(
+        (outcome) => {
+          if (!outcome) return;
+          pendingFocus.current = row.key;
+          setMovedSeq((n) => n + 1);
+          announce(row.project.name, outcome, hasHome ? 1 : 0);
+        },
+        () => {},
+      );
+      return true;
+    }
+    return false;
+  };
+
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.defaultPrevented || event.ctrlKey || event.metaKey) return;
+    const from = at.get(event.currentTarget.dataset["key"] ?? "") ?? -1;
+    if (event.altKey && !event.shiftKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+      const row = rows[from];
+      if (row && reorderByKey(row, event.key === "ArrowUp" ? -1 : 1)) {
+        // Always consume Alt+Up/Down on reorderable row kinds (including boundaries
+        // and locked anchors) so global pane-focus shortcuts do not steal focus.
+        event.preventDefault();
+      }
+      return;
+    }
+    if (event.altKey) return;
     // Enter and Space on a row's button press the button; the keys that
     // move or toggle act on the row, so a click on a button leaves the
     // arrows working.
     const fromButton = event.target !== event.currentTarget;
     if (fromButton && (event.key === "Enter" || event.key === " ")) return;
-    const from = at.get(event.currentTarget.dataset["key"] ?? "") ?? -1;
     const action = keyAction(rows, from, event.key);
     if (!action) return;
     event.preventDefault();
@@ -369,12 +530,18 @@ export function HostTree({
     const row = rows[i];
     if (!row) continue;
     const noteId = `${notesId}-${row.key}`;
+    const dropSide: "before" | "after" | undefined =
+      drag.drop?.key === row.key ? (drag.drop.after ? "after" : "before") : undefined;
     const common = {
       row,
       focusable: i === focusAt,
       floating,
+      dropSide,
+      dragging: drag.draggingKey === row.key,
       onFocus: () => setFocus({ key: row.key, path: pathOf(rows, i) }),
       onKeyDown,
+      onPointerDown: (event: ReactPointerEvent<HTMLElement>) => drag.onRowPointerDown(row, event),
+      consumeSuppressedClick: drag.consumeSuppressedClick,
     };
     switch (row.kind) {
       case "host": {
@@ -521,6 +688,9 @@ export function HostTree({
       >
         {items}
       </div>
+      <div aria-live="polite" aria-atomic="true" className="tm-sr">
+        {announcement}
+      </div>
       <div hidden>{notes}</div>
     </div>
   );
@@ -532,8 +702,12 @@ interface RowProps {
   focusable: boolean;
   /** The row's offset when it is drawn out of the virtual slice. */
   floating?: number | undefined;
+  dropSide?: "before" | "after" | undefined;
+  dragging?: boolean | undefined;
   onFocus: () => void;
   onKeyDown: (event: KeyboardEvent<HTMLElement>) => void;
+  onPointerDown?: (event: ReactPointerEvent<HTMLElement>) => void;
+  consumeSuppressedClick?: () => boolean;
 }
 
 interface ItemProps extends RowProps {
@@ -566,8 +740,12 @@ function Item({
   row,
   focusable,
   floating,
+  dropSide,
+  dragging,
   onFocus,
   onKeyDown,
+  onPointerDown,
+  consumeSuppressedClick,
   label,
   description,
   onActivate,
@@ -588,6 +766,8 @@ function Item({
       ref={rowRef}
       role="treeitem"
       data-key={row.key}
+      data-drop={dropSide}
+      data-dragging={dragging ? "true" : undefined}
       aria-level={row.level}
       aria-posinset={row.pos}
       aria-setsize={row.size}
@@ -603,10 +783,14 @@ function Item({
       onFocus={(event) => {
         if (inRow(event)) onFocus();
       }}
+      onPointerDown={(event) => {
+        if (inRow(event) && !onButton(event)) onPointerDown?.(event);
+      }}
       // The row's menu renders in a portal, and React bubbles its events
       // here: only events from the row's own DOM act on the row. A click
       // on a row's button, disabled or not, is not a click on the row.
       onClick={(event) => {
+        if (consumeSuppressedClick?.()) return;
         if (inRow(event) && !onButton(event)) onActivate?.();
       }}
       aria-haspopup={menu && actions.triggerProps["aria-haspopup"]}

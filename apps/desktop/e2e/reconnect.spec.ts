@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { type Page, expect, test } from "@playwright/test";
+import { GROUPS, HOSTS } from "./fixtures/index.ts";
 import { dialogs, frame } from "./pages/index.ts";
 
 const sidebar = (page: Page) => frame(page).sidebar;
@@ -41,6 +42,12 @@ test("a dropped Telnet connection waits for an explicit retry", async ({ page })
 
 test("a saved SSH pane stays selected and cached after the host link returns", async ({ page }) => {
   const window = frame(page);
+  await page.addInitScript(
+    (seed) => {
+      globalThis.tauminusSeed = seed;
+    },
+    { groups: GROUPS, hosts: HOSTS.slice(0, 1), projects: [] },
+  );
   await page.goto("/");
   await expect(screen(page)).toContainText("$");
   await window.addHostButton.click();
@@ -69,6 +76,22 @@ test("a saved SSH pane stays selected and cached after the host link returns", a
   await expect(window.tabs).toHaveCount(1);
   await expect(screen(page)).toContainText("before$");
   await expect(screen(page)).not.toContainText("[connected again]");
+
+  const host = window.host("build box");
+  const rows = sidebar(page).locator('[role="treeitem"][aria-level="1"]');
+  const position = async () =>
+    (await rows.evaluateAll((els) => els.map((el) => el.getAttribute("aria-label")))).indexOf(
+      "build box",
+    );
+  const previous = await position();
+  await host.focus();
+  await page.keyboard.press("Alt+ArrowDown");
+  await expect.poll(position).toBe(previous + 1);
+  await expect(host.locator("[data-status=stateUnavailable]")).toBeVisible();
+  await expect(selectedTab).toHaveAttribute("aria-selected", "true");
+  expect(await window.focusedPaneId()).toBe(pane);
+  await expect(screen(page)).toContainText("before$");
+
   await window.terminalInput.focus();
   await page.keyboard.type("echo while cached");
   await page.keyboard.press("Enter");

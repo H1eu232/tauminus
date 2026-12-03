@@ -14,7 +14,14 @@ import { type FakeLayout, fakeLayout } from "@/ipc/fake-layout.ts";
 import { type FakeProjects, fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
-import type { HostView, ProjectView, ProjectsClient, SessionClient } from "@/ipc/index.ts";
+import type {
+  HostView,
+  ProjectView,
+  ProjectsClient,
+  SessionClient,
+  SyncClient,
+  SyncStatusView,
+} from "@/ipc/index.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
 
 import { PLACE_LABEL } from "./HostTree.tsx";
@@ -47,6 +54,8 @@ interface Options {
   sessions?: (client: SessionClient) => SessionClient;
   /** Saves alpha too, which sorts before web. */
   alpha?: boolean;
+  /** Optional sync client for verifying live refresh after sync. */
+  sync?: SyncClient;
 }
 
 /** This computer with Home and one tab, and host web with project api. */
@@ -81,6 +90,7 @@ async function setup(options: Options = {}): Promise<Setup> {
     hosts,
     layout,
     vault: fakeVault(),
+    ...(options.sync && { sync: options.sync }),
     userAgent: "test",
     storage: localStorage,
     root: document.documentElement,
@@ -457,5 +467,107 @@ describe("HostsPanel", () => {
     expect(terminal.getStatus().kind).toBe("running");
     expect(app.workspace.getSnapshot().tabs.map((t) => t.id)).toEqual([tab.id]);
     host.remove();
+  });
+
+  it("reorders hosts and projects, keeps new hosts after This computer, and disables reorder while searching", async () => {
+    const { app } = await setup({ alpha: true });
+    await show(app);
+    // alpha was added after web, so it sits right after This computer.
+    expect(names()).toEqual(["This computer", "Home", "alpha", "Add project", "web", "api"]);
+
+    // Alt+Down moves alpha below web, keeps focus on alpha, and announces the new position.
+    item("alpha").element().focus();
+    await userEvent.keyboard("{Alt>}{ArrowDown}{/Alt}");
+    await expect
+      .poll(names)
+      .toEqual(["This computer", "Home", "web", "api", "alpha", "Add project"]);
+    await expect.element(item("alpha")).toHaveFocus();
+    await expect
+      .element(
+        page
+          .getByRole("tree")
+          .element()
+          .parentElement?.querySelector<HTMLElement>('[aria-live="polite"]') ?? null,
+      )
+      .toHaveTextContent("Moved alpha to position 3 of 3");
+
+    // Typing in search disables keyboard reorder.
+    const search = page.getByRole("searchbox", { name: "Search hosts" });
+    await userEvent.type(search, "a");
+    await expect.poll(names).toEqual(["alpha", "Add project"]);
+    item("alpha").element().focus();
+    await userEvent.keyboard("{Alt>}{ArrowUp}{/Alt}");
+    await userEvent.clear(search);
+    await expect
+      .poll(names)
+      .toEqual(["This computer", "Home", "web", "api", "alpha", "Add project"]);
+
+    // Saving a new host places it right after This computer.
+    await app.hosts.saveHost({ label: "zebra", address: "zebra.test" });
+    await expect
+      .poll(names)
+      .toEqual([
+        "This computer",
+        "Home",
+        "zebra",
+        "Add project",
+        "web",
+        "api",
+        "alpha",
+        "Add project",
+      ]);
+  });
+
+  it("refreshes the sidebar project order without a restart when sync brings changes", async () => {
+    let pushStatus: ((status: SyncStatusView) => void) | undefined;
+    const sync: SyncClient = {
+      status: async () => ({
+        setup: { kind: "on", through: "folder", shown: "/sync" },
+        running: false,
+        last: null,
+      }),
+      listen: async (handler) => {
+        pushStatus = handler;
+      },
+      create: async () => {
+        throw new Error("unused");
+      },
+      join: async () => {
+        throw new Error("unused");
+      },
+      now: async () => {
+        throw new Error("unused");
+      },
+      leave: async () => {
+        throw new Error("unused");
+      },
+      reviews: async () => ({ reviews: [], noted: 0 }),
+      accept: async () => [],
+      chooseFolder: async () => null,
+    };
+
+    const { app, projects, web } = await setup({ sync });
+    projects.setFolder({ host: web.id, path: "/srv/ui" });
+    const { added: ui } = await projects.add({ host: web.id, path: "/srv/ui", name: "ui" });
+    await app.projects.load();
+    await app.sync?.listen();
+    await show(app);
+    expect(names()).toEqual(["This computer", "Home", "web", "api", "ui"]);
+
+    // Simulate a peer's project reorder landing in projects.json and sync reporting changed: true.
+    await projects.move(ui.id, 0);
+    pushStatus?.({
+      setup: { kind: "on", through: "folder", shown: "/sync" },
+      running: false,
+      last: {
+        at: 1000,
+        changed: true,
+        error: null,
+        clashes: [],
+        repairs: [],
+        notices: [],
+      },
+    });
+    await expect.poll(names).toEqual(["This computer", "Home", "web", "ui", "api"]);
   });
 });

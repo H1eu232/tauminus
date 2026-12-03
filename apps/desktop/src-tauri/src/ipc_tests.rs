@@ -24,11 +24,19 @@ impl Drop for Scratch {
 }
 
 pub(crate) fn app(name: &str) -> (App<tauri::test::MockRuntime>, Scratch) {
+    app_with_config(name, |_| {})
+}
+
+fn app_with_config(
+    name: &str,
+    seed: impl FnOnce(&std::path::Path),
+) -> (App<tauri::test::MockRuntime>, Scratch) {
     let dir = std::env::temp_dir().join(format!("tauminus-ipc-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     // A home whose ssh config names nothing, so no `ssh -G` runs.
     std::fs::create_dir_all(dir.join("home/.ssh")).unwrap();
     std::fs::write(dir.join("home/.ssh/config"), "# empty\n").unwrap();
+    seed(&dir.join("config"));
     let app = mock_builder()
         .invoke_handler(specta_builder().invoke_handler())
         .build(mock_context(noop_assets()))
@@ -213,7 +221,7 @@ fn hosts_commands_run_against_the_managed_state() {
     assert_eq!(call(&app, "ssh_config_aliases", json!({})), Ok(json!(0)));
     assert_eq!(
         call(&app, "hosts_list", json!({})),
-        Ok(json!({"groups": [], "hosts": []}))
+        Ok(json!({"groups": [], "hosts": [], "order": []}))
     );
 
     let group = call(
@@ -291,6 +299,141 @@ fn duplicate_host_copies_saved_configuration_with_a_new_identity() {
 }
 
 #[test]
+fn host_moves_use_anchors_and_keep_the_order_after_reopening_the_file() {
+    use tauminus_app::ports::HostStore;
+
+    let (app, dir) = app("host-order");
+    let save = |label, protocol| {
+        call(
+            &app,
+            "host_save",
+            json!({"host": {"label": label, "address": "host.test", "protocol": protocol}}),
+        )
+        .unwrap()
+    };
+    let alpha = save("Alpha", "ssh");
+    let a = &alpha["hosts"][0]["id"];
+    assert_eq!(alpha["order"], json!([]));
+    let beta = save("Beta", "telnet");
+    let b = &beta["hosts"][1]["id"];
+    assert_eq!(beta["order"], json!([b]));
+    let gamma = save("Gamma", "mosh");
+    let g = &gamma["hosts"][2]["id"];
+    assert_eq!(gamma["order"], json!([g, b]));
+    let edited = call(&app, "host_save", json!({"host": {"id": b, "label": "Beta", "address": "renamed.test", "protocol": "telnet"}})).unwrap();
+    assert_eq!(edited["order"], gamma["order"]);
+    let move_host =
+        |id: &Value, target| call(&app, "host_move", json!({"id": id, "target": target}));
+    let before = move_host(a, json!({"kind": "before", "id": b})).unwrap();
+    assert_eq!(before["moved"], json!(true));
+    assert_eq!(before["view"]["order"], json!([g, a, b]));
+    let after = move_host(g, json!({"kind": "after", "id": b})).unwrap();
+    assert_eq!(after["moved"], json!(true));
+    assert_eq!(after["view"]["order"], json!([a, b, g]));
+    let first = move_host(b, json!({"kind": "afterLocal"})).unwrap();
+    assert_eq!(first["moved"], json!(true));
+    assert_eq!(first["view"]["order"], json!([b, a, g]));
+    let noop_first = move_host(b, json!({"kind": "afterLocal"})).unwrap();
+    assert_eq!(noop_first["moved"], json!(false));
+    assert_eq!(noop_first["view"], first["view"]);
+    let noop_step_up = move_host(b, json!({"kind": "stepUp"})).unwrap();
+    assert_eq!(noop_step_up["moved"], json!(false));
+    assert_eq!(noop_step_up["view"], first["view"]);
+    let stepped_down = move_host(b, json!({"kind": "stepDown"})).unwrap();
+    assert_eq!(stepped_down["moved"], json!(true));
+    assert_eq!(stepped_down["view"]["order"], json!([a, b, g]));
+    let stepped_up = move_host(b, json!({"kind": "stepUp"})).unwrap();
+    assert_eq!(stepped_up["moved"], json!(true));
+    assert_eq!(stepped_up["view"]["order"], json!([b, a, g]));
+    let missing_anchor = move_host(a, json!({"kind": "before", "id": "missing"})).unwrap();
+    assert_eq!(missing_anchor["moved"], json!(false));
+    assert_eq!(missing_anchor["view"], first["view"]);
+    let missing_host = move_host(&json!("missing"), json!({"kind": "afterLocal"})).unwrap();
+    assert_eq!(missing_host["moved"], json!(false));
+    assert_eq!(missing_host["view"], first["view"]);
+    assert_eq!(
+        move_host(&json!("invalid id"), json!({"kind": "afterLocal"})).unwrap_err()["code"],
+        "invalid_argument"
+    );
+    let home = dir.0.join("home");
+    let config = home.join(".ssh/config");
+    std::fs::write(&config, "Host delta epsilon\n  HostName imported.test\n").unwrap();
+    let source = tauminus_ssh::OpenSshConfig::file(config, home, "tester".into(), None);
+    let hosts = tauri::Manager::state::<crate::hosts::Hosts>(&app);
+    let (imported, _) =
+        tauri::async_runtime::block_on(hosts.book().unwrap().import(&source)).unwrap();
+    assert_eq!(imported.added.len(), 2);
+    let after_import = call(&app, "hosts_list", json!({})).unwrap();
+    assert_eq!(after_import["order"], first["view"]["order"]);
+    assert_eq!(after_import["hosts"].as_array().unwrap().len(), 5);
+    let store = tauminus_store::JsonHostStore::new(dir.0.join("config/hosts.json"));
+    let (reopened, _) = tauri::async_runtime::block_on(store.load()).unwrap();
+    let order: Vec<_> = reopened
+        .host_order()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(json!(order), first["view"]["order"]);
+}
+
+#[test]
+fn moving_an_accented_host_uses_the_frontends_fallback_order() {
+    use tauminus_app::ports::HostStore;
+    use tauminus_domain::{Host, HostId, HostName, Inventory, Label, MAX_HOSTS};
+    use tauminus_store::JsonHostStore;
+
+    let (app, dir) = app_with_config("host-move-fallback", |config| {
+        std::fs::create_dir_all(config).unwrap();
+        let hosts = [("alpha", "alpha"), ("anh", "Ánh"), ("zeta", "zeta")].map(|(id, label)| {
+            Host::new(
+                HostId::parse(id).unwrap(),
+                Label::parse(label).unwrap(),
+                HostName::parse("host.test").unwrap(),
+            )
+        });
+        let inventory = Inventory::new(vec![], hosts.to_vec()).unwrap();
+        let store = JsonHostStore::new(config.join("hosts.json"));
+        tauri::async_runtime::block_on(async {
+            let (_, version) = store.load().await.unwrap();
+            store.save(&inventory, version).await.unwrap();
+        });
+    });
+
+    let move_host = |fallback: Value| {
+        call(
+            &app,
+            "host_move",
+            json!({
+                "id": "anh",
+                "target": {"kind": "after", "id": "zeta"},
+                "fallback": fallback
+            }),
+        )
+    };
+    assert_eq!(
+        move_host(json!(["invalid id"])).unwrap_err()["code"],
+        "invalid_argument"
+    );
+    assert_eq!(
+        move_host(json!(vec!["anh"; MAX_HOSTS + 1])).unwrap_err()["code"],
+        "invalid_argument"
+    );
+    let moved = move_host(json!(["alpha", "anh", "zeta"])).unwrap();
+    assert_eq!(moved["moved"], json!(true));
+    assert_eq!(moved["view"]["order"], json!(["alpha", "zeta", "anh"]));
+
+    let store = JsonHostStore::new(dir.0.join("config/hosts.json"));
+    let (reopened, _) = tauri::async_runtime::block_on(store.load()).unwrap();
+    assert!(
+        reopened
+            .host_order()
+            .iter()
+            .map(HostId::as_str)
+            .eq(["alpha", "zeta", "anh"])
+    );
+}
+
+#[test]
 fn a_local_terminal_starts_only_a_shell_this_computer_lists() {
     let (app, _dir) = app("shells");
     let listed = call(&app, "local_shells", json!({})).unwrap();
@@ -347,7 +490,7 @@ fn the_webview_cannot_add_a_proxy_command() {
     assert!(group.is_err());
     assert_eq!(
         call(&app, "hosts_list", json!({})),
-        Ok(json!({"groups": [], "hosts": []}))
+        Ok(json!({"groups": [], "hosts": [], "order": []}))
     );
 }
 
@@ -1003,6 +1146,44 @@ fn settings_commands_run_against_the_managed_state() {
     );
     assert_eq!(setting(&list, "appearance.theme")["source"], "app");
 
+    // A conditional write lands on the value it read and refuses after a
+    // change it did not read.
+    let list = call(
+        &app,
+        "settings_set_if",
+        json!({"id": "appearance.theme", "expected": {"text": "dark"}, "value": {"text": "light"}}),
+    )
+    .unwrap();
+    assert_eq!(
+        setting(&list, "appearance.theme")["value"],
+        json!({"text": "light"})
+    );
+    let stale = call(
+        &app,
+        "settings_set_if",
+        json!({"id": "appearance.theme", "expected": {"text": "dark"}, "value": null}),
+    )
+    .unwrap_err();
+    assert_eq!(stale["code"], "stale");
+    let list = call(&app, "settings_list", json!({"host": null})).unwrap();
+    assert_eq!(
+        setting(&list, "appearance.theme")["value"],
+        json!({"text": "light"})
+    );
+    let list = call(
+        &app,
+        "settings_set_if",
+        json!({"id": "appearance.theme", "expected": {"text": "light"}, "value": null}),
+    )
+    .unwrap();
+    assert_eq!(setting(&list, "appearance.theme")["source"], "default");
+    call(
+        &app,
+        "settings_set",
+        json!({"id": "appearance.theme", "value": {"text": "dark"}}),
+    )
+    .unwrap();
+
     // An override needs a saved host.
     let gone = call(
         &app,
@@ -1267,6 +1448,343 @@ fn a_local_project_opens_its_shell_in_its_folder() {
     assert_ne!(id, "home");
     let shell = shell_for(&app, id).unwrap();
     assert_eq!(shell.cwd, Some(work));
+}
+
+#[test]
+fn project_move_keeps_the_order_after_reopening_the_file() {
+    use tauminus_app::ports::ProjectStore;
+
+    let (app, dir) = app("project-order");
+    let first = dir.0.join("home/alpha");
+    let second = dir.0.join("home/beta");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    let alpha = call(
+        &app,
+        "project_add",
+        json!({"input": {"host": null, "path": first.to_str().unwrap(), "name": "Alpha"}}),
+    )
+    .unwrap();
+    let beta = call(
+        &app,
+        "project_add",
+        json!({"input": {"host": null, "path": second.to_str().unwrap(), "name": "Beta"}}),
+    )
+    .unwrap();
+    let alpha_id = alpha["added"]["id"].as_str().unwrap();
+    let beta_id = beta["added"]["id"].as_str().unwrap();
+
+    let moved = call(&app, "project_move", json!({"id": beta_id, "position": 0})).unwrap();
+    let names: Vec<_> = moved
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Home", "Beta", "Alpha"]);
+
+    // Home cannot be moved.
+    assert_eq!(
+        call(&app, "project_move", json!({"id": "home", "position": 0})).unwrap_err()["code"],
+        "not_allowed"
+    );
+
+    let store = tauminus_store::JsonProjectStore::new(dir.0.join("config/projects.json"));
+    let reopened = tauri::async_runtime::block_on(store.load()).unwrap();
+    let reopened_ids: Vec<_> = reopened.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(reopened_ids, [beta_id, alpha_id]);
+}
+
+#[test]
+fn project_move_syncs_the_saved_host_order_to_the_second_devices_disk() {
+    use tauminus_app::ports::{HostStore, ProjectStore};
+    use tauminus_domain::{Host, HostId, HostName, Inventory, Label};
+    use tauminus_store::{JsonHostStore, JsonProjectStore};
+
+    let (a, dir_a) = app_with_config("project-sync-a", |config| {
+        std::fs::create_dir_all(config).unwrap();
+        let mut hosts = Inventory::default();
+        hosts
+            .put_host(Host::new(
+                HostId::parse("saved").unwrap(),
+                Label::parse("Saved host").unwrap(),
+                HostName::parse("db.internal").unwrap(),
+            ))
+            .unwrap();
+        let store = JsonHostStore::new(config.join("hosts.json"));
+        tauri::async_runtime::block_on(async {
+            let (_, version) = store.load().await.unwrap();
+            store.save(&hosts, version).await.unwrap();
+        });
+        let projects: Vec<_> = ["alpha", "beta", "gamma"]
+            .into_iter()
+            .zip(0..)
+            .map(|(id, order)| {
+                json!({"id": id, "name": id, "path": format!("/work/{id}"), "host": "saved",
+                    "origin": {"kind": "manual"}, "order": order})
+            })
+            .collect();
+        std::fs::write(
+            config.join("projects.json"),
+            serde_json::to_vec(&json!({"version": 1, "projects": projects})).unwrap(),
+        )
+        .unwrap();
+    });
+    let (b, dir_b) = app("project-sync-b");
+    for (app, dir, name) in [(&a, &dir_a, "A only"), (&b, &dir_b, "B only")] {
+        let path = dir.0.join("home/device-only");
+        std::fs::create_dir_all(&path).unwrap();
+        call(
+            app,
+            "project_add",
+            json!({"input": {"host": null, "path": path.to_str().unwrap(), "name": name}}),
+        )
+        .unwrap();
+        call(app, "vault_create", json!({"password": "vault password 1"})).unwrap();
+    }
+    let shared = dir_a.0.join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    let target = json!({"kind": "folder", "address": shared.to_str().unwrap()});
+    call(
+        &a,
+        "sync_create",
+        json!({"target": target, "passphrase": PASSPHRASE}),
+    )
+    .unwrap();
+    sync_now(&a);
+    call(
+        &b,
+        "sync_join",
+        json!({"target": target, "passphrase": PASSPHRASE}),
+    )
+    .unwrap();
+    sync_now(&b);
+
+    let read_b = || {
+        let store = JsonProjectStore::new(dir_b.0.join("config/projects.json"));
+        tauri::async_runtime::block_on(store.load()).unwrap()
+    };
+    let initial = read_b();
+    assert!(
+        initial
+            .synced()
+            .map(|p| p.id.as_str())
+            .eq(["alpha", "beta", "gamma"])
+    );
+    assert!(initial.local().map(|p| p.name.as_str()).eq(["B only"]));
+    call(&a, "project_move", json!({"id": "gamma", "position": 0})).unwrap();
+    sync_now(&a);
+    sync_now(&b);
+    let reordered = read_b();
+    assert!(
+        reordered
+            .synced()
+            .map(|p| p.id.as_str())
+            .eq(["gamma", "alpha", "beta"])
+    );
+    assert!(reordered.local().eq(initial.local()));
+}
+
+fn synced_project_pair(
+    prefix: &str,
+) -> (
+    App<tauri::test::MockRuntime>,
+    Scratch,
+    App<tauri::test::MockRuntime>,
+    Scratch,
+) {
+    use tauminus_app::ports::HostStore;
+    use tauminus_domain::{Host, HostId, HostName, Inventory, Label};
+    use tauminus_store::JsonHostStore;
+
+    let (a, dir_a) = app_with_config(&format!("{prefix}-a"), |config| {
+        std::fs::create_dir_all(config).unwrap();
+        let mut hosts = Inventory::default();
+        hosts
+            .put_host(Host::new(
+                HostId::parse("saved").unwrap(),
+                Label::parse("Saved host").unwrap(),
+                HostName::parse("prod.internal").unwrap(),
+            ))
+            .unwrap();
+        let store = JsonHostStore::new(config.join("hosts.json"));
+        tauri::async_runtime::block_on(async {
+            let (_, version) = store.load().await.unwrap();
+            store.save(&hosts, version).await.unwrap();
+        });
+        let projects: Vec<_> = [("pa", "A"), ("pb", "B"), ("pc", "C"), ("pd", "D")]
+            .into_iter()
+            .zip(0..)
+            .map(|((id, name), order)| {
+                json!({"id": id, "name": name, "path": format!("/srv/{id}"), "host": "saved",
+                    "origin": {"kind": "manual"}, "order": order})
+            })
+            .collect();
+        std::fs::write(
+            config.join("projects.json"),
+            serde_json::to_vec(&json!({"version": 1, "projects": projects})).unwrap(),
+        )
+        .unwrap();
+    });
+    let (b, dir_b) = app(&format!("{prefix}-b"));
+    for app in [&a, &b] {
+        call(app, "vault_create", json!({"password": "vault password 1"})).unwrap();
+    }
+    let shared = dir_a.0.join("sync-target");
+    std::fs::create_dir_all(&shared).unwrap();
+    let target = json!({"kind": "folder", "address": shared.to_str().unwrap()});
+    call(
+        &a,
+        "sync_create",
+        json!({"target": target, "passphrase": PASSPHRASE}),
+    )
+    .unwrap();
+    sync_now(&a);
+    call(
+        &b,
+        "sync_join",
+        json!({"target": target, "passphrase": PASSPHRASE}),
+    )
+    .unwrap();
+    sync_now(&b);
+    (a, dir_a, b, dir_b)
+}
+
+#[test]
+fn project_move_relative_resolves_anchor_after_a_concurrent_sync() {
+    use tauminus_app::ports::ProjectStore;
+    use tauminus_store::JsonProjectStore;
+
+    let (a, dir_a, b, _dir_b) = synced_project_pair("project-anchor");
+    let names = |result: &Value| -> Vec<String> {
+        result["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["host"].as_str() == Some("saved"))
+            .map(|p| p["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // Peer B moves D to the front (D, A, B, C) and syncs to A before A's sidebar refreshes.
+    call(
+        &b,
+        "project_move_relative",
+        json!({"id": "pd", "target": {"kind": "before", "id": "pa"}}),
+    )
+    .unwrap();
+    sync_now(&b);
+    sync_now(&a);
+
+    // User on A had stale sidebar [A, B, C, D] and dragged A after C.
+    // Resolving the anchor under A's project lock places A after C -> [D, B, C, A], not [D, B, A, C].
+    let moved = call(
+        &a,
+        "project_move_relative",
+        json!({"id": "pa", "target": {"kind": "after", "id": "pc"}}),
+    )
+    .unwrap();
+    assert_eq!(moved["moved"], json!(true));
+    assert_eq!(names(&moved), ["D", "B", "C", "A"]);
+
+    // Peer B moves D after C (so order becomes [B, C, D, A]) and syncs to A.
+    call(
+        &b,
+        "project_move_relative",
+        json!({"id": "pd", "target": {"kind": "after", "id": "pc"}}),
+    )
+    .unwrap();
+    call(
+        &b,
+        "project_move_relative",
+        json!({"id": "pa", "target": {"kind": "after", "id": "pd"}}),
+    )
+    .unwrap();
+    sync_now(&b);
+    sync_now(&a);
+
+    // Pressing Alt+Up on B sends {kind: "stepUp"} rather than a stale neighbor anchor.
+    // Because B is already first after sync, the backend reports moved: false and keeps [B, C, D, A].
+    let stepped = call(
+        &a,
+        "project_move_relative",
+        json!({"id": "pb", "target": {"kind": "stepUp"}}),
+    )
+    .unwrap();
+    assert_eq!(stepped["moved"], json!(false));
+    assert_eq!(names(&stepped), ["B", "C", "D", "A"]);
+
+    // Peer B deletes C and syncs to A; dragging A after deleted C skips the move with moved: false.
+    call(&b, "project_remove", json!({"id": "pc"})).unwrap();
+    sync_now(&b);
+    sync_now(&a);
+    let skipped = call(
+        &a,
+        "project_move_relative",
+        json!({"id": "pa", "target": {"kind": "after", "id": "pc"}}),
+    )
+    .unwrap();
+    assert_eq!(skipped["moved"], json!(false));
+    assert_eq!(names(&skipped), ["B", "D", "A"]);
+
+    let reopened = tauri::async_runtime::block_on(
+        JsonProjectStore::new(dir_a.0.join("config/projects.json")).load(),
+    )
+    .unwrap();
+    let saved_names: Vec<_> = reopened.synced().map(|p| p.name.as_str()).collect();
+    assert_eq!(saved_names, ["B", "D", "A"]);
+}
+
+#[test]
+fn project_order_syncs_to_disk_after_a_host_policy_revision_advances() {
+    use tauminus_app::ports::{HostStore, ProjectStore};
+    use tauminus_domain::{HostId, PolicyRevision};
+    use tauminus_store::{JsonHostStore, JsonProjectStore};
+
+    let (a, _dir_a, b, dir_b) = synced_project_pair("project-policy-rev");
+
+    // Advance the saved host's local guard policy revision on receiving device B.
+    call(
+        &b,
+        "host_save",
+        json!({
+            "host": {
+                "id": "saved",
+                "label": "Saved host",
+                "address": "prod.internal",
+                "tags": ["prod"]
+            }
+        }),
+    )
+    .unwrap();
+    let (hosts_b, _) = tauri::async_runtime::block_on(
+        JsonHostStore::new(dir_b.0.join("config/hosts.json")).load(),
+    )
+    .unwrap();
+    assert!(
+        hosts_b
+            .policy_revision(&HostId::parse("saved").unwrap())
+            .unwrap()
+            > PolicyRevision::FIRST
+    );
+
+    // Reorder projects on device A, sync A, then sync B: B must save and adopt the new project
+    // order rather than retrying to Busy because of its device-local host policy revision.
+    call(
+        &a,
+        "project_move_relative",
+        json!({"id": "pd", "target": {"kind": "before", "id": "pa"}}),
+    )
+    .unwrap();
+    sync_now(&a);
+    sync_now(&b);
+
+    let reopened = tauri::async_runtime::block_on(
+        JsonProjectStore::new(dir_b.0.join("config/projects.json")).load(),
+    )
+    .unwrap();
+    let saved_names: Vec<_> = reopened.synced().map(|p| p.name.as_str()).collect();
+    assert_eq!(saved_names, ["D", "A", "B", "C"]);
 }
 
 #[test]

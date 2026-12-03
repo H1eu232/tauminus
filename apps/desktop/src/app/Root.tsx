@@ -11,7 +11,7 @@ import { ToastProvider, useToast } from "@/design/Toast.tsx";
 import { TooltipLayer } from "@/design/Tooltip.tsx";
 import { HostsPanel } from "@/features/hosts/HostsPanel.tsx";
 import { isProd } from "@/features/hosts/hosts-store.ts";
-import { displayChord } from "@/features/keymap/keymap.ts";
+import { type Action, displayChord } from "@/features/keymap/keymap.ts";
 import { SettingsMount } from "@/features/settings-dialog/controller.tsx";
 import { Rail } from "@/features/sidebar/Rail.tsx";
 import type { PaneId } from "@/features/workspace/layout.ts";
@@ -22,6 +22,7 @@ import { UpdateBanner } from "@/features/updates/UpdateBanner.tsx";
 import type { HostView } from "@/ipc/index.ts";
 
 import { Palette } from "./Palette.tsx";
+import { useKeymap } from "./use-keymap.ts";
 import { Frame, useFrame } from "./Frame.tsx";
 import { statusHostOf } from "./frame.ts";
 import { Icon } from "./icons.tsx";
@@ -95,8 +96,9 @@ export function Root({ shell }: { shell: AppShell }) {
     [hostSnapshot.view.hosts],
   );
 
-  const chord = (action: Parameters<typeof shell.keymap.chords>[0]) => {
-    const first = shell.keymap.chords(action)[0];
+  const keymap = useKeymap(shell);
+  const chord = (action: Action) => {
+    const first = keymap.chords(action)[0];
     return first ? displayChord(first, shell.platform) : "";
   };
 
@@ -202,7 +204,10 @@ export function Root({ shell }: { shell: AppShell }) {
           client={shell.settings.client}
           hosts={settingsHosts}
           onChange={(views, host) => shell.settings.take(views, host)}
-          shortcut={false}
+          shortcuts={{
+            platform: shell.platform,
+            labelOf: (id) => shell.commands.get(id)?.label ?? id,
+          }}
         />
       ) : null}
       <TabDialogs shell={shell} />
@@ -237,7 +242,8 @@ function HostSidebar({ shell }: { shell: AppShell }) {
     },
   );
   const reason = shell.commands.unavailableReason("app.settings");
-  const settingsChord = shell.keymap.chords("app.settings")[0];
+  const keymap = useKeymap(shell);
+  const settingsChord = keymap.chords("app.settings")[0];
   return (
     <HostsPanel
       shell={shell}

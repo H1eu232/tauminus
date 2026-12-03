@@ -52,7 +52,7 @@ export function fakeSeededProjects(): Promise<FakeProjects> {
 let seeded: { seed: Seed | undefined; projects: Promise<FakeProjects> } | undefined;
 
 async function seedProjects(seed: Seed | undefined): Promise<FakeProjects> {
-  const { fakeProjects } = await import("./fake-projects.ts");
+  const { fakeProjects, normalisePath } = await import("./fake-projects.ts");
   const home = seed?.home ?? "/home/me";
   const homeFolder = { host: null, path: home };
   if (!seed) return fakeProjects({ home, folders: [homeFolder] });
@@ -62,10 +62,53 @@ async function seedProjects(seed: Seed | undefined): Promise<FakeProjects> {
     ...(seed.home === undefined ? {} : { localWindows: true }),
     folders: [homeFolder, ...seed.projects.map((p) => ({ host: p.host, path: p.path }))],
     hosts: () => hostIds,
+    ...(globalThis.sessionStorage ? { storage: globalThis.sessionStorage } : {}),
   });
+  const savedOrder = readProjectOrder();
+  const byHost = new Map<string, SeedProject[]>();
   for (const project of seed.projects) {
-    // oxlint-disable-next-line no-await-in-loop -- the fake orders projects as they are added
-    await client.add({ host: project.host, path: project.path, name: project.name });
+    const key = project.host ?? "";
+    const list = byHost.get(key) ?? [];
+    list.push(project);
+    byHost.set(key, list);
+  }
+  for (const [hostKey, list] of byHost) {
+    const order = savedOrder.get(hostKey);
+    const family = hostKey === "" && seed.home !== undefined ? "windows" : "posix";
+    const norm = (p: SeedProject) => normalisePath(family, p.path);
+    const ordered = order
+      ? [
+          ...order
+            .map((path) => list.find((p) => norm(p) === path))
+            .filter((p): p is SeedProject => p !== undefined),
+          ...list.filter((p) => !order.includes(norm(p))),
+        ]
+      : list;
+    for (const project of ordered) {
+      // oxlint-disable-next-line no-await-in-loop -- the fake orders projects as they are added
+      await client.add({ host: project.host, path: project.path, name: project.name });
+    }
   }
   return client;
+}
+
+function readProjectOrder(): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  try {
+    const raw = globalThis.sessionStorage?.getItem("tauminus.e2e.projectOrder");
+    if (!raw) return out;
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return out;
+    for (const [key, value] of Object.entries(parsed)) {
+      if (Array.isArray(value)) {
+        out.set(
+          key,
+          value.filter((item): item is string => typeof item === "string"),
+        );
+      }
+    }
+  } catch {
+    return out;
+  }
+  return out;
 }

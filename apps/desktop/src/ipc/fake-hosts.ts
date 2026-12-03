@@ -12,12 +12,14 @@ import type {
   GroupInput,
   GroupView,
   HostInput,
+  HostMoveTarget,
   HostView,
   HostsClient,
   HostsView,
 } from "./hosts.ts";
 import { readSeed } from "./fake-seed.ts";
 import { SessionCommandError } from "./sessions.ts";
+import { applyOrder, fallbackCompareHosts, reorder } from "@/features/hosts/reorder.ts";
 
 const ME = "me";
 
@@ -46,12 +48,25 @@ export function fakeHostAddress(id: string): string | undefined {
   return addresses.get(id);
 }
 
-export function fakeHosts(): HostsClient {
+const ORDER_KEY = "tauminus.e2e.hostOrder";
+
+export function fakeHosts(storage?: Storage): HostsClient {
   let groups: GroupView[] = [];
   let hosts: Omit<HostView, "target" | "problem" | "guarded" | "forwardsAgent">[] = [];
+  let order: string[] = readStoredOrder(storage);
   let next = 1;
   const id = () => `id${next++}`;
   let cloudToken = 0;
+
+  const persistOrder = () => {
+    if (!storage) return;
+    try {
+      if (order.length === 0) storage.removeItem(ORDER_KEY);
+      else storage.setItem(ORDER_KEY, JSON.stringify(order));
+    } catch {
+      // Ignore storage quota errors in tests.
+    }
+  };
 
   const nearest = <K extends "user" | "port">(
     start: string | null,
@@ -92,29 +107,34 @@ export function fakeHosts(): HostsClient {
     return forward ?? false;
   };
 
+  const fallbackHosts = () => hosts.toSorted(fallbackCompareHosts);
+
   const view = (): HostsView => ({
     groups: structuredClone(groups),
-    hosts: hosts.map((h) => ({
-      ...structuredClone(h),
-      target: {
-        destination: {
-          user: nearest(h.group, h.settings.user, "user") ?? ME,
-          host: h.address,
-          port: nearest(h.group, h.settings.port, "port") ?? 22,
+    hosts: fallbackHosts().map((h) =>
+      Object.assign(structuredClone(h), {
+        target: {
+          destination: {
+            user: nearest(h.group, h.settings.user, "user") ?? ME,
+            host: h.address,
+            port: nearest(h.group, h.settings.port, "port") ?? 22,
+          },
+          jumps: [],
+          route: { kind: "direct" as const },
+          methods: null,
+          identityFiles: [],
+          identitiesOnly: false,
         },
-        jumps: [],
-        route: { kind: "direct" },
-        methods: null,
-        identityFiles: [],
-        identitiesOnly: false,
-      },
-      problem: null,
-      guarded: guarded(h),
-      forwardsAgent: forwardsAgent(h),
-    })),
+        problem: null,
+        guarded: guarded(h),
+        forwardsAgent: forwardsAgent(h),
+      }),
+    ),
+    order: [...order],
   });
 
-  const saveHost = (input: HostInput) => {
+  const saveHost = (input: HostInput, prependNew: boolean) => {
+    const existing = input.id ? hosts.find((h) => h.id === input.id) : undefined;
     const host = {
       id: input.id ?? id(),
       label: input.label.trim(),
@@ -123,10 +143,10 @@ export function fakeHosts(): HostsClient {
       tags: [...new Set((input.tags ?? []).map((t) => t.toLowerCase()))].toSorted(),
       settings: input.settings ?? {},
       // Absent keeps the saved rules, as the backend does.
-      forwards: (input.forwards ?? hosts.find((h) => h.id === input.id)?.forwards ?? []).map(
-        (rule) => Object.assign({}, rule, { id: rule.id ?? id() }),
+      forwards: (input.forwards ?? existing?.forwards ?? []).map((rule) =>
+        Object.assign({}, rule, { id: rule.id ?? id() }),
       ),
-      startup: input.startup ?? hosts.find((h) => h.id === input.id)?.startup ?? [],
+      startup: input.startup ?? existing?.startup ?? [],
       protocol: input.protocol ?? "ssh",
       // The fake reads only the host's own setting, not its groups'.
       joinsTmux: (input.protocol ?? "ssh") === "ssh" && Boolean(input.settings?.tmux),
@@ -137,6 +157,10 @@ export function fakeHosts(): HostsClient {
     };
     if (!host.label || !host.address) throw new Error("label and address are required");
     hosts = [...hosts.filter((h) => h.id !== host.id), host];
+    if (prependNew && !existing && (hosts.length > 1 || order.length > 0)) {
+      order = [host.id, ...order.filter((item) => item !== host.id)];
+      persistOrder();
+    }
     addresses.set(host.id, host.address);
   };
 
@@ -149,12 +173,15 @@ export function fakeHosts(): HostsClient {
       settings: group.settings ?? {},
     });
   }
-  for (const host of seed?.hosts ?? []) saveHost(host);
+  for (const host of seed?.hosts ?? []) saveHost(host, false);
+  // Drop any stored ids that do not exist in the loaded list.
+  const known = new Set(hosts.map((h) => h.id));
+  order = order.filter((item) => known.has(item));
 
   return {
     list: async () => view(),
     saveHost: async (input) => {
-      saveHost(input);
+      saveHost(input, true);
       return view();
     },
     duplicateHost: async (sourceId) => {
@@ -169,19 +196,57 @@ export function fakeHosts(): HostsClient {
           .slice(0, 128 - suffix.length)
           .join("")}${suffix}`;
       } while (labels.has(label));
-      saveHost({
-        ...host,
-        id: id(),
-        label,
-        forwards: structuredClone(host.forwards).map((rule) =>
-          Object.assign(rule, { autoStart: false }),
-        ),
-      });
+      saveHost(
+        {
+          ...host,
+          id: id(),
+          label,
+          forwards: structuredClone(host.forwards).map((rule) =>
+            Object.assign(rule, { autoStart: false }),
+          ),
+        },
+        false,
+      );
       return view();
     },
     deleteHost: async (hostId) => {
       hosts = hosts.filter((h) => h.id !== hostId);
+      order = order.filter((item) => item !== hostId);
+      persistOrder();
       return view();
+    },
+    moveHost: async (hostId: string, target: HostMoveTarget, fallback?: readonly string[]) => {
+      const base =
+        fallback && fallback.length > 0
+          ? applyOrder(fallbackHosts(), [...order, ...fallback])
+          : applyOrder(fallbackHosts(), order);
+      const from = base.findIndex((h) => h.id === hostId);
+      if (from < 0) return { moved: false, view: view() };
+      let nextList = base;
+      if (target.kind === "afterLocal") {
+        if (from !== 0) {
+          const item = base[from];
+          if (item) nextList = [item, ...base.slice(0, from), ...base.slice(from + 1)];
+        }
+      } else if (target.kind === "stepUp") {
+        if (from > 0) {
+          const neighbor = base[from - 1];
+          if (neighbor) nextList = reorder(base, hostId, neighbor.id, false);
+        }
+      } else if (target.kind === "stepDown") {
+        if (from + 1 < base.length) {
+          const neighbor = base[from + 1];
+          if (neighbor) nextList = reorder(base, hostId, neighbor.id, true);
+        }
+      } else {
+        nextList = reorder(base, hostId, target.id, target.kind === "after");
+      }
+      const moved = nextList !== base;
+      if (moved) {
+        order = nextList.map((h) => h.id);
+        persistOrder();
+      }
+      return { moved, view: view() };
     },
     saveGroup: async (input: GroupInput) => {
       const group = {
@@ -229,7 +294,7 @@ export function fakeHosts(): HostsClient {
           skipped.push({ alias: entry.label, reason: "already saved" });
           continue;
         }
-        saveHost({ ...entry, group: group.id, settings: {}, forwards: [] });
+        saveHost({ ...entry, group: group.id, settings: {}, forwards: [] }, false);
         added += 1;
       }
       return { added, skipped, skippedCount: skipped.length, view: view() };
@@ -272,7 +337,10 @@ export function fakeHosts(): HostsClient {
         ["db-1", "203.0.113.8"],
       ] as const) {
         if (hosts.some((h) => h.label === label)) continue;
-        saveHost({ label, address, group: group.id, settings: { user: "root" }, forwards: [] });
+        saveHost(
+          { label, address, group: group.id, settings: { user: "root" }, forwards: [] },
+          false,
+        );
         added += 1;
       }
       cloudToken += 1;
@@ -299,13 +367,16 @@ export function fakeHosts(): HostsClient {
           skipped.push({ alias: entry.label, reason: "already saved" });
           continue;
         }
-        saveHost({
-          label: entry.label,
-          address: entry.address,
-          group: group.id,
-          settings: { user: entry.user },
-          forwards: [],
-        });
+        saveHost(
+          {
+            label: entry.label,
+            address: entry.address,
+            group: group.id,
+            settings: { user: entry.user },
+            forwards: [],
+          },
+          false,
+        );
         added += 1;
       }
       return { added, skipped, skippedCount: skipped.length, view: view() };
@@ -340,4 +411,16 @@ function fakeVerdict(line: string): Omit<GuardVerdict, "class"> {
   }
   const quotes = (joined.match(/'/g) ?? []).length;
   return { findings, incomplete: joined.endsWith("\\") || quotes % 2 === 1 };
+}
+
+function readStoredOrder(storage: Storage | undefined): string[] {
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(ORDER_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
 }

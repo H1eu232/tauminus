@@ -89,6 +89,10 @@ pub enum SettingsBookError {
     /// it settles.
     #[error("{0}; the change may still apply")]
     TimedOut(&'static str),
+    /// A conditional write found a value other than the one the caller
+    /// read, so it changed nothing. The caller reads again and retries.
+    #[error("{0} changed since it was read; nothing was saved")]
+    Changed(String),
 }
 
 /// How long one call to a store may take before the book gives up on it. A
@@ -383,6 +387,31 @@ impl Core {
             }
         }
         Ok(())
+    }
+
+    /// Sets the App value of `id` to `next`, or removes it when `next` is
+    /// `None`, only when the App value is `expected` now. Callers hold the
+    /// writer lock, so no other change of the book lands between the
+    /// comparison and the write.
+    ///
+    /// # Errors
+    /// [`SettingsBookError::Changed`] when the value differs from
+    /// `expected`; else as [`write`](Self::write) and [`reset`](Self::reset).
+    async fn write_if(
+        &self,
+        id: &str,
+        expected: &Value,
+        next: Option<Value>,
+    ) -> Result<(), SettingsBookError> {
+        let def = *self.def(id)?;
+        let (now, _) = resolve(&self.read_inner(), &def, None);
+        if now != *expected {
+            return Err(SettingsBookError::Changed(id.to_owned()));
+        }
+        match next {
+            Some(value) => self.write(&Scope::App, id, value).await,
+            None => self.reset(id).await,
+        }
     }
 
     /// Removes a host's override, so the host inherits the App value again.
@@ -832,6 +861,36 @@ impl SettingsBook {
         def.kind.check(id, &value)?;
         let (scope, id) = (scope.clone(), id.to_owned());
         self.run(move |c| async move { c.write(&scope, &id, value).await })
+            .await
+    }
+
+    /// Compare-and-set in the App scope: sets `id` to `next` (removes its
+    /// App value when `next` is `None`) only when its App value, as
+    /// [`get`](Self::get) resolves it, is `expected`. A caller that read the
+    /// value, built a new one from it and writes it back this way never
+    /// overwrites a change saved in between. The comparison and the write run
+    /// under the writer lock, so they are one step for every other change of
+    /// the book; a change to `settings.json` from outside the book is caught
+    /// by the store's own [`StoreError::Conflict`]. O(1) for the comparison,
+    /// then the cost of the write.
+    ///
+    /// # Errors
+    /// [`SettingsBookError::Changed`] when the value is not `expected`, and
+    /// nothing is written; otherwise as [`write`](Self::write) and
+    /// [`reset`](Self::reset).
+    pub async fn write_if(
+        &self,
+        id: &str,
+        expected: Value,
+        next: Option<Value>,
+    ) -> Result<(), SettingsBookError> {
+        // Refused before it takes the guard or any I/O.
+        let def = *self.core.def(id)?;
+        if let Some(value) = &next {
+            def.kind.check(id, value)?;
+        }
+        let id = id.to_owned();
+        self.run(move |c| async move { c.write_if(&id, &expected, next).await })
             .await
     }
 

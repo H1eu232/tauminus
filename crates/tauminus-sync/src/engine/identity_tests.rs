@@ -78,6 +78,7 @@ impl Device {
             .run(
                 &self.hosts,
                 &self.snippets,
+                None,
                 Some(&shared),
                 &self.trust,
                 &self.remote,

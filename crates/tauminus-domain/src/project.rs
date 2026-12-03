@@ -177,6 +177,21 @@ pub fn default_name(path: &HostPath) -> String {
     text.chars().take(crate::MAX_LABEL).collect()
 }
 
+/// Where a project move places the row within its own host's list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectMoveTarget {
+    /// Right after the fixed Home project on This computer (position 0).
+    AfterHome,
+    /// Immediately before this sibling project on the same host.
+    Before(ProjectId),
+    /// Immediately after this sibling project on the same host.
+    After(ProjectId),
+    /// One slot earlier among its host's projects, resolved against current state.
+    StepUp,
+    /// One slot later among its host's projects, resolved against current state.
+    StepDown,
+}
+
 /// The stored projects. Keeps the limits, one id each, one folder once per
 /// host on every change, and `order` as 0..k per host.
 ///
@@ -433,6 +448,78 @@ impl ProjectList {
         }
         self.renumber();
         Ok(())
+    }
+
+    /// Moves a project relative to a sibling anchor on its own host, returning
+    /// `Ok(true)` when the order changed and `Ok(false)` on a no-op (same slot,
+    /// self-target, missing anchor, or an anchor on another host). O(n).
+    pub fn move_relative(
+        &mut self,
+        id: &ProjectId,
+        target: &ProjectMoveTarget,
+    ) -> Result<bool, ProjectError> {
+        let i = self.index(id)?;
+        let host = self.projects[i].host.clone();
+        let first = self
+            .projects
+            .iter()
+            .position(|p| p.host == host)
+            .unwrap_or(i);
+        let last = self
+            .projects
+            .iter()
+            .rposition(|p| p.host == host)
+            .unwrap_or(i);
+        let block = &mut self.projects[first..=last];
+        let from = i - first;
+        let to = match target {
+            ProjectMoveTarget::AfterHome => {
+                if host != HostRef::Local {
+                    return Ok(false);
+                }
+                0
+            }
+            ProjectMoveTarget::Before(anchor) | ProjectMoveTarget::After(anchor) => {
+                if anchor.is_home() {
+                    if host != HostRef::Local {
+                        return Ok(false);
+                    }
+                    0
+                } else {
+                    let Some(at) = block.iter().position(|p| p.id == *anchor) else {
+                        // Missing or cross-host anchor: leave order unchanged.
+                        return Ok(false);
+                    };
+                    if from == at {
+                        return Ok(false);
+                    }
+                    at - usize::from(from < at)
+                        + usize::from(matches!(target, ProjectMoveTarget::After(_)))
+                }
+            }
+            ProjectMoveTarget::StepUp => {
+                if from == 0 {
+                    return Ok(false);
+                }
+                from - 1
+            }
+            ProjectMoveTarget::StepDown => {
+                if from + 1 >= block.len() {
+                    return Ok(false);
+                }
+                from + 1
+            }
+        };
+        if from == to {
+            return Ok(false);
+        }
+        if from < to {
+            block[from..=to].rotate_left(1);
+        } else {
+            block[to..=from].rotate_right(1);
+        }
+        self.renumber();
+        Ok(true)
     }
 }
 

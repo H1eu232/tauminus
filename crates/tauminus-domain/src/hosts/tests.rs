@@ -36,6 +36,78 @@ fn user(name: &str) -> UserName {
     UserName::parse(name).unwrap()
 }
 
+fn displayed_ids(inventory: &Inventory) -> Vec<&str> {
+    inventory
+        .ordered_hosts()
+        .iter()
+        .map(|h| h.id.as_str())
+        .collect()
+}
+
+#[test]
+fn manually_added_hosts_go_first_but_edits_and_imports_keep_order() {
+    let mut inventory =
+        Inventory::new(vec![], vec![host("Beta", None), host("alpha", None)]).unwrap();
+    assert_eq!(displayed_ids(&inventory), ["alpha", "Beta"]);
+    inventory.put_host_first(host("zulu", None)).unwrap();
+    inventory.put_host_first(host("Beta", None)).unwrap();
+    inventory.put_host(host("Abel", None)).unwrap();
+    assert_eq!(inventory.host_order(), [hid("zulu")]);
+    assert_eq!(displayed_ids(&inventory), ["zulu", "Abel", "alpha", "Beta"]);
+    inventory.remove_host(&hid("zulu")).unwrap();
+    assert_eq!(inventory.host_order(), []);
+}
+
+#[test]
+fn moving_a_host_stores_the_result_and_ignores_unknown_and_noop_moves() {
+    let mut inventory = Inventory::new_with_order(
+        vec![],
+        ["alpha", "beta", "gamma"].map(|id| host(id, None)).to_vec(),
+        ["beta", "missing", "beta"].map(hid).to_vec(),
+    )
+    .unwrap();
+    assert_eq!(inventory.host_order(), [hid("beta")]);
+    assert!(!inventory.move_host(&hid("beta"), &HostMoveTarget::AfterLocal));
+    assert!(!inventory.move_host(&hid("beta"), &HostMoveTarget::After(hid("missing"))));
+    assert!(!inventory.move_host(&hid("missing"), &HostMoveTarget::AfterLocal));
+    assert!(!inventory.move_host(&hid("beta"), &HostMoveTarget::Before(hid("beta"))));
+    assert!(inventory.move_host(&hid("beta"), &HostMoveTarget::After(hid("gamma"))));
+    assert_eq!(
+        inventory.host_order(),
+        [hid("alpha"), hid("gamma"), hid("beta")]
+    );
+    assert!(inventory.move_host(&hid("beta"), &HostMoveTarget::Before(hid("gamma"))));
+    assert_eq!(displayed_ids(&inventory), ["alpha", "beta", "gamma"]);
+    assert!(inventory.move_host(&hid("gamma"), &HostMoveTarget::AfterLocal));
+    assert_eq!(displayed_ids(&inventory), ["gamma", "alpha", "beta"]);
+}
+
+#[test]
+fn a_move_uses_the_displayed_fallback_after_the_saved_hosts() {
+    let mut accented = host("anh", None);
+    accented.label = Label::parse("Ánh").unwrap();
+    let mut inventory = Inventory::new_with_order(
+        vec![],
+        vec![
+            host("saved", None),
+            host("alpha", None),
+            accented,
+            host("zeta", None),
+        ],
+        vec![hid("saved")],
+    )
+    .unwrap();
+    inventory.put_host(host("added", None)).unwrap();
+    let target = HostMoveTarget::After(hid("zeta"));
+    assert!(!inventory.move_host(&hid("anh"), &target));
+    let fallback = ["alpha", "anh", "saved", "unknown", "anh", "zeta"].map(hid);
+    assert!(inventory.move_host_with_fallback(&hid("anh"), target, &fallback));
+    assert_eq!(
+        displayed_ids(&inventory),
+        ["saved", "alpha", "zeta", "anh", "added"]
+    );
+}
+
 #[test]
 fn names_ids_and_tags_are_validated() {
     assert!(HostId::parse("h-1_a").is_ok());
@@ -1170,6 +1242,40 @@ fn an_origin_is_plain_ascii_of_a_bounded_length() {
     }
 }
 
+#[test]
+fn move_host_with_fallback_steps_up_and_down_against_current_order() {
+    let make = |id, label| {
+        Host::new(
+            hid(id),
+            Label::parse(label).unwrap(),
+            HostName::parse("host.test").unwrap(),
+        )
+    };
+    let mut inventory = Inventory::new(
+        vec![],
+        vec![
+            make("alpha", "alpha"),
+            make("anh", "Ánh"),
+            make("zeta", "zeta"),
+        ],
+    )
+    .unwrap();
+    let fallback = [hid("alpha"), hid("anh"), hid("zeta")];
+
+    assert!(!inventory.move_host_with_fallback(&hid("alpha"), HostMoveTarget::StepUp, &fallback));
+    assert!(!inventory.move_host_with_fallback(&hid("zeta"), HostMoveTarget::StepDown, &fallback));
+    assert!(inventory.move_host_with_fallback(&hid("anh"), HostMoveTarget::StepDown, &fallback));
+    assert_eq!(
+        inventory.host_order(),
+        [hid("alpha"), hid("zeta"), hid("anh")]
+    );
+    assert!(inventory.move_host_with_fallback(&hid("anh"), HostMoveTarget::StepUp, &[]));
+    assert_eq!(
+        inventory.host_order(),
+        [hid("alpha"), hid("anh"), hid("zeta")]
+    );
+}
+
 /// Applies `change` to a copy of `inventory` and carries the revisions
 /// on, as the host book does for every edit. Returns the hosts whose
 /// revision changed.
@@ -1474,8 +1580,12 @@ fn same_lists_ignores_policy_revisions_and_nothing_else() {
     moved
         .set_policy_revision(&hid("db"), PolicyRevision::new(5).unwrap())
         .unwrap();
+    moved.raise_high_water(PolicyRevision::new(9).unwrap());
     assert_ne!(moved, plain, "equality still sees the revision");
     assert!(moved.same_lists(&plain));
+    let mut reordered = plain.clone();
+    assert!(reordered.move_host(&hid("web"), &HostMoveTarget::AfterLocal));
+    assert!(!reordered.same_lists(&plain));
     let mut edited = plain.clone();
     edited.put_host(host("new", None)).unwrap();
     assert!(!edited.same_lists(&plain));

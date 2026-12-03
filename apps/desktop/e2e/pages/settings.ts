@@ -39,6 +39,27 @@ export class SettingsPage {
     await input.press("Enter");
   }
 
+  /** Opens a group from the nav. */
+  async group(name: string): Promise<void> {
+    await this.dialog
+      .getByRole("navigation", { name: "Settings groups" })
+      .getByRole("button", { name })
+      .click();
+  }
+
+  /** The key button of an action in the Keyboard shortcuts group. */
+  shortcutKey(action: string): Locator {
+    return this.dialog.getByRole("button", {
+      name: new RegExp(`^(Edit shortcut|Recording a shortcut) for ${action}\\b`),
+    });
+  }
+
+  /** Records `keys` (a Playwright chord such as "Control+Alt+N") for `action`. */
+  async record(action: string, keys: string): Promise<void> {
+    await this.shortcutKey(action).click();
+    await this.page.keyboard.press(keys);
+  }
+
   /** Picks `option` in the select that `field` labels (Theme, Density, Interface font). */
   async choose(field: string, option: string | RegExp): Promise<void> {
     await this.page.getByRole("button", { name: field }).click();

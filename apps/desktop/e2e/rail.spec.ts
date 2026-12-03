@@ -6,6 +6,7 @@
 // restart, and a narrow window docks the rail with the tree as a sheet.
 
 import { type Page, expect, test } from "@playwright/test";
+import { bootScenario } from "./fixtures/index.ts";
 import { frame } from "./pages/index.ts";
 
 const PHONE = { width: 390, height: 844 };
@@ -142,4 +143,36 @@ test("docks the rail in a narrow window and opens the tree as a sheet beside it"
   await page.setViewportSize({ width: 1280, height: 800 });
   await expect(f.sidebar).toBeVisible();
   await expect(f.rail).toHaveCount(0);
+});
+
+test("reorder is off inside the rail flyout", async ({ page }) => {
+  await bootScenario(page, "ten-hosts");
+  const f = frame(page);
+  await f.ready();
+
+  // Collapse to rail and open dev-box flyout.
+  await page.keyboard.press(process.platform === "darwin" ? "Meta+Shift+H" : "Control+Shift+H");
+  await expect(f.rail).toBeVisible();
+  await f.railHost("dev-box").click();
+  const fly = f.flyout("dev-box");
+  await expect(fly).toBeVisible();
+
+  const rows = () =>
+    fly.locator("[data-flyout-row]").evaluateAll((els) => els.map((el) => el.textContent?.trim()));
+  expect(await rows()).toEqual(["Synapse", "cloudops-copilot"]);
+
+  // Alt+Down does not reorder projects inside the flyout.
+  await page.keyboard.press("Alt+ArrowDown");
+  expect(await rows()).toEqual(["Synapse", "cloudops-copilot"]);
+
+  // Dragging one flyout row over the other does not show a drop line or reorder.
+  const firstBox = await fly.locator("[data-flyout-row]").first().boundingBox();
+  const secondBox = await fly.locator("[data-flyout-row]").nth(1).boundingBox();
+  if (!firstBox || !secondBox) throw new Error("missing flyout rows");
+  await page.mouse.move(firstBox.x + 20, firstBox.y + firstBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(secondBox.x + 20, secondBox.y + secondBox.height * 0.8, { steps: 4 });
+  await expect(fly.locator("[data-drop]")).toHaveCount(0);
+  await page.mouse.up();
+  expect(await rows()).toEqual(["Synapse", "cloudops-copilot"]);
 });

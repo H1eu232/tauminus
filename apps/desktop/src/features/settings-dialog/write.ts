@@ -12,6 +12,11 @@ export function isBusy(error: unknown): boolean {
   return error instanceof SessionCommandError && error.code === "busy";
 }
 
+/** A conditional write found a value other than the one read: nothing was saved. */
+export function isStale(error: unknown): boolean {
+  return error instanceof SessionCommandError && error.code === "stale";
+}
+
 /**
  * After a Busy answer: asks the backend's completion signal while a change is
  * pending (the same wait `SettingsStorage` uses, bounded by `SETTLE_TOTAL_MS`),

@@ -11,6 +11,16 @@ import { valueOf } from "./appearance.ts";
 
 export type LaunchMode = "restore" | "terminal";
 
+/**
+ * The saved key bindings (`input.keymap`), as the text the store holds, or
+ * `undefined` when the store does not hold the setting. `features/keymap/editing.ts`
+ * reads the text.
+ */
+export function readKeymap(views: readonly SettingView[]): string | undefined {
+  const value = valueOf(views, "input.keymap");
+  return typeof value === "string" ? value : undefined;
+}
+
 /** What opens when the app starts (`workspace.onLaunch`). */
 export function readLaunchMode(views: readonly SettingView[]): LaunchMode {
   return valueOf(views, "workspace.onLaunch") === "terminal" ? "terminal" : "restore";

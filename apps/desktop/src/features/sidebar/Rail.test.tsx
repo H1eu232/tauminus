@@ -13,7 +13,7 @@ import { tooltipText } from "@/design/Tooltip.tsx";
 import { fakeSessionsOver } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeLayout } from "@/ipc/fake-layout.ts";
-import { fakeProjects } from "@/ipc/fake-projects.ts";
+import { type FakeProjects, fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
 import type { HostView, HostsClient, ProjectView, ProjectsClient } from "@/ipc/index.ts";
@@ -28,7 +28,7 @@ afterEach(() => {
 interface Setup {
   app: AppShell;
   hosts: HostsClient;
-  projects: ProjectsClient;
+  projects: FakeProjects;
   api: ProjectView;
   web: HostView;
 }
@@ -42,13 +42,14 @@ async function setup(
   await hosts.saveHost({ label: "alpha", address: "alpha.test", tags: [] });
   const saved = (await hosts.list()).hosts.find((host) => host.label === "web");
   if (!saved) throw new Error("no host");
+  let hostIds = (): string[] => [saved.id];
   const projects = fakeProjects({
     home: "/home/me",
     folders: [
       { host: null, path: "/home/me" },
       { host: saved.id, path: "/srv/api" },
     ],
-    hosts: () => [saved.id],
+    hosts: () => hostIds(),
   });
   const { added: api } = await projects.add({ host: saved.id, path: "/srv/api", name: "api" });
   const sessions = fakeSessionsOver(projects);
@@ -63,6 +64,7 @@ async function setup(
     root: document.documentElement,
     clipboard: undefined,
   });
+  hostIds = () => app.hosts.getSnapshot().view.hosts.map((host) => host.id);
   shells.push(app);
   await app.hosts.load();
   await app.restoreWorkspace(fakeWorkspace());
@@ -390,5 +392,54 @@ describe("Rail", () => {
     vi.spyOn(app.settings, "railLabels", "get").mockReturnValue(false);
     await show(app);
     expect(rail().element().classList.contains("no-labels")).toBe(true);
+  });
+
+  it("shows hosts in saved order and keeps reorder disabled inside the rail flyout", async () => {
+    const { app, hosts, projects, web } = await setup();
+    await hosts.saveHost({ label: "zeta", address: "zeta.test", tags: [] });
+    await app.hosts.load();
+    const zeta = app.hosts.getSnapshot().view.hosts.find((h) => h.label === "zeta");
+    if (!zeta) throw new Error("no zeta host");
+    projects.setFolder({ host: zeta.id, path: "/srv/z-app" });
+    projects.setFolder({ host: web.id, path: "/srv/ui" });
+    await projects.add({ host: zeta.id, path: "/srv/z-app", name: "z-app" });
+    await projects.add({ host: web.id, path: "/srv/ui", name: "ui" });
+    await app.projects.load();
+
+    await show(app);
+    // zeta was added after web, so it sits right after This computer in the rail too.
+    expect(hostNames()).toEqual([
+      "This computer, local",
+      "zeta, me@zeta.test, status unknown",
+      "web, me@web.test, status unknown",
+    ]);
+
+    // Reordering web before zeta updates the rail order too.
+    await app.hosts.moveHost(web.id, { kind: "afterLocal" });
+    await expect
+      .poll(hostNames)
+      .toEqual([
+        "This computer, local",
+        "web, me@web.test, status unknown",
+        "zeta, me@zeta.test, status unknown",
+      ]);
+
+    // Open web's flyout: Alt+Down does not reorder projects inside the flyout.
+    await userEvent.click(hostButton("web"));
+    const fly = flyout("web");
+    await expect.element(fly).toBeVisible();
+    const flyRows = () =>
+      Array.from(fly.element().querySelectorAll<HTMLElement>("[data-flyout-row]")).map(
+        (el) => el.textContent?.trim() ?? "",
+      );
+    expect(flyRows()).toEqual(["api", "ui"]);
+    await userEvent.keyboard("{Alt>}{ArrowDown}{/Alt}");
+    expect(flyRows()).toEqual(["api", "ui"]);
+    expect(
+      app.projects
+        .getSnapshot()
+        .projects.filter((p) => p.host === web.id)
+        .map((p) => p.name),
+    ).toEqual(["api", "ui"]);
   });
 });

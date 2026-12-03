@@ -54,7 +54,14 @@ async fn device(dir: &Path, target: &Arc<Folder>, key: SyncKey) -> Device {
 impl Device {
     async fn sync(&self) -> Merged {
         Syncer::default()
-            .run(&self.hosts, &self.snippets, None, &self.trust, &self.remote)
+            .run(
+                &self.hosts,
+                &self.snippets,
+                None,
+                None,
+                &self.trust,
+                &self.remote,
+            )
             .await
             .unwrap()
     }
@@ -86,6 +93,380 @@ fn new_host(id: &str, label: &str, address: &str) -> Host {
         Label::parse(label).unwrap(),
         HostName::parse(address).unwrap(),
     )
+}
+
+fn project_data(local_id: &str) -> SyncData {
+    use tauminus_domain::{HostPath, HostRef, Project, ProjectId, ProjectList, ProjectOrigin};
+
+    let host = HostRef::Saved(HostId::parse("h1").unwrap());
+    let mut data = SyncData::default();
+    data.hosts
+        .put_host(new_host("h1", "db", "db.internal"))
+        .unwrap();
+    let projects = ["alpha", "beta", "gamma", local_id]
+        .into_iter()
+        .zip(0..)
+        .map(|(id, order)| Project {
+            id: ProjectId::parse(id).unwrap(),
+            host: if id == local_id {
+                HostRef::Local
+            } else {
+                host.clone()
+            },
+            path: HostPath::parse_stored(&format!("/work/{id}")).unwrap(),
+            name: Label::parse(id).unwrap(),
+            origin: ProjectOrigin::Manual,
+            order,
+        })
+        .collect();
+    data.projects = ProjectList::new(projects).unwrap();
+    data
+}
+
+async fn sync_projects(remote: &Remote, data: SyncData) -> Merged {
+    let merged = remote.merge(data).await.unwrap();
+    for part in [
+        SyncPart::Identities,
+        SyncPart::Hosts,
+        SyncPart::Projects,
+        SyncPart::Snippets,
+    ] {
+        remote.adopt(part).await.unwrap();
+    }
+    remote.publish().await.unwrap();
+    merged
+}
+
+fn project_names(data: &SyncData) -> Vec<&str> {
+    data.projects.synced().map(|p| p.name.as_str()).collect()
+}
+
+fn move_gamma(data: &mut SyncData) {
+    data.projects
+        .move_to(&tauminus_domain::ProjectId::parse("gamma").unwrap(), 0)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn projects_sync_in_order_without_sharing_this_computer() {
+    let (a, b, _root) = pair("project-order").await;
+    let mut a_data = sync_projects(&a.remote, project_data("a-local")).await.data;
+    let b_data = sync_projects(&b.remote, project_data("b-local")).await.data;
+    assert_eq!(project_names(&b_data), ["alpha", "beta", "gamma"]);
+    move_gamma(&mut a_data);
+    sync_projects(&a.remote, a_data).await;
+    let local = b_data.projects.local().cloned().collect::<Vec<_>>();
+    let b_data = sync_projects(&b.remote, b_data).await.data;
+    assert_eq!(project_names(&b_data), ["gamma", "alpha", "beta"]);
+    assert!(b_data.projects.local().eq(&local));
+
+    let (state, _) = a.remote.inner.load().unwrap();
+    let name = object_name(&state.device, state.seq);
+    let wire = a.remote.inner.target.get(&name, MAX_OBJECT).unwrap();
+    let plain = unpack(&a.remote.inner.key.open(&name, &wire).unwrap(), MAX_PLAIN).unwrap();
+    let json: Value = serde_json::from_slice(&plain).unwrap();
+    assert!(!String::from_utf8_lossy(&plain).contains("a-local"));
+    assert!(json["doc"]["records"].get("project:gamma").is_none());
+    assert_eq!(json["documents"]["projects"]["version"], 1);
+    assert!(
+        json["documents"]["projects"]["doc"]["records"]
+            .get("project:gamma")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn an_offline_project_rename_and_reorder_both_survive() {
+    let (a, b, root) = pair("project-offline").await;
+    let mut a_data = sync_projects(&a.remote, project_data("a-local")).await.data;
+    let mut b_data = sync_projects(&b.remote, project_data("b-local")).await.data;
+    move_gamma(&mut a_data);
+    b_data
+        .projects
+        .rename(
+            &tauminus_domain::ProjectId::parse("beta").unwrap(),
+            Label::parse("renamed beta").unwrap(),
+        )
+        .unwrap();
+    let a_data = sync_projects(&a.remote, a_data).await.data;
+    let b_data = sync_projects(&b.remote, b_data).await.data;
+    let a_data = sync_projects(&a.remote, a_data).await.data;
+    assert_eq!(project_names(&a_data), ["gamma", "alpha", "renamed beta"]);
+    assert_eq!(project_names(&a_data), project_names(&b_data));
+    let target = Folder::new(root.join("target"));
+    let before = target.list().unwrap();
+    sync_projects(&a.remote, a_data).await;
+    sync_projects(&b.remote, b_data).await;
+    assert_eq!(target.list().unwrap(), before);
+}
+
+#[tokio::test]
+async fn project_documents_from_old_or_newer_peers_do_not_disrupt_host_sync() {
+    let (a, b, root) = pair("project-versions").await;
+    let mut a_data = sync_projects(&a.remote, project_data("a-local")).await.data;
+    let b_data = sync_projects(&b.remote, project_data("b-local")).await.data;
+    let target = Folder::new(root.join("target"));
+    let key = &a.remote.inner.key;
+    let mut b_data = b_data;
+    for (label, future) in [
+        ("old peer", false),
+        ("newer peer", true),
+        ("newer again", true),
+    ] {
+        a_data
+            .hosts
+            .put_host(new_host("h1", label, "db.internal"))
+            .unwrap();
+        move_gamma(&mut a_data);
+        a_data = sync_projects(&a.remote, a_data).await.data;
+        let (state, _) = a.remote.inner.load().unwrap();
+        let name = object_name(&state.device, state.seq);
+        let (_, mut payload) = objects(&target, key)
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .unwrap();
+        if future {
+            // A reader must be able to skip a version whose doc cannot parse as a Doc.
+            payload["documents"]["projects"] = serde_json::json!({"version": interchange::PROJECTS_VERSION + 1, "doc": ["future"]});
+        } else {
+            payload.as_object_mut().unwrap().remove("documents");
+        }
+        target.remove(&name).unwrap();
+        let plain = serde_json::to_vec(&payload).unwrap();
+        target
+            .put_new(&name, &key.seal(&name, &pack(&plain).unwrap()).unwrap())
+            .unwrap();
+        let result = sync_projects(&b.remote, b_data).await;
+        b_data = result.data;
+        assert_eq!(
+            b_data
+                .hosts
+                .host(&HostId::parse("h1").unwrap())
+                .unwrap()
+                .label
+                .as_str(),
+            label
+        );
+        assert_eq!(project_names(&b_data), ["alpha", "beta", "gamma"]);
+        assert_eq!(
+            result
+                .notices
+                .iter()
+                .filter(|n| n.contains("newer project format"))
+                .count(),
+            usize::from(label == "newer peer")
+        );
+    }
+}
+
+#[tokio::test]
+async fn projects_are_republished_after_an_older_build_rewrites_its_own_state() {
+    let (a, b, root) = pair("project-downgrade").await;
+    let mut a_data = sync_projects(&a.remote, project_data("a-local")).await.data;
+    let b_data = sync_projects(&b.remote, project_data("b-local")).await.data;
+    move_gamma(&mut a_data);
+    let a_data = sync_projects(&a.remote, a_data).await.data;
+    let target = Folder::new(root.join("target"));
+    let key = &a.remote.inner.key;
+    let base_path = a.remote.inner.projects_path("doc");
+    let base = std::fs::read(&base_path).unwrap();
+
+    // The older build writes its next object and rewrites only the legacy header.
+    let (mut state, _) = a.remote.inner.load().unwrap();
+    let old_name = object_name(&state.device, state.seq);
+    let (_, mut payload) = objects(&target, key)
+        .into_iter()
+        .find(|(name, _)| *name == old_name)
+        .unwrap();
+    target.remove(&old_name).unwrap();
+    state.seq += 1;
+    let name = object_name(&state.device, state.seq);
+    payload["seq"] = Value::from(state.seq);
+    payload.as_object_mut().unwrap().remove("documents");
+    let plain = serde_json::to_vec(&payload).unwrap();
+    target
+        .put_new(&name, &key.seal(&name, &pack(&plain).unwrap()).unwrap())
+        .unwrap();
+    let mut header = serde_json::to_value(state).unwrap();
+    header.as_object_mut().unwrap().remove("projectSync");
+    a.remote
+        .inner
+        .save_local(&a.remote.inner.state_path, "state", &header)
+        .unwrap();
+    let b_data = sync_projects(&b.remote, b_data).await.data;
+    assert_eq!(project_names(&b_data), ["alpha", "beta", "gamma"]);
+
+    sync_projects(&a.remote, a_data).await;
+    assert_eq!(std::fs::read(base_path).unwrap(), base);
+    let b_data = sync_projects(&b.remote, b_data).await.data;
+    assert_eq!(project_names(&b_data), ["gamma", "alpha", "beta"]);
+}
+
+#[tokio::test]
+async fn a_restart_after_saving_projects_keeps_the_staged_order_stamps() {
+    let (a, b, root) = pair("project-stage").await;
+    let mut a_data = sync_projects(&a.remote, project_data("a-local")).await.data;
+    let b_data = sync_projects(&b.remote, project_data("b-local")).await.data;
+    move_gamma(&mut a_data);
+    sync_projects(&a.remote, a_data).await;
+
+    let target = Folder::new(root.join("target"));
+    let before = target.list().unwrap();
+    let merged = b.remote.merge(b_data).await.unwrap();
+    b.remote.adopt(SyncPart::Identities).await.unwrap();
+    b.remote.adopt(SyncPart::Hosts).await.unwrap();
+    // The project file was saved with the merged order, but adopt did not run.
+    let b = restarted(b, &root, "b");
+    let merged = sync_projects(&b.remote, merged.data).await;
+    assert_eq!(project_names(&merged.data), ["gamma", "alpha", "beta"]);
+    assert_eq!(target.list().unwrap(), before);
+    let base = b
+        .remote
+        .inner
+        .load_doc(&b.remote.inner.projects_path("doc"), "projects.doc")
+        .unwrap()
+        .unwrap();
+    let (a_state, _) = a.remote.inner.load().unwrap();
+    assert_eq!(
+        base.records["project:gamma"].fields["order"].at.device,
+        a_state.device
+    );
+}
+
+fn append_projects(data: &mut SyncData, prefix: &str, count: u32) {
+    use tauminus_domain::{HostPath, ProjectId};
+
+    let mut projects: Vec<_> = data.projects.synced().cloned().collect();
+    let template = projects.last().unwrap().clone();
+    for offset in 1..=count {
+        let id = format!("{prefix}-{offset}");
+        let mut project = template.clone();
+        project.id = ProjectId::parse(&id).unwrap();
+        project.path = HostPath::parse_stored(&format!("/work/{id}")).unwrap();
+        project.name = Label::parse(&id).unwrap();
+        project.order += offset;
+        projects.push(project);
+    }
+    data.projects.replace_synced(projects).unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_appends_normalize_ties_without_publishing_new_order_stamps() {
+    let (a, b, root) = pair("project-ties").await;
+    let mut a_data = sync_projects(&a.remote, project_data("a-local")).await.data;
+    let mut b_data = sync_projects(&b.remote, project_data("b-local")).await.data;
+    append_projects(&mut a_data, "append-a", 1);
+    append_projects(&mut b_data, "append-b", 1);
+    let a_data = sync_projects(&a.remote, a_data).await.data;
+    let b_data = sync_projects(&b.remote, b_data).await.data;
+    let target = Folder::new(root.join("target"));
+    let before = target.list().unwrap();
+    let a_data = sync_projects(&a.remote, a_data).await.data;
+    assert_eq!(project_names(&a_data), project_names(&b_data));
+    assert_eq!(
+        project_names(&a_data),
+        ["alpha", "beta", "gamma", "append-a-1", "append-b-1"]
+    );
+    assert!(b_data.projects.synced().map(|p| p.order).eq(0..5));
+    sync_projects(&a.remote, a_data).await;
+    sync_projects(&b.remote, b_data).await;
+    assert_eq!(target.list().unwrap(), before);
+    for device in [&a, &b] {
+        let base = device
+            .remote
+            .inner
+            .load_doc(&device.remote.inner.projects_path("doc"), "projects.doc")
+            .unwrap()
+            .unwrap();
+        for id in ["project:append-a-1", "project:append-b-1"] {
+            assert_eq!(base.records[id].fields["order"].value.as_f64(), Some(3.0));
+        }
+    }
+}
+
+#[tokio::test]
+async fn appending_after_a_rank_tie_does_not_undo_a_peers_reorder() {
+    use tauminus_domain::ProjectId;
+
+    let (a, b, _root) = pair("project-add-reorder").await;
+    let mut a_data = project_data("a-local");
+    let mut b_data = project_data("b-local");
+    let alpha = a_data.projects.synced().next().unwrap().clone();
+    let beta = b_data.projects.synced().nth(1).unwrap().clone();
+    a_data.projects.replace_synced(vec![]).unwrap();
+    b_data.projects.replace_synced(vec![]).unwrap();
+    let mut a_data = sync_projects(&a.remote, a_data).await.data;
+    let mut b_data = sync_projects(&b.remote, b_data).await.data;
+    a_data.projects.replace_synced(vec![alpha]).unwrap();
+    b_data.projects.replace_synced(vec![beta]).unwrap();
+    let a_data = sync_projects(&a.remote, a_data).await.data;
+    let mut b_data = sync_projects(&b.remote, b_data).await.data;
+    let mut a_data = sync_projects(&a.remote, a_data).await.data;
+    assert_eq!(project_names(&a_data), ["alpha", "beta"]);
+    assert_eq!(project_names(&a_data), project_names(&b_data));
+
+    // A appends while offline. B publishes its reorder before A reconnects.
+    append_projects(&mut a_data, "added", 1);
+    b_data
+        .projects
+        .move_to(&ProjectId::parse("beta").unwrap(), 0)
+        .unwrap();
+    let b_data = sync_projects(&b.remote, b_data).await.data;
+    let a_data = sync_projects(&a.remote, a_data).await.data;
+    let b_data = sync_projects(&b.remote, b_data).await.data;
+    assert_eq!(project_names(&a_data), ["beta", "alpha", "added-1"]);
+    assert_eq!(project_names(&a_data), project_names(&b_data));
+}
+
+#[tokio::test]
+async fn a_project_merge_over_the_limit_keeps_the_previous_base_and_is_retried() {
+    use tauminus_domain::{MAX_PROJECTS_PER_HOST, ProjectId};
+
+    let (a, b, _root) = pair("project-limit").await;
+    let mut a_data = sync_projects(&a.remote, project_data("a-local")).await.data;
+    let mut b_data = sync_projects(&b.remote, project_data("b-local")).await.data;
+    let base_path = b.remote.inner.projects_path("doc");
+    let before = std::fs::read(&base_path).unwrap();
+    append_projects(
+        &mut a_data,
+        "append-a",
+        u32::try_from(MAX_PROJECTS_PER_HOST - 3).unwrap(),
+    );
+    append_projects(&mut b_data, "append-b", 1);
+    a_data
+        .hosts
+        .put_host(new_host("h1", "renamed host", "db.internal"))
+        .unwrap();
+    sync_projects(&a.remote, a_data).await;
+
+    let result = sync_projects(&b.remote, b_data.clone()).await;
+    assert_eq!(result.data.projects, b_data.projects);
+    assert_eq!(std::fs::read(&base_path).unwrap(), before);
+    assert_eq!(
+        result
+            .data
+            .hosts
+            .host(&HostId::parse("h1").unwrap())
+            .unwrap()
+            .label
+            .as_str(),
+        "renamed host"
+    );
+    assert!(
+        result
+            .notices
+            .iter()
+            .any(|n| n.contains("projects on one host"))
+    );
+
+    b_data = result.data;
+    b_data
+        .projects
+        .remove(&ProjectId::parse("append-b-1").unwrap())
+        .unwrap();
+    let result = sync_projects(&b.remote, b_data).await;
+    assert_eq!(result.notices, Vec::<String>::new());
+    assert_eq!(result.data.projects.synced().count(), MAX_PROJECTS_PER_HOST);
 }
 
 #[tokio::test]
@@ -384,7 +765,7 @@ async fn a_wrong_passphrase_and_a_newer_device_stop_the_sync() {
         )
         .unwrap();
     let result = Syncer::default()
-        .run(&b.hosts, &b.snippets, None, &b.trust, &b.remote)
+        .run(&b.hosts, &b.snippets, None, None, &b.trust, &b.remote)
         .await;
     assert!(
         matches!(
@@ -567,6 +948,7 @@ async fn a_sync_whose_publish_failed_does_not_take_others_values_for_its_own() {
         hosts: a.hosts.snapshot().await,
         snippets: a.snippets.snapshot().await,
         identities: Vec::new(),
+        ..SyncData::default()
     };
     let merged = a.remote.merge(local.clone()).await.unwrap();
     assert!(
@@ -576,6 +958,7 @@ async fn a_sync_whose_publish_failed_does_not_take_others_values_for_its_own() {
             .unwrap()
     );
     a.remote.adopt(SyncPart::Hosts).await.unwrap();
+    a.remote.adopt(SyncPart::Projects).await.unwrap();
     a.remote.adopt(SyncPart::Snippets).await.unwrap();
     a.remote.adopt(SyncPart::Identities).await.unwrap();
     // A file where the folder was: nothing can be written there.
@@ -653,7 +1036,7 @@ async fn a_device_that_lost_its_state_does_not_undo_newer_edits() {
     // A loses its sync state, as on a reinstall, with its old hosts.json.
     std::fs::remove_file(root.join("a").join("sync-state.json")).unwrap();
     let on_a = Syncer::default()
-        .run(&a.hosts, &a.snippets, None, &a.trust, &a.remote)
+        .run(&a.hosts, &a.snippets, None, None, &a.trust, &a.remote)
         .await
         .unwrap();
     assert!(!on_a.clashes.is_empty(), "A is told its old values lost");
@@ -921,6 +1304,7 @@ async fn a_restart_between_saving_the_lists_and_the_base_keeps_the_others_values
         hosts: a.hosts.snapshot().await,
         snippets: a.snippets.snapshot().await,
         identities: Vec::new(),
+        ..SyncData::default()
     };
     let merged = a.remote.merge(local.clone()).await.unwrap();
     assert!(
@@ -961,6 +1345,7 @@ async fn a_first_sync_cut_short_is_still_a_first_sync_after() {
         hosts: a.hosts.snapshot().await,
         snippets: a.snippets.snapshot().await,
         identities: Vec::new(),
+        ..SyncData::default()
     };
     let merged = a.remote.merge(local.clone()).await.unwrap();
     assert!(
@@ -1001,6 +1386,7 @@ async fn a_clash_whose_publish_failed_is_told_on_the_next() {
         hosts: a.hosts.snapshot().await,
         snippets: a.snippets.snapshot().await,
         identities: Vec::new(),
+        ..SyncData::default()
     };
     let merged = a.remote.merge(local.clone()).await.unwrap();
     assert_eq!(merged.clashes.len(), 1);
@@ -1011,6 +1397,7 @@ async fn a_clash_whose_publish_failed_is_told_on_the_next() {
             .unwrap()
     );
     a.remote.adopt(SyncPart::Hosts).await.unwrap();
+    a.remote.adopt(SyncPart::Projects).await.unwrap();
     a.remote.adopt(SyncPart::Snippets).await.unwrap();
     a.remote.adopt(SyncPart::Identities).await.unwrap();
     break_target(&root);
@@ -1034,6 +1421,7 @@ async fn an_edit_whose_publish_failed_gets_out_on_a_sync_with_nothing_new() {
         hosts: a.hosts.snapshot().await,
         snippets: a.snippets.snapshot().await,
         identities: Vec::new(),
+        ..SyncData::default()
     };
     let merged = a.remote.merge(local.clone()).await.unwrap();
     assert!(
@@ -1043,6 +1431,7 @@ async fn an_edit_whose_publish_failed_gets_out_on_a_sync_with_nothing_new() {
             .unwrap()
     );
     a.remote.adopt(SyncPart::Hosts).await.unwrap();
+    a.remote.adopt(SyncPart::Projects).await.unwrap();
     a.remote.adopt(SyncPart::Snippets).await.unwrap();
     a.remote.adopt(SyncPart::Identities).await.unwrap();
     break_target(&root);
@@ -1386,6 +1775,7 @@ async fn an_edit_whose_saved_state_lost_its_last_write_still_gets_out() {
         hosts: a.hosts.snapshot().await,
         snippets: a.snippets.snapshot().await,
         identities: Vec::new(),
+        ..SyncData::default()
     };
     let merged = a.remote.merge(local.clone()).await.unwrap();
     assert!(
@@ -1917,6 +2307,174 @@ fn newest_hosts_version(target: &Folder, key: &SyncKey, device: &str) -> u64 {
         .max_by_key(|(_, p)| p["seq"].as_u64())
         .map(|(_, p)| p["hostsVersion"].as_u64().unwrap())
         .expect("an object of that device")
+}
+
+fn host_order(inventory: &tauminus_domain::Inventory) -> Vec<&str> {
+    inventory.host_order().iter().map(HostId::as_str).collect()
+}
+
+#[tokio::test]
+async fn host_order_syncs_then_clears_and_can_be_used_again() {
+    let (a, b, root) = pair("wire-host-order").await;
+    let target = Folder::new(root.join("target"));
+    let key = join(&target, "correct horse").unwrap();
+    a.hosts
+        .edit(|i| i.put_host(new_host("a", "Alpha", "a.test")))
+        .await
+        .unwrap();
+    a.sync().await;
+    let owner = objects(&target, &key)[0].1["device"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(newest_hosts_version(&target, &key, &owner), 12);
+    a.hosts
+        .edit(|i| i.put_host_first(new_host("b", "Beta", "b.test")))
+        .await
+        .unwrap();
+    a.sync().await;
+    assert_eq!(newest_hosts_version(&target, &key, &owner), 16);
+    assert_eq!(host_order(&b.sync().await.data.hosts), ["b"]);
+
+    a.hosts
+        .edit(|i| i.remove_host(&HostId::parse("b").unwrap()).map(drop))
+        .await
+        .unwrap();
+    a.sync().await;
+    assert_eq!(newest_hosts_version(&target, &key, &owner), 16);
+    assert_eq!(host_order(&b.sync().await.data.hosts), Vec::<&str>::new());
+
+    a.hosts
+        .edit(|i| i.put_host_first(new_host("c", "Charlie", "c.test")))
+        .await
+        .unwrap();
+    a.sync().await;
+    assert_eq!(host_order(&b.sync().await.data.hosts), ["c"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn concurrent_host_reorders_converge_and_show_compact_clashes() {
+    use tauminus_domain::HostMoveTarget;
+
+    let (a, b, root) = pair("order-clash").await;
+    a.hosts
+        .edit(|i| {
+            for id in ["a", "b", "c"] {
+                i.put_host(new_host(id, id, "host.test"))?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    a.sync().await;
+    b.sync().await;
+    for (device, id) in [(&a, "b"), (&b, "c")] {
+        device
+            .hosts
+            .edit(|i| {
+                assert!(i.move_host(&HostId::parse(id).unwrap(), &HostMoveTarget::AfterLocal));
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    a.sync().await;
+    let merged = b.sync().await;
+    let a_after = a.sync().await;
+    let kept = host_order(&merged.data.hosts);
+    assert!(kept == ["b", "a", "c"] || kept == ["c", "a", "b"]);
+    assert_eq!(host_order(&a_after.data.hosts), kept);
+    let clash = &merged.clashes[0];
+    assert_eq!(clash.record, "Host order");
+    assert_eq!(clash.kept, "3 hosts");
+    assert_eq!(clash.lost, "3 hosts");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn host_order_adopted_before_other_parts_keeps_the_remote_stamp_after_restart() {
+    let (a, b, root) = pair("order-adopt").await;
+    a.hosts
+        .edit(|i| i.put_host(new_host("a", "Alpha", "a.test")))
+        .await
+        .unwrap();
+    a.sync().await;
+    b.sync().await;
+    a.hosts
+        .edit(|i| i.put_host_first(new_host("b", "Beta", "b.test")))
+        .await
+        .unwrap();
+    a.sync().await;
+
+    let local = SyncData {
+        hosts: b.hosts.snapshot().await,
+        snippets: b.snippets.snapshot().await,
+        identities: vec![],
+        ..SyncData::default()
+    };
+    let merged = b.remote.merge(local.clone()).await.unwrap();
+    assert!(
+        b.hosts
+            .replace_if(&local.hosts, merged.data.hosts)
+            .await
+            .unwrap()
+    );
+    b.remote.adopt(SyncPart::Hosts).await.unwrap();
+    let a_base = a
+        .remote
+        .inner
+        .load_doc(&a.remote.inner.doc_path(), "doc")
+        .unwrap()
+        .unwrap();
+    let b_base = b
+        .remote
+        .inner
+        .load_doc(&b.remote.inner.doc_path(), "doc")
+        .unwrap()
+        .unwrap();
+    let record = a_base.records.get("order:hosts").unwrap();
+    assert_eq!(b_base.records.get("order:hosts"), Some(record));
+
+    let b = restarted(b, &root, "b");
+    assert_eq!(host_order(&b.sync().await.data.hosts), ["b"]);
+    let b_base = b
+        .remote
+        .inner
+        .load_doc(&b.remote.inner.doc_path(), "doc")
+        .unwrap()
+        .unwrap();
+    assert_eq!(b_base.records.get("order:hosts"), Some(record));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_staged_host_order_not_yet_saved_is_not_treated_as_a_local_clear() {
+    let (a, b, root) = pair("order-staged").await;
+    a.hosts
+        .edit(|i| i.put_host(new_host("a", "Alpha", "a.test")))
+        .await
+        .unwrap();
+    a.sync().await;
+    b.sync().await;
+    a.hosts
+        .edit(|i| i.put_host_first(new_host("b", "Beta", "b.test")))
+        .await
+        .unwrap();
+    a.sync().await;
+    let local = SyncData {
+        hosts: b.hosts.snapshot().await,
+        snippets: b.snippets.snapshot().await,
+        identities: vec![],
+        ..SyncData::default()
+    };
+    assert_eq!(
+        host_order(&b.remote.merge(local).await.unwrap().data.hosts),
+        ["b"]
+    );
+    let b = restarted(b, &root, "b");
+    assert_eq!(host_order(&b.sync().await.data.hosts), ["b"]);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]

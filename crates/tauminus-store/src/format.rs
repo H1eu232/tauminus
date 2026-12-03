@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The file format, versions 1 to 15. Domain types stay free of serde; these types
+//! The file format, versions 1 to 16. Domain types stay free of serde; these types
 //! translate at the boundary and validate everything they read.
 
 use std::path::PathBuf;
@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use tauminus_domain::{
     AuthMethod, Bind, BindAddress, Destination, Encoding, EnvVar, Forward, ForwardId, ForwardRule,
     Group, GroupId, GuardSettings, Hop, Host, HostId, HostName, IdentityAgent, IdentityId,
-    Inventory, Label, Origin, Pattern, PolicyRevision, ProjectId, Protocol, Route, Settings,
-    SnippetId, Tag, Tmux, TmuxSession, TriggerSetId, UserName,
+    Inventory, Label, MAX_HOSTS, Origin, Pattern, PolicyRevision, ProjectId, Protocol, Route,
+    Settings, SnippetId, Tag, Tmux, TmuxSession, TriggerSetId, UserName,
 };
 
 /// Bump when a change would make an older build misread the file. An older
@@ -29,8 +29,10 @@ use tauminus_domain::{
 /// of an older version reads with every revision at the first. Version 15
 /// also holds the highest revision the device has handed out,
 /// `policyHighWater`, so a host removed and added again starts above it.
-/// Every save writes version 15, which an older build refuses in place.
-pub(crate) const VERSION: u32 = 15;
+/// Version 16 adds the optional top-level `hostOrder` list for the saved
+/// sidebar host order. Every save writes version 16, which an older build
+/// refuses in place.
+pub(crate) const VERSION: u32 = 16;
 /// The oldest version this build reads.
 const VERSION_OLDEST: u32 = 1;
 
@@ -42,6 +44,9 @@ struct File {
     groups: Vec<GroupRecord>,
     #[serde(default)]
     hosts: Vec<HostRecord>,
+    /// Saved sidebar host order (version 16).
+    #[serde(rename = "hostOrder", default, skip_serializing_if = "Vec::is_empty")]
+    host_order: Vec<String>,
     /// The highest policy revision this device has handed out (version
     /// 15). Absent in an older file, which reads it as the highest
     /// revision a host holds.
@@ -246,10 +251,10 @@ pub(crate) fn to_json(inventory: &Inventory) -> Result<Vec<u8>, serde_json::Erro
 
 /// As [`to_json`], with `version` in the file. The records are the same:
 /// version 13 only dropped an optional field, so a reader of version 12
-/// reads them. A caller that writes a version below 14 must have no rule
-/// with a project, which only version 14 holds (see
-/// `interchange::hosts_wire_version`). It holds no policy revision: each
-/// device numbers its own.
+/// reads them. A version below 16 cannot carry host order, and a version
+/// below 14 cannot carry a rule with a project (see
+/// `interchange::hosts_to_json`). It holds no policy revision: each device
+/// numbers its own.
 pub(crate) fn to_json_at(
     inventory: &Inventory,
     version: u32,
@@ -271,6 +276,11 @@ fn write(
     };
     let file = File {
         version,
+        host_order: inventory
+            .host_order()
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
         groups: inventory
             .groups()
             .map(|g| GroupRecord {
@@ -311,8 +321,15 @@ fn write(
 }
 
 pub(crate) fn from_json(bytes: &[u8]) -> Result<Inventory, String> {
-    let (groups, hosts, revisions, high_water) = parts(bytes)?;
-    let mut inventory = Inventory::new(groups, hosts).map_err(|e| e.to_string())?;
+    let Parts {
+        groups,
+        hosts,
+        order,
+        revisions,
+        high_water,
+    } = parts(bytes)?;
+    let mut inventory =
+        Inventory::new_with_order(groups, hosts, order).map_err(|e| e.to_string())?;
     for (id, revision) in revisions {
         inventory
             .set_policy_revision(&id, revision)
@@ -323,15 +340,6 @@ pub(crate) fn from_json(bytes: &[u8]) -> Result<Inventory, String> {
     }
     Ok(inventory)
 }
-
-/// What a file holds: groups, hosts, the policy revisions past the first,
-/// and the highest revision handed out.
-pub(crate) type Parts = (
-    Vec<Group>,
-    Vec<Host>,
-    Vec<(HostId, PolicyRevision)>,
-    Option<PolicyRevision>,
-);
 
 /// A stored revision: 1 to [`PolicyRevision::MAX`], the bound no change
 /// goes past, so every file a change saves loads again.
@@ -345,8 +353,18 @@ fn stored_revision(what: &str, value: u64) -> Result<PolicyRevision, String> {
     })
 }
 
-/// The groups and hosts a file holds, each checked on its own, before the
-/// checks across them. Host names read as saved names
+/// What a file holds: groups, hosts, explicit host order, the policy
+/// revisions past the first, and the highest revision handed out.
+pub(crate) struct Parts {
+    pub(crate) groups: Vec<Group>,
+    pub(crate) hosts: Vec<Host>,
+    pub(crate) order: Vec<HostId>,
+    pub(crate) revisions: Vec<(HostId, PolicyRevision)>,
+    pub(crate) high_water: Option<PolicyRevision>,
+}
+
+/// The groups, hosts, and order a file holds, each checked on its own, before
+/// the checks across them. Host names read as saved names
 /// ([`HostName::parse_stored`]), so an address an earlier build accepted
 /// still loads and can be corrected. O(n).
 pub(crate) fn parts(bytes: &[u8]) -> Result<Parts, String> {
@@ -358,6 +376,15 @@ pub(crate) fn parts(bytes: &[u8]) -> Result<Parts, String> {
         ));
     }
     let err = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
+    if file.host_order.len() > MAX_HOSTS {
+        return Err(format!("host order holds at most {MAX_HOSTS} ids"));
+    }
+    let order = file
+        .host_order
+        .iter()
+        .map(|id| HostId::parse(id))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| err("host order id", &e))?;
     let groups = file
         .groups
         .into_iter()
@@ -425,7 +452,13 @@ pub(crate) fn parts(bytes: &[u8]) -> Result<Parts, String> {
         .policy_high_water
         .map(|value| stored_revision("policy high water", value))
         .transpose()?;
-    Ok((groups, hosts, revisions, high_water))
+    Ok(Parts {
+        groups,
+        hosts,
+        order,
+        revisions,
+        high_water,
+    })
 }
 
 fn settings_record(s: &Settings) -> SettingsRecord {

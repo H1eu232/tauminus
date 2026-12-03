@@ -8,6 +8,7 @@ import { SettingsController } from "./controller.tsx";
 import {
   readAgentsRegion,
   readCloseBehavior,
+  readKeymap,
   readLaunchMode,
   readMinimizeBehavior,
   readRailLabels,
@@ -17,7 +18,8 @@ import {
  * What the shell holds of the settings: the client, the dialog's controller
  * and the App-scope list as last read. It applies the appearance to the root
  * element at start and whenever the dialog changes it, and the readers of the
- * workspace settings answer from the same list.
+ * workspace settings answer from the same list. The saved key bindings go to
+ * `keymapChanged` whenever their text changes.
  */
 export class SettingsHub {
   readonly controller = new SettingsController();
@@ -25,15 +27,19 @@ export class SettingsHub {
   #views: readonly SettingView[] = [];
   readonly #root: HTMLElement;
   readonly #appearanceChanged: () => void;
+  readonly #keymapChanged: (text: string | undefined) => void;
+  #keymapText: string | undefined;
 
   constructor(
     client: SettingsClient | undefined,
     root: HTMLElement,
     appearanceChanged: () => void,
+    keymapChanged: (text: string | undefined) => void = () => {},
   ) {
     this.client = client;
     this.#root = root;
     this.#appearanceChanged = appearanceChanged;
+    this.#keymapChanged = keymapChanged;
   }
 
   get available(): boolean {
@@ -65,6 +71,11 @@ export class SettingsHub {
     applyAppearance(this.#root, readAppearance(views), osPrefersReducedMotion());
     // Terminals re-read their colors from the root element's theme.
     this.#appearanceChanged();
+    const keymap = readKeymap(views);
+    if (keymap !== this.#keymapText) {
+      this.#keymapText = keymap;
+      this.#keymapChanged(keymap);
+    }
   }
 
   /** The theme the person chose, for the code that follows the OS under System. */

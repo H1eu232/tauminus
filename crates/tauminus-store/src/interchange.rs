@@ -5,17 +5,18 @@
 //! field by field: one form, so a merged list is read back by the same
 //! checks a saved one is.
 
-use tauminus_domain::{Inventory, Library, Repair};
+use tauminus_domain::{Inventory, Library, ProjectList, Repair};
 
 /// `inventory` as the sync wire holds it, at the lowest version that holds
-/// its content (ADR 0030): [`HOSTS_WIRE_VERSION`] while no rule has a
-/// project, so a peer that reads up to version 12 accepts it, and
-/// [`HOSTS_WIRE_VERSION_PROJECTS`] from the first rule with one. O(H + G + r).
+/// its content (ADR 0030): version 12 by default, 14 with a rule project,
+/// and 16 with explicit host order. O(H + G + r).
 ///
 /// # Errors
 /// Serialization failing, which it does not for a valid inventory.
 pub fn hosts_to_json(inventory: &Inventory) -> Result<Vec<u8>, String> {
-    let version = if inventory
+    let version = if !inventory.host_order().is_empty() {
+        HOSTS_WIRE_VERSION_ORDER
+    } else if inventory
         .hosts()
         .any(|h| h.forwards.iter().any(|r| r.project.is_some()))
     {
@@ -34,8 +35,13 @@ pub fn hosts_to_json(inventory: &Inventory) -> Result<Vec<u8>, String> {
 /// the limits.
 pub fn hosts_from_json(bytes: &[u8]) -> Result<(Inventory, Vec<Repair>), String> {
     // A wire object holds no policy revision; each device numbers its own.
-    let (groups, hosts, _, _) = crate::format::parts(bytes)?;
-    Inventory::repaired(groups, hosts).map_err(|e| e.to_string())
+    let crate::format::Parts {
+        groups,
+        hosts,
+        order,
+        ..
+    } = crate::format::parts(bytes)?;
+    Inventory::repaired_with_order(groups, hosts, order).map_err(|e| e.to_string())
 }
 
 /// `library` as `snippets.json` holds it. O(total body size).
@@ -54,6 +60,23 @@ pub fn snippets_from_json(bytes: &[u8]) -> Result<Library, String> {
     crate::snippets::from_json(bytes)
 }
 
+/// The saved-host section of `projects.json`.
+///
+/// # Errors
+/// Serialization failing.
+pub fn projects_to_json(list: &ProjectList) -> Result<Vec<u8>, String> {
+    crate::projects::synced_to_json(list).map_err(|e| e.to_string())
+}
+
+/// Reads saved-host projects and normalizes their order per host.
+///
+/// # Errors
+/// An invalid project, a local project, an unsupported version, or a list
+/// exceeding the domain limits.
+pub fn projects_from_json(bytes: &[u8]) -> Result<ProjectList, String> {
+    crate::projects::synced_from_json(bytes)
+}
+
 /// The newest `hosts.json` version this build reads and writes on disk.
 pub const HOSTS_VERSION: u32 = crate::format::VERSION;
 /// The hosts version written to other devices: the last one a build from
@@ -64,8 +87,12 @@ pub const HOSTS_WIRE_VERSION: u32 = 12;
 /// first record field a version 12 reader cannot read (version 14 of the
 /// file). A device on an older build stops syncing hosts and says why.
 pub const HOSTS_WIRE_VERSION_PROJECTS: u32 = 14;
+/// The hosts version of a wire object that carries explicit host order.
+pub const HOSTS_WIRE_VERSION_ORDER: u32 = 16;
 /// The newest `snippets.json` version this build reads and writes.
 pub const SNIPPETS_VERSION: u32 = crate::snippets::VERSION;
+/// The newest project document version this build reads and writes.
+pub const PROJECTS_VERSION: u32 = crate::projects::VERSION;
 
 /// The file version a reader of [`hosts_to_json`] must know.
 #[must_use]
@@ -187,7 +214,22 @@ mod tests {
         // keeps the build's version.
         let bytes = hosts_to_json(&host_with_rule(None)).unwrap();
         assert_eq!(hosts_version(&bytes), Some(12));
-        assert_eq!(HOSTS_VERSION, 15);
+        assert_eq!(HOSTS_VERSION, 16);
+    }
+
+    #[test]
+    fn explicit_host_order_raises_the_wire_and_survives_round_trip() {
+        let mut inventory = host_with_rule(Some("web-app"));
+        inventory
+            .put_host_first(Host::new(
+                HostId::parse("z").unwrap(),
+                Label::parse("Zebra").unwrap(),
+                HostName::parse("z.test").unwrap(),
+            ))
+            .unwrap();
+        let bytes = hosts_to_json(&inventory).unwrap();
+        assert_eq!(hosts_version(&bytes), Some(16));
+        assert_eq!(hosts_from_json(&bytes).unwrap(), (inventory, vec![]));
     }
 
     #[test]
@@ -258,4 +300,21 @@ mod tests {
         );
         assert_eq!(repaired, inventory);
     }
+}
+#[test]
+fn project_interchange_filters_local_entries_and_repairs_order() {
+    let local = br#"{"version":1,"local":[{"id":"local","path":"/local","name":"Local","origin":{"kind":"manual"},"order":0}],"projects":[{"id":"beta","host":"saved","path":"/beta","name":"Beta","origin":{"kind":"manual"},"order":12},{"id":"alpha","host":"saved","path":"/alpha","name":"Alpha","origin":{"kind":"manual"},"order":3}]}"#;
+    assert!(projects_from_json(local).is_err());
+    let list = crate::projects::from_json(local).unwrap();
+    let encoded = projects_to_json(&list).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+    assert!(json.get("local").is_none());
+    let decoded = projects_from_json(&encoded).unwrap();
+    assert!(decoded.local().next().is_none());
+    assert!(
+        decoded
+            .synced()
+            .map(|p| (p.id.as_str(), p.order))
+            .eq([("alpha", 0), ("beta", 1)])
+    );
 }

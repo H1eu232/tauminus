@@ -747,11 +747,14 @@ pub trait HostStore: Send + Sync + 'static {
     fn new_id(&self) -> String;
 }
 
-/// What sync carries: the saved hosts and groups, the snippets, and the
-/// vault identities this device shares, in id order.
+/// The lists a sync merges. Local projects are included for list validation
+/// and never leave this device.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncData {
     pub hosts: tauminus_domain::Inventory,
+    pub projects: tauminus_domain::ProjectList,
+    /// An unreadable project store leaves this part of the base untouched.
+    pub projects_unavailable: bool,
     pub snippets: tauminus_domain::Library,
     pub identities: Vec<SyncedIdentity>,
 }
@@ -931,6 +934,7 @@ pub struct StoreVersion(pub Option<u64>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncPart {
     Hosts,
+    Projects,
     Snippets,
     Identities,
 }

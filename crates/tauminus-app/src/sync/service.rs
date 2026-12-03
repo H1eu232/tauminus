@@ -15,7 +15,7 @@ use super::{SharedIdentities, SyncRunError, Syncer};
 use crate::ports::{KeyDeriver, Merged, Secret, SyncClash, SyncConnector, SyncError, SyncTarget};
 use crate::trust::Trust;
 use crate::vault::{SyncSetup, Vault, VaultError};
-use crate::{HostBook, SnippetBook};
+use crate::{HostBook, Projects, SnippetBook};
 
 /// Whether this device syncs, as far as can be told now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,7 +51,7 @@ pub struct Summary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub at: SystemTime,
-    /// The saved hosts or snippets changed while it ran, by its merge or
+    /// The saved lists changed while it ran, by its merge or
     /// an edit: the view reads them again.
     pub changed: bool,
     /// The error's message when it failed.
@@ -87,6 +87,7 @@ pub struct SyncService {
     pub(super) vault: Arc<Vault>,
     pub(super) hosts: Arc<HostBook>,
     pub(super) snippets: Arc<SnippetBook>,
+    pub(super) projects: Result<Arc<Projects>, String>,
     trust: Arc<Trust>,
     connector: Arc<dyn SyncConnector>,
     deriver: Arc<dyn KeyDeriver>,
@@ -95,7 +96,7 @@ pub struct SyncService {
     last: StdMutex<Option<Report>>,
     /// The books' revisions when the last run ended: the schedule takes
     /// a run's own saves for no edit.
-    pub(super) settled: StdMutex<(u64, u64)>,
+    pub(super) settled: StdMutex<(u64, u64, u64)>,
 }
 
 impl std::fmt::Debug for SyncService {
@@ -109,6 +110,7 @@ impl SyncService {
         vault: Arc<Vault>,
         hosts: Arc<HostBook>,
         snippets: Arc<SnippetBook>,
+        projects: Result<Arc<Projects>, String>,
         trust: Arc<Trust>,
         connector: Arc<dyn SyncConnector>,
         deriver: Arc<dyn KeyDeriver>,
@@ -118,20 +120,24 @@ impl SyncService {
             vault,
             hosts,
             snippets,
+            projects,
             trust,
             connector,
             deriver,
             busy: Mutex::new(()),
             last: StdMutex::new(None),
-            settled: StdMutex::new((0, 0)),
+            settled: StdMutex::new((0, 0, 0)),
         }
     }
 
     /// The books' revisions now.
-    pub(super) fn revisions(&self) -> (u64, u64) {
+    pub(super) fn revisions(&self) -> (u64, u64, u64) {
         (
             *self.hosts.changes().borrow(),
             *self.snippets.changes().borrow(),
+            self.projects
+                .as_ref()
+                .map_or(0, |book| *book.changes().borrow()),
         )
     }
 
@@ -259,11 +265,12 @@ impl SyncService {
 
     async fn sync(&self, setup: &SyncSetup) -> Result<Summary, SyncServiceError> {
         let remote = self.connector.open(&setup.target, &setup.key)?;
-        let merged = self
+        let mut merged = self
             .syncer
             .run(
                 &self.hosts,
                 &self.snippets,
+                self.projects.as_deref().ok(),
                 Some(&SharedIdentities {
                     vault: &self.vault,
                     deriver: Arc::clone(&self.deriver),
@@ -272,6 +279,11 @@ impl SyncService {
                 &*remote,
             )
             .await?;
+        if let Err(reason) = &self.projects {
+            merged
+                .notices
+                .push(format!("projects could not be synced: {reason}"));
+        }
         Ok(summary(merged))
     }
 

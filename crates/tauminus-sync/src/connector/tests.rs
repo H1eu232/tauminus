@@ -55,6 +55,7 @@ async fn a_folder_is_created_joined_and_synced_through() {
     let remote = connector.open(&target, &key).unwrap();
     remote.merge(SyncData::default()).await.unwrap();
     remote.adopt(SyncPart::Hosts).await.unwrap();
+    remote.adopt(SyncPart::Projects).await.unwrap();
     remote.adopt(SyncPart::Snippets).await.unwrap();
     remote.adopt(SyncPart::Identities).await.unwrap();
     remote.publish().await.unwrap();

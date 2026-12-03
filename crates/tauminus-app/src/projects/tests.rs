@@ -275,6 +275,42 @@ async fn add(rig: &Rig, host: &HostRef, path: &str) -> Result<AddedProject, Proj
 }
 
 #[tokio::test]
+async fn sync_replacement_preserves_local_edits_and_skips_stale_or_unchanged_saves() {
+    let r = rig().await;
+    let synced = add(&r, &r.web, "/srv/api").await.unwrap().project;
+    let local = add(&r, &HostRef::Local, "/srv/api").await.unwrap().project;
+    let expected = [synced.clone()];
+    let mut merged = synced;
+    merged.name = Label::parse("Synced name").unwrap();
+    r.projects.rename(&local.id, "Local edit").await.unwrap();
+
+    let local_before = r.projects.snapshot();
+    let revision = r.projects.changes();
+    assert!(
+        r.projects
+            .replace_synced_if(&expected, vec![merged.clone()])
+            .await
+            .unwrap()
+    );
+    assert!(r.projects.snapshot().local().eq(local_before.local()));
+    assert!(revision.has_changed().unwrap());
+    let writes = r.store.saves.load(Ordering::Relaxed);
+    assert!(
+        !r.projects
+            .replace_synced_if(&expected, Vec::new())
+            .await
+            .unwrap()
+    );
+    assert!(
+        r.projects
+            .replace_synced_if(std::slice::from_ref(&merged), vec![merged.clone()])
+            .await
+            .unwrap()
+    );
+    assert_eq!(r.store.saves.load(Ordering::Relaxed), writes);
+}
+
+#[tokio::test]
 async fn an_added_project_is_saved_named_after_its_folder_and_listed_after_home() {
     let r = rig().await;
     let added = add(&r, &r.web, "/srv//api/").await.unwrap();

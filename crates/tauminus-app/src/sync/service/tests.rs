@@ -136,6 +136,7 @@ pub(crate) async fn service(
         Arc::clone(&vault),
         Arc::clone(&hosts),
         snippets,
+        Err("unreadable project file".into()),
         trust,
         connector,
         Arc::new(crate::fakes::Derive),
@@ -199,7 +200,13 @@ async fn a_run_saves_the_merge_and_reports_it_and_its_failure() {
     service.join(git(), secret(PASSPHRASE)).await.unwrap();
 
     let summary = service.run().await.unwrap();
-    assert_eq!(summary.notices, ["a device went back"]);
+    assert_eq!(
+        summary.notices,
+        [
+            "a device went back",
+            "projects could not be synced: unreadable project file"
+        ]
+    );
     assert_eq!(
         summary.repairs,
         ["host theirs moved to the top: its group was gone"]

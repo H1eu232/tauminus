@@ -92,6 +92,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         host_links::link_wake,
         hosts::host_save,
         hosts::host_duplicate,
+        hosts::host_move,
         hosts::host_delete,
         hosts::group_save,
         hosts::group_delete,
@@ -110,6 +111,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         projects::project_set_path,
         projects::project_remove,
         projects::project_move,
+        projects::project_move_relative,
         projects::project_check,
         workspaces::workspace_load,
         workspaces::workspace_save,
@@ -210,6 +212,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         sync::sync_choose_folder::<tauri::Wry>,
         settings::settings_list,
         settings::settings_set,
+        settings::settings_set_if,
         settings::settings_reset,
         settings::settings_override,
         settings::settings_clear_override,
@@ -369,7 +372,7 @@ fn manage_projects<R: tauri::Runtime>(
     // This computer through the local adapter, a saved host through the
     // shared SSH connection (SFTP for the folder, an exec channel for git).
     let store = Arc::new(JsonProjectStore::new(config_dir.join("projects.json")));
-    // Made after sync, so its review list guards every saved host used.
+    // The review list guards every saved host used.
     let logins = Arc::new(projects::GatedLogins {
         logins: tauminus_app::BookLogins {
             book: Arc::clone(&hosts),
@@ -500,14 +503,13 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     };
     app.manage(fill::FillState(fill));
     remove_retired_ai_settings(&config_dir);
-    manage_sync(app, &vault, &config_dir, trust);
-    // After sync: a project command checks the review list as it logs in.
-    let saved_access = manage_projects(
+    let saved_access = manage_sync(
         app,
+        &vault,
         &config_dir,
+        &trust,
         home.as_deref(),
         Arc::clone(&connections),
-        Arc::clone(&vault),
     );
     host_links::manage(app, connections, Arc::clone(&vault), saved_access);
     app.manage(vault);
@@ -597,18 +599,31 @@ fn manage_sync<R: tauri::Runtime>(
     app: &tauri::App<R>,
     vault: &Arc<Vault>,
     config_dir: &std::path::Path,
-    trust: Result<Arc<tauminus_app::trust::Trust>, String>,
-) {
+    trust: &Result<Arc<tauminus_app::trust::Trust>, String>,
+    home: Option<&std::path::Path>,
+    connections: Arc<tauminus_app::Connections>,
+) -> Option<Arc<tauminus_app::SshHosts>> {
     let snippets = match &*app.state::<snippets::Snippets>() {
         snippets::Snippets::Ready(book) => Some(Arc::clone(book)),
         snippets::Snippets::Unavailable(_) => None,
     };
-    let service = match (&*app.state::<hosts::Hosts>(), &snippets, &trust) {
+    app.manage(sync::Gate::new(
+        trust.clone(),
+        snippets.clone(),
+        Arc::clone(vault),
+    ));
+    let saved = manage_projects(app, config_dir, home, connections, Arc::clone(vault));
+    let projects = match &*app.state::<projects::ProjectsState>() {
+        projects::ProjectsState::Ready(book) => Ok(Arc::clone(book)),
+        projects::ProjectsState::Unavailable(reason) => Err(reason.clone()),
+    };
+    let service = match (&*app.state::<hosts::Hosts>(), &snippets, trust) {
         (hosts::Hosts::Ready(hosts), Some(snippets), Ok(trust)) => {
             Ok(Arc::new(tauminus_app::SyncService::new(
                 Arc::clone(vault),
                 Arc::clone(hosts),
                 Arc::clone(snippets),
+                projects,
                 Arc::clone(trust),
                 Arc::new(tauminus_sync::connector::Connector::new(
                     config_dir.join("sync"),
@@ -620,10 +635,10 @@ fn manage_sync<R: tauri::Runtime>(
         (_, None, _) => Err("the saved snippets could not be read".to_owned()),
         (_, _, Err(reason)) => Err(reason.clone()),
     };
-    app.manage(sync::Gate::new(trust, snippets, Arc::clone(vault)));
     let state = sync::SyncState::new(service);
     sync::schedule(&state);
     app.manage(state);
+    saved
 }
 
 /// The session kinds that reach other machines: serial ports, Telnet,

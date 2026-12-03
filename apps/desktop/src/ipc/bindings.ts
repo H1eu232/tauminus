@@ -103,6 +103,8 @@ export const commands = {
 	hostSave: (host: HostInput) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_save", { host })),
 	/**  Copies an existing saved record without trusting settings from the view. */
 	hostDuplicate: (id: string) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_duplicate", { id })),
+	/**  Moves a saved host relative to another row or by one step in the sidebar. */
+	hostMove: (id: string, target: HostMoveTarget, fallback: string[] | null) => typedError<HostMoveResult, CommandError>(__TAURI_INVOKE("host_move", { id, target, fallback })),
 	hostDelete: (id: string) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_delete", { id })),
 	groupSave: (group: GroupInput) => typedError<HostsView, CommandError>(__TAURI_INVOKE("group_save", { group })),
 	/**  Removes a group. Its hosts and subgroups move to its parent. */
@@ -153,6 +155,12 @@ export const commands = {
 	projectRemove: (id: string) => typedError<ProjectView[], CommandError>(__TAURI_INVOKE("project_remove", { id })),
 	/**  Moves a project to `position` among the projects of its own host. */
 	projectMove: (id: string, position: number) => typedError<ProjectView[], CommandError>(__TAURI_INVOKE("project_move", { id, position })),
+	/**
+	 *  Moves a project relative to a sibling anchor or direction on its own host,
+	 *  resolved under the same project lock as sync saves so a concurrent sync
+	 *  cannot misplace it.
+	 */
+	projectMoveRelative: (id: string, target: ProjectMoveTargetSpec) => typedError<ProjectMoveResult, CommandError>(__TAURI_INVOKE("project_move_relative", { id, target })),
 	/**  Whether the project's folder works now, and its Git root and branch. */
 	projectCheck: (id: string) => typedError<ProjectCheck, CommandError>(__TAURI_INVOKE("project_check", { id })),
 	/**  The current workspace; empty when none was saved. */
@@ -534,6 +542,13 @@ export const commands = {
 	/**  Sets a value in the App scope. A device setting is kept on this device. */
 	settingsSet: (id: string, value: SettingValueSpec) => typedError<SettingView[], CommandError>(__TAURI_INVOKE("settings_set", { id, value })),
 	/**
+	 *  Sets a value in the App scope, or removes it when `value` is absent, only
+	 *  when the App value is `expected` now: a compare-and-set, so a view that
+	 *  builds the new value from the one it read never overwrites a change saved
+	 *  in between. Answers `Stale` and saves nothing when the value differs.
+	 */
+	settingsSetIf: (id: string, expected: SettingValueSpec, value: ({ bool: boolean }) & { int?: never; text?: never } | ({ int: number }) & { bool?: never; text?: never } | ({ text: string }) & { bool?: never; int?: never } | null) => typedError<SettingView[], CommandError>(__TAURI_INVOKE("settings_set_if", { id, expected, value })),
+	/**
 	 *  Removes the App value of one setting, so it reads its default again.
 	 *  Host overrides stay.
 	 */
@@ -802,6 +817,11 @@ export type ErrorCode = "invalid_argument" | "not_found" | "limit_reached" | "la
  *  host. Ask, then call again with the confirmation set.
  */
 "needs_confirmation" | 
+/**
+ *  The value changed since the view read it, so a conditional write
+ *  saved nothing. Read it again and retry.
+ */
+"stale" | 
 /**
  *  The preview is off on this platform until its engine's isolation
  *  checks were run. The message says so.
@@ -1075,6 +1095,13 @@ export type HostInput = {
 	protocol?: ProtocolSpec,
 };
 
+export type HostMoveResult = {
+	moved: boolean,
+	view: HostsView,
+};
+
+export type HostMoveTarget = { kind: "afterLocal" } | { kind: "before"; id: string } | { kind: "after"; id: string } | { kind: "stepUp" } | { kind: "stepDown" };
+
 export type HostOpenKind = "shell" | "tmux";
 
 export type HostView = {
@@ -1110,6 +1137,7 @@ export type HostView = {
 export type HostsView = {
 	groups: GroupView[],
 	hosts: HostView[],
+	order: string[],
 };
 
 /**
@@ -1376,6 +1404,15 @@ export type ProjectCheck = {
 	problem: ProblemView | null,
 	git: GitView | null,
 };
+
+/**  Outcome of a relative or keyboard project move. */
+export type ProjectMoveResult = {
+	moved: boolean,
+	projects: ProjectView[],
+};
+
+/**  Where a sidebar move places a project within its own host's list. */
+export type ProjectMoveTargetSpec = { kind: "afterHome" } | { kind: "before"; id: string } | { kind: "after"; id: string } | { kind: "stepUp" } | { kind: "stepDown" };
 
 export type ProjectOriginView = { kind: "manual" } | { kind: "herdr"; space: string } | { kind: "assignSession" };
 

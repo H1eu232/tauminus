@@ -8,7 +8,7 @@
 //! groups fill in what it leaves open. The nearest value wins, as in an
 //! `ssh_config` where the more specific block comes first.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -442,13 +442,25 @@ pub enum Repair {
     HostToRoot(HostId),
 }
 
-/// Every saved host and group. Each change keeps four invariants: ids are
+/// Where to move a saved host in the sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostMoveTarget {
+    AfterLocal,
+    Before(HostId),
+    After(HostId),
+    StepUp,
+    StepDown,
+}
+
+/// Every saved host and group. Ids are
 /// unique, every referenced group exists, groups form a forest no deeper
-/// than [`MAX_GROUP_DEPTH`], and the counts stay under their limits.
+/// than [`MAX_GROUP_DEPTH`], and the counts stay under their limits. Each
+/// explicitly ordered id names a saved host and occurs once.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Inventory {
     groups: BTreeMap<GroupId, Group>,
     hosts: BTreeMap<HostId, Host>,
+    host_order: Vec<HostId>,
     /// Each host's policy revision past the first; see `policy.rs`.
     revisions: BTreeMap<HostId, PolicyRevision>,
     /// The highest revision handed out to a host that may no longer be
@@ -456,6 +468,16 @@ pub struct Inventory {
     /// revisions of the hosts here it makes the high water, above which a
     /// new host starts. See `policy.rs`.
     high_water: Option<PolicyRevision>,
+}
+
+fn sort_hosts(hosts: &mut [&Host]) {
+    hosts.sort_by_cached_key(|host| {
+        (
+            host.label.as_str().to_lowercase(),
+            host.label.as_str(),
+            &host.id,
+        )
+    });
 }
 
 impl Inventory {
@@ -470,10 +492,19 @@ impl Inventory {
     /// # Errors
     /// Too many groups or hosts, or what [`Inventory::new`] refuses.
     pub fn repaired(
+        groups: Vec<Group>,
+        hosts: Vec<Host>,
+    ) -> Result<(Self, Vec<Repair>), HostsError> {
+        Self::repaired_with_order(groups, hosts, Vec::new())
+    }
+
+    /// Repairs the inventory and keeps the first occurrence of each live id in `order`.
+    pub fn repaired_with_order(
         mut groups: Vec<Group>,
         mut hosts: Vec<Host>,
+        order: Vec<HostId>,
     ) -> Result<(Self, Vec<Repair>), HostsError> {
-        if groups.len() > MAX_GROUPS || hosts.len() > MAX_HOSTS {
+        if groups.len() > MAX_GROUPS || hosts.len() > MAX_HOSTS || order.len() > MAX_HOSTS {
             return Err(HostsError::TooMany);
         }
         groups.sort_by(|a, b| a.id.cmp(&b.id));
@@ -530,12 +561,21 @@ impl Inventory {
                 repairs.push(Repair::HostToRoot(host.id.clone()));
             }
         }
-        Ok((Self::new(groups, hosts)?, repairs))
+        Ok((Self::new_with_order(groups, hosts, order)?, repairs))
     }
 
     /// Builds an inventory, checking every invariant. O((H + G) log(H + G) + G·d).
     pub fn new(groups: Vec<Group>, hosts: Vec<Host>) -> Result<Self, HostsError> {
-        if groups.len() > MAX_GROUPS || hosts.len() > MAX_HOSTS {
+        Self::new_with_order(groups, hosts, Vec::new())
+    }
+
+    /// Builds an inventory, ignoring duplicate order entries and ids without a host.
+    pub fn new_with_order(
+        groups: Vec<Group>,
+        hosts: Vec<Host>,
+        mut order: Vec<HostId>,
+    ) -> Result<Self, HostsError> {
+        if groups.len() > MAX_GROUPS || hosts.len() > MAX_HOSTS || order.len() > MAX_HOSTS {
             return Err(HostsError::TooMany);
         }
         let mut inventory = Self::default();
@@ -559,11 +599,55 @@ impl Inventory {
                 return Err(HostsError::Duplicate(format!("host {id}")));
             }
         }
+        if !order.is_empty() {
+            let known: HashSet<_> = inventory.hosts.keys().collect();
+            let mut seen = HashSet::new();
+            order.retain(|id| known.get(id).is_some_and(|key| seen.insert(*key)));
+            inventory.host_order = order;
+        }
         Ok(inventory)
     }
 
     pub fn hosts(&self) -> impl Iterator<Item = &Host> {
         self.hosts.values()
+    }
+
+    /// Saved hosts sorted by lowercase label, exact label, then id.
+    #[must_use]
+    pub fn fallback_hosts(&self) -> Vec<&Host> {
+        let mut hosts: Vec<_> = self.hosts().collect();
+        sort_hosts(&mut hosts);
+        hosts
+    }
+
+    /// Saved host ids that have an explicit sidebar position.
+    #[must_use]
+    pub fn host_order(&self) -> &[HostId] {
+        &self.host_order
+    }
+
+    /// Applies the saved order in O(H), plus sorting the unordered tail.
+    #[must_use]
+    pub fn ordered_hosts(&self) -> Vec<&Host> {
+        self.ordered_hosts_with_fallback(&[])
+    }
+
+    fn ordered_hosts_with_fallback(&self, fallback: &[HostId]) -> Vec<&Host> {
+        if self.host_order.is_empty() && fallback.is_empty() {
+            return self.fallback_hosts();
+        }
+        let mut remaining: HashMap<_, _> = self.hosts().map(|host| (&host.id, host)).collect();
+        let mut ordered = Vec::with_capacity(remaining.len());
+        ordered.extend(
+            self.host_order
+                .iter()
+                .chain(fallback)
+                .filter_map(|id| remaining.remove(id)),
+        );
+        let mut tail: Vec<_> = remaining.into_values().collect();
+        sort_hosts(&mut tail);
+        ordered.extend(tail);
+        ordered
     }
 
     pub fn groups(&self) -> impl Iterator<Item = &Group> {
@@ -628,11 +712,75 @@ impl Inventory {
         self.put_host(copy)
     }
 
+    /// Saves a manual addition at the front, keeping an existing host's position.
+    pub fn put_host_first(&mut self, host: Host) -> Result<(), HostsError> {
+        let fresh = !self.hosts.contains_key(&host.id);
+        let id = host.id.clone();
+        self.put_host(host)?;
+        if fresh && self.hosts.len() > 1 {
+            self.host_order.insert(0, id);
+        }
+        Ok(())
+    }
+
     pub fn remove_host(&mut self, id: &HostId) -> Result<Host, HostsError> {
         self.revisions.remove(id);
-        self.hosts
+        let host = self
+            .hosts
             .remove(id)
-            .ok_or_else(|| HostsError::NoSuchHost(id.clone()))
+            .ok_or_else(|| HostsError::NoSuchHost(id.clone()))?;
+        self.host_order.retain(|ordered| ordered != id);
+        Ok(host)
+    }
+
+    /// Moves a host in the sidebar, returning whether the displayed order changed.
+    pub fn move_host(&mut self, id: &HostId, target: &HostMoveTarget) -> bool {
+        self.move_host_with_fallback(id, target.clone(), &[])
+    }
+
+    /// Moves a host using the display's order for hosts without a saved position.
+    pub fn move_host_with_fallback(
+        &mut self,
+        id: &HostId,
+        target: HostMoveTarget,
+        fallback: &[HostId],
+    ) -> bool {
+        let mut hosts = self.ordered_hosts_with_fallback(fallback);
+        let Some(from) = hosts.iter().position(|host| host.id == *id) else {
+            return false;
+        };
+        let before = matches!(target, HostMoveTarget::Before(_));
+        let to = match target {
+            HostMoveTarget::AfterLocal => 0,
+            HostMoveTarget::Before(anchor) | HostMoveTarget::After(anchor) => {
+                let Some(at) = hosts.iter().position(|host| host.id == anchor) else {
+                    return false;
+                };
+                if from == at {
+                    return false;
+                }
+                at - usize::from(from < at) + usize::from(!before)
+            }
+            HostMoveTarget::StepUp => {
+                if from == 0 {
+                    return false;
+                }
+                from - 1
+            }
+            HostMoveTarget::StepDown => {
+                if from + 1 >= hosts.len() {
+                    return false;
+                }
+                from + 1
+            }
+        };
+        match from.cmp(&to) {
+            std::cmp::Ordering::Less => hosts[from..=to].rotate_left(1),
+            std::cmp::Ordering::Greater => hosts[to..=from].rotate_right(1),
+            std::cmp::Ordering::Equal => return false,
+        }
+        self.host_order = hosts.into_iter().map(|host| host.id.clone()).collect();
+        true
     }
 
     /// Adds or replaces a group. Moving a group under one of its own

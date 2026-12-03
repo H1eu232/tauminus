@@ -84,6 +84,14 @@ fn origin_record(origin: &ProjectOrigin) -> OriginRecord {
 
 /// O(n + total path length).
 pub(crate) fn to_json(list: &ProjectList) -> Result<Vec<u8>, serde_json::Error> {
+    encode(list, true)
+}
+
+pub(crate) fn synced_to_json(list: &ProjectList) -> Result<Vec<u8>, serde_json::Error> {
+    encode(list, false)
+}
+
+fn encode(list: &ProjectList, include_local: bool) -> Result<Vec<u8>, serde_json::Error> {
     let file = File {
         version: VERSION,
         projects: list
@@ -102,6 +110,7 @@ pub(crate) fn to_json(list: &ProjectList) -> Result<Vec<u8>, serde_json::Error> 
             .collect(),
         local: list
             .local()
+            .filter(|_| include_local)
             .map(|p| LocalRecord {
                 id: p.id.to_string(),
                 path: p.path.as_str().to_owned(),
@@ -128,6 +137,14 @@ fn order_of(order: f64) -> u32 {
 /// Checks every project as the domain does: ids, paths, names, limits.
 /// O(n log n + total path length).
 pub(crate) fn from_json(bytes: &[u8]) -> Result<ProjectList, String> {
+    decode(bytes, true)
+}
+
+pub(crate) fn synced_from_json(bytes: &[u8]) -> Result<ProjectList, String> {
+    decode(bytes, false)
+}
+
+fn decode(bytes: &[u8], include_local: bool) -> Result<ProjectList, String> {
     let found: Version = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if found.version != VERSION {
         return Err(format!(
@@ -136,6 +153,9 @@ pub(crate) fn from_json(bytes: &[u8]) -> Result<ProjectList, String> {
         ));
     }
     let file: File = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if !include_local && !file.local.is_empty() {
+        return Err("This computer's projects cannot be synced".into());
+    }
     let err = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
     let read = |id: String,
                 host: HostRef,

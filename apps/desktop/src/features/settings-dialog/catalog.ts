@@ -10,7 +10,7 @@ export const GROUPS = [
   { id: "agents", label: "Agents & sessions", fills: "M5 Agents and the Agents list" },
   { id: "files", label: "Files & transfers", fills: "M7 Files, editor and Git" },
   { id: "notifications", label: "Notifications", fills: "M5 Agents and the Agents list" },
-  { id: "shortcuts", label: "Keyboard shortcuts", fills: "M9 Host tools, Settings and updates" },
+  { id: "shortcuts", label: "Keyboard shortcuts", fills: null },
   { id: "security", label: "Security, vault & sync", fills: "M9 Host tools, Settings and updates" },
   { id: "history", label: "History & recordings", fills: "M9 Host tools, Settings and updates" },
   { id: "updates", label: "Updates & dependencies", fills: "M9 Host tools, Settings and updates" },

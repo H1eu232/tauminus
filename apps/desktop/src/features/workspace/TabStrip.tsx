@@ -41,6 +41,8 @@ import type { AppShell } from "@/app/shell.ts";
 import { Launcher } from "./Launcher.tsx";
 import { paneIds } from "./layout.ts";
 import { type OriginKind, tabOriginOf } from "./origin.ts";
+import { useKeymap } from "@/app/use-keymap.ts";
+
 import { TabRenameField, tabActions } from "./TabActions.tsx";
 import type { Tab } from "./workspace.ts";
 
@@ -101,6 +103,7 @@ export function TabStrip({ shell }: TabStripProps) {
   );
   const names = useSyncExternalStore(shell.tabNames.subscribe, shell.tabNames.getSnapshot);
   const { maximized, tabLauncher } = useSyncExternalStore(shell.subscribe, shell.getState);
+  const keymap = useKeymap(shell);
   const active = all.find((t) => t.id === activeTabId);
   // Read from `all`, so a change to any tab of the strip renders it again.
   const group = active ? workspace.groupKey(active) : undefined;
@@ -152,9 +155,9 @@ export function TabStrip({ shell }: TabStripProps) {
     }
   };
 
-  const newTabHint = shell.keymap.chords("tab.new")[0];
+  const newTabHint = keymap.chords("tab.new")[0];
   const splitReason = shell.commands.unavailableReason("pane.splitRight");
-  const splitChord = shell.keymap.chords("pane.splitRight")[0];
+  const splitChord = keymap.chords("pane.splitRight")[0];
   return (
     <div className="flex h-10 min-w-0 shrink-0 items-stretch border-b border-line bg-background pr-1.5 pl-1.5 text-[13px] select-none">
       <div
@@ -258,6 +261,7 @@ function TabItem({
 }: TabItemProps) {
   const { workspace } = shell;
   const menu = useMenu();
+  const keymap = useKeymap(shell);
   // The most urgent thing that happened in any of its panes while hidden.
   const subscribePanes = useCallback(
     (listener: () => void) => {
@@ -307,7 +311,7 @@ function TabItem({
     .filter(Boolean)
     .join(" ");
 
-  const closeBinding = shell.keymap.chords("tab.close")[0];
+  const closeBinding = keymap.chords("tab.close")[0];
   const closeChord = closeBinding && displayChord(closeBinding, shell.platform);
 
   return (
@@ -461,7 +465,7 @@ function TabItem({
           x={menu.at.x}
           y={menu.at.y}
           label={`Actions for ${name}`}
-          items={tabActions(shell, tab, maximized, onRename)}
+          items={tabActions(shell, keymap, tab, maximized, onRename)}
           onClose={menu.close}
           opener={menu.at.opener}
         />

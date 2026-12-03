@@ -9,6 +9,7 @@
 // the values again, as the backend's files would.
 
 import type { LegacyEntryInput, LegacyReportView, SettingView } from "./bindings.ts";
+import { SessionCommandError } from "./sessions.ts";
 import { LEGACY_KEYS, type SettingValue, type SettingsClient, toSpec } from "./settings.ts";
 
 type Kind = SettingView["kind"];
@@ -126,7 +127,7 @@ export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
     group: "input",
     kind: { type: "text", max: 16384 },
     default: "{}",
-    apply: "restart",
+    apply: "now",
     host: false,
     device: true,
   },
@@ -266,6 +267,11 @@ export function fakeSettings(
   const checked = (def: FakeDefinition, value: SettingValue) => {
     if (!fits(def.kind, value)) throw new Error(`${def.id} does not accept ${String(value)}`);
   };
+  /** The App value of `def` as `list` shows it: the saved value, else the default. */
+  const appValue = (def: FakeDefinition): SettingValue => {
+    const app = state.app[def.id];
+    return app !== undefined && fits(def.kind, app) ? app : def.default;
+  };
   const view = (host: string | undefined): SettingView[] =>
     definitions.map((def) => {
       const own = def.host && host !== undefined ? state.hosts[host]?.[def.id] : undefined;
@@ -294,6 +300,22 @@ export function fakeSettings(
       run(() => {
         checked(definition(id), value);
         state.app[id] = value;
+        save();
+        return view(undefined);
+      }),
+    setIf: (id, expected, value) =>
+      run(() => {
+        const def = definition(id);
+        if (value !== undefined) checked(def, value);
+        // The comparison and the write run in one step, as under the backend's writer lock.
+        if (appValue(def) !== expected) {
+          throw new SessionCommandError({
+            code: "stale",
+            message: `${id} changed since it was read; nothing was saved`,
+          });
+        }
+        if (value === undefined) delete state.app[id];
+        else state.app[id] = value;
         save();
         return view(undefined);
       }),

@@ -474,4 +474,128 @@ test.describe("host tree", () => {
     await expect(frame(page).host("build-mac")).toBeVisible();
     expect(away).toEqual([]);
   });
+
+  test("reorders hosts by pointer drag and Alt+Down, keeps This computer fixed, and survives reload", async ({
+    page,
+  }) => {
+    await frame(page)
+      .sidebar.getByRole("button", { name: "Collapse all hosts and projects" })
+      .click();
+
+    const hostLabels = async () =>
+      tree(page)
+        .locator('[role="treeitem"][aria-level="1"]')
+        .evaluateAll((els) => els.map((el) => el.getAttribute("aria-label") ?? ""));
+
+    const before = await hostLabels();
+    expect(before[0]).toBe("This computer");
+    expect(before.indexOf("dev-box")).toBeLessThan(before.indexOf("gpu-lab"));
+
+    // Pointer drag dev-box below gpu-lab (lower half shows drop-after line).
+    const devBox = await frame(page).host("dev-box").boundingBox();
+    const gpuBox = await frame(page).host("gpu-lab").boundingBox();
+    if (!devBox || !gpuBox) throw new Error("missing host boxes");
+    await page.mouse.move(devBox.x + devBox.width / 2, devBox.y + devBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(gpuBox.x + gpuBox.width / 2, gpuBox.y + gpuBox.height * 0.8, {
+      steps: 6,
+    });
+    await expect(frame(page).host("gpu-lab")).toHaveAttribute("data-drop", "after");
+    await page.mouse.up();
+
+    await expect
+      .poll(async () => {
+        const list = await hostLabels();
+        return list.indexOf("dev-box") - list.indexOf("gpu-lab");
+      })
+      .toBe(1);
+    await expect(tree(page).locator("..").locator('[aria-live="polite"]')).toContainText(
+      "Moved dev-box to position",
+    );
+
+    // Alt+Down on This computer does not move it.
+    await frame(page).host("This computer").focus();
+    await page.keyboard.press("Alt+ArrowDown");
+    expect((await hostLabels())[0]).toBe("This computer");
+
+    // Alt+Down moves build-mac down and keeps focus on it.
+    await frame(page).host("build-mac").focus();
+    const buildBefore = (await hostLabels()).indexOf("build-mac");
+    await page.keyboard.press("Alt+ArrowDown");
+    await expect.poll(async () => (await hostLabels()).indexOf("build-mac")).toBe(buildBefore + 1);
+    await expect(frame(page).host("build-mac")).toBeFocused();
+
+    // Order survives reload.
+    const expected = await hostLabels();
+    await page.reload();
+    await frame(page).ready();
+    expect(await hostLabels()).toEqual(expected);
+  });
+
+  test("reorders projects within a host, rejects cross-host drop, and survives reload", async ({
+    page,
+  }) => {
+    const projectLabelsUnder = async (hostName: string) =>
+      tree(page)
+        .locator('[role="treeitem"]')
+        .evaluateAll((els, targetHost) => {
+          const out: string[] = [];
+          let inside = false;
+          for (const el of els) {
+            const level = el.getAttribute("aria-level");
+            const label = el.getAttribute("aria-label") ?? "";
+            if (level === "1") {
+              if (inside) break;
+              inside = label === targetHost;
+            } else if (inside && level === "2") {
+              out.push(label);
+            }
+          }
+          return out;
+        }, hostName);
+
+    expect(await projectLabelsUnder("dev-box")).toEqual(["Synapse", "cloudops-copilot"]);
+
+    // Cross-host drop: drag cloudops-copilot (dev-box) over NLP (gpu-lab) -> rejected.
+    await frame(page).project("cloudops-copilot").scrollIntoViewIfNeeded();
+    const copilotBox = await frame(page).project("cloudops-copilot").boundingBox();
+    const nlpBox = await frame(page).project("NLP").boundingBox();
+    if (!copilotBox || !nlpBox) throw new Error("missing project boxes");
+    await page.mouse.move(
+      copilotBox.x + copilotBox.width / 2,
+      copilotBox.y + copilotBox.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(nlpBox.x + nlpBox.width / 2, nlpBox.y + nlpBox.height * 0.25, {
+      steps: 6,
+    });
+    await expect(frame(page).project("NLP")).not.toHaveAttribute("data-drop");
+    await page.mouse.up();
+    expect(await projectLabelsUnder("dev-box")).toEqual(["Synapse", "cloudops-copilot"]);
+
+    // Same-host drop: drag cloudops-copilot before dev-box's Synapse.
+    const devSynapse = tree(page).locator('[role="treeitem"][aria-label="Synapse"]').nth(1);
+    await devSynapse.scrollIntoViewIfNeeded();
+    const copilotBox2 = await frame(page).project("cloudops-copilot").boundingBox();
+    const synapseBox = await devSynapse.boundingBox();
+    if (!copilotBox2 || !synapseBox) throw new Error("missing Synapse box");
+    await page.mouse.move(
+      copilotBox2.x + copilotBox2.width / 2,
+      copilotBox2.y + copilotBox2.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      synapseBox.x + synapseBox.width / 2,
+      synapseBox.y + synapseBox.height * 0.2,
+      { steps: 6 },
+    );
+    await expect(devSynapse).toHaveAttribute("data-drop", "before");
+    await page.mouse.up();
+
+    await expect.poll(() => projectLabelsUnder("dev-box")).toEqual(["cloudops-copilot", "Synapse"]);
+
+    await page.reload();
+    await frame(page).ready();
+    expect(await projectLabelsUnder("dev-box")).toEqual(["cloudops-copilot", "Synapse"]);
+  });
 });

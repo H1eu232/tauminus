@@ -474,7 +474,7 @@ pub const BUILTIN: &[Definition] = &[
             max: MAX_VALUE_BYTES,
         },
         default: DefaultValue::Text("{}"),
-        apply: ApplyMode::Restart,
+        apply: ApplyMode::Now,
         host: false,
         device: true,
     },
@@ -640,6 +640,17 @@ mod tests {
         assert_eq!(close.default.value(), Value::Text("quit".into()));
         let minimize = r.get("workspace.minimizeButton").unwrap();
         assert_eq!(minimize.default.value(), Value::Text("taskbar".into()));
+    }
+
+    #[test]
+    fn the_keymap_applies_now_on_this_device() {
+        // The shortcut editor rebuilds the keymap as soon as a change is
+        // saved, so the setting must not claim to wait for a restart.
+        let r = Registry::builtin();
+        let keymap = r.get("input.keymap").unwrap();
+        assert_eq!(keymap.apply, ApplyMode::Now);
+        assert!(keymap.device && !keymap.host);
+        assert!(READERS.contains(&keymap.id));
     }
 
     #[test]

@@ -3,13 +3,13 @@
 
 import "@/app/styles.css";
 
+import { useState } from "react";
 import { Menu } from "@/design/Menu.tsx";
-
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
-import type { HostView, ProjectView } from "@/ipc/index.ts";
+import type { HostMoveTarget, HostView, ProjectView } from "@/ipc/index.ts";
 
 import type { HostNode, TabRef } from "./host-tree.ts";
 import {
@@ -19,6 +19,7 @@ import {
   PLACE_LABEL,
   VIRTUAL_AT,
 } from "./HostTree.tsx";
+import { type MoveOutcome, reorder } from "./reorder.ts";
 import { TreeState, hostKey, projectKey } from "./tree-state.ts";
 
 const LOCAL: HostNode = { id: null, label: "This computer", guarded: false, saved: undefined };
@@ -625,5 +626,584 @@ describe("HostTree", () => {
     await item("web").click();
     await item("web").click();
     expect(tabbable().map((el) => el.getAttribute("aria-label"))).toEqual(["web"]);
+  });
+});
+
+function pointer(
+  type: string,
+  target: Element,
+  init: {
+    pointerId?: number;
+    pointerType?: string;
+    clientX: number;
+    clientY: number;
+    button?: number;
+  },
+) {
+  target.dispatchEvent(
+    new PointerEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      pointerId: init.pointerId ?? 1,
+      pointerType: init.pointerType ?? "mouse",
+      button: init.button ?? 0,
+      buttons: type === "pointerup" ? 0 : 1,
+      clientX: init.clientX,
+      clientY: init.clientY,
+    }),
+  );
+}
+
+function StatefulTree({
+  initialHosts,
+  initialProjects,
+  boxHeight = 600,
+}: {
+  initialHosts: readonly HostNode[];
+  initialProjects: readonly ProjectView[];
+  boxHeight?: number;
+}) {
+  const [hosts, setHosts] = useState(initialHosts);
+  const [projects, setProjects] = useState(initialProjects);
+  const [tree] = useState(() => new TreeState());
+
+  const onMoveHost = (id: string, target: HostMoveTarget): MoveOutcome | undefined => {
+    const saved = hosts.filter((h): h is HostNode & { id: string } => h.id !== null);
+    let nextSaved = saved;
+    if (target.kind === "afterLocal") {
+      const from = saved.findIndex((h) => h.id === id);
+      if (from > 0) {
+        nextSaved = [saved[from]!, ...saved.slice(0, from), ...saved.slice(from + 1)];
+      }
+    } else if (target.kind === "stepUp" || target.kind === "stepDown") {
+      const from = saved.findIndex((h) => h.id === id);
+      const neighbor = saved[from + (target.kind === "stepUp" ? -1 : 1)];
+      if (from >= 0 && neighbor) {
+        nextSaved = [...reorder(saved, id, neighbor.id, target.kind === "stepDown")];
+      }
+    } else {
+      nextSaved = [...reorder(saved, id, target.id, target.kind === "after")];
+    }
+    if (nextSaved === saved) return undefined;
+    const local = hosts.filter((h) => h.id === null);
+    setHosts([...local, ...nextSaved]);
+    const index = nextSaved.findIndex((h) => h.id === id);
+    return index < 0 ? undefined : { index, total: nextSaved.length };
+  };
+
+  const onMoveProject = (
+    id: string,
+    targetId: string | null,
+    after: boolean,
+  ): MoveOutcome | undefined => {
+    const moving = projects.find((p) => p.id === id);
+    if (!moving || moving.home) return undefined;
+    const same = projects.filter((p) => p.host === moving.host && !p.home);
+    const from = same.findIndex((p) => p.id === id);
+    if (from < 0) return undefined;
+    let nextSame: ProjectView[];
+    if (targetId === null) {
+      if (from === 0) return undefined;
+      nextSame = [moving, ...same.slice(0, from), ...same.slice(from + 1)];
+    } else {
+      const reordered = reorder(same, id, targetId, after);
+      if (reordered === same) return undefined;
+      nextSame = [...reordered];
+    }
+    const position = nextSame.findIndex((p) => p.id === id);
+    if (position < 0 || position === from) return undefined;
+    const rebuilt: ProjectView[] = [];
+    let inserted = false;
+    for (const p of projects) {
+      if (p.host === moving.host && !p.home) {
+        if (!inserted) {
+          rebuilt.push(...nextSame);
+          inserted = true;
+        }
+      } else {
+        rebuilt.push(p);
+      }
+    }
+    setProjects(rebuilt);
+    return { index: position, total: nextSame.length };
+  };
+
+  return (
+    <div style={{ width: 280, height: boxHeight, display: "flex", flexDirection: "column" }}>
+      <HostTree
+        hosts={hosts}
+        projects={projects}
+        tabs={[]}
+        tree={tree}
+        activeTab={undefined}
+        selectedProject={undefined}
+        localOs="Linux"
+        titleOf={() => undefined}
+        onSelectProject={() => {}}
+        onActivateTab={() => {}}
+        onNewTerminal={() => {}}
+        onMoveHost={onMoveHost}
+        onMoveProject={onMoveProject}
+        renderHostMenu={(_host, props) => <Menu {...props} items={[]} />}
+      />
+    </div>
+  );
+}
+
+describe("HostTree reordering", () => {
+  it("drags a host below another with a 2 px drop line and announces the new position", async () => {
+    await render(<StatefulTree initialHosts={[LOCAL, WEB, DB]} initialProjects={PROJECTS} />);
+    const webEl = item("web").element();
+    const dbEl = item("db").element();
+    const webRect = webEl.getBoundingClientRect();
+    const dbRect = dbEl.getBoundingClientRect();
+
+    pointer("pointerdown", webEl, {
+      clientX: webRect.left + 20,
+      clientY: webRect.top + webRect.height / 2,
+    });
+    // Move past threshold into the lower half of db.
+    pointer("pointermove", dbEl, {
+      clientX: dbRect.left + 20,
+      clientY: dbRect.top + dbRect.height * 0.8,
+    });
+
+    await expect.element(item("db")).toHaveAttribute("data-drop", "after");
+    expect(getComputedStyle(item("db").element()).boxShadow).toContain(probe("--tm-muted"));
+
+    pointer("pointerup", dbEl, {
+      clientX: dbRect.left + 20,
+      clientY: dbRect.top + dbRect.height * 0.8,
+    });
+
+    await expect
+      .poll(names)
+      .toEqual(["This computer", "Home", "db", "Add project", "web", "api", "ui"]);
+    // Releasing a drag does not toggle the host row.
+    await expect.element(item("web")).toHaveAttribute("aria-expanded", "true");
+    await expect
+      .element(
+        page
+          .getByRole("tree")
+          .element()
+          .parentElement?.querySelector<HTMLElement>('[aria-live="polite"]') ?? null,
+      )
+      .toHaveTextContent("Moved web to position 3 of 3");
+  });
+
+  it("keeps This computer fixed and accepts host drops only after it", async () => {
+    await render(<StatefulTree initialHosts={[LOCAL, WEB, DB]} initialProjects={PROJECTS} />);
+    const localEl = item("This computer").element();
+    const dbEl = item("db").element();
+    const localRect = localEl.getBoundingClientRect();
+    const dbRect = dbEl.getBoundingClientRect();
+
+    // Dragging This computer does nothing.
+    pointer("pointerdown", localEl, { clientX: localRect.left + 20, clientY: localRect.top + 10 });
+    pointer("pointermove", dbEl, { clientX: dbRect.left + 20, clientY: dbRect.top + 20 });
+    await expect.element(item("db")).not.toHaveAttribute("data-drop");
+    pointer("pointerup", dbEl, { clientX: dbRect.left + 20, clientY: dbRect.top + 20 });
+
+    // Dragging db onto the upper half of This computer still shows drop-after and lands right after it.
+    pointer("pointerdown", dbEl, { clientX: dbRect.left + 20, clientY: dbRect.top + 10 });
+    pointer("pointermove", localEl, { clientX: localRect.left + 20, clientY: localRect.top + 4 });
+    await expect.element(item("This computer")).toHaveAttribute("data-drop", "after");
+    pointer("pointerup", localEl, { clientX: localRect.left + 20, clientY: localRect.top + 4 });
+
+    await expect
+      .poll(names)
+      .toEqual(["This computer", "Home", "db", "Add project", "web", "api", "ui"]);
+  });
+
+  it("rejects dropping a project on another host and allows reordering within the same host", async () => {
+    const projects = [
+      project("home", null, { name: "Home", home: true }),
+      project("local-a", null, { name: "local-a", order: 0 }),
+      project("local-b", null, { name: "local-b", order: 1 }),
+      project("api", "web", { name: "api", order: 0 }),
+      project("ui", "web", { name: "ui", order: 1 }),
+      project("pg", "db", { name: "pg", order: 0 }),
+    ];
+    await render(<StatefulTree initialHosts={[LOCAL, WEB, DB]} initialProjects={projects} />);
+
+    // Cross-host drop: api (on web) over pg (on db) is rejected.
+    const apiEl = item("api").element();
+    const pgEl = item("pg").element();
+    const apiRect = apiEl.getBoundingClientRect();
+    const pgRect = pgEl.getBoundingClientRect();
+    pointer("pointerdown", apiEl, { clientX: apiRect.left + 20, clientY: apiRect.top + 10 });
+    pointer("pointermove", pgEl, { clientX: pgRect.left + 20, clientY: pgRect.top + 10 });
+    await expect.element(item("pg")).not.toHaveAttribute("data-drop");
+    pointer("pointerup", pgEl, { clientX: pgRect.left + 20, clientY: pgRect.top + 10 });
+    expect(names()).toEqual([
+      "This computer",
+      "Home",
+      "local-a",
+      "local-b",
+      "web",
+      "api",
+      "ui",
+      "db",
+      "pg",
+    ]);
+
+    // Same-host drop onto Home forces after Home (position 0).
+    const localBEl = item("local-b").element();
+    const homeEl = item("Home").element();
+    const bRect = localBEl.getBoundingClientRect();
+    const homeRect = homeEl.getBoundingClientRect();
+    pointer("pointerdown", localBEl, { clientX: bRect.left + 20, clientY: bRect.top + 10 });
+    pointer("pointermove", homeEl, { clientX: homeRect.left + 20, clientY: homeRect.top + 3 });
+    await expect.element(item("Home")).toHaveAttribute("data-drop", "after");
+    pointer("pointerup", homeEl, { clientX: homeRect.left + 20, clientY: homeRect.top + 3 });
+    await expect
+      .poll(names)
+      .toEqual(["This computer", "Home", "local-b", "local-a", "web", "api", "ui", "db", "pg"]);
+    await expect
+      .element(
+        page
+          .getByRole("tree")
+          .element()
+          .parentElement?.querySelector<HTMLElement>('[aria-live="polite"]') ?? null,
+      )
+      .toHaveTextContent("Moved local-b to position 2 of 3");
+  });
+
+  it("moves a host with Alt+Down, keeps focus on it, announces, and leaves This computer fixed", async () => {
+    await render(<StatefulTree initialHosts={[LOCAL, WEB, DB]} initialProjects={PROJECTS} />);
+
+    // Alt+Down on This computer does not move it and consumes the key so global shortcuts do not fire.
+    const localEl = item("This computer").element();
+    localEl.focus();
+    const onWindowKey = vi.fn<(event: KeyboardEvent) => void>();
+    window.addEventListener("keydown", onWindowKey);
+    try {
+      await userEvent.keyboard("{Alt>}{ArrowDown}{/Alt}");
+      expect(onWindowKey).toHaveBeenCalled();
+      expect(onWindowKey.mock.calls.at(-1)?.[0]?.defaultPrevented).toBe(true);
+      expect(names()[0]).toBe("This computer");
+
+      // Focus web and press Alt+Down.
+      item("web").element().focus();
+      await userEvent.keyboard("{Alt>}{ArrowDown}{/Alt}");
+      await expect
+        .poll(names)
+        .toEqual(["This computer", "Home", "db", "Add project", "web", "api", "ui"]);
+      await expect.element(item("web")).toHaveFocus();
+      await expect
+        .element(
+          page
+            .getByRole("tree")
+            .element()
+            .parentElement?.querySelector<HTMLElement>('[aria-live="polite"]') ?? null,
+        )
+        .toHaveTextContent("Moved web to position 3 of 3");
+    } finally {
+      window.removeEventListener("keydown", onWindowKey);
+    }
+  });
+
+  it("requires a short hold before dragging with touch so immediate swipes stay free to scroll", async () => {
+    await render(<StatefulTree initialHosts={[LOCAL, WEB, DB]} initialProjects={PROJECTS} />);
+    const webEl = item("web").element();
+    const dbEl = item("db").element();
+    const webRect = webEl.getBoundingClientRect();
+    const dbRect = dbEl.getBoundingClientRect();
+
+    // Immediate touch move cancels drag so scrolling is unaffected.
+    pointer("pointerdown", webEl, {
+      pointerId: 7,
+      pointerType: "touch",
+      clientX: webRect.left + 20,
+      clientY: webRect.top + 10,
+    });
+    pointer("pointermove", dbEl, {
+      pointerId: 7,
+      pointerType: "touch",
+      clientX: dbRect.left + 20,
+      clientY: dbRect.top + 20,
+    });
+    await expect.element(item("db")).not.toHaveAttribute("data-drop");
+    pointer("pointerup", dbEl, {
+      pointerId: 7,
+      pointerType: "touch",
+      clientX: dbRect.left + 20,
+      clientY: dbRect.top + 20,
+    });
+
+    // Holding past the touch delay arms drag and reorders on release.
+    pointer("pointerdown", webEl, {
+      pointerId: 8,
+      pointerType: "touch",
+      clientX: webRect.left + 20,
+      clientY: webRect.top + 10,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    pointer("pointermove", dbEl, {
+      pointerId: 8,
+      pointerType: "touch",
+      clientX: dbRect.left + 20,
+      clientY: dbRect.top + dbRect.height * 0.8,
+    });
+    await expect.element(item("db")).toHaveAttribute("data-drop", "after");
+    pointer("pointerup", dbEl, {
+      pointerId: 8,
+      pointerType: "touch",
+      clientX: dbRect.left + 20,
+      clientY: dbRect.top + dbRect.height * 0.8,
+    });
+    await expect
+      .poll(names)
+      .toEqual(["This computer", "Home", "db", "Add project", "web", "api", "ui"]);
+  });
+
+  it("cancels an active touch drag if contextmenu fires during long-press", async () => {
+    await render(<StatefulTree initialHosts={[LOCAL, WEB, DB]} initialProjects={PROJECTS} />);
+    const webEl = item("web").element();
+    const dbEl = item("db").element();
+    const webRect = webEl.getBoundingClientRect();
+    const dbRect = dbEl.getBoundingClientRect();
+
+    pointer("pointerdown", webEl, {
+      pointerId: 9,
+      pointerType: "touch",
+      clientX: webRect.left + 20,
+      clientY: webRect.top + 10,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    pointer("pointermove", dbEl, {
+      pointerId: 9,
+      pointerType: "touch",
+      clientX: dbRect.left + 20,
+      clientY: dbRect.top + dbRect.height * 0.8,
+    });
+    await expect.element(item("db")).toHaveAttribute("data-drop", "after");
+
+    webEl.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    await expect.element(item("db")).not.toHaveAttribute("data-drop");
+
+    pointer("pointerup", dbEl, {
+      pointerId: 9,
+      pointerType: "touch",
+      clientX: dbRect.left + 20,
+      clientY: dbRect.top + dbRect.height * 0.8,
+    });
+    expect(names()).toEqual(["This computer", "Home", "web", "api", "ui", "db", "Add project"]);
+  });
+
+  it("does not toggle the source host when Escape cancels a drag before mouse release", async () => {
+    await render(<StatefulTree initialHosts={[LOCAL, WEB, DB]} initialProjects={PROJECTS} />);
+    const webEl = item("web").element();
+    const dbEl = item("db").element();
+    const webRect = webEl.getBoundingClientRect();
+    const dbRect = dbEl.getBoundingClientRect();
+
+    pointer("pointerdown", webEl, {
+      clientX: webRect.left + 20,
+      clientY: webRect.top + webRect.height / 2,
+    });
+    pointer("pointermove", dbEl, {
+      clientX: dbRect.left + 20,
+      clientY: dbRect.top + dbRect.height * 0.8,
+    });
+    await expect.element(item("db")).toHaveAttribute("data-drop", "after");
+
+    // Cancel with Escape while the pointer button is still held, then release over the source row.
+    await userEvent.keyboard("{Escape}");
+    await expect.element(item("db")).not.toHaveAttribute("data-drop");
+    pointer("pointerup", webEl, {
+      clientX: webRect.left + 20,
+      clientY: webRect.top + webRect.height / 2,
+    });
+    if (!(webEl instanceof HTMLElement)) throw new Error("missing host element");
+    webEl.click();
+
+    await expect.element(item("web")).toHaveAttribute("aria-expanded", "true");
+    expect(names()).toEqual(["This computer", "Home", "web", "api", "ui", "db", "Add project"]);
+  });
+
+  it("does not steal focus back from an outside control if focus moved during an async Alt+Down", async () => {
+    let resolveMove: ((outcome: MoveOutcome) => void) | undefined;
+    const tree = new TreeState();
+    await render(
+      <div>
+        <input aria-label="Outside search" />
+        <div style={{ width: 280, height: 600, display: "flex", flexDirection: "column" }}>
+          <HostTree
+            hosts={[LOCAL, WEB, DB]}
+            projects={PROJECTS}
+            tabs={[]}
+            tree={tree}
+            activeTab={undefined}
+            selectedProject={undefined}
+            localOs="Linux"
+            titleOf={() => undefined}
+            onSelectProject={() => {}}
+            onActivateTab={() => {}}
+            onNewTerminal={() => {}}
+            onStepHost={() =>
+              new Promise<MoveOutcome>((resolve) => {
+                resolveMove = resolve;
+              })
+            }
+            renderHostMenu={(_host, props) => <Menu {...props} items={[]} />}
+          />
+        </div>
+      </div>,
+    );
+
+    item("web").element().focus();
+    await userEvent.keyboard("{Alt>}{ArrowDown}{/Alt}");
+    const outside = page.getByLabelText("Outside search").element();
+    if (!(outside instanceof HTMLElement)) throw new Error("missing input");
+    outside.focus();
+    expect(document.activeElement).toBe(outside);
+
+    resolveMove?.({ index: 1, total: 2 });
+    await expect
+      .element(
+        page
+          .getByRole("tree")
+          .element()
+          .parentElement?.querySelector<HTMLElement>('[aria-live="polite"]') ?? null,
+      )
+      .toHaveTextContent("Moved web to position 3 of 3");
+    expect(document.activeElement).toBe(outside);
+  });
+
+  it("does not pull focus back when the user navigates to another row during an async Alt+Down", async () => {
+    let resolveMove: ((outcome: MoveOutcome) => void) | undefined;
+    const tree = new TreeState();
+    await render(
+      <div style={{ width: 280, height: 600, display: "flex", flexDirection: "column" }}>
+        <HostTree
+          hosts={[LOCAL, WEB, DB]}
+          projects={PROJECTS}
+          tabs={[]}
+          tree={tree}
+          activeTab={undefined}
+          selectedProject={undefined}
+          localOs="Linux"
+          titleOf={() => undefined}
+          onSelectProject={() => {}}
+          onActivateTab={() => {}}
+          onNewTerminal={() => {}}
+          onStepHost={() =>
+            new Promise<MoveOutcome>((resolve) => {
+              resolveMove = resolve;
+            })
+          }
+          renderHostMenu={(_host, props) => <Menu {...props} items={[]} />}
+        />
+      </div>,
+    );
+
+    item("web").element().focus();
+    await userEvent.keyboard("{Alt>}{ArrowDown}{/Alt}");
+    // Navigate to another row inside the tree while the move save is still pending.
+    await userEvent.keyboard("{ArrowDown}");
+    await expect.element(item("api")).toHaveFocus();
+
+    resolveMove?.({ index: 1, total: 2 });
+    await expect
+      .element(
+        page
+          .getByRole("tree")
+          .element()
+          .parentElement?.querySelector<HTMLElement>('[aria-live="polite"]') ?? null,
+      )
+      .toHaveTextContent("Moved web to position 3 of 3");
+    await expect.element(item("api")).toHaveFocus();
+  });
+
+  it("hit-tests release coordinates after wheel-scrolling without moving the pointer", async () => {
+    const manyHosts: HostNode[] = [
+      LOCAL,
+      ...Array.from({ length: 12 }, (_, i): HostNode => {
+        const id = `h-${i + 1}`;
+        const label = `host-${i + 1}`;
+        return { id, label, guarded: false, saved: savedView(id, `${label}.test`, "ops") };
+      }),
+    ];
+    await render(<StatefulTree initialHosts={manyHosts} initialProjects={[]} boxHeight={240} />);
+
+    const scroller = page.getByRole("tree").element().parentElement;
+    if (!scroller) throw new Error("missing tree scroll container");
+    expect(scroller.scrollHeight).toBeGreaterThan(scroller.clientHeight);
+
+    const firstEl = item("host-1").element();
+    const secondEl = item("host-2").element();
+    const firstRect = firstEl.getBoundingClientRect();
+    const secondRect = secondEl.getBoundingClientRect();
+    const x = secondRect.left + 30;
+    const y = secondRect.top + secondRect.height * 0.8;
+
+    pointer("pointerdown", firstEl, {
+      clientX: firstRect.left + 30,
+      clientY: firstRect.top + firstRect.height / 2,
+    });
+    // Move pointer onto host-2 (away from auto-scroll edges).
+    pointer("pointermove", secondEl, { clientX: x, clientY: y });
+    await expect.element(item("host-2")).toHaveAttribute("data-drop", "after");
+
+    // Scroll host-6 directly under the stationary pointer, then release without moving.
+    const sixthEl = item("host-6").element();
+    scroller.scrollTop += sixthEl.getBoundingClientRect().top - secondRect.top;
+    const underRelease = document.elementFromPoint(x, y)?.closest<HTMLElement>('[role="treeitem"]');
+    expect(underRelease?.getAttribute("aria-label")).toBe("host-6");
+
+    pointer("pointerup", scroller, { clientX: x, clientY: y });
+    await expect
+      .poll(() => {
+        const order = names().filter((n): n is string => Boolean(n?.startsWith("host-")));
+        return order.indexOf("host-1") === order.indexOf("host-6") + 1;
+      })
+      .toBe(true);
+  });
+
+  it("draws the after-drop line on the hovered host row even when its last child is offscreen", async () => {
+    const manyProjects = Array.from({ length: 12 }, (_, i) =>
+      project(`p-${i + 1}`, "db", { name: `proj-${i + 1}`, order: i }),
+    );
+    await render(
+      <StatefulTree
+        initialHosts={[LOCAL, WEB, DB]}
+        initialProjects={[PROJECTS[0]!, ...manyProjects]}
+        boxHeight={220}
+      />,
+    );
+
+    const scroller = page.getByRole("tree").element().parentElement;
+    if (!scroller) throw new Error("missing tree scroll container");
+    const scrollerRect = scroller.getBoundingClientRect();
+    const lastChildRect = item("proj-12").element().getBoundingClientRect();
+    // Confirm the expanded host's last child is offscreen below the scroll viewport.
+    expect(lastChildRect.top).toBeGreaterThan(scrollerRect.bottom);
+
+    const webEl = item("web").element();
+    const dbEl = item("db").element();
+    const webRect = webEl.getBoundingClientRect();
+    const dbRect = dbEl.getBoundingClientRect();
+    const x = dbRect.left + 20;
+    const y = dbRect.top + dbRect.height * 0.8;
+
+    pointer("pointerdown", webEl, {
+      clientX: webRect.left + 20,
+      clientY: webRect.top + webRect.height / 2,
+    });
+    pointer("pointermove", dbEl, { clientX: x, clientY: y });
+
+    // The 2px drop line is drawn visibly beneath the hovered host row (in viewport), not offscreen.
+    await expect.element(item("db")).toHaveAttribute("data-drop", "after");
+    expect(dbRect.bottom).toBeLessThanOrEqual(scrollerRect.bottom);
+    expect(getComputedStyle(dbEl).boxShadow).toContain(probe("--tm-muted"));
+
+    pointer("pointerup", dbEl, { clientX: x, clientY: y });
+    await expect
+      .poll(() => {
+        const list = names();
+        return list.indexOf("web") > list.indexOf("proj-12");
+      })
+      .toBe(true);
   });
 });

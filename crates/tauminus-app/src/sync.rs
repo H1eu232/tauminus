@@ -14,7 +14,7 @@ use crate::ports::{KeyDeriver, Merged, StoreError, SyncData, SyncError, SyncPart
 use crate::trust::Prints;
 use crate::trust::Trust;
 use crate::vault::Vault;
-use crate::{HostBook, HostBookError, SnippetBook, SnippetBookError};
+use crate::{HostBook, HostBookError, Projects, ProjectsError, SnippetBook, SnippetBookError};
 
 /// Merges tried before giving up to edits that keep coming in.
 const ATTEMPTS: usize = 3;
@@ -25,6 +25,8 @@ pub enum SyncRunError {
     Sync(#[from] SyncError),
     #[error(transparent)]
     Hosts(#[from] HostBookError),
+    #[error(transparent)]
+    Projects(#[from] ProjectsError),
     #[error(transparent)]
     Snippets(#[from] SnippetBookError),
     #[error("the lists kept changing while syncing; try again")]
@@ -64,8 +66,8 @@ pub struct Syncer {
 impl Syncer {
     /// Merges, notes what the merge changes for `trust`, saves, publishes.
     /// A list edited while the merge ran is merged again, at most three
-    /// times. The identities go first, then the hosts, then the snippets,
-    /// each adopted once saved. O(H·(d + k) + G + S + I) plus the target.
+    /// times. The identities go first, then hosts, projects and snippets,
+    /// each adopted once saved.
     ///
     /// # Errors
     /// The target, its objects, a newer device, invalid merged lists, the
@@ -74,6 +76,7 @@ impl Syncer {
         &self,
         hosts: &HostBook,
         snippets: &SnippetBook,
+        projects: Option<&Projects>,
         identities: Option<&SharedIdentities<'_>>,
         trust: &Trust,
         remote: &dyn SyncRemote,
@@ -83,6 +86,8 @@ impl Syncer {
             let local = SyncData {
                 hosts: hosts.snapshot().await,
                 snippets: snippets.snapshot().await,
+                projects: projects.map_or_else(Default::default, |book| (*book.snapshot()).clone()),
+                projects_unavailable: projects.is_none(),
                 identities: match identities {
                     Some(shared) => shared.vault.synced_identities().await?,
                     None => Vec::new(),
@@ -140,6 +145,25 @@ impl Syncer {
                 continue;
             }
             remote.adopt(SyncPart::Hosts).await?;
+            if let Some(projects) = projects {
+                // Hold the saved host snapshot through the project save.
+                let inventory = hosts.reading().await;
+                if !inventory.same_lists(&merged.data.hosts) {
+                    continue;
+                }
+                let expected: Vec<_> = local.projects.synced().cloned().collect();
+                let next = merged.data.projects.synced().cloned().collect();
+                match projects.replace_synced_if(&expected, next).await {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    // A new local project may put the merge over a list limit.
+                    Err(ProjectsError::Project(_)) if *projects.snapshot() != local.projects => {
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            remote.adopt(SyncPart::Projects).await?;
             if !snippets
                 .replace_if_hosts(
                     &local.snippets,

@@ -69,6 +69,7 @@ impl From<SettingsBookError> for CommandError {
             SettingsBookError::DeviceUnavailable(_) => ErrorCode::Unavailable,
             // The change may still apply; the view retries when it ends.
             SettingsBookError::TimedOut(_) => ErrorCode::Busy,
+            SettingsBookError::Changed(_) => ErrorCode::Stale,
         };
         Self::new(code, error.to_string())
     }
@@ -326,6 +327,26 @@ pub(crate) async fn settings_set(
     Ok(list_for(book, None))
 }
 
+/// Sets a value in the App scope, or removes it when `value` is absent, only
+/// when the App value is `expected` now: a compare-and-set, so a view that
+/// builds the new value from the one it read never overwrites a change saved
+/// in between. Answers `Stale` and saves nothing when the value differs.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn settings_set_if(
+    settings: State<'_, Settings>,
+    files: State<'_, Arc<Files>>,
+    id: String,
+    expected: SettingValueSpec,
+    value: Option<SettingValueSpec>,
+) -> Result<Vec<SettingView>, CommandError> {
+    let book = settings.book()?;
+    let next = value.map(from_spec).transpose()?;
+    book.write_if(&id, from_spec(expected)?, next).await?;
+    crate::files::apply_settings(book, &files);
+    Ok(list_for(book, None))
+}
+
 /// Removes the App value of one setting, so it reads its default again.
 /// Host overrides stay.
 #[tauri::command]
@@ -487,6 +508,10 @@ mod tests {
         assert_eq!(
             code(SettingsBookError::DeviceUnavailable("x".into())),
             ErrorCode::Unavailable
+        );
+        assert_eq!(
+            code(SettingsBookError::Changed("x".into())),
+            ErrorCode::Stale
         );
     }
 }
