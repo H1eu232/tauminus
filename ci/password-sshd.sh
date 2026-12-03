@@ -8,8 +8,10 @@
 # as root on a throwaway machine: a CI runner or a container. It creates a
 # user with a random password and never touches the system sshd.
 #
-# Prints, and appends to $GITHUB_ENV when set:
+# Appends to $GITHUB_ENV when set, and prints otherwise:
 #   TAUMINUS_PASSWORD_SSHD=<port> <user> <password>
+# On GitHub Actions it first masks the password, so stdout must reach the
+# runner: the mask is a line on stdout, and a redirect would drop it.
 
 set -euo pipefail
 
@@ -51,5 +53,6 @@ fi
 line="TAUMINUS_PASSWORD_SSHD=$port $user $password"
 if [ -n "${GITHUB_ENV:-}" ]; then
   echo "$line" >> "$GITHUB_ENV"
+else
+  echo "$line"
 fi
-echo "$line"

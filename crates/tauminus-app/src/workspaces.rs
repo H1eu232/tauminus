@@ -7,7 +7,8 @@
 //! The view sends the whole workspace on every change. [`Workspaces::save`]
 //! checks it at once and keeps only the newest copy; a writer task stores
 //! that copy at most once per [`SAVE_DELAY`], so a burst of changes costs at
-//! most two writes a second and the last change is always written.
+//! most two writes a second and the last change is always written. A copy
+//! the store refuses stays pending for the next save or [`Workspaces::flush`].
 //! [`Workspaces::flush`] writes what is pending now, for a window that closes.
 //!
 //! Loading reads the workspace back and checks it field by field. A pane
@@ -817,6 +818,12 @@ impl Inner {
     }
 
     /// Writes the newest copy once per delay until none is left.
+    ///
+    /// A copy the store refuses is put back unless a newer one came in
+    /// meanwhile, and the writer stops: the next save starts it again, and
+    /// a closing window's flush writes the copy. Stopping, rather than
+    /// trying every delay, keeps a store that stays down (a full disk) from
+    /// being asked twice a second.
     async fn run(self: Arc<Self>) {
         loop {
             tokio::time::sleep(self.delay).await;
@@ -829,8 +836,14 @@ impl Inner {
                 };
                 set
             };
-            if let Err(error) = self.state.save_workspace(next).await {
-                tracing::warn!(%error, "the workspace could not be saved");
+            if let Err(error) = self.state.save_workspace(next.clone()).await {
+                tracing::warn!(%error, "the workspace could not be saved; it is kept for the next save");
+                let mut saver = self.saver();
+                if saver.pending.is_none() {
+                    saver.pending = Some(next);
+                    saver.running = false;
+                    return;
+                }
             }
         }
     }

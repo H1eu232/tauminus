@@ -199,6 +199,9 @@ pub(super) async fn resume_plan(sftp: &Sftp, job: &TransferJob) -> Result<Start,
             let Some((source, (part, acked, _owner))) = recorded else {
                 return Ok(Start::Fresh);
             };
+            if !is_part_name(&part, &job.remote) {
+                return Ok(Start::Fresh);
+            }
             let Some(size) = resumable(sftp, &part).await else {
                 return Ok(Start::Fresh);
             };
@@ -748,6 +751,9 @@ pub(super) async fn upload(
 
 /// Continues the partial upload its record names, when it may, or starts
 /// a new one. Returns its name, an open handle, and where writing starts.
+/// A record that names anything but a part file of `job.remote` is not
+/// trusted: that file is neither written, renamed over the target, nor
+/// removed, as [`discard`] and the host-to-host copy treat it.
 async fn prepare_part(
     sftp: &Sftp,
     job: &Upload,
@@ -756,6 +762,7 @@ async fn prepare_part(
     record: &Path,
     part_record: &Path,
 ) -> Result<(String, String, u64, Option<u32>), SftpError> {
+    let recorded = recorded.filter(|(_, (part, _, _))| is_part_name(part, &job.remote));
     if let Some((source, (part, acked, owner))) = &recorded
         && let Some(size) = resumable(sftp, part).await
         // Writes may land out of order; only the prefix acknowledged in

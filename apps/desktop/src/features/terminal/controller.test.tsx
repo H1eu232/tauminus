@@ -340,6 +340,21 @@ describe("TerminalController with TerminalView", () => {
       expect(controller.status).toEqual({ kind: "exited", code: 0 });
     });
 
+    it("counts down in seconds to the next try", async () => {
+      const { sessions, controller } = setup({ spec: sshTo("a9") });
+      const screen = await mount(controller);
+      sessions.resolveOpen();
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      vi.setSystemTime(Date.now() + 120_000);
+      sessions.events.onExit(null, true);
+      expect(controller.status).toMatchObject({ kind: "reconnecting", attempt: 1 });
+      await vi.waitFor(() =>
+        expect(screen.getByTestId("reconnecting").element().textContent).toContain(
+          "Connecting again in 1 s.",
+        ),
+      );
+    });
+
     it("keeps counting for a link that drops right after connecting", async () => {
       const { sessions, controller } = await running("a2");
       vi.setSystemTime(Date.now() + 120_000);

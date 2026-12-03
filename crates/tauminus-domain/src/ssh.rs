@@ -73,6 +73,22 @@ impl HostName {
         Ok(Self(text.to_owned()))
     }
 
+    /// Reads a saved name. An IPv6 literal may also have a shape that builds
+    /// before the standard library's check saved, such as `1:2:3`, so a list
+    /// that holds one still loads and the entry can be corrected; new input
+    /// goes through [`parse`](Self::parse). Such a literal still holds only
+    /// hex digits, `:` and `.`, nothing a shell reads. O(n) in the length of
+    /// the name.
+    ///
+    /// # Errors
+    /// See [`parse`](Self::parse).
+    pub fn parse_stored(text: &str) -> Result<Self, NameError> {
+        match Self::parse(text) {
+            Err(NameError::BadIpv6(_)) if earlier_ipv6(text) => Ok(Self(text.to_owned())),
+            read => read,
+        }
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -84,38 +100,43 @@ impl fmt::Display for HostName {
     }
 }
 
-/// IPv6 literal: hex groups and colons, optionally an embedded IPv4 tail.
-/// Zone ids (`%eth0`) are rejected because `%` starts a `ProxyCommand` token.
+/// IPv6 literal, as the standard library reads one: eight groups of hex,
+/// or fewer with a single `::`, optionally ending in an embedded IPv4
+/// address. Zone ids (`%eth0`) are rejected because `%` starts a
+/// `ProxyCommand` token. O(n) in the length of `text`.
 fn parse_ipv6(text: &str) -> Result<(), NameError> {
-    let bad = || NameError::BadIpv6(text.to_owned());
+    text.parse::<std::net::Ipv6Addr>()
+        .map(|_| ())
+        .map_err(|_| NameError::BadIpv6(text.to_owned()))
+}
+
+/// The IPv6 check of earlier builds, kept so what they saved still reads:
+/// hex groups and colons, at most one `::`, three to nine groups, and an
+/// optional embedded IPv4 tail. It let through literals with too few or too
+/// many groups, such as `1:2:3`. O(n) in the length of `text`.
+fn earlier_ipv6(text: &str) -> bool {
     if !text
         .chars()
         .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
     {
-        return Err(bad());
+        return false;
     }
     let compressions = text.matches("::").count();
     if compressions > 1 || text.contains(":::") {
-        return Err(bad());
+        return false;
     }
     let groups: Vec<&str> = text.split(':').collect();
     if groups.len() < 3 && compressions == 0 || groups.len() > 9 {
-        return Err(bad());
+        return false;
     }
-    for (index, group) in groups.iter().enumerate() {
-        let last = index == groups.len() - 1;
-        let ipv4_tail = last && group.contains('.');
-        let valid = if ipv4_tail {
+    groups.iter().enumerate().all(|(index, group)| {
+        if index == groups.len() - 1 && group.contains('.') {
             group.split('.').count() == 4
                 && group.split('.').all(|octet| octet.parse::<u8>().is_ok())
         } else {
             group.len() <= 4 && group.chars().all(|c| c.is_ascii_hexdigit())
-        };
-        if !valid {
-            return Err(bad());
         }
-    }
-    Ok(())
+    })
 }
 
 /// A login name. Allows the characters real directories use (letters,
@@ -654,6 +675,9 @@ mod tests {
             "fe80::1",
             "2001:db8::8a2e:370:7334",
             "::ffff:192.0.2.1",
+            "1:2:3:4:5:6:7:8",
+            "FE80::1",
+            "::",
         ] {
             assert!(HostName::parse(host).is_ok(), "{host}");
         }
@@ -677,12 +701,82 @@ mod tests {
             "1::2::3",
             "12345::",
             "::ffff:300.0.0.1",
+            // Too few groups without `::`, or an empty group.
+            "1:2:3",
+            "1:2:",
+            ":1:2",
+            "1:2:3:4:5:6:7",
+            // Too many groups.
+            "1:2:3:4:5:6:7:8:9",
+            "1:2:3:4:5:6:7:8:1.2.3.4",
         ] {
             assert!(
                 HostName::parse(host).is_err(),
                 "{host:?} should be rejected"
             );
         }
+    }
+
+    /// Literals earlier builds saved, which [`HostName::parse`] now refuses.
+    const EARLIER_IPV6: [&str; 7] = [
+        "1:2:3",
+        "1:2:",
+        ":1:2",
+        "1:2:3:4:5:6:7",
+        "1:2:3:4:5:6:7:8:9",
+        "1:2:3:4:5:6:7:8:1.2.3.4",
+        "::ffff:192.0.2.01",
+    ];
+
+    #[test]
+    fn a_saved_ipv6_literal_of_an_earlier_shape_still_reads() {
+        for host in EARLIER_IPV6 {
+            assert!(HostName::parse(host).is_err(), "{host:?} is new input");
+            assert_eq!(
+                HostName::parse_stored(host).map(|h| h.as_str().to_owned()),
+                Ok(host.to_owned()),
+                "{host:?} was saved"
+            );
+        }
+        // What either check accepts reads the same.
+        for host in ["db.example.com", "10.0.0.1", "fe80::1", "::ffff:192.0.2.1"] {
+            assert_eq!(
+                HostName::parse_stored(host),
+                HostName::parse(host),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_name_is_still_refused_what_earlier_builds_refused() {
+        for host in [
+            "",
+            "host;rm -rf ~",
+            "$(id)",
+            "-oProxyCommand=x",
+            "a..b",
+            "fe80::1%eth0",
+            "1:::2",
+            "1::2::3",
+            "12345::",
+            "::ffff:300.0.0.1",
+            "1:2",
+            "1:2:3:4:5:6:7:8:9:a",
+            "g::1",
+            "[::1]",
+        ] {
+            assert_eq!(
+                HostName::parse_stored(host),
+                HostName::parse(host),
+                "{host:?} should be refused the same way"
+            );
+            assert!(HostName::parse_stored(host).is_err(), "{host:?}");
+        }
+        assert_eq!(
+            HostName::parse_stored(&format!("{}:1", "1:".repeat(130))),
+            Err(NameError::HostTooLong)
+        );
     }
 
     #[test]

@@ -826,6 +826,67 @@ async fn a_file_of_the_previous_version_loads_with_no_project_and_saves_at_the_n
 }
 
 #[tokio::test]
+async fn an_ipv6_address_an_earlier_build_accepted_loads_beside_the_other_hosts_and_can_be_corrected()
+ {
+    // Written as builds before the standard library's IPv6 check saved it:
+    // `1:2:3` and its kin passed the looser check they had.
+    let dir = Dir::new();
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("hosts.json");
+    std::fs::write(
+        &path,
+        r#"{"version": 13, "hosts": [
+            {"id": "old", "label": "old", "address": "1:2:3", "settings": {
+                "jumps": ["ops@[1:2:3:4:5:6:7]:2222"],
+                "route": {"kind": "socks5", "host": "1:2:3:4:5:6:7:8:9", "port": 1080}},
+             "forwards": [{"id": "pg", "label": "pg", "kind": "local", "bind": "loopback", "port": 5432, "toHost": ":1:2", "toPort": 5432, "autoStart": false}]},
+            {"id": "db", "label": "db", "address": "db.internal"}
+        ]}"#,
+    )
+    .unwrap();
+    let store = dir.store();
+    let loaded = store.load().await.unwrap();
+    let id = |id: &str| HostId::parse(id).unwrap();
+    assert_eq!(
+        loaded.host(&id("db")).unwrap().address.as_str(),
+        "db.internal"
+    );
+    let old = loaded.host(&id("old")).unwrap();
+    assert_eq!(old.address.as_str(), "1:2:3");
+    assert_eq!(
+        old.settings.jumps.as_deref().unwrap()[0].to_string(),
+        "ops@[1:2:3:4:5:6:7]:2222"
+    );
+    assert!(matches!(
+        &old.settings.route,
+        Some(Route::Socks5 { host, port: 1080 }) if host.as_str() == "1:2:3:4:5:6:7:8:9"
+    ));
+    assert!(matches!(
+        &old.forwards[0].forward,
+        tauminus_domain::Forward::Local { to, .. } if to.host.as_str() == ":1:2"
+    ));
+    // New input still refuses it, so the editor asks for a valid address.
+    assert!(HostName::parse("1:2:3").is_err());
+
+    // Saved as it was, it loads again.
+    store.save(&loaded).await.unwrap();
+    assert_eq!(store.load().await.unwrap(), loaded);
+
+    // Corrected, it saves and loads like any other host.
+    let mut fixed = loaded.clone();
+    let mut host = old.clone();
+    host.address = HostName::parse("2001:db8::3").unwrap();
+    fixed.put_host(host).unwrap();
+    store.save(&fixed).await.unwrap();
+    let reloaded = store.load().await.unwrap();
+    assert_eq!(reloaded, fixed);
+    assert_eq!(
+        reloaded.host(&id("old")).unwrap().address.as_str(),
+        "2001:db8::3"
+    );
+}
+
+#[tokio::test]
 async fn a_file_one_version_newer_than_the_build_is_refused_and_left_as_it_is() {
     let dir = Dir::new();
     std::fs::create_dir_all(&dir.0).unwrap();

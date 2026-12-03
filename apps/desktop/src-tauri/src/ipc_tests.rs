@@ -380,6 +380,76 @@ fn an_unreadable_host_file_is_reported_and_left_alone() {
 }
 
 #[test]
+fn a_host_saved_with_an_ipv6_address_new_input_refuses_lists_and_can_be_corrected() {
+    // `1:2:3` passed the IPv6 check of earlier builds, so a list may hold it.
+    let dir = std::env::temp_dir().join(format!("tauminus-ipc-ipv6-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    std::fs::write(
+        dir.join("config/hosts.json"),
+        r#"{"version": 13, "hosts": [
+            {"id": "old", "label": "old", "address": "1:2:3"},
+            {"id": "db", "label": "db", "address": "db.internal"}
+        ]}"#,
+    )
+    .unwrap();
+    let _cleanup = Scratch(dir.clone());
+    let app = mock_builder()
+        .invoke_handler(specta_builder().invoke_handler())
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    install(
+        &app,
+        Paths {
+            config_dir: dir.join("config"),
+            local_data_dir: dir.join("local"),
+            home: None,
+            downloads: None,
+        },
+    );
+    let addresses = |list: &Value| {
+        let mut all: Vec<String> = list["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                format!(
+                    "{}={}",
+                    h["id"].as_str().unwrap(),
+                    h["address"].as_str().unwrap()
+                )
+            })
+            .collect();
+        all.sort();
+        all
+    };
+    let listed = call(&app, "hosts_list", json!({})).unwrap();
+    assert_eq!(addresses(&listed), ["db=db.internal", "old=1:2:3"]);
+
+    // The editor still refuses the address, and says why.
+    let refused = call(
+        &app,
+        "host_save",
+        json!({"host": {"id": "old", "label": "old", "address": "1:2:3"}}),
+    )
+    .unwrap_err();
+    assert_eq!(refused["code"], "invalid_argument", "{refused}");
+    assert!(
+        refused["message"].as_str().unwrap().contains("1:2:3"),
+        "{refused}"
+    );
+
+    // Corrected there, it saves, and the other host is untouched.
+    let saved = call(
+        &app,
+        "host_save",
+        json!({"host": {"id": "old", "label": "old", "address": "2001:db8::3"}}),
+    )
+    .unwrap();
+    assert_eq!(addresses(&saved), ["db=db.internal", "old=2001:db8::3"]);
+}
+
+#[test]
 fn triggers_fire_on_lines_and_notify_only_from_the_backend_s_own_text() {
     let (app, _dir) = app("triggers");
     let rule = |pattern: &str, action: Value| json!({"name": pattern, "pattern": pattern, "enabled": true, "action": action});
@@ -568,6 +638,23 @@ fn held_until_reviewed(b: &App<tauri::test::MockRuntime>, host: &str) {
     assert_eq!(recorded, json!("dropped"));
 }
 
+/// A project command on a host waiting for review: refused when it logs in
+/// to look at the folder, before any connection is made.
+fn project_refused_until_reviewed(b: &App<tauri::test::MockRuntime>, host: &str) {
+    let project = call(
+        b,
+        "project_add",
+        json!({"input": {"host": host, "path": "/srv/app"}}),
+    )
+    .unwrap_err();
+    assert!(
+        project["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("review it before it is used")),
+        "{project}"
+    );
+}
+
 #[test]
 fn a_startup_snippet_synced_from_another_device_waits_for_review() {
     let (a, _dir_a) = app("sync-a");
@@ -615,6 +702,7 @@ fn a_startup_snippet_synced_from_another_device_waits_for_review() {
     )
     .unwrap_err();
     assert_eq!(login["code"], "needs_review", "{login}");
+    project_refused_until_reviewed(&b, &host);
     held_until_reviewed(&b, &host);
     let page = call(&b, "sync_reviews", json!({})).unwrap();
     assert_eq!(page["noted"], 1);

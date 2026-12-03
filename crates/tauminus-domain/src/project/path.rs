@@ -359,10 +359,19 @@ fn check_name(name: &str) -> Result<(), PathError> {
 fn is_device(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
+    // COM and LPT open the device with a superscript ¹ ² ³ as well, the
+    // rule `sftp::local_name` applies to names a server sends (ADR 0010).
+    let numbered = |prefix: &str| {
+        upper.strip_prefix(prefix).is_some_and(|rest| {
+            matches!(
+                rest,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    };
     matches!(
         upper.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || (upper.len() == 4
-        && (upper.starts_with("COM") || upper.starts_with("LPT"))
-        && matches!(upper.as_bytes()[3], b'1'..=b'9'))
+    ) || numbered("COM")
+        || numbered("LPT")
 }

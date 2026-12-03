@@ -278,7 +278,9 @@ pub(crate) fn from_json(bytes: &[u8]) -> Result<Inventory, String> {
 }
 
 /// The groups and hosts a file holds, each checked on its own, before the
-/// checks across them. O(n).
+/// checks across them. Host names read as saved names
+/// ([`HostName::parse_stored`]), so an address an earlier build accepted
+/// still loads and can be corrected. O(n).
 pub(crate) fn parts(bytes: &[u8]) -> Result<(Vec<Group>, Vec<Host>), String> {
     let file: File = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if !(VERSION_OLDEST..=VERSION).contains(&file.version) {
@@ -311,7 +313,7 @@ pub(crate) fn parts(bytes: &[u8]) -> Result<(Vec<Group>, Vec<Host>), String> {
             let mut host = Host::new(
                 HostId::parse(&h.id).map_err(|e| err("host id", &e))?,
                 Label::parse(&h.label).map_err(|e| err("host label", &e))?,
-                HostName::parse(&h.address).map_err(|e| err("host address", &e))?,
+                HostName::parse_stored(&h.address).map_err(|e| err("host address", &e))?,
             );
             host.origin = h
                 .origin
@@ -449,7 +451,7 @@ fn guard(r: GuardRecord) -> Result<GuardSettings, String> {
 
 fn settings(r: SettingsRecord) -> Result<Settings, String> {
     let err = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
-    let host = |h: &str| HostName::parse(h).map_err(|e| err("proxy host", &e));
+    let host = |h: &str| HostName::parse_stored(h).map_err(|e| err("proxy host", &e));
     Ok(Settings {
         user: r
             .user
@@ -464,7 +466,7 @@ fn settings(r: SettingsRecord) -> Result<Settings, String> {
             .jumps
             .map(|hops| {
                 hops.iter()
-                    .map(|h| Hop::parse(h))
+                    .map(|h| Hop::parse_stored(h))
                     .collect::<Result<Vec<_>, _>>()
             })
             .transpose()
@@ -580,7 +582,7 @@ fn forward(r: &ForwardRecord) -> Result<ForwardRule, String> {
         let (Some(host), Some(port)) = (&r.to_host, r.to_port) else {
             return Err("a local or remote forwarding rule needs a destination".into());
         };
-        let host = HostName::parse(host).map_err(|e| err("destination", &e))?;
+        let host = HostName::parse_stored(host).map_err(|e| err("destination", &e))?;
         Destination::new(host, port).map_err(|e| err("destination", &e))
     };
     let forward = match r.kind {

@@ -368,12 +368,16 @@ fn manage_projects<R: tauri::Runtime>(
     // This computer through the local adapter, a saved host through the
     // shared SSH connection (SFTP for the folder, an exec channel for git).
     let store = Arc::new(JsonProjectStore::new(config_dir.join("projects.json")));
-    let logins = Arc::new(tauminus_app::BookLogins {
-        book: Arc::clone(&hosts),
-        vault,
-        local_user: ssh::local_user()
-            .ok()
-            .and_then(|name| tauminus_domain::UserName::parse(&name).ok()),
+    // Made after sync, so its review list guards every saved host used.
+    let logins = Arc::new(projects::GatedLogins {
+        logins: tauminus_app::BookLogins {
+            book: Arc::clone(&hosts),
+            vault,
+            local_user: ssh::local_user()
+                .ok()
+                .and_then(|name| tauminus_domain::UserName::parse(&name).ok()),
+        },
+        gate: app.state::<sync::Gate>().inner().clone(),
     });
     let access = Arc::new(tauminus_app::Routed {
         local: Arc::new(LocalHost::new()),
@@ -469,13 +473,6 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     manage_workspaces(app);
     manage_layouts(app);
     let vault = open_vault(app, &config_dir);
-    manage_projects(
-        app,
-        &config_dir,
-        home.as_deref(),
-        Arc::clone(&connections),
-        Arc::clone(&vault),
-    );
     manage_history(app, &vault, &config_dir);
     app.manage(Arc::new(tauminus_app::recording::Recordings::new(
         Arc::new(tauminus_store::FileRecordingStore::new(
@@ -500,6 +497,14 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     app.manage(fill::FillState(fill));
     remove_retired_ai_settings(&config_dir);
     manage_sync(app, &vault, &config_dir, trust);
+    // After sync: a project command checks the review list as it logs in.
+    manage_projects(
+        app,
+        &config_dir,
+        home.as_deref(),
+        Arc::clone(&connections),
+        Arc::clone(&vault),
+    );
     host_links::manage(app, connections, Arc::clone(&vault));
     app.manage(vault);
     let local = ssh::local_user().unwrap_or_default();

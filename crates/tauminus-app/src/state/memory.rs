@@ -17,6 +17,10 @@ use super::{
 use crate::ports::BoxFuture;
 
 #[derive(Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one test hook per call that can be made to fail"
+)]
 struct Inner {
     workspaces: BTreeMap<String, WorkspaceRecord>,
     tabs: BTreeMap<String, TabRecord>,
@@ -35,6 +39,7 @@ struct Inner {
     fail_setting_deletes: bool,
     fail_settings_reads: bool,
     fail_make_durable: bool,
+    fail_workspace_saves: bool,
     /// The settings as they were at the last `make_durable` call.
     settings_at_barrier: Option<BTreeMap<String, String>>,
     /// `put_setting` commits this long after it is called, on a task the
@@ -90,6 +95,12 @@ impl MemoryStateStore {
     /// writes.
     pub fn workspace_saves(&self) -> usize {
         self.lock().workspace_saves
+    }
+
+    /// Makes `save_workspace` fail, to test a write the store refuses for a
+    /// while (busy, locked, a full disk).
+    pub fn fail_workspace_saves(&self, fail: bool) {
+        self.lock().fail_workspace_saves = fail;
     }
 
     /// Makes `settings` fail, to test a device store that cannot be read.
@@ -239,6 +250,11 @@ impl StateStore for MemoryStateStore {
 
     fn save_workspace(&self, set: WorkspaceSet) -> BoxFuture<'_, Result<(), StateError>> {
         self.run(|s| {
+            if s.fail_workspace_saves {
+                return Err(StateError::Unavailable(
+                    "workspace saves are failing".to_owned(),
+                ));
+            }
             check_set(&set)?;
             full(
                 &s.workspaces,

@@ -653,6 +653,50 @@ async fn flush_writes_what_is_pending_at_once() {
     assert_eq!(rig.state.workspace_saves(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_change_the_store_refused_is_written_by_the_next_flush() {
+    let rig = rig().await;
+    rig.state.fail_workspace_saves(true);
+    rig.workspaces
+        .save(WorkspaceDoc {
+            tabs: vec![tab("t1", "home", local())],
+            ..WorkspaceDoc::default()
+        })
+        .unwrap();
+    // The writer tries, the store refuses, and nothing else changes.
+    tokio::time::sleep(SAVE_DELAY * 4).await;
+    assert_eq!(rig.state.workspace_saves(), 0);
+    // The store works again when the window closes and flushes.
+    rig.state.fail_workspace_saves(false);
+    rig.workspaces.flush().await.unwrap();
+    assert_eq!(rig.state.workspace_saves(), 1);
+    let stored = rig.state.tabs(CURRENT_WORKSPACE.into()).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].id, "t1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_save_after_a_refused_write_starts_the_writer_again() {
+    let rig = rig().await;
+    rig.state.fail_workspace_saves(true);
+    let titled = |title: &str| WorkspaceDoc {
+        tabs: vec![SavedTab {
+            title: title.to_owned(),
+            ..tab("t1", "home", local())
+        }],
+        ..WorkspaceDoc::default()
+    };
+    rig.workspaces.save(titled("refused")).unwrap();
+    tokio::time::sleep(SAVE_DELAY * 4).await;
+    rig.state.fail_workspace_saves(false);
+    rig.workspaces.save(titled("newer")).unwrap();
+    tokio::time::sleep(SAVE_DELAY * 2).await;
+    // The writer stored the newer copy by itself, once.
+    assert_eq!(rig.state.workspace_saves(), 1);
+    let stored = rig.state.tabs(CURRENT_WORKSPACE.into()).await.unwrap();
+    assert_eq!(stored[0].title, "newer");
+}
+
 #[tokio::test]
 async fn a_workspace_over_a_bound_is_refused_at_once() {
     let rig = rig().await;

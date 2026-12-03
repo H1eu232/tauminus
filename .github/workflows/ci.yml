@@ -57,9 +57,11 @@ jobs:
 
       # The password and keyboard-interactive tests need an sshd that checks
       # passwords, which only root can run. The runner is thrown away after.
+      # The script's stdout carries the `::add-mask::` for the password, so
+      # it is not redirected.
       - name: Start a password-checking sshd
         if: runner.os == 'Linux'
-        run: sudo --preserve-env=GITHUB_ENV,GITHUB_ACTIONS bash ci/password-sshd.sh > /dev/null
+        run: sudo --preserve-env=GITHUB_ENV,GITHUB_ACTIONS bash ci/password-sshd.sh
 
       # FIDO2 (`sk-`) keys through ssh-agent: OpenSSH's test provider stands
       # in for a security key, with a server that takes public keys only.

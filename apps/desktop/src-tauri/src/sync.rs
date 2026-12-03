@@ -16,7 +16,7 @@ use tauminus_app::ports::{Secret, SyncError, SyncTarget};
 use tauminus_app::sync::{Report, Setup, Status, Through};
 use tauminus_app::trust::{Fingerprint, Prints, Review, Subject, Trust, TrustError};
 use tauminus_app::vault::Vault;
-use tauminus_app::{SnippetBook, SyncRunError, SyncService, SyncServiceError};
+use tauminus_app::{HostBook, SnippetBook, SyncRunError, SyncService, SyncServiceError};
 use tauminus_domain::{HostId, Inventory, Library};
 use tauri::State;
 use tauri::ipc::Channel;
@@ -237,10 +237,16 @@ impl Gate {
 
     /// Call it after reading what the use acts on.
     pub(crate) async fn check(&self, hosts: &Hosts, id: &HostId) -> Result<(), CommandError> {
+        self.check_in(hosts.book()?, id).await
+    }
+
+    /// [`check`](Self::check) against `book`, for an adapter that holds the
+    /// host book itself rather than the app's state.
+    pub(crate) async fn check_in(&self, book: &HostBook, id: &HostId) -> Result<(), CommandError> {
         Ok(self
             .trust()?
             .check(
-                hosts.book()?,
+                book,
                 self.snippets.as_deref(),
                 async |ids| self.prints(Some(ids)).await,
                 id,

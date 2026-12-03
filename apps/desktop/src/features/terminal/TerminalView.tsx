@@ -315,9 +315,11 @@ function Reconnecting({
   onNow: () => void;
   onStop: () => void;
 }) {
-  const [now, setNow] = useState(() => performance.now());
+  // `retryAt` is wall-clock time (`Date.now()`), so `now` must be too:
+  // `performance.now()` counts from page load and puts the try decades away.
+  const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    const timer = setInterval(() => setNow(performance.now()), 1000);
+    const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
   const seconds = Math.max(0, Math.ceil((retryAt - now) / 1000));

@@ -414,6 +414,50 @@ async fn the_plan_of_an_interrupted_upload_says_resume_and_a_discard_removes_the
 }
 
 #[tokio::test]
+async fn an_upload_record_that_names_another_file_is_not_trusted() {
+    let Some(setup) = setup().await else { return };
+    write_pattern(&setup.scratch.path("local"), 32 * MIB).await;
+    let job = upload(&setup, "local", "remote");
+    interrupted(8 * MIB as u64, |tx, cancel| {
+        setup.sftp.upload(&job, tx, cancel)
+    })
+    .await;
+    // The record of the part file now names a file that is no part file:
+    // a record written by hand, or one damaged on disk.
+    std::fs::write(setup.scratch.path("victim"), b"keep me").unwrap();
+    let part_record = std::fs::read_dir(setup.scratch.path("state"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().ends_with(".upload.part"))
+        .expect("the interrupted upload left a part record");
+    let text = std::fs::read_to_string(&part_record).unwrap();
+    let rest: Vec<&str> = text.lines().skip(1).collect();
+    let victim = data_encoding::HEXLOWER.encode(setup.remote("victim").as_bytes());
+    std::fs::write(&part_record, format!("{victim}\n{}\n", rest.join("\n"))).unwrap();
+
+    let planned = TransferJob::Upload(job.clone());
+    assert_eq!(
+        setup.sftp.resume_plan(&planned).await.unwrap(),
+        tauminus_domain::Start::Fresh
+    );
+    setup
+        .sftp
+        .upload(&job, progress().0, never())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(setup.scratch.path("victim")).unwrap(),
+        b"keep me",
+        "the file the record named is neither written nor removed"
+    );
+    assert_eq!(
+        sha256(&setup.scratch.path("remote")).await,
+        sha256(&setup.scratch.path("local")).await
+    );
+}
+
+#[tokio::test]
 async fn a_discard_leaves_the_part_file_of_another_source_alone() {
     let Some(setup) = setup().await else { return };
     write_pattern(&setup.scratch.path("older"), 32 * MIB).await;

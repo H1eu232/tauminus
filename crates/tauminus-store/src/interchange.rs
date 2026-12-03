@@ -202,6 +202,21 @@ mod tests {
     }
 
     #[test]
+    fn an_older_device_s_host_with_an_ipv6_address_its_build_accepted_reads() {
+        // `1:2:3` passed the IPv6 check of builds before the standard
+        // library's; one such host must not stop the whole list syncing.
+        let wire = br#"{"version": 12, "hosts": [
+            {"id": "old", "label": "old", "address": "1:2:3"},
+            {"id": "db", "label": "db", "address": "db.internal"}
+        ]}"#;
+        let (inventory, repairs) = hosts_from_json(wire).unwrap();
+        assert_eq!(repairs, []);
+        let mut addresses: Vec<_> = inventory.hosts().map(|h| h.address.to_string()).collect();
+        addresses.sort();
+        assert_eq!(addresses, ["1:2:3", "db.internal"]);
+    }
+
+    #[test]
     fn a_cycle_two_merged_lists_made_is_repaired_and_said() {
         let mut inventory = Inventory::default();
         inventory.put_group(group("g1", None)).unwrap();

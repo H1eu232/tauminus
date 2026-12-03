@@ -437,6 +437,22 @@ fn hops_parse_like_ssh_j() {
 }
 
 #[test]
+fn a_saved_hop_to_an_ipv6_literal_of_an_earlier_shape_still_reads() {
+    for text in ["[1:2:3]:22", "ops@1:2:3", "[1:2:3:4:5:6:7]"] {
+        assert!(Hop::parse(text).is_err(), "{text:?} is new input");
+        let hop = Hop::parse_stored(text).unwrap();
+        assert_eq!(Hop::parse_stored(&hop.to_string()), Ok(hop), "{text:?}");
+    }
+    assert_eq!(
+        Hop::parse_stored("[1:2:3]:22").unwrap().host.as_str(),
+        "1:2:3"
+    );
+    for bad in ["[1:2:3", "-oProxyCommand=x", "a;b", "[fe80::1%eth0]:22"] {
+        assert!(Hop::parse_stored(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
 fn hops_print_in_the_form_they_parse_from() {
     for text in [
         "bastion",

@@ -8,12 +8,38 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use tauminus_app::ports::FolderProblem;
-use tauminus_app::{GitInfo, ProjectEntry, Projects, ProjectsError};
+use tauminus_app::ports::{BoxFuture, FolderProblem};
+use tauminus_app::{
+    BookLogins, GitInfo, Login, LoginSource, ProjectEntry, Projects, ProjectsError,
+};
 use tauminus_domain::{HostId, HostRef, ProjectError, ProjectId, ProjectOrigin};
 use tauri::State;
 
 use crate::ipc::{CommandError, ErrorCode};
+use crate::sync::Gate;
+
+/// The logins a project command uses on a saved host: the host book's,
+/// each checked against the sync review list after it is read, as every
+/// other use of a saved host is (ADR 0030). A host another device changed
+/// is not connected to until it is reviewed.
+pub(crate) struct GatedLogins {
+    pub(crate) logins: BookLogins,
+    pub(crate) gate: Gate,
+}
+
+impl LoginSource for GatedLogins {
+    fn login<'a>(&'a self, host: &'a HostId) -> BoxFuture<'a, Result<Login, String>> {
+        Box::pin(async move {
+            let login = self.logins.login(host).await?;
+            // After the read: a sync that saved what was read noted it first.
+            self.gate
+                .check_in(&self.logins.book, host)
+                .await
+                .map_err(|error| error.message)?;
+            Ok(login)
+        })
+    }
+}
 
 /// The projects, or why they could not be opened. A damaged file is kept as
 /// it is and reported; the rest of the app works without projects.

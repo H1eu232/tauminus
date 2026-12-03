@@ -397,6 +397,9 @@ fn windows_refuses_device_names_and_trailing_dots_or_spaces() {
         r"C:\a\NUL",
         r"C:\a\com1.txt",
         r"C:\a\Lpt9",
+        r"C:\a\COM¹",
+        r"C:\LPT².txt",
+        r"C:\a\com³ .log",
         r"C:\prn.",
         r"C:\aux .x",
         r"C:\foo.",
@@ -412,6 +415,7 @@ fn windows_refuses_device_names_and_trailing_dots_or_spaces() {
     for good in [
         r"C:\com0",
         r"C:\com10",
+        r"C:\com⁴",
         r"C:\console",
         r"C:\a.b",
         r"C:\.git",

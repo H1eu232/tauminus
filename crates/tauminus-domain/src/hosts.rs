@@ -17,8 +17,8 @@ use thiserror::Error;
 use crate::forward::{ForwardError, ForwardRule, check_rules};
 use crate::guard::{GuardSettings, PatternError, Policy};
 use crate::ssh::{
-    AuthMethod, AuthOptions, Encoding, Endpoint, HostName, IdentityAgent, Route, SshTarget, Tmux,
-    TmuxSession, UserName,
+    AuthMethod, AuthOptions, Encoding, Endpoint, HostName, IdentityAgent, NameError, Route,
+    SshTarget, Tmux, TmuxSession, UserName,
 };
 use crate::ssh::{EnvError, EnvVar, MAX_ENV, SessionOptions, env_list};
 use crate::telnet::{TELNET_PORT, TelnetTarget};
@@ -249,6 +249,22 @@ impl Hop {
     /// Parses one hop as `ssh -J` and `ProxyJump` write it: `host`,
     /// `user@host`, `host:port`, `user@[2001:db8::1]:port`. O(n).
     pub fn parse(text: &str) -> Result<Self, HostsError> {
+        Self::read(text, HostName::parse)
+    }
+
+    /// Reads a saved hop, whose host is read as
+    /// [`HostName::parse_stored`] reads one. O(n).
+    ///
+    /// # Errors
+    /// See [`parse`](Self::parse).
+    pub fn parse_stored(text: &str) -> Result<Self, HostsError> {
+        Self::read(text, HostName::parse_stored)
+    }
+
+    fn read(
+        text: &str,
+        host_name: fn(&str) -> Result<HostName, NameError>,
+    ) -> Result<Self, HostsError> {
         let invalid = |e: &dyn fmt::Display| HostsError::Target(format!("jump host {text:?}: {e}"));
         let text = text.strip_prefix("ssh://").unwrap_or(text);
         let (user, rest) = match text.rsplit_once('@') {
@@ -284,7 +300,7 @@ impl Hop {
             .transpose()?;
         Ok(Self {
             user,
-            host: HostName::parse(host).map_err(|e| invalid(&e))?,
+            host: host_name(host).map_err(|e| invalid(&e))?,
             port,
         })
     }
