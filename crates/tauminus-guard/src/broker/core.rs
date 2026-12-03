@@ -182,6 +182,9 @@ impl Core {
 
     /// A frame from the desktop, read at `now`.
     pub(crate) fn desktop(&mut self, now: Instant, frame: FromDesktop) {
+        // A frame read after the loss deadline, before the timer woke, does
+        // not revive the broker.
+        self.tick(now);
         if self.exited {
             return;
         }

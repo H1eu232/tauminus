@@ -363,6 +363,20 @@ fn fifteen_seconds_without_a_frame_ends_the_broker() {
 }
 
 #[test]
+fn a_frame_read_after_the_loss_deadline_does_not_revive_the_broker() {
+    let mut rig = Rig::new();
+    let (held_conn, _) = rig.hold();
+    rig.now += LOSS;
+    let outputs = rig.desktop(FromDesktop::Heartbeat {
+        seq: Num(1),
+        revision: Num(1),
+    });
+    assert_eq!(exit(&outputs), Some(Exit::Error("heartbeat-lost")));
+    assert_eq!(reply(&outputs, held_conn), None);
+    assert!(rig.core.exited());
+}
+
+#[test]
 fn a_heartbeat_resets_the_loss_deadline() {
     let mut rig = Rig::new();
     rig.advance(Duration::from_secs(10));
