@@ -96,7 +96,7 @@ describe("AppShell workspaces", () => {
       await hosts.saveHost({
         label: "work",
         address: "reconnect.test",
-        settings: { tmux: "work", tmuxTabs: transport === "tmux" },
+        settings: { tmux: "work", tmuxTabs: true },
       });
       const store = fakeWorkspace();
       const first = shell(hosts);

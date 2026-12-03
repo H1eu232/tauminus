@@ -113,3 +113,41 @@ test("reattaches an existing tmux session in its restored tab on request", async
   await attach.click();
   await expect(tabs(page)).toHaveCount(2);
 });
+
+test("keeps one restored pane when the host has tmux tabs off", async ({ page }) => {
+  const workspace = frame(page);
+  await page.addInitScript(() => {
+    globalThis.tauminusSeed = {
+      groups: [],
+      projects: [],
+      hosts: [
+        {
+          id: "plain-tmux-restore",
+          label: "plain tmux box",
+          address: "reconnect.test",
+          settings: { tmux: "work", tmuxTabs: false },
+        },
+      ],
+    };
+  });
+  await page.reload();
+  await workspace.connectHost("plain tmux box");
+  await expect(screen(page)).toContainText("Welcome to reconnect.test");
+  await expect(tabs(page)).toHaveCount(1);
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const raw = sessionStorage.getItem("tauminus.e2e.workspace");
+        return raw === null ? null : JSON.parse(raw).activeTab;
+      }),
+    )
+    .not.toBeNull();
+
+  await page.reload();
+  await expect(
+    page.getByText("This pane stays cached while tmux windows as tabs is off."),
+  ).toBeVisible();
+  await expect(tabs(page)).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "Reattach", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "New terminal", exact: true })).toBeVisible();
+});

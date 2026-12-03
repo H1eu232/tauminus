@@ -125,6 +125,40 @@ fn a_disabled_host_refuses_new_shell_and_tmux_opens_before_sign_in() {
 }
 
 #[test]
+fn restoring_a_tmux_tab_requires_the_hosts_tabs_setting() {
+    let (app, _scratch) = app("tmux-restore-tabs-off");
+    let inventory = call(
+        &app,
+        "host_save",
+        json!({
+            "host": {
+                "label": "db", "address": "127.0.0.1",
+                "settings": {"port": 1, "tmux": "work", "tmuxTabs": false}
+            }
+        }),
+    )
+    .unwrap();
+    let id = inventory["hosts"][0]["id"].as_str().unwrap();
+    let attempt = call(
+        &app,
+        "host_open_begin",
+        json!({"hostId": id, "kind": "tmux"}),
+    )
+    .unwrap();
+    let error = call(
+        &app,
+        "tmux_open",
+        json!({
+            "id": id, "attempt": attempt, "attachExisting": true,
+            "size": {"cols": 80, "rows": 24},
+            "onTopology": "__CHANNEL__:1", "onPrompt": "__CHANNEL__:2"
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(error["code"], "unsupported", "{error}");
+}
+
+#[test]
 fn releasing_an_old_status_subscription_keeps_the_new_one() {
     let (app, _scratch) = app("link-status-release");
     let inventory = call(

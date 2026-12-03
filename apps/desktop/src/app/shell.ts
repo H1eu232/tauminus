@@ -1471,6 +1471,13 @@ export class AppShell {
             );
           }
           if (launch.transport === "tmux" || (launch.transport === "ssh" && host.joinsTmux)) {
+            if (!host.tmuxTabs) {
+              return unavailablePane(
+                host.label,
+                "This pane stays cached while tmux windows as tabs is off.",
+                launch,
+              );
+            }
             return { kind: "tmux", hostId: host.id, label: host.label, reattach: launch.transport };
           }
           const spec =

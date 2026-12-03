@@ -147,12 +147,11 @@ pub(crate) async fn tmux_open<R: tauri::Runtime>(
                     .map_err(SshOpenError::from)?;
                 let mark = forwards.host_mark(&host);
                 let login = login(&hosts, &vault, &gate, &id).await?;
-                if !attach_existing
-                    && !hosts
-                        .book()?
-                        .shows_tmux_tabs(&login.host)
-                        .await
-                        .unwrap_or(false)
+                if !hosts
+                    .book()?
+                    .shows_tmux_tabs(&login.host)
+                    .await
+                    .unwrap_or(false)
                 {
                     return Err(CommandError::new(
                         ErrorCode::Unsupported,
