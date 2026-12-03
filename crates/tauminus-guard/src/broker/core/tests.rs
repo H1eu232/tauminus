@@ -93,7 +93,7 @@ impl Rig {
     fn request(&mut self, request: Request) -> (ConnId, Vec<Output>) {
         let conn = self.next_conn;
         self.next_conn += 1;
-        self.core.request(self.now, conn, request);
+        self.core.request(self.now, self.now, conn, request);
         (conn, self.core.take())
     }
 
@@ -396,6 +396,61 @@ fn a_frame_read_after_the_loss_deadline_does_not_revive_the_broker() {
     assert!(rig.core.exited());
 }
 
+/// The call's `Evaluate`, run as the worker would, without handing the
+/// result back.
+fn evaluate(outputs: Vec<Output>) -> (u64, u64, Verdict) {
+    outputs
+        .into_iter()
+        .find_map(|output| match output {
+            Output::Evaluate {
+                id,
+                policy,
+                command,
+            } => Some((id, policy.revision.get(), policy.check(&command))),
+            _ => None,
+        })
+        .expect("an evaluation")
+}
+
+#[test]
+fn a_clean_verdict_at_the_evaluation_deadline_denies() {
+    let mut rig = Rig::new();
+    let (conn, outputs) = rig.request(check(&key(1), CLEAN));
+    let (id, revision, verdict) = evaluate(outputs);
+    // No tick runs between the deadline and the result.
+    rig.now += EVALUATION;
+    rig.core.evaluated(rig.now, id, revision, Ok(&verdict));
+    let outputs = rig.core.take();
+    assert_eq!(reply(&outputs, conn), denied(Reason::CheckTimeout));
+    assert_eq!(records(&outputs), [(Outcome::Denied, "check-timeout")]);
+}
+
+#[test]
+fn a_clean_verdict_at_the_loss_deadline_gives_no_allow() {
+    let mut rig = Rig::new();
+    rig.advance(LOSS.checked_sub(Duration::from_secs(1)).unwrap());
+    let (conn, outputs) = rig.request(check(&key(1), CLEAN));
+    let (id, revision, verdict) = evaluate(outputs);
+    rig.now += Duration::from_secs(1);
+    rig.core.evaluated(rig.now, id, revision, Ok(&verdict));
+    let outputs = rig.core.take();
+    assert_eq!(exit(&outputs), Some(Exit::Error("heartbeat-lost")));
+    assert_eq!(reply(&outputs, conn), None);
+}
+
+#[test]
+fn a_probe_at_the_loss_deadline_gives_no_allow() {
+    let mut rig = Rig::new();
+    rig.now += LOSS;
+    let (conn, outputs) = rig.request(Request::Probe {
+        protocol: Num(PROTOCOL),
+        agent: key(1),
+        session: None,
+    });
+    assert_eq!(exit(&outputs), Some(Exit::Error("heartbeat-lost")));
+    assert_eq!(reply(&outputs, conn), None);
+}
+
 #[test]
 fn a_heartbeat_resets_the_loss_deadline() {
     let mut rig = Rig::new();
@@ -525,7 +580,8 @@ fn refusals_before_evaluation() {
     core.desktop(Instant::now(), FromDesktop::Hello { protocol: Num(1) });
     core.desktop(Instant::now(), register(&key(1)));
     core.take();
-    core.request(Instant::now(), 1, check(&key(1), CLEAN));
+    let now = Instant::now();
+    core.request(now, now, 1, check(&key(1), CLEAN));
     assert_eq!(reply(&core.take(), 1), denied(Reason::PolicyUnavailable));
 }
 

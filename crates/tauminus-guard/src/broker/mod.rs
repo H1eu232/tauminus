@@ -304,7 +304,7 @@ impl Runtime {
                 reply,
             } => {
                 self.replies.insert(conn, reply);
-                self.core.request(read_at, conn, request);
+                self.core.request(now, read_at, conn, request);
             }
             Event::Closed(conn) => {
                 self.replies.remove(&conn);

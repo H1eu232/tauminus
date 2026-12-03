@@ -349,7 +349,17 @@ impl Core {
     }
 
     /// A request read from connection `conn` at `read_at`.
-    pub(crate) fn request(&mut self, read_at: Instant, conn: ConnId, request: Request) {
+    /// A request read at `read_at`, handled at `now`. Deadlines that passed
+    /// by `now` run first, so no probe or call is answered after the loss
+    /// deadline.
+    pub(crate) fn request(
+        &mut self,
+        now: Instant,
+        read_at: Instant,
+        conn: ConnId,
+        request: Request,
+    ) {
+        self.tick(now);
         if self.exited {
             return;
         }
@@ -440,6 +450,10 @@ impl Core {
         result: Result<&Verdict, CheckFailure>,
     ) {
         self.worker_busy = false;
+        // Deadlines that passed by `now` run first: a result at or after the
+        // evaluation or loss deadline finds its call ended, so it cannot
+        // allow it.
+        self.tick(now);
         if self.exited {
             return;
         }
