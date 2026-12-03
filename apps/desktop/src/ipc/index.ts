@@ -205,6 +205,7 @@ export {
   type EndpointSpec,
   type ErrorCode,
   type GridSize,
+  type LocalShellView,
   type PromptHandler,
   type PromptKind,
   type RouteSpec,

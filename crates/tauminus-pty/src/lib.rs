@@ -22,6 +22,7 @@
 
 mod local_host;
 mod process;
+mod shells;
 
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
@@ -50,6 +51,7 @@ const INPUT_QUEUE: usize = 64;
 const EXIT_DRAIN: Duration = Duration::from_millis(200);
 
 pub use local_host::LocalHost;
+pub use shells::NativeShellFinder;
 
 /// Launches local shells with the operating system's PTY.
 #[derive(Debug, Default, Clone, Copy)]

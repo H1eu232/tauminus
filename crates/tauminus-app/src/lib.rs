@@ -53,7 +53,7 @@ pub use forwards::{
 };
 pub use host_access::{BookLogins, LoginSource, Routed, SshHosts};
 pub use hosts::{Duplicated, HostBook, HostBookError, IMPORT_GROUP, ImportReport, Reading};
-pub use local::LocalShells;
+pub use local::{LocalShells, UnknownShell};
 pub use mosh::{MoshOpenError, MoshSessions};
 pub use preview::{
     Bounds, MAX_PREVIEWS, OpenPreview, PreviewError, PreviewEvent, PreviewEvents, PreviewHost,

@@ -14,8 +14,17 @@ export const commands = {
 	 *  never opens somewhere else. Output arrives on `on_output`, and `on_exit`
 	 *  fires once when the shell ends. Home opens the default shell when the
 	 *  projects cannot be read or no home folder is known.
+	 * 
+	 *  `shell` is the path of a shell [`local_shells`] lists, for this session
+	 *  only; absent, the default shell. Any other path is refused.
 	 */
-	sessionOpen: (project: string, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("session_open", { project, size, onOutput, onExit })),
+	sessionOpen: (project: string, size: GridSize, shell: string | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("session_open", { project, size, shell, onOutput, onExit })),
+	/**
+	 *  The shells a new terminal on This computer may start, the default
+	 *  first: the known shells found on `PATH` until the inventory lists them
+	 *  (spec 7.2-R2). Nothing is run to find them.
+	 */
+	localShells: () => typedError<LocalShellView[], CommandError>(__TAURI_INVOKE("local_shells")),
 	/**  Sends text input: keystrokes, paste, or terminal replies. */
 	sessionWrite: (id: SessionHandle, data: string) => typedError<null, CommandError>(__TAURI_INVOKE("session_write", { id, data })),
 	/**
@@ -1235,6 +1244,16 @@ export type LoadedWorkspaceView = {
 	 *  are and drops the others.
 	 */
 	failedTabs: FailedTabView[],
+};
+
+/**  A shell This computer offers a new terminal. */
+export type LocalShellView = {
+	/**  Where it is; what [`session_open`] takes as `shell`. */
+	path: string,
+	/**  The name a user knows it by, such as `zsh` or `pwsh`. */
+	name: string,
+	/**  The shell a terminal starts when none is picked. */
+	default: boolean,
 };
 
 /**

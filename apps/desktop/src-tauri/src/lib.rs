@@ -45,7 +45,7 @@ use tauminus_app::{
     HostBook, LocalShells, SessionConfig, SessionManager, SnippetBook, SshSessions, TriggerBook,
 };
 use tauminus_domain::{HostPath, OsFamily};
-use tauminus_pty::{LocalHost, NativePtyLauncher};
+use tauminus_pty::{LocalHost, NativePtyLauncher, NativeShellFinder};
 use tauminus_ssh::{AgentSource, HostKeyStore, OpenSshConfig, RusshConnector};
 use tauminus_store::vault::VaultFile;
 use tauminus_store::{
@@ -62,6 +62,7 @@ use tracing_subscriber::EnvFilter;
 pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
     tauri_specta::Builder::<R>::new().commands(tauri_specta::collect_commands![
         commands::session_open,
+        commands::local_shells,
         commands::session_write,
         fill::session_fill_offer,
         fill::session_fill_password,
@@ -424,10 +425,10 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
             .unwrap_or_else(|| config_dir.join("received"))
             .join("Tauminus"),
     ));
-    app.manage(LocalShells::new(
-        Arc::new(NativePtyLauncher),
-        Arc::clone(&sessions),
-    ));
+    app.manage(
+        LocalShells::new(Arc::new(NativePtyLauncher), Arc::clone(&sessions))
+            .with_finder(Arc::new(NativeShellFinder)),
+    );
     app.manage(Arc::new(ssh::PromptBroker::default()));
     app.manage(clipboard::Clipboard::default());
     app.manage(notices::Notices::default());

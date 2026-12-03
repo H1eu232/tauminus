@@ -411,6 +411,28 @@
     margin: var(--tm-space-1) 0;
     background: var(--tm-line);
   }
+  /* Where the menu acts, such as a launcher's host and folder. */
+  .tm-menu-head {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px var(--tm-space-2);
+    margin-bottom: var(--tm-space-1);
+    padding: var(--tm-space-1) var(--tm-space-2) var(--tm-space-2);
+    border-bottom: 1px solid var(--tm-line);
+    font-size: var(--tm-fs-sm);
+  }
+  .tm-menu-head > span {
+    color: var(--tm-muted);
+    overflow-wrap: anywhere;
+  }
+  .tm-menu-heading {
+    padding: var(--tm-space-2) var(--tm-space-2) var(--tm-space-1);
+    color: var(--tm-muted);
+    font-size: var(--tm-fs-2xs);
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
 
   /* ---------- Tooltip ---------- */
   .tm-tooltip {

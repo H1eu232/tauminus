@@ -29,7 +29,11 @@ export interface MenuItem {
   /** Text at the right edge, such as a shortcut. */
   hint?: string;
 }
-export type MenuEntry = MenuItem | "sep";
+/** A group's title. The items after it, up to the next title or separator, are the group. */
+export interface MenuHeading {
+  heading: string;
+}
+export type MenuEntry = MenuItem | MenuHeading | "sep";
 
 export interface MenuProps {
   id?: string;
@@ -42,15 +46,21 @@ export interface MenuProps {
   onClose: (refocus: boolean) => void;
   /** The element that opened the menu. A press on it is not "outside": the opener toggles the menu. */
   opener?: HTMLElement;
+  /** Shown above the items, such as where a launcher opens; it describes the menu. */
+  head?: ReactNode;
 }
 
 const ITEM = '[role="menuitem"]';
+
+const entryKey = (it: MenuEntry): string =>
+  it === "sep" ? "\u0000sep" : "heading" in it ? `\u0000${it.heading}` : it.label;
 
 /**
  * A menu at a point. Up and Down move and wrap, Home and End jump, Escape
  * closes and returns focus to the opener. An unavailable item stays in the
  * list and shows its reason; a menu with no available item takes focus
- * itself, so Escape still closes it. The box is clamped 8 px inside the window.
+ * itself, so Escape still closes it. A heading starts a group of items. The
+ * box is clamped 8 px inside the window.
  */
 export function Menu({
   id,
@@ -61,11 +71,12 @@ export function Menu({
   onClose,
   opener,
   focusDisabled = false,
+  head,
 }: MenuProps) {
   const ref = useRef<HTMLDivElement>(null);
   const baseId = useId();
   const focusable = focusDisabled ? ITEM : `${ITEM}:not([aria-disabled="true"])`;
-  const keys = uniqueKeys(items.map((it) => (it === "sep" ? "\u0000sep" : it.label)));
+  const keys = uniqueKeys(items.map(entryKey));
 
   useLayoutEffect(() => {
     const el = ref.current;
@@ -124,6 +135,77 @@ export function Menu({
     else if (e.key === "Tab") onClose(true);
   };
 
+  const renderItem = (it: MenuItem, i: number) => {
+    const off = !it.run;
+    const reason = off ? it.reason : undefined;
+    return (
+      <button
+        key={keys[i]}
+        type="button"
+        role="menuitem"
+        className={cx("tm-menu-item", it.danger && "tm-menu-danger")}
+        aria-disabled={off || undefined}
+        aria-labelledby={`${baseId}-l${i}`}
+        aria-describedby={describedBy(
+          reason ? `${baseId}-${i}` : undefined,
+          it.hint ? `${baseId}-h${i}` : undefined,
+        )}
+        tabIndex={-1}
+        data-reason={it.reason}
+        onClick={() => {
+          if (off) return;
+          onClose(true);
+          it.run?.();
+        }}
+      >
+        {it.icon}
+        <span
+          id={`${baseId}-l${i}`}
+          className={focusDisabled ? "max-w-[65%] shrink-0 wrap-break-word" : undefined}
+        >
+          {it.label}
+        </span>
+        {reason || it.hint ? (
+          <span className={cx("tm-menu-note", focusDisabled && "min-w-0 wrap-anywhere")}>
+            {reason ? <small id={`${baseId}-${i}`}>{reason}</small> : null}
+            {it.hint ? <small id={`${baseId}-h${i}`}>{it.hint}</small> : null}
+          </span>
+        ) : null}
+      </button>
+    );
+  };
+
+  // Items after a heading go in a group named by it, up to the next heading
+  // or separator. O(n) for n entries.
+  const body: ReactNode[] = [];
+  let group: { at: number; heading: string; items: ReactNode[] } | undefined;
+  const endGroup = () => {
+    if (!group) return;
+    const headingId = `${baseId}-g${group.at}`;
+    body.push(
+      <div key={keys[group.at]} role="group" aria-labelledby={headingId}>
+        <div id={headingId} role="presentation" className="tm-menu-heading">
+          {group.heading}
+        </div>
+        {group.items}
+      </div>,
+    );
+    group = undefined;
+  };
+  items.forEach((it, i) => {
+    if (it === "sep") {
+      endGroup();
+      // oxlint-disable-next-line jsx-a11y/control-has-associated-label -- a separator has no label
+      body.push(<div key={keys[i]} className="tm-menu-sep" role="separator" />);
+    } else if ("heading" in it) {
+      endGroup();
+      group = { at: i, heading: it.heading, items: [] };
+    } else {
+      (group ? group.items : body).push(renderItem(it, i));
+    }
+  });
+  endGroup();
+
   return createPortal(
     <div
       ref={ref}
@@ -131,6 +213,7 @@ export function Menu({
       className="tm-menu"
       role="menu"
       aria-label={label}
+      aria-describedby={head ? `${baseId}-head` : undefined}
       tabIndex={-1}
       // Measured at 0,0 first: a box placed at a far x would shrink to its
       // minimum width and be clamped using that width.
@@ -138,49 +221,12 @@ export function Menu({
       {...{ [LAYER_ATTR]: "" }}
       onKeyDown={onKeyDown}
     >
-      {items.map((it, i) => {
-        if (it === "sep") {
-          // oxlint-disable-next-line jsx-a11y/control-has-associated-label -- a separator has no label
-          return <div key={keys[i]} className="tm-menu-sep" role="separator" />;
-        }
-        const off = !it.run;
-        const reason = off ? it.reason : undefined;
-        return (
-          <button
-            key={keys[i]}
-            type="button"
-            role="menuitem"
-            className={cx("tm-menu-item", it.danger && "tm-menu-danger")}
-            aria-disabled={off || undefined}
-            aria-labelledby={`${baseId}-l${i}`}
-            aria-describedby={describedBy(
-              reason ? `${baseId}-${i}` : undefined,
-              it.hint ? `${baseId}-h${i}` : undefined,
-            )}
-            tabIndex={-1}
-            data-reason={it.reason}
-            onClick={() => {
-              if (off) return;
-              onClose(true);
-              it.run?.();
-            }}
-          >
-            {it.icon}
-            <span
-              id={`${baseId}-l${i}`}
-              className={focusDisabled ? "max-w-[65%] shrink-0 wrap-break-word" : undefined}
-            >
-              {it.label}
-            </span>
-            {reason || it.hint ? (
-              <span className={cx("tm-menu-note", focusDisabled && "min-w-0 wrap-anywhere")}>
-                {reason ? <small id={`${baseId}-${i}`}>{reason}</small> : null}
-                {it.hint ? <small id={`${baseId}-h${i}`}>{it.hint}</small> : null}
-              </span>
-            ) : null}
-          </button>
-        );
-      })}
+      {head ? (
+        <div id={`${baseId}-head`} role="presentation" className="tm-menu-head">
+          {head}
+        </div>
+      ) : null}
+      {body}
     </div>,
     document.body,
   );

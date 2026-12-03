@@ -7,7 +7,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tauminus_app::{LocalShells, ProjectsError, SessionManager};
+use serde::Serialize;
+use specta::Type;
+use tauminus_app::{LocalShells, ProjectsError, SessionManager, UnknownShell};
 use tauminus_domain::{LocalShell, ProjectError, ProjectId, TerminalSize};
 use tauri::State;
 use tauri::ipc::Channel;
@@ -22,6 +24,9 @@ use crate::projects::{ProjectsState, invalid};
 /// never opens somewhere else. Output arrives on `on_output`, and `on_exit`
 /// fires once when the shell ends. Home opens the default shell when the
 /// projects cannot be read or no home folder is known.
+///
+/// `shell` is the path of a shell [`local_shells`] lists, for this session
+/// only; absent, the default shell. Any other path is refused.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn session_open(
@@ -29,23 +34,67 @@ pub(crate) async fn session_open(
     projects: State<'_, ProjectsState>,
     project: String,
     size: GridSize,
+    shell: Option<String>,
     on_output: Channel<OutputChunk>,
     on_exit: Channel<SessionExit>,
 ) -> Result<SessionHandle, CommandError> {
     let size = TerminalSize::try_from(size)?;
     let project = ProjectId::parse(&project).map_err(invalid)?;
-    let shell = local_shell(&projects, &project).await?;
+    let base = local_shell(&projects, &project).await?;
     let shells = shells.inner().clone();
     let sink = ChannelSink {
         output: on_output,
         exit: on_exit,
     };
-    // Spawning a process blocks for a fork and exec; keep it off the async
-    // worker threads.
-    let id = tauri::async_runtime::spawn_blocking(move || shells.open(&shell, size, sink))
-        .await
-        .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))??;
+    // Finding the shells reads folders and spawning a process blocks for a
+    // fork and exec; keep both off the async worker threads.
+    let id = tauri::async_runtime::spawn_blocking(move || {
+        let shell = shells.with_shell(base, shell.as_deref())?;
+        Ok::<_, CommandError>(shells.open(&shell, size, sink)?)
+    })
+    .await
+    .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))??;
     SessionHandle::try_from(id)
+}
+
+/// A shell This computer offers a new terminal.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalShellView {
+    /// Where it is; what [`session_open`] takes as `shell`.
+    pub(crate) path: String,
+    /// The name a user knows it by, such as `zsh` or `pwsh`.
+    pub(crate) name: String,
+    /// The shell a terminal starts when none is picked.
+    pub(crate) default: bool,
+}
+
+/// The shells a new terminal on This computer may start, the default
+/// first: the known shells found on `PATH` until the inventory lists them
+/// (spec 7.2-R2). Nothing is run to find them.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn local_shells(
+    shells: State<'_, LocalShells>,
+) -> Result<Vec<LocalShellView>, CommandError> {
+    let shells = shells.inner().clone();
+    let found = tauri::async_runtime::spawn_blocking(move || shells.shells())
+        .await
+        .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))?;
+    Ok(found
+        .into_iter()
+        .map(|shell| LocalShellView {
+            path: shell.path,
+            name: shell.name,
+            default: shell.default,
+        })
+        .collect())
+}
+
+impl From<UnknownShell> for CommandError {
+    fn from(error: UnknownShell) -> Self {
+        Self::new(ErrorCode::InvalidArgument, error.to_string())
+    }
 }
 
 /// The shell for `project`: started in its folder. Home opens even when

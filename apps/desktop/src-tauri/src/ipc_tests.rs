@@ -291,6 +291,39 @@ fn duplicate_host_copies_saved_configuration_with_a_new_identity() {
 }
 
 #[test]
+fn a_local_terminal_starts_only_a_shell_this_computer_lists() {
+    let (app, _dir) = app("shells");
+    let listed = call(&app, "local_shells", json!({})).unwrap();
+    let shells = listed.as_array().unwrap();
+    // The default comes first, and it alone is marked.
+    if let Some((first, rest)) = shells.split_first() {
+        assert_eq!(first["default"], true, "{listed}");
+        assert!(rest.iter().all(|s| s["default"] == false), "{listed}");
+    }
+    // Refused before anything starts: the webview names only a listed shell.
+    let refused = call(
+        &app,
+        "session_open",
+        json!({
+            "project": "home",
+            "size": {"cols": 80, "rows": 24},
+            "shell": "/tmp/not-a-shell",
+            "onOutput": "__CHANNEL__:1",
+            "onExit": "__CHANNEL__:2"
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(refused["code"], "invalid_argument", "{refused}");
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("/tmp/not-a-shell"),
+        "{refused}"
+    );
+}
+
+#[test]
 fn the_webview_cannot_add_a_proxy_command() {
     let (app, _dir) = app("proxy");
     let refused = call(

@@ -157,9 +157,11 @@ fn app_with_real_access(name: &str) -> (App<tauri::test::MockRuntime>, PathBuf) 
     std::fs::create_dir_all(dir.join("home/.ssh")).unwrap();
     std::fs::write(dir.join("home/.ssh/config"), "# empty\n").unwrap();
     // The context the app ships with: its capabilities, not an empty set.
+    // `test = true` leaves out the Info.plist that `run` already embeds on
+    // macOS; embedding it twice in one binary does not compile there.
     let app = mock_builder()
         .invoke_handler(specta_builder().invoke_handler())
-        .build(tauri::generate_context!())
+        .build(tauri::generate_context!(test = true))
         .unwrap();
     install(
         &app,

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
@@ -218,7 +219,15 @@ describe("Menu in both themes", () => {
   }
 });
 
-function Custom({ items }: { items: MenuEntry[] }) {
+function Custom({
+  items,
+  head,
+  focusDisabled,
+}: {
+  items: MenuEntry[];
+  head?: ReactNode;
+  focusDisabled?: boolean;
+}) {
   const m = useMenu();
   return (
     <>
@@ -234,6 +243,8 @@ function Custom({ items }: { items: MenuEntry[] }) {
           items={items}
           onClose={m.close}
           opener={m.at.opener}
+          head={head}
+          {...(focusDisabled === undefined ? {} : { focusDisabled })}
         />
       ) : null}
     </>
@@ -388,5 +399,118 @@ describe("Menu opener semantics", () => {
     expect(item.element().getAttribute("aria-labelledby")).not.toBe(
       item.element().getAttribute("aria-describedby"),
     );
+  });
+});
+
+/** An item's name, without the reason or hint beside it. */
+const nameOf = (el: Element | null | undefined) =>
+  el && document.getElementById(el.getAttribute("aria-labelledby") ?? "")?.textContent;
+const focusedName = () => nameOf(document.activeElement);
+/** Opens a menu of `items` from its button and returns it. */
+async function openCustom(
+  items: MenuEntry[],
+  extra: { head?: ReactNode; focusDisabled?: boolean } = {},
+): Promise<HTMLElement> {
+  const screen = await render(
+    <Custom
+      items={items}
+      head={extra.head}
+      {...(extra.focusDisabled === undefined ? {} : { focusDisabled: extra.focusDisabled })}
+    />,
+  );
+  await screen.getByTestId("anchor").click();
+  await expect.poll(menu).not.toBeNull();
+  return menu()!;
+}
+
+describe("Menu groups and head", () => {
+  it("groups the items after a heading under its name, up to the next heading or separator", async () => {
+    const log: string[] = [];
+    const box = await openCustom([
+      { heading: "Terminal" },
+      { label: "bash", run: () => log.push("bash") },
+      { label: "zsh", run: () => log.push("zsh") },
+      { heading: "Settings" },
+      { label: "Host settings", run: () => log.push("settings") },
+      "sep",
+      { label: "Close", run: () => log.push("close") },
+    ]);
+    const groups = Array.from(box.querySelectorAll('[role="group"]'));
+    expect(groups.map(nameOf)).toEqual(["Terminal", "Settings"]);
+    expect(
+      groups.map((g) => Array.from(g.querySelectorAll('[role="menuitem"]')).map(nameOf)),
+    ).toEqual([["bash", "zsh"], ["Host settings"]]);
+    const close = Array.from(box.querySelectorAll('[role="menuitem"]')).find(
+      (el) => nameOf(el) === "Close",
+    );
+    expect(close?.closest('[role="group"]')).toBeNull();
+    // Headings are not items: the arrows pass over them.
+    expect(box.querySelectorAll('[role="menuitem"]')).toHaveLength(4);
+    await expect.poll(focusedName).toBe("bash");
+    await userEvent.keyboard("{ArrowDown}{ArrowDown}");
+    expect(focusedName()).toBe("Host settings");
+    await userEvent.keyboard("{ArrowDown}{Enter}");
+    expect(log).toEqual(["close"]);
+  });
+
+  it("describes the menu with its head, which is not an item", async () => {
+    const box = await openCustom([{ label: "bash", run: () => {} }], {
+      head: (
+        <>
+          <strong>web</strong>
+          <span>/srv/api</span>
+        </>
+      ),
+    });
+    const head = document.getElementById(box.getAttribute("aria-describedby") ?? "");
+    expect(head?.textContent).toBe("web/srv/api");
+    expect(head?.closest('[role="menuitem"]')).toBeNull();
+    expect(box.querySelectorAll('[role="menuitem"]')).toHaveLength(1);
+  });
+
+  it("has no description without a head", async () => {
+    const box = await openCustom([{ label: "bash", run: () => {} }]);
+    expect(box.hasAttribute("aria-describedby")).toBe(false);
+  });
+
+  it("stops on unavailable items with focusDisabled, starting on the first item", async () => {
+    await openCustom(
+      [
+        { label: "Agent", reason: "no agents yet" },
+        { label: "bash", run: () => {} },
+        { label: "Preview", reason: "no preview yet" },
+      ],
+      { focusDisabled: true },
+    );
+    await expect.poll(focusedName).toBe("Agent");
+    await userEvent.keyboard("{ArrowDown}");
+    expect(focusedName()).toBe("bash");
+    await userEvent.keyboard("{ArrowDown}");
+    expect(focusedName()).toBe("Preview");
+    expect(document.activeElement?.getAttribute("aria-disabled")).toBe("true");
+    await userEvent.keyboard("{ArrowDown}");
+    expect(focusedName()).toBe("Agent");
+    await userEvent.keyboard("{End}");
+    expect(focusedName()).toBe("Preview");
+    await userEvent.keyboard("{Home}");
+    expect(focusedName()).toBe("Agent");
+    // Enter on it runs nothing and keeps the menu open.
+    await userEvent.keyboard("{Enter}");
+    expect(menu()).not.toBeNull();
+  });
+
+  it("with focusDisabled and no available item, focuses the first one and Escape still closes", async () => {
+    await openCustom(
+      [
+        { label: "Agent", reason: "no agents yet" },
+        { label: "Preview", reason: "no preview yet" },
+      ],
+      { focusDisabled: true },
+    );
+    await expect.poll(focusedName).toBe("Agent");
+    await userEvent.keyboard("{ArrowUp}");
+    expect(focusedName()).toBe("Preview");
+    await userEvent.keyboard("{Escape}");
+    await expect.poll(menu).toBeNull();
   });
 });

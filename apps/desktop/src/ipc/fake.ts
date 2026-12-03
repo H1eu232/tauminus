@@ -9,6 +9,7 @@ import type { FakeProjects } from "./fake-projects.ts";
 import type { ZmodemClient } from "./zmodem.ts";
 import {
   type GridSize,
+  type LocalShellView,
   type SessionClient,
   SessionCommandError,
   type SessionEvents,
@@ -463,7 +464,15 @@ export const fakeTmux: TmuxClient = {
 };
 
 /** Fake sessions that open a local shell in any project. */
+/** The shells the fake finds on This computer, bash the default. */
+export const FAKE_SHELLS: readonly LocalShellView[] = [
+  { path: "/bin/bash", name: "bash", default: true },
+  { path: "/bin/zsh", name: "zsh", default: false },
+  { path: "/usr/bin/fish", name: "fish", default: false },
+];
+
 export const fakeSessions: SessionClient = {
+  localShells: () => Promise.resolve([...FAKE_SHELLS]),
   async open(spec, size, events) {
     if (spec.kind === "unavailable") {
       throw new SessionCommandError({ code: "not_found", message: spec.message });
@@ -476,7 +485,9 @@ export const fakeSessions: SessionClient = {
       spec.kind === "tmux"
         ? await fakeTmuxBanner(spec, events)
         : spec.kind === "local"
-          ? ""
+          ? spec.shell === undefined
+            ? ""
+            : `Started ${spec.shell}\r\n`
           : spec.kind === "telnet"
             ? `Connected to ${spec.label} over Telnet\r\n`
             : spec.kind === "mosh"
@@ -505,5 +516,6 @@ export function fakeSessionsOver(projects: FakeProjects): SessionClient {
       if (spec.kind === "local") projects.shellFolder(spec.project);
       return fakeSessions.open(spec, size, events);
     },
+    localShells: () => fakeSessions.localShells?.() ?? Promise.resolve([]),
   };
 }

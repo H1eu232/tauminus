@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: 2026 Tauminus contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Default owner for everything.
-*                                       @nghiadaulau
+# Default owners for everything.
+*                                       @nghiadaulau @pho-veteran
 
 # Security-sensitive paths: capability grants, CSP, CI, dependency policy.
-/apps/desktop/src-tauri/capabilities/   @nghiadaulau
-/apps/desktop/src-tauri/tauri.conf.json @nghiadaulau
-/.github/                               @nghiadaulau
-/deny.toml                              @nghiadaulau
+/apps/desktop/src-tauri/capabilities/   @nghiadaulau @pho-veteran
+/apps/desktop/src-tauri/tauri.conf.json @nghiadaulau @pho-veteran
+/.github/                               @nghiadaulau @pho-veteran
+/deny.toml                              @nghiadaulau @pho-veteran

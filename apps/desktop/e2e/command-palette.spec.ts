@@ -112,7 +112,7 @@ test("the scoped palette switches to a different open tab", async ({ page }) => 
   await page.goto("/");
   const workArea = frame(page);
   await expect(workArea.terminalInput).toBeFocused();
-  await workArea.newTabButton.click();
+  await workArea.newTab();
   await expect(workArea.tabs).toHaveCount(2);
   await expect(workArea.tabs.last()).toHaveAttribute("aria-selected", "true");
 

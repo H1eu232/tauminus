@@ -77,7 +77,7 @@ test("maximises an inactive tab from its tree row and restores it from the strip
   await sidebar.project("Home").getByRole("button", { name: "Show tabs in Home" }).click();
   await page.keyboard.press("Control+Shift+D");
   await expect(sidebar.panes).toHaveCount(2);
-  await sidebar.newTabButton.click();
+  await sidebar.newTab();
   await expect(sidebar.tabs.nth(1)).toHaveAttribute("aria-selected", "true");
 
   const first = sidebar.hostTree.locator('[aria-level="3"]').first();

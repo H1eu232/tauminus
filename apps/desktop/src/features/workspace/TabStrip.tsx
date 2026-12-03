@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // The tab strip above the work area: the tabs of the shown project only,
-// each with its menu and Close button, then New tab and Split pane. A
-// vertical wheel scrolls the strip sideways; the selected tab is kept in
-// view. Tabs reorder by drag and drop within the strip, and the order is
-// saved with the workspace (ADR 0042).
+// each with its menu and Close button, then New tab and Split pane. New tab
+// opens the launcher (spec 7.2). A vertical wheel scrolls the strip
+// sideways; the selected tab is kept in view. Tabs reorder by drag and drop
+// within the strip, and the order is saved with the workspace (ADR 0042).
 
 import {
   type KeyboardEvent,
@@ -36,8 +36,10 @@ import { Menu, useMenu } from "@/design/Menu.tsx";
 import { Pill } from "@/design/Pill.tsx";
 import { displayChord } from "@/features/keymap/keymap.ts";
 import { type Activity, mostUrgent } from "@/features/terminal/controller.ts";
-import type { AppShell } from "@/app/shell.ts";
+import type { AppShell, LaunchPlace } from "@/app/shell.ts";
+import type { LocalShellView } from "@/ipc/index.ts";
 
+import { Launcher } from "./Launcher.tsx";
 import { paneIds } from "./layout.ts";
 import { type OriginKind, tabOriginOf } from "./origin.ts";
 import { TabRenameField, tabActions } from "./TabActions.tsx";
@@ -105,6 +107,8 @@ export function TabStrip({ shell }: TabStripProps) {
   const group = active ? workspace.groupKey(active) : undefined;
   const tabs = group === undefined ? [] : all.filter((t) => workspace.groupKey(t) === group);
   const [renaming, setRenaming] = useState<string | undefined>();
+  const launcher = useMenu();
+  const [launch, setLaunch] = useState<{ place: LaunchPlace; shells: LocalShellView[] }>();
   const [dragged, setDragged] = useState<string | undefined>();
   const list = useRef<HTMLDivElement>(null);
 
@@ -204,8 +208,33 @@ export function TabStrip({ shell }: TabStripProps) {
           {...(newTabHint
             ? { kbd: `${displayChord(newTabHint, shell.platform)} for a local terminal` }
             : {})}
-          onClick={() => void shell.newTabHere()}
+          {...launcher.buttonProps}
+          onClick={(event) => {
+            const button = event.currentTarget;
+            // The same button closes it again.
+            if (launcher.at) {
+              launcher.openAt(button);
+              return;
+            }
+            void shell.localShells().then((shells) => {
+              setLaunch({ place: shell.launchPlace(), shells });
+              launcher.openAt(button);
+            });
+          }}
         />
+        {launcher.at && launch ? (
+          <Launcher
+            at={launcher.at}
+            place={launch.place}
+            shells={launch.shells}
+            actions={{
+              openShell: (path) => void shell.newTabHere(path),
+              openHostSettings: () => shell.openHostSettings(launch.place.hostId),
+              settings: shell.settings.available,
+            }}
+            onClose={launcher.close}
+          />
+        ) : null}
         <IconButton
           size="sm"
           label="Split pane"

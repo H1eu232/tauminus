@@ -32,6 +32,7 @@ import {
   type Tab,
   Workspace,
 } from "@/features/workspace/workspace.ts";
+import { THIS_COMPUTER } from "@/features/hosts/host-nodes.ts";
 import { indexTree, revealOf } from "@/features/hosts/host-tree.ts";
 import { HostsStore, messageOf } from "@/features/hosts/hosts-store.ts";
 import { ProjectsStore } from "@/features/hosts/projects-store.ts";
@@ -64,6 +65,7 @@ import type {
   LayoutClient,
   LinkOpener,
   LoadedWorkspaceView,
+  LocalShellView,
   PaneLaunchSpec,
   ProjectView,
   ProjectsClient,
@@ -162,6 +164,18 @@ export interface TabPlace {
   readonly host: string | null;
   readonly project: string | null;
   readonly hostLabel?: string;
+}
+
+/** Where New tab opens, as the launcher's head shows it (spec 7.2). */
+export interface LaunchPlace {
+  /** The host's name: This computer, or a saved host's label. */
+  readonly host: string;
+  /** The saved host; null for This computer. */
+  readonly hostId: string | null;
+  /** The folder a terminal opens in; undefined for a host's tabs with no project. */
+  readonly path: string | undefined;
+  /** Why nothing opens there, such as "web is deleted"; undefined when it can. */
+  readonly unavailable: string | undefined;
 }
 
 /** The system This computer runs, for its mark in the host tree. */
@@ -265,6 +279,9 @@ export class AppShell {
   /** A connect waiting for the vault to unlock. */
   #afterUnlock: (() => void) | undefined;
   readonly #projects: ProjectsClient | undefined;
+  readonly #sessions: SessionClient;
+  /** The shells This computer offers, read once. */
+  #shells: Promise<LocalShellView[]> | undefined;
   readonly keymap: Keymap;
   readonly platform: Platform;
   readonly #listeners = new Set<() => void>();
@@ -306,6 +323,7 @@ export class AppShell {
     this.#clipboard = options.clipboard;
     this.#history = options.history;
     this.#projects = options.projects;
+    this.#sessions = options.sessions;
     const { keymap, problems } = buildKeymap(
       defaultBindings(this.platform),
       readOverrides(options.storage),
@@ -1646,12 +1664,14 @@ export class AppShell {
 
   /**
    * Opens a terminal tab in a project: a shell of This computer in its
-   * folder, or a connection to its saved host. Says why when it cannot.
+   * folder, or a connection to its saved host. `shell`, a path
+   * {@link localShells} listed, starts that shell instead of the default
+   * on This computer, for this session only. Says why when it cannot.
    */
-  newTerminalIn(project: ProjectView): Opened {
+  newTerminalIn(project: ProjectView, shell?: string): Opened {
     const placement: Placement = { host: project.host, project: project.id, kind: "terminal" };
     if (project.host === null) {
-      return this.#opened(this.workspace.newTab(placement, { kind: "local", project: project.id }));
+      return this.#opened(this.workspace.newTab(placement, localSpec(project.id, shell)));
     }
     const host = this.hosts.getSnapshot().view.hosts.find((h) => h.id === project.host);
     const spec = host ? specFor(host) : "the host was deleted";
@@ -1665,10 +1685,76 @@ export class AppShell {
   /**
    * New tab in the strip's place: a terminal in the shown project, a new
    * connection for a host's tabs listed with no project, also once the last
-   * of them closed, else a local terminal. Says why when it cannot open
-   * one. O(H + P).
+   * of them closed, else a local terminal. `shell` picks a shell of This
+   * computer for this session only, as {@link newTerminalIn} does. Says why
+   * when it cannot open one. O(H + P).
    */
-  async newTabHere(): Promise<Opened> {
+  async newTabHere(shell?: string): Promise<Opened> {
+    const target = this.#newTabTarget();
+    if (target.kind === "project") return this.newTerminalIn(target.project, shell);
+    if (target.kind === "host") {
+      const host = this.hosts.getSnapshot().view.hosts.find((h) => h.id === target.hostId);
+      const spec = host ? specFor(host) : "the host was deleted";
+      if (typeof spec === "string") {
+        return this.#say({ ok: false, reason: `${host?.label ?? target.hostLabel}: ${spec}` });
+      }
+      return this.connect(spec);
+    }
+    return this.newLocalTerminal(shell);
+  }
+
+  /**
+   * Where New tab opens, for the launcher's head (spec 7.2): the host, the
+   * folder, and why nothing opens there when it cannot. Only This computer's
+   * state is known until hosts report theirs (M3), so a saved host is
+   * unavailable only when it is gone or cannot connect at all. O(H + P).
+   */
+  launchPlace(): LaunchPlace {
+    const target = this.#newTabTarget();
+    if (target.kind === "local") {
+      const home = this.projects.getSnapshot().projects.find((p) => p.id === HOME_PROJECT);
+      return { host: THIS_COMPUTER, hostId: null, path: home?.path, unavailable: undefined };
+    }
+    if (target.kind === "project" && target.project.host === null) {
+      const { path } = target.project;
+      return { host: THIS_COMPUTER, hostId: null, path, unavailable: undefined };
+    }
+    const hostId = target.kind === "project" ? (target.project.host ?? "") : target.hostId;
+    const path = target.kind === "project" ? target.project.path : undefined;
+    const { view, status } = this.hosts.getSnapshot();
+    const host = view.hosts.find((h) => h.id === hostId);
+    if (!host) {
+      const label = (target.kind === "host" ? target.hostLabel : undefined) ?? "Saved host";
+      const state =
+        status === "ready" ? "deleted" : status === "failed" ? "unavailable" : "loading";
+      return { host: label, hostId, path, unavailable: `${label} is ${state}` };
+    }
+    const spec = specFor(host);
+    const unavailable = typeof spec === "string" ? `${host.label}: ${spec}` : undefined;
+    return { host: host.label, hostId, path, unavailable };
+  }
+
+  /**
+   * The shells a new terminal on This computer may start, the default
+   * first (spec 7.2-R2). Read once and kept, so a shell installed later
+   * shows after a restart; a failed read is tried again next time. Empty
+   * when they cannot be read: the default shell still opens.
+   */
+  localShells(): Promise<LocalShellView[]> {
+    this.#shells ??= (this.#sessions.localShells?.() ?? Promise.resolve([])).catch(() => {
+      this.#shells = undefined;
+      return [];
+    });
+    return this.#shells;
+  }
+
+  /** Opens Settings on the Terminal group, scoped to a saved host; App for This computer. */
+  openHostSettings(hostId: string | null): void {
+    this.settings.open({ group: "terminal", ...(hostId === null ? {} : { host: hostId }) });
+  }
+
+  /** Where New tab opens. O(H + P). */
+  #newTabTarget(): NewTabTarget {
     const active = this.workspace.activeTab;
     const { pickedProject: picked, pickedHost } = this.#state;
     const projects = this.projects.getSnapshot().projects;
@@ -1686,16 +1772,11 @@ export class AppShell {
       place?.project === null
         ? undefined
         : projects.find((p) => p.id === place?.project && p.host === place.host);
-    if (project) return this.newTerminalIn(project);
+    if (project) return { kind: "project", project };
     if (place && place.project === null && place.host !== null) {
-      const host = this.hosts.getSnapshot().view.hosts.find((h) => h.id === place.host);
-      const spec = host ? specFor(host) : "the host was deleted";
-      if (typeof spec === "string") {
-        return this.#say({ ok: false, reason: `${host?.label ?? place.hostLabel}: ${spec}` });
-      }
-      return this.connect(spec);
+      return { kind: "host", hostId: place.host, hostLabel: place.hostLabel };
     }
-    return this.newLocalTerminal();
+    return { kind: "local" };
   }
 
   /** Connects to a saved host in a new tab, or says why it cannot. */
@@ -1841,7 +1922,7 @@ export class AppShell {
    * list read, O(P) for P projects, when the tab is in a project other than
    * Home.
    */
-  async newLocalTerminal(): Promise<Opened> {
+  async newLocalTerminal(shell?: string): Promise<Opened> {
     const activeProject = (): string => {
       const active = this.workspace.activeTab;
       return active?.host === null ? active.project : HOME_PROJECT;
@@ -1860,7 +1941,7 @@ export class AppShell {
       if (gone) project = HOME_PROJECT;
     }
     const placement: Placement = { host: null, project, kind: "terminal" };
-    return this.#opened(this.workspace.newTab(placement, { kind: "local", project }));
+    return this.#opened(this.workspace.newTab(placement, localSpec(project, shell)));
   }
 
   /**
@@ -1981,6 +2062,17 @@ function localOsOf(userAgent: string): LocalOs {
 function tabCount(count: number): string {
   return `${count} tab${count === 1 ? "" : "s"}`;
 }
+
+/** A shell of This computer in `project`'s folder; `shell` for this session only. */
+function localSpec(project: string, shell: string | undefined): SessionSpec {
+  return shell === undefined ? { kind: "local", project } : { kind: "local", project, shell };
+}
+
+/** Where New tab opens: a project, a host's tabs with no project, or This computer. */
+type NewTabTarget =
+  | { kind: "project"; project: ProjectView }
+  | { kind: "host"; hostId: string; hostLabel: string | undefined }
+  | { kind: "local" };
 
 export function specFor(host: HostView): SessionSpec | string {
   if (host.protocol === "telnet") {

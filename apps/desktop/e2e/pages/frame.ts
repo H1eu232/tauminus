@@ -159,6 +159,15 @@ export class FramePage {
   get newTabButton(): Locator {
     return this.page.getByRole("button", { name: "New tab" });
   }
+  /** The New tab launcher, open under the New tab button. */
+  get launcher(): Locator {
+    return this.page.getByRole("menu", { name: /^New tab on /u });
+  }
+  /** Opens a tab from New tab with the default shell, the row marked default. */
+  async newTab(): Promise<void> {
+    await this.newTabButton.click();
+    await this.launcher.getByRole("menuitem").filter({ hasText: "default" }).first().click();
+  }
   get panes(): Locator {
     return this.page.locator("section[data-pane-id]");
   }

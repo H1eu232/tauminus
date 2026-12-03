@@ -145,8 +145,8 @@ test("restores the open tabs and their splits after a reload", async ({ page }) 
 });
 
 test("numbers tabs of one name and keeps a renamed tab's name after a reload", async ({ page }) => {
-  await frame(page).newTabButton.click();
-  await frame(page).newTabButton.click();
+  await frame(page).newTab();
+  await frame(page).newTab();
   await expect(tabs(page)).toHaveCount(3);
   const [first] = await tabs(page).evaluateAll((all) =>
     all.map((t) => t.getAttribute("aria-label")),
@@ -189,8 +189,32 @@ test("reorders tabs by dragging, and keeps the order after a reload", async ({ p
   await expect(tabs(page).nth(0)).toHaveAccessibleName("second");
 });
 
+test("opens the launcher under New tab and starts the shell picked there", async ({ page }) => {
+  const button = frame(page).newTabButton;
+  await button.click();
+  const launcher = frame(page).launcher;
+  await expect(launcher).toBeVisible();
+  await expect(button).toHaveAttribute("aria-expanded", "true");
+  const below = await button.boundingBox();
+  const box = await launcher.boundingBox();
+  expect(box!.y).toBeGreaterThanOrEqual(below!.y + below!.height);
+  await expect(launcher.getByRole("group", { name: "Terminal" })).toBeVisible();
+  await expect(launcher.getByRole("menuitem", { name: "Coding agent" })).toHaveAttribute(
+    "aria-disabled",
+    "true",
+  );
+  await page.keyboard.press("Escape");
+  await expect(launcher).toBeHidden();
+  await expect(button).toBeFocused();
+
+  await button.click();
+  await launcher.getByRole("menuitem", { name: "zsh", exact: true }).click();
+  await expect(tabs(page)).toHaveCount(2);
+  await expect(screenOf(focusedPane(page))).toContainText("Started /bin/zsh");
+});
+
 test("asks before a middle click closes a tab, and Cancel keeps it", async ({ page }) => {
-  await frame(page).newTabButton.click();
+  await frame(page).newTab();
   await expect(tabs(page)).toHaveCount(2);
   await tabs(page).nth(0).click({ button: "middle" });
   const ask = frame(page).closeTabDialog;
@@ -212,7 +236,7 @@ test("asks before a middle click closes a tab, and Cancel keeps it", async ({ pa
 test("marks a hidden tab with new output by a named shape, until it is shown", async ({ page }) => {
   const first = tabs(page).first();
   await typeIn(page, "later built");
-  await frame(page).newTabButton.click();
+  await frame(page).newTab();
   await expect(tabs(page)).toHaveCount(2);
   const mark = first.getByRole("img", { name: "New output" });
   await expect(mark).toBeVisible();
@@ -228,7 +252,7 @@ test("marks a tab from a pane split after it opened", async ({ page }) => {
   await expect(panes(page)).toHaveCount(2);
   await expect(screenOf(focusedPane(page))).toContainText("$");
   await typeIn(page, "later done");
-  await frame(page).newTabButton.click();
+  await frame(page).newTab();
   await expect(tabs(page).first().getByRole("img", { name: "New output" })).toBeVisible();
 });
 
@@ -276,7 +300,7 @@ test("scrolls the strip sideways under a vertical wheel, and never the page", as
   await page.setViewportSize({ width: 700, height: 600 });
   for (let i = 0; i < 12; i += 1) {
     // oxlint-disable-next-line no-await-in-loop -- one tab after another
-    await frame(page).newTabButton.click();
+    await frame(page).newTab();
   }
   await expect(tabs(page)).toHaveCount(13);
   // The last tab opened is selected and in view.

@@ -29,7 +29,7 @@ const commands = vi.hoisted(() => ({
     .fn<typeof wireCommands.sessionClose>()
     .mockResolvedValue({ status: "ok", data: null }),
 }));
-const shells = vi.hoisted(() => [] as string[]);
+const shells = vi.hoisted(() => [] as [string, string | null][]);
 
 vi.mock("@tauri-apps/api/core", () => ({
   Channel: class {
@@ -44,8 +44,8 @@ vi.mock("./bindings.ts", () => ({
       replies.push([id, answer]);
       return Promise.resolve(true);
     },
-    sessionOpen: (project: string) => {
-      shells.push(project);
+    sessionOpen: (project: string, _size: unknown, shell: string | null) => {
+      shells.push([project, shell]);
       return Promise.resolve({ status: "ok", data: 1 });
     },
   },
@@ -309,6 +309,17 @@ describe("tauriSessions", () => {
     const size = { cols: 80, rows: 24 };
     await tauriSessions.open({ kind: "local", project: "api" }, size, events);
     await tauriSessions.open({ kind: "local", project: "home" }, size, events);
-    expect(shells).toEqual(["api", "home"]);
+    expect(shells).toEqual([
+      ["api", null],
+      ["home", null],
+    ]);
+  });
+
+  it("passes a shell picked for one session to the backend", async () => {
+    shells.length = 0;
+    const events = { onOutput: () => {}, onExit: () => {} };
+    const size = { cols: 80, rows: 24 };
+    await tauriSessions.open({ kind: "local", project: "api", shell: "/bin/zsh" }, size, events);
+    expect(shells).toEqual([["api", "/bin/zsh"]]);
   });
 });

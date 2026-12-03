@@ -121,6 +121,26 @@ pub trait PtyLauncher: Send + Sync + 'static {
     -> Result<TerminalStream, LaunchError>;
 }
 
+/// A shell This computer offers a new terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundShell {
+    /// Where it is, absolute.
+    pub path: String,
+    /// The name a user knows it by, such as `zsh` or `pwsh`.
+    pub name: String,
+    /// The shell a terminal starts when none is picked.
+    pub default: bool,
+    /// What it is started with, to start as the default shell does (a
+    /// login shell on Unix).
+    pub args: Vec<String>,
+}
+
+/// Finds the shells This computer has. Nothing is run to find them.
+pub trait ShellFinder: Send + Sync + 'static {
+    /// The default shell first, then the others, each once.
+    fn shells(&self) -> Vec<FoundShell>;
+}
+
 /// The view closed its end of the output stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("output sink closed")]

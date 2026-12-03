@@ -29,6 +29,7 @@ import {
   Folder as PhFolder,
   FolderPlus as PhFolderPlus,
   GearSix as PhGearSix,
+  Globe as PhGlobe,
   GlobeSimple as PhGlobeSimple,
   HardDrives as PhHardDrives,
   Info as PhInfo,
@@ -40,6 +41,7 @@ import {
   Plug as PhPlug,
   Plus as PhPlus,
   Power as PhPower,
+  Robot as PhRobot,
   ShareNetwork as PhShareNetwork,
   SidebarSimple as PhSidebarSimple,
   Stack as PhStack,
@@ -90,6 +92,10 @@ export const Settings = adapt(PhGearSix);
 export const Power = adapt(PhPower);
 export const StartScreen = adapt(PhLayout);
 export const TerminalMark = adapt(PhTerminal);
+/** A coding agent, as the launcher lists one. */
+export const AgentMark = adapt(PhRobot);
+/** A web page, as the launcher's Web preview. */
+export const WebPage = adapt(PhGlobe);
 export const CollapseAll = adapt(PhArrowsInLineVertical);
 export const ExpandAll = adapt(PhArrowsOutLineVertical);
 export const Reveal = adapt(PhCrosshair);

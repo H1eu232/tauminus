@@ -12,9 +12,11 @@ import { AppShell } from "@/app/shell.ts";
 import { fakeSessionsOver } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
+import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeVault, sharedFakeVault } from "@/ipc/fake-vault.ts";
-import type { ProjectView, SessionSpec } from "@/ipc/index.ts";
+import type { ProjectView, SessionSpec, SettingsClient } from "@/ipc/index.ts";
 
+import { NO_AGENTS, NO_PREVIEW } from "./Launcher.tsx";
 import { paneIds } from "./layout.ts";
 import { NO_RELAY } from "./TabActions.tsx";
 import { PROD_LABEL } from "./TabStrip.tsx";
@@ -32,7 +34,7 @@ interface Setup {
 }
 
 /** This computer with Home, and host web with project api; no tab open. */
-async function setup(): Promise<Setup> {
+async function setup(extra: { settings?: SettingsClient } = {}): Promise<Setup> {
   const hosts = fakeHosts();
   await hosts.saveHost({ label: "web", address: "web.test", tags: [] });
   // The fake signs in to vault.test with the shared vault.
@@ -67,6 +69,7 @@ async function setup(): Promise<Setup> {
     storage: localStorage,
     root: document.documentElement,
     clipboard: undefined,
+    ...extra,
   });
   shells.push(app);
   await app.hosts.load();
@@ -706,6 +709,7 @@ describe("TabStrip", () => {
     expect(page.getByText("No open terminals.").query()).toBeNull();
 
     await page.getByRole("button", { name: "New tab" }).click();
+    await page.getByRole("menuitem", { name: "Login shell", exact: true }).click();
     await expect.poll(() => app.workspace.activeTab?.id).toBeDefined();
     const again = app.workspace.activeTab!;
     expect(focusedOf(app, again.id).spec).toMatchObject({ kind: "host", label: "web" });
@@ -714,5 +718,198 @@ describe("TabStrip", () => {
     app.workspace.closeTab(again.id);
     await page.getByRole("button", { name: "Open terminal" }).click();
     expect(focusedOf(app, app.workspace.activeTab!.id).spec).toMatchObject({ kind: "host" });
+  });
+});
+
+const newTabButton = () => page.getByRole("button", { name: "New tab" });
+const launcher = () => document.querySelector<HTMLElement>('[role="menu"]');
+/** A launcher row's name: its label, without the reason or hint beside it. */
+const rowName = (row: Element | null) =>
+  row && document.getElementById(row.getAttribute("aria-labelledby") ?? "")?.textContent;
+const launcherRows = () => Array.from(launcher()?.querySelectorAll('[role="menuitem"]') ?? []);
+const focusedRow = () => rowName(document.activeElement);
+/** What a screen reader reads after a row's name. */
+const rowDescription = (row: Element) =>
+  (row.getAttribute("aria-describedby") ?? "")
+    .split(" ")
+    .map((id) => document.getElementById(id)?.textContent)
+    .join(" ");
+const launcherRow = (name: string) => launcherRows().find((r) => rowName(r) === name);
+async function openLauncher() {
+  await newTabButton().click();
+  await expect.poll(launcher).not.toBeNull();
+  return launcher()!;
+}
+
+describe("New tab launcher", () => {
+  it("opens under the button, closes on Escape and an outside press, and Escape gives focus back", async () => {
+    const { app, api } = await setup();
+    open(app, api, 1);
+    await show(app);
+    const menu = await openLauncher();
+    const button = newTabButton().element().getBoundingClientRect();
+    const box = menu.getBoundingClientRect();
+    expect(box.top).toBeGreaterThanOrEqual(button.bottom);
+    expect(box.top - button.bottom).toBeLessThan(8);
+    expect(box.left).toBeLessThan(button.right);
+    expect(menu.getAttribute("aria-label")).toBe("New tab on web");
+    // The head names the host and the folder, and describes the menu.
+    const head = document.getElementById(menu.getAttribute("aria-describedby") ?? "");
+    expect(head?.textContent).toBe("web/srv/api");
+    await expect.element(newTabButton()).toHaveAttribute("aria-expanded", "true");
+
+    await userEvent.keyboard("{Escape}");
+    await expect.poll(launcher).toBeNull();
+    await expect.element(newTabButton()).toHaveFocus();
+    await expect.element(newTabButton()).toHaveAttribute("aria-expanded", "false");
+
+    await openLauncher();
+    document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    await expect.poll(launcher).toBeNull();
+    // The button closes it again too.
+    await openLauncher();
+    await newTabButton().click();
+    await expect.poll(launcher).toBeNull();
+    expect(app.workspace.getSnapshot().tabs).toHaveLength(1);
+  });
+
+  it("moves over available and unavailable rows alike, and an unavailable row gives its reason", async () => {
+    const { app, home } = await setup();
+    open(app, home, 1);
+    await show(app);
+    await openLauncher();
+    expect(launcherRows().map(rowName)).toEqual([
+      "bash",
+      "zsh",
+      "fish",
+      "Coding agent",
+      "Web preview",
+      "Host settings",
+    ]);
+    await expect.poll(focusedRow).toBe("bash");
+    await userEvent.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}");
+    expect(focusedRow()).toBe("Coding agent");
+    const agent = document.activeElement!;
+    expect(agent.getAttribute("aria-disabled")).toBe("true");
+    expect(rowDescription(agent)).toBe(NO_AGENTS);
+    // Choosing it does nothing and keeps the launcher open.
+    await userEvent.keyboard("{Enter}");
+    expect(launcher()).not.toBeNull();
+    expect(app.workspace.getSnapshot().tabs).toHaveLength(1);
+    await userEvent.keyboard("{ArrowDown}");
+    expect(focusedRow()).toBe("Web preview");
+    expect(rowDescription(document.activeElement!)).toBe(NO_PREVIEW);
+    await userEvent.keyboard("{End}");
+    expect(focusedRow()).toBe("Host settings");
+    await userEvent.keyboard("{ArrowDown}");
+    expect(focusedRow()).toBe("bash");
+    await userEvent.keyboard("{ArrowUp}");
+    expect(focusedRow()).toBe("Host settings");
+    await userEvent.keyboard("{Home}");
+    expect(focusedRow()).toBe("bash");
+  });
+
+  it("opens the picked shell for the new tab only, in the project's folder", async () => {
+    const { app, home } = await setup();
+    open(app, home, 1);
+    await show(app);
+    await openLauncher();
+    await page.getByRole("menuitem", { name: "zsh", exact: true }).click();
+    await expect.poll(() => app.workspace.getSnapshot().tabs).toHaveLength(2);
+    await expect.poll(launcher).toBeNull();
+    const picked = app.workspace.activeTab!;
+    expect(app.tabPlace(picked)).toEqual({ host: null, project: "home" });
+    expect(focusedOf(app, picked.id).spec).toEqual({
+      kind: "local",
+      project: "home",
+      shell: "/bin/zsh",
+    });
+    await running(app, picked.id);
+
+    // The default row starts the default shell, as before: nothing picked.
+    await openLauncher();
+    await page.getByRole("menuitem", { name: "bash", exact: true }).click();
+    await expect.poll(() => app.workspace.getSnapshot().tabs).toHaveLength(3);
+    expect(focusedOf(app, app.workspace.activeTab!.id).spec).toEqual({
+      kind: "local",
+      project: "home",
+    });
+  });
+
+  it("marks the default shell with the word default, also on a saved host", async () => {
+    const { app, home, api } = await setup();
+    open(app, home, 1);
+    await show(app);
+    await openLauncher();
+    expect(launcherRow("bash")?.textContent).toContain("default");
+    expect(rowDescription(launcherRow("bash")!)).toBe("default");
+    expect(launcherRow("zsh")?.textContent).not.toContain("default");
+    expect(launcherRow("fish")?.textContent).not.toContain("default");
+    await userEvent.keyboard("{Escape}");
+
+    app.selectProject(api);
+    open(app, api, 1);
+    await openLauncher();
+    expect(launcherRows().map(rowName).slice(0, 1)).toEqual(["Login shell"]);
+    expect(launcherRow("Login shell")?.textContent).toContain("default");
+  });
+
+  it("has no Open file and no Open diff row", async () => {
+    const { app, home } = await setup();
+    open(app, home, 1);
+    await show(app);
+    const menu = await openLauncher();
+    const groups = Array.from(menu.querySelectorAll('[role="group"]')).map(
+      (g) => document.getElementById(g.getAttribute("aria-labelledby") ?? "")?.textContent,
+    );
+    expect(groups).toEqual(["Terminal", "Coding agents", "Preview & settings"]);
+    const text = menu.textContent ?? "";
+    expect(text).not.toMatch(/open file/iu);
+    expect(text).not.toMatch(/open diff/iu);
+    expect(
+      launcherRows()
+        .map(rowName)
+        .filter((n) => /file|diff/iu.test(n ?? "")),
+    ).toEqual([]);
+  });
+
+  it("disables the terminal rows with '<host> is deleted' when the host is gone", async () => {
+    const { app, home } = await setup();
+    open(app, home, 1);
+    const web = connect(app, "web");
+    await show(app);
+    const saved = app.hosts.getSnapshot().view.hosts.find((h) => h.label === "web")!;
+    await app.hosts.deleteHost(saved.id);
+    await expect
+      .poll(() => app.hosts.getSnapshot().view.hosts.some((h) => h.label === "web"))
+      .toBe(false);
+    app.showTab(web);
+    await openLauncher();
+    const login = launcherRow("Login shell")!;
+    expect(login.getAttribute("aria-disabled")).toBe("true");
+    expect(rowDescription(login)).toBe("web is deleted default");
+    if (!(login instanceof HTMLElement)) throw new Error("no row");
+    login.click();
+    expect(launcher()).not.toBeNull();
+    expect(app.workspace.getSnapshot().tabs).toHaveLength(2);
+    // The rows that do not reach the host keep their own reasons.
+    expect(rowDescription(launcherRow("Coding agent")!)).toBe(NO_AGENTS);
+  });
+
+  it("opens Settings on the Terminal group, scoped to the saved host or App for This computer", async () => {
+    const { app, home, api } = await setup({ settings: fakeSettings() });
+    open(app, api, 1);
+    await show(app);
+    await openLauncher();
+    expect(launcherRow("Host settings")?.textContent).toContain("web");
+    await page.getByRole("menuitem", { name: "Host settings", exact: true }).click();
+    expect(app.settings.controller.request).toEqual({ group: "terminal", host: api.host });
+    app.settings.controller.close();
+
+    app.selectProject(home);
+    open(app, home, 1);
+    await openLauncher();
+    await page.getByRole("menuitem", { name: "Host settings", exact: true }).click();
+    expect(app.settings.controller.request).toEqual({ group: "terminal" });
   });
 });
