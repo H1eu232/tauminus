@@ -783,6 +783,31 @@ pub(crate) async fn host_save(
     Ok(view(&inventory))
 }
 
+/// Copies an existing saved record without trusting settings from the view.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn host_duplicate(
+    hosts: State<'_, Hosts>,
+    gate: State<'_, crate::sync::Gate>,
+    id: String,
+) -> Result<HostsView, CommandError> {
+    let book = hosts.book()?;
+    let source = HostId::parse(&id).map_err(invalid)?;
+    let copy_id = book.new_host_id().map_err(invalid)?;
+    let before = book.snapshot().await;
+    let mut after = before.clone();
+    after.duplicate_host(&source, copy_id).map_err(invalid)?;
+    // A new id has no sync review note. Only copy configuration that has cleared review.
+    gate.check(&hosts, &source).await?;
+    if !book.replace_if(&before, after.clone()).await? {
+        return Err(CommandError::new(
+            ErrorCode::StoreFailed,
+            "Saved hosts changed while duplicating. Try again.",
+        ));
+    }
+    Ok(view(&after))
+}
+
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn host_delete(

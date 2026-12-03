@@ -11,7 +11,7 @@ import { AppShell } from "@/app/shell.ts";
 import { fakeSessionsOver } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { type FakeLayout, fakeLayout } from "@/ipc/fake-layout.ts";
-import { fakeProjects } from "@/ipc/fake-projects.ts";
+import { type FakeProjects, fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
 import type { HostView, ProjectView, ProjectsClient, SessionClient } from "@/ipc/index.ts";
@@ -30,6 +30,7 @@ afterEach(() => {
 interface Setup {
   app: AppShell;
   layout: FakeLayout;
+  projects: FakeProjects;
   api: ProjectView;
   web: HostView;
 }
@@ -41,6 +42,7 @@ interface Options {
   prod?: boolean;
   /** Replaces the projects list, such as with one that fails. */
   list?: ProjectsClient["list"];
+  remove?: ProjectsClient["remove"];
   /** Wraps the sessions, such as to count the closes. */
   sessions?: (client: SessionClient) => SessionClient;
   /** Saves alpha too, which sorts before web. */
@@ -71,7 +73,11 @@ async function setup(options: Options = {}): Promise<Setup> {
   const sessions = fakeSessionsOver(projects);
   const app = new AppShell({
     sessions: options.sessions ? options.sessions(sessions) : sessions,
-    projects: options.list ? { ...projects, list: options.list } : projects,
+    projects: {
+      ...projects,
+      ...(options.list && { list: options.list }),
+      ...(options.remove && { remove: options.remove }),
+    },
     hosts,
     layout,
     vault: fakeVault(),
@@ -86,7 +92,7 @@ async function setup(options: Options = {}): Promise<Setup> {
   await Promise.all([app.projects.load(), app.tree.load()]);
   const web = app.hosts.getSnapshot().view.hosts.find((host) => host.label === "web");
   if (!web) throw new Error("no host");
-  return { app, layout, api, web };
+  return { app, layout, projects, api, web };
 }
 
 async function show(app: AppShell, connected: HostView[] = []) {
@@ -298,6 +304,49 @@ describe("HostsPanel", () => {
     await page.getByRole("menuitem", { name: "Edit host" }).click();
     await expect.element(page.getByRole("textbox", { name: "Name" })).toHaveValue("web");
   });
+  it("removes a remote project without running commands on the host", async () => {
+    const { app, projects, api } = await setup();
+    const home = app.workspace.activeTab?.id;
+    expect(app.newTerminalIn(api).ok).toBe(true);
+    const remote = app.workspace.activeTab?.id;
+    if (!remote) throw new Error("no remote tab");
+    app.workspace.renameTab(remote, "build");
+    await show(app);
+
+    const before = projects.commandsRun();
+    await page.getByRole("button", { name: "More actions for api" }).click();
+    await page.getByRole("menuitem", { name: "Remove from workspace…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Remove api from the workspace?" });
+    await expect.element(dialog).toHaveAccessibleDescription("/srv/api on web is not deleted.");
+    await expect.element(dialog.getByRole("listitem")).toHaveTextContent("build");
+    await dialog.getByRole("button", { name: "Remove project" }).click();
+    await expect.element(item("api")).not.toBeInTheDocument();
+    expect(app.workspace.getSnapshot().tabs.map((tab) => tab.id)).toEqual([home]);
+    expect(projects.commandsRun()).toBe(before);
+    const { added } = await projects.add({ host: api.host, path: api.path });
+    expect(added.path).toBe(api.path);
+  });
+
+  it("preserves project tabs when removal fails", async () => {
+    const { app, api } = await setup({
+      remove: () => Promise.reject(new Error("Workspace could not be saved")),
+    });
+    expect(app.newTerminalIn(api).ok).toBe(true);
+    const before = app.workspace.getSnapshot().tabs;
+    await show(app);
+
+    await page.getByRole("button", { name: "More actions for api" }).click();
+    await page.getByRole("menuitem", { name: "Remove from workspace…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Remove api from the workspace?" });
+    await dialog.getByRole("button", { name: "Remove project" }).click();
+    await expect
+      .element(dialog.getByRole("alert"))
+      .toHaveTextContent("Workspace could not be saved");
+    expect(app.workspace.getSnapshot().tabs).toBe(before);
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect.poll(() => document.activeElement).toBe(item("api").element());
+  });
+
   it("says when the projects cannot be read, offers Retry and hides Add project", async () => {
     let fail = true;
     const projects = fakeProjects({ home: "/home/me" });

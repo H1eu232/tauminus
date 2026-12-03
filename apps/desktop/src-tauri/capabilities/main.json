@@ -73,6 +73,7 @@
     "allow-serial-ports",
     "allow-serial-open",
     "allow-host-save",
+    "allow-host-duplicate",
     "allow-host-delete",
     "allow-group-save",
     "allow-group-delete",

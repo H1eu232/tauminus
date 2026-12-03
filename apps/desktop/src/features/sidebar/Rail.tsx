@@ -19,6 +19,8 @@ import { type MenuEntry, Menu, useMenu } from "@/design/Menu.tsx";
 import { hostNodes, useTabRefs } from "@/features/hosts/host-nodes.ts";
 import { displayChord } from "@/features/keymap/keymap.ts";
 import { indexTree } from "@/features/hosts/host-tree.ts";
+import { ProjectRowMenu, RemoveProjectDialog } from "@/features/hosts/ProjectRowMenu.tsx";
+import { tabActions } from "@/features/workspace/TabActions.tsx";
 import { OsMark } from "@/features/hosts/HostTree.tsx";
 import type { ProjectView } from "@/ipc/index.ts";
 
@@ -50,11 +52,11 @@ export function Rail({ shell, toggleChord, searchChord }: RailProps) {
   const { mode } = useFrame();
   const hostsState = useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
   const projects = useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
-  const { activeTabId } = useSyncExternalStore(
+  const { activeTabId, tabs } = useSyncExternalStore(
     shell.workspace.subscribe,
     shell.workspace.getSnapshot,
   );
-  const { navSheet, pickedProject, pickedHost } = useSyncExternalStore(
+  const { maximized, navSheet, pickedProject, pickedHost } = useSyncExternalStore(
     shell.subscribe,
     shell.getState,
   );
@@ -92,6 +94,7 @@ export function Rail({ shell, toggleChord, searchChord }: RailProps) {
         ? pickedHost.id
         : undefined;
 
+  const [removing, setRemoving] = useState<{ project: ProjectView; host: string }>();
   const [fly, setFly] = useState<{ key: string; opener: HTMLElement } | null>(null);
   // The button whose flyout is open, read when it closes.
   const opener = useRef<HTMLElement | null>(null);
@@ -315,6 +318,28 @@ export function Rail({ shell, toggleChord, searchChord }: RailProps) {
             close(false);
             shell.showTab(tabId);
           }}
+          renderProjectMenu={(project, menu) => (
+            <ProjectRowMenu
+              key={project.id}
+              shell={shell}
+              project={project}
+              menu={menu}
+              onOpenTerminal={() => {
+                if (shell.newTerminalIn(project).ok) close(false);
+              }}
+              onRemove={() => {
+                close(true);
+                setRemoving({ project, host: flyHost.label });
+              }}
+            />
+          )}
+          renderTabMenu={(id, props, rename) => {
+            const tab = tabs.find((entry) => entry.id === id);
+            return (
+              tab && <Menu {...props} items={tabActions(shell, tab, id === maximized, rename)} />
+            );
+          }}
+          onRenameTab={(id, name) => shell.workspace.renameTab(id, name)}
           onPin={() => {
             close(false);
             // The rail goes away with the flyout's button: the tree's search takes the keyboard.
@@ -322,6 +347,15 @@ export function Rail({ shell, toggleChord, searchChord }: RailProps) {
           }}
           onClose={close}
           onFocusLost={focusFirst}
+        />
+      )}
+      {removing && (
+        <RemoveProjectDialog
+          shell={shell}
+          project={removing.project}
+          host={removing.host}
+          onClose={() => setRemoving(undefined)}
+          onRemoved={() => setRemoving(undefined)}
         />
       )}
     </nav>

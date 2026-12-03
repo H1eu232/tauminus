@@ -113,7 +113,7 @@ struct SessionControl {
     acked: Notify,
     closed: Notify,
     probe: Notify,
-    /// A recording listening to the output, if any.
+    /// A recording and an agent screen model listening to the output.
     tap: TapSlot,
     /// Bytes of output the session has shown.
     received: AtomicU64,
@@ -193,18 +193,50 @@ impl Recent {
     }
 }
 
-/// The tap, and whether the pump has ended: a tap put on after that would
+/// Who listens to a session's output. Each kind has one slot, so a
+/// recording and an agent pane's screen model hear the same session
+/// without knowing of each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapKind {
+    Recording,
+    /// The screen model of an agent pane (ADR 0037).
+    Agent,
+}
+
+/// The taps, and whether the pump has ended: a tap put on after that would
 /// never be ended, so none goes on.
 #[derive(Default)]
-struct TapSlot(Mutex<(Option<Arc<dyn OutputTap>>, bool)>);
+struct TapSlot(Mutex<Taps>);
+
+#[derive(Default)]
+struct Taps {
+    recording: Option<Arc<dyn OutputTap>>,
+    agent: Option<Arc<dyn OutputTap>>,
+    ended: bool,
+}
+
+impl Taps {
+    fn slot(&mut self, kind: TapKind) -> &mut Option<Arc<dyn OutputTap>> {
+        match kind {
+            TapKind::Recording => &mut self.recording,
+            TapKind::Agent => &mut self.agent,
+        }
+    }
+
+    /// Both taps, cloned so they are called outside the lock. O(1).
+    fn both(&self) -> [Option<Arc<dyn OutputTap>>; 2] {
+        [self.recording.clone(), self.agent.clone()]
+    }
+}
 
 impl std::fmt::Debug for TapSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if lock(&self.0).0.is_some() {
-            "TapSlot(on)"
-        } else {
-            "TapSlot(off)"
-        })
+        let taps = lock(&self.0);
+        f.debug_struct("TapSlot")
+            .field("recording", &taps.recording.is_some())
+            .field("agent", &taps.agent.is_some())
+            .field("ended", &taps.ended)
+            .finish()
     }
 }
 
@@ -374,12 +406,12 @@ impl SessionManager {
         tokio::spawn(async move {
             pump.run().await;
             // Taken out first: `end` may take a while to write its last lines.
-            let tap = {
-                let mut slot = lock(&ending.tap.0);
-                slot.1 = true;
-                slot.0.take()
+            let taps = {
+                let mut taps = lock(&ending.tap.0);
+                taps.ended = true;
+                [taps.recording.take(), taps.agent.take()]
             };
-            if let Some(tap) = tap {
+            for tap in taps.into_iter().flatten() {
                 tap.end();
             }
             lock(&registry).remove(&id);
@@ -455,10 +487,11 @@ impl SessionManager {
 
     pub async fn resize(&self, id: SessionId, size: TerminalSize) -> Result<(), SessionError> {
         self.send(id, TerminalInput::Resize(size)).await?;
-        if let Ok(control) = self.control(id)
-            && let Some(tap) = lock(&control.tap.0).0.clone()
-        {
-            tap.resize(size);
+        if let Ok(control) = self.control(id) {
+            let taps = lock(&control.tap.0).both();
+            for tap in taps.into_iter().flatten() {
+                tap.resize(size);
+            }
         }
         Ok(())
     }
@@ -471,20 +504,22 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Puts `tap` on the session's output, or takes it off with `None`,
-    /// returning the one it replaces; that one hears nothing more but is
-    /// not ended, which is the caller's to do.
+    /// Puts `tap` in the session's `kind` slot, or takes it off with
+    /// `None`, returning the one it replaces; that one hears nothing more
+    /// but is not ended, which is the caller's to do. The other slot is left
+    /// alone.
     pub fn set_tap(
         &self,
         id: SessionId,
+        kind: TapKind,
         tap: Option<Arc<dyn OutputTap>>,
     ) -> Result<Option<Arc<dyn OutputTap>>, SessionError> {
         let control = self.control(id)?;
-        let mut slot = lock(&control.tap.0);
-        if slot.1 {
+        let mut taps = lock(&control.tap.0);
+        if taps.ended {
             return Err(SessionError::NotFound(id));
         }
-        Ok(std::mem::replace(&mut slot.0, tap))
+        Ok(std::mem::replace(taps.slot(kind), tap))
     }
 
     /// Asks the stream to check its link; a dead one ends the session as
@@ -856,10 +891,11 @@ impl<S: OutputSink> Pump<S> {
         }
     }
 
-    /// What the view is about to get, for a recording.
+    /// What the view is about to get, for a recording and an agent pane's
+    /// screen model. O(1) under the lock; the taps run outside it.
     fn tap(&self, batch: &[u8]) {
-        let tap = lock(&self.control.tap.0).0.clone();
-        if let Some(tap) = tap {
+        let taps = lock(&self.control.tap.0).both();
+        for tap in taps.into_iter().flatten() {
             tap.output(batch);
         }
     }

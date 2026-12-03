@@ -18,9 +18,26 @@ import {
 } from "react";
 
 import { Button, IconButton } from "@/design/Button.tsx";
-import { Close, CollapseAll, ExpandAll, More, Plus, Reveal, Search } from "@/design/icons.tsx";
+import {
+  Close,
+  CollapseAll,
+  Copy,
+  ExpandAll,
+  FolderPlus,
+  More,
+  Plus,
+  Power,
+  Refresh,
+  RemoteMark,
+  Reveal,
+  Search,
+  Settings,
+  TerminalMark,
+  Trash,
+} from "@/design/icons.tsx";
 import { type MenuEntry, Menu, useMenu } from "@/design/Menu.tsx";
 import { paneIds } from "@/features/workspace/layout.ts";
+import { tabActions } from "@/features/workspace/TabActions.tsx";
 import { HOME_PROJECT } from "@/features/workspace/workspace.ts";
 import type {
   HostView,
@@ -34,10 +51,16 @@ import type { AppShell } from "@/app/shell.ts";
 import { CloudImportDialog } from "./CloudImportDialog.tsx";
 import { type Editing, EditorDialog } from "./HostEditor.tsx";
 import { THIS_COMPUTER, hostNodes, useTabRefs } from "./host-nodes.ts";
-import { type HostNode, indexTree, revealOf } from "./host-tree.ts";
+import type { HostNode } from "./host-tree.ts";
 import { HostTree } from "./HostTree.tsx";
 import { messageOf } from "./hosts-store.ts";
 import { ImportMenu } from "./ImportMenu.tsx";
+import {
+  NEEDS_HOST_LINK,
+  NEEDS_PROJECT_DIALOG,
+  ProjectRowMenu,
+  RemoveProjectDialog,
+} from "./ProjectRowMenu.tsx";
 import { searchHosts } from "./search.ts";
 
 export { THIS_COMPUTER };
@@ -86,13 +109,14 @@ export function HostsPanel({
     shell.workspace.getSnapshot,
   );
   // Picking a project with no tab changes the shell's state, not the workspace's.
-  const { pickedProject, addingHost, treeFocus } = useSyncExternalStore(
+  const { maximized, pickedProject, addingHost, treeFocus } = useSyncExternalStore(
     shell.subscribe,
     shell.getState,
   );
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState<Editing | undefined>();
   const [cloud, setCloud] = useState(false);
+  const [removing, setRemoving] = useState<{ project: ProjectView; host: string }>();
   const deferred = useDeferredValue(query);
   // Clearing the search shows every host at once, so a reveal finds its row.
   const deferredQuery = query.trim() ? deferred : "";
@@ -168,16 +192,64 @@ export function HostsPanel({
     if (shell.newTerminalIn(project).ok) onDone();
   };
 
-  const hostMenu = (host: HostNode): MenuEntry[] => {
+  const hostMenuEntries = (host: HostNode): MenuEntry[] => {
     const view = host.saved;
-    if (!view) {
-      return home ? [{ label: "New terminal", icon: <Plus />, run: () => newTerminal(home) }] : [];
-    }
-    const entries: MenuEntry[] = [{ label: "Connect", run: () => onConnect(view) }];
+    const openSettings = () =>
+      shell.settings.controller.open({
+        group: "terminal",
+        ...(view && { host: view.id }),
+      });
+    const settings = {
+      label: view ? "Host settings" : "Settings for This computer",
+      icon: <Settings />,
+      ...(shell.settings.client ? { run: openSettings } : { reason: "Settings are unavailable" }),
+    };
+    const entries: MenuEntry[] = [
+      { label: "Add project…", icon: <FolderPlus />, reason: NEEDS_PROJECT_DIALOG },
+      {
+        label: "New terminal",
+        icon: <TerminalMark />,
+        ...(view
+          ? { reason: NEEDS_HOST_LINK }
+          : { run: () => (home ? newTerminal(home) : void shell.newLocalTerminal()) }),
+      },
+      "sep",
+    ];
+    if (!view) return [...entries, settings];
+
+    const user = view.target?.destination.user || view.settings.user;
+    const address = user ? `${user}@${view.address}` : view.address;
+    entries.push(
+      { label: "Reconnect", icon: <RemoteMark />, reason: NEEDS_HOST_LINK },
+      { label: "Rescan sessions", icon: <Refresh />, reason: NEEDS_HOST_LINK },
+      { label: "Copy address", icon: <Copy />, run: () => shell.copyText(address) },
+      "sep",
+      settings,
+      {
+        label: "Duplicate host",
+        icon: <Copy />,
+        run: () => {
+          void store
+            .duplicateHost(view.id)
+            .catch((error: unknown) =>
+              store.notify(`Could not duplicate ${view.label}: ${messageOf(error)}`),
+            );
+        },
+      },
+      { label: "Disable host", icon: <Power />, reason: "Available with host management" },
+      {
+        label: "Delete host…",
+        icon: <Trash />,
+        danger: true,
+        reason: "Available with the delete host dialog",
+      },
+      "sep",
+      { label: "Connect", run: () => onConnect(view) },
+    );
     if (onFiles && view.protocol !== "telnet") {
       entries.push({ label: "Files", run: () => onFiles(view) });
     }
-    entries.push("sep", {
+    entries.push({
       label: "Edit host",
       run: () => setEditing({ kind: "host", host: view }),
     });
@@ -194,16 +266,7 @@ export function HostsPanel({
     {
       label: "Reveal active tab",
       icon: <Reveal />,
-      ...(active
-        ? {
-            // A search would hide the tab's host, so a reveal clears it first.
-            run: () => {
-              setQuery("");
-              const { host, project } = revealOf(indexTree(projects.projects, tabRefs), active);
-              shell.tree.reveal(host, project, active.id);
-            },
-          }
-        : { reason: NO_OPEN_TAB }),
+      ...(active ? { run: () => shell.revealTab(active.id) } : { reason: NO_OPEN_TAB }),
     },
   ];
 
@@ -349,8 +412,28 @@ export function HostsPanel({
           onDone();
         }}
         onNewTerminal={newTerminal}
+        onRevealStart={() => setQuery("")}
         onRevealMissed={() => store.notify(NO_TAB_ROW)}
-        hostMenu={hostMenu}
+        renderHostMenu={(host, props) => <Menu {...props} items={hostMenuEntries(host)} />}
+        renderProjectMenu={(project, host, props) => (
+          <ProjectRowMenu
+            key={project.id}
+            shell={shell}
+            project={project}
+            menu={props}
+            onOpenTerminal={() => newTerminal(project)}
+            onRemove={() => setRemoving({ project, host: host.label })}
+          />
+        )}
+        renderTabMenu={(id, props, rename) => {
+          const tab = tabs.find((entry) => entry.id === id);
+          return (
+            tab && <Menu {...props} items={tabActions(shell, tab, id === maximized, rename)} />
+          );
+        }}
+        onRenameTab={(id, name, unchanged) => {
+          if (!unchanged) shell.workspace.renameTab(id, name);
+        }}
       />
       {empty && !query.trim() && (
         <div className="px-1.5 pb-2">
@@ -395,6 +478,20 @@ export function HostsPanel({
           )}
         </div>
       </div>
+      {removing && (
+        <RemoveProjectDialog
+          shell={shell}
+          project={removing.project}
+          host={removing.host}
+          onClose={() => setRemoving(undefined)}
+          onRemoved={() => {
+            setRemoving(undefined);
+            requestAnimationFrame(() =>
+              aside.current?.querySelector<HTMLElement>('[role="treeitem"][tabindex="0"]')?.focus(),
+            );
+          }}
+        />
+      )}
       {cloud && <CloudImportDialog store={store} onClose={() => setCloud(false)} />}
       {editing && (
         <EditorDialog

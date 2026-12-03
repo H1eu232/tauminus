@@ -16,6 +16,7 @@ path = [
   "LICENSE",
   ".github/**/*.md",
   "crates/tauminus-ssh/tests/fixtures/**",
+  "crates/tauminus-agents/tests/fixtures/**",
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Tauminus contributors"

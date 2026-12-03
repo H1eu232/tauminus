@@ -62,7 +62,9 @@ pub use preview::{
 };
 pub use projects::{AddedProject, GitInfo, ProjectEntry, Projects, ProjectsError};
 pub use serial::SerialSessions;
-pub use session::{RECENT_OUTPUT, SessionConfig, SessionError, SessionManager, SessionSlot};
+pub use session::{
+    RECENT_OUTPUT, SessionConfig, SessionError, SessionManager, SessionSlot, TapKind,
+};
 pub use snippets::{Skipped, SnippetBook, SnippetBookError, startup_text};
 pub use ssh::{SshOpenError, SshSessions};
 pub use sync::{SyncRunError, SyncService, SyncServiceError, Syncer};

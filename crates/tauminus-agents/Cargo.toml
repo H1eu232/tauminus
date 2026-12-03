@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 Tauminus contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "tauminus-agents"
+description = "Tauminus agent adapter: the headless screen model and screen rules of agent panes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+regex-automata.workspace = true
+serde.workspace = true
+tauminus-app.workspace = true
+tauminus-domain.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+toml.workspace = true
+tracing.workspace = true
+unicode-width.workspace = true
+vte.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
+
+[lints]
+workspace = true

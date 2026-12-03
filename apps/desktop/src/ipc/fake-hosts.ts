@@ -156,6 +156,28 @@ export function fakeHosts(): HostsClient {
       saveHost(input);
       return view();
     },
+    duplicateHost: async (sourceId) => {
+      const host = hosts.find((h) => h.id === sourceId);
+      if (!host) throw new Error("the saved host was deleted");
+      const labels = new Set(hosts.map((h) => h.label));
+      let label: string;
+      let number = 2;
+      do {
+        const suffix = ` (${number++})`;
+        label = `${Array.from(host.label)
+          .slice(0, 128 - suffix.length)
+          .join("")}${suffix}`;
+      } while (labels.has(label));
+      saveHost({
+        ...host,
+        id: id(),
+        label,
+        forwards: structuredClone(host.forwards).map((rule) =>
+          Object.assign(rule, { autoStart: false }),
+        ),
+      });
+      return view();
+    },
     deleteHost: async (hostId) => {
       hosts = hosts.filter((h) => h.id !== hostId);
       return view();

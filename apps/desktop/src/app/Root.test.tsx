@@ -160,10 +160,17 @@ describe("Root", () => {
     await expect.element(view.getByRole("dialog", { name: "Command palette" })).toBeVisible();
     await expect.element(view.getByText("Host tools", { exact: true })).toBeVisible();
     await expect.element(view.getByRole("option", { name: /Open the vault/u })).toBeVisible();
-    // A command that cannot run shows its reason and is skipped.
     const sync = view.getByRole("option", { name: /Sync hosts and snippets/u });
     await expect.element(sync).toBeVisible();
-    expect(sync.element().textContent).toContain("not available in this window");
+    await expect.element(sync).toHaveAttribute("aria-disabled", "true");
+    await expect
+      .element(sync.getByText("Sync is not available in this window", { exact: true }))
+      .toBeVisible();
+    await view.getByRole("combobox", { name: "Search commands" }).fill("Sync hosts and snippets");
+    await userEvent.keyboard("{Enter}");
+    await expect
+      .element(view.getByRole("status"))
+      .toHaveTextContent("Sync is not available in this window");
   });
 
   it("opens the tree as a sheet over the rail of a narrow window from hosts.toggle, and saves no choice", async () => {

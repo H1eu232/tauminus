@@ -47,6 +47,7 @@ export type {
 export interface HostsClient {
   list(): Promise<HostsView>;
   saveHost(host: HostInput): Promise<HostsView>;
+  duplicateHost(id: string): Promise<HostsView>;
   deleteHost(id: string): Promise<HostsView>;
   saveGroup(group: GroupInput): Promise<HostsView>;
   deleteGroup(id: string): Promise<HostsView>;
@@ -87,6 +88,7 @@ async function unwrap<T>(result: Result<T>): Promise<T> {
 export const tauriHosts: HostsClient = {
   list: () => unwrap(commands.hostsList()),
   saveHost: (host) => unwrap(commands.hostSave(host)),
+  duplicateHost: (id) => unwrap(commands.hostDuplicate(id)),
   deleteHost: (id) => unwrap(commands.hostDelete(id)),
   saveGroup: (group) => unwrap(commands.groupSave(group)),
   deleteGroup: (id) => unwrap(commands.groupDelete(id)),

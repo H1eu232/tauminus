@@ -114,6 +114,22 @@ describe("buildKeymap", () => {
     expect(keymap.chords("pane.close")).toEqual([]);
   });
 
+  it.each(["mac", "other"] as const)("keeps terminal control keys reserved on %s", (platform) => {
+    const chords = ["ctrl+c", "ctrl+l", "ctrl+r"];
+    const { keymap, problems } = buildKeymap(defaultBindings(platform), { "tab.close": chords });
+    expect(keymap.chords("tab.close")).toEqual([]);
+    expect(problems).toEqual(
+      chords.map((binding) => ({
+        action: "tab.close",
+        binding,
+        reason: "passed to the terminal",
+      })),
+    );
+    for (const key of ["c", "l", "r"]) {
+      expect(keymap.match(event(`Key${key.toUpperCase()}`, key, { ctrl: true }))).toBeUndefined();
+    }
+  });
+
   it("reports invalid overrides and keeps the rest working", () => {
     const { keymap, problems } = buildKeymap(defaultBindings("other"), {
       "tab.new": ["ctrl+banana"],
@@ -173,6 +189,17 @@ describe("platform helpers", () => {
       detectPlatform("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15"),
     ).toBe("mac");
     expect(detectPlatform("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15")).toBe("other");
+  });
+
+  it.each([
+    ["comma", "Ctrl+,", "⌘,"],
+    ["period", "Ctrl+.", "⌘."],
+    ["slash", "Ctrl+/", "⌘/"],
+    ["minus", "Ctrl+-", "⌘-"],
+    ["equal", "Ctrl+=", "⌘="],
+  ])("displays the %s key as punctuation on both platforms", (key, other, mac) => {
+    expect(displayChord(`ctrl+${key}`, "other")).toBe(other);
+    expect(displayChord(`meta+${key}`, "mac")).toBe(mac);
   });
 
   it("formats chords for each platform", () => {

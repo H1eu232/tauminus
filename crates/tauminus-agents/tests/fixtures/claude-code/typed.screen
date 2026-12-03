@@ -1,0 +1,53 @@
+offset: 6626
+title: ✳ Claude Code
+
+
+ ▐▛███▛█   Claude Code v2.1.334
+▝▜██████▀  Haiku 5.5 · Claude Team
+ ▝▝   ▝▝   /srv/agent-screens/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/xxx/work-claude
+
+  Updated: 53 features, 158 fixes, 57 other changes
+  code.claude.com/docs/en/changelog for details
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                                                                                                                                                                                    ◐ medium · /effort
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Run exactly this shell command with your Bash tool and nothing else: touch probe.txt
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ Not loaded: your /ship. Rename it or set CLAUDE_CODE_DISABLE_SHIP=1, then restart. The variable turns off the built-in /ship and /steward. To turn off only the built-in /ship, set "ship-local":
+  "off" under "skillOverrides" in a settings file, then restart
+  ⏸ manual mode on

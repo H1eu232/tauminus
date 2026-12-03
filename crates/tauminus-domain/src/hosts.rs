@@ -8,7 +8,7 @@
 //! groups fill in what it leaves open. The nearest value wins, as in an
 //! `ssh_config` where the more specific block comes first.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -563,6 +563,43 @@ impl Inventory {
         }
         self.hosts.insert(host.id.clone(), host);
         Ok(())
+    }
+
+    /// Copies saved configuration under a new id without copying an import identity.
+    pub fn duplicate_host(&mut self, source: &HostId, id: HostId) -> Result<(), HostsError> {
+        let mut copy = self
+            .host(source)
+            .ok_or_else(|| HostsError::NoSuchHost(source.clone()))?
+            .clone();
+        let labels: HashSet<_> = self
+            .hosts
+            .values()
+            .map(|host| host.label.as_str())
+            .collect();
+        for number in 2.. {
+            let suffix = format!(" ({number})");
+            let base: String = copy
+                .label
+                .as_str()
+                .chars()
+                .take(MAX_LABEL - suffix.len())
+                .collect();
+            let name = format!("{base}{suffix}");
+            if !labels.contains(name.as_str()) {
+                copy.label = Label::parse(&name)?;
+                break;
+            }
+        }
+        copy.id = id;
+        copy.origin = None;
+        // Startup snippets can change on another device and need review under the original id.
+        copy.startup.clear();
+        // A duplicated rule would otherwise try to bind the original's port at sign-in.
+        for forward in &mut copy.forwards {
+            forward.auto_start = false;
+            forward.project = None;
+        }
+        self.put_host(copy)
     }
 
     pub fn remove_host(&mut self, id: &HostId) -> Result<Host, HostsError> {

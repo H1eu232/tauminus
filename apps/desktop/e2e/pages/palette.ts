@@ -12,7 +12,7 @@ export class PalettePage {
   }
 
   get input(): Locator {
-    return this.page.getByPlaceholder("Type a command");
+    return this.page.getByRole("combobox", { name: /^(Search commands|Find a project or tab)$/u });
   }
 
   /** Every command the palette lists, one option each. */

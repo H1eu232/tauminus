@@ -24,7 +24,7 @@ use thiserror::Error;
 use tracing::warn;
 
 use crate::ports::OutputTap;
-use crate::session::{SessionError, SessionManager};
+use crate::session::{SessionError, SessionManager, TapKind};
 use crate::vault::{Vault, VaultError};
 
 /// The most a recording holds, as written (escapes and all): what the
@@ -203,7 +203,10 @@ impl Recordings {
         }
         let recorder = Arc::clone(&self.active()[&session]);
         let tap = Arc::clone(&recorder) as Arc<dyn OutputTap>;
-        if let Err(error) = self.sessions.set_tap(session, Some(tap)) {
+        if let Err(error) = self
+            .sessions
+            .set_tap(session, TapKind::Recording, Some(tap))
+        {
             lock(&self.active).remove(&session);
             recorder.end();
             return Err(error.into());
@@ -222,7 +225,7 @@ impl Recordings {
     pub fn stop(&self, session: SessionId) -> Option<RecordingMeta> {
         let recorder = self.active().remove(&session)?;
         // The session may be gone already; its tap ended with it.
-        let _ = self.sessions.set_tap(session, None);
+        let _ = self.sessions.set_tap(session, TapKind::Recording, None);
         recorder.end();
         Some(recorder.meta())
     }

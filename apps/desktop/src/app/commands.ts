@@ -10,7 +10,12 @@ import type { LegacyDialog } from "./legacy-bridge.ts";
 import type { AppShell } from "./shell.ts";
 
 /** Where the palette lists a command. Legacy dialogs sit under "Host tools" until M9-12. */
-export type CommandGroup = "App" | "Tabs" | "Panes" | "Terminal" | "Hosts" | "Host tools";
+export type CommandGroup =
+  | "Navigate"
+  | "Terminal & agents"
+  | "Project & sessions"
+  | "Host tools"
+  | "Settings";
 
 export interface Command {
   /** A keymap action id, or a dotted id for a command no key is bound to. */
@@ -18,6 +23,7 @@ export interface Command {
   label: string;
   /** Words the palette matches besides the label. */
   keywords: readonly string[];
+  target?: string;
   group: CommandGroup;
   /** `undefined` when the command can run, else why it cannot. Read again on every run. */
   available?: () => string | undefined;
@@ -70,12 +76,18 @@ export class CommandRegistry {
   run(id: string): CommandResult {
     const command = this.#commands.get(id);
     if (!command) return { status: "unknown" };
-    const reason = command.available?.();
-    if (reason !== undefined) return { status: "unavailable", reason };
-    const done = command.run();
-    if (done) done.catch((error: unknown) => console.warn(`command ${id} failed`, error));
-    return { status: "ran" };
+    return runCommand(command);
   }
+}
+
+/** Contextual palette entries use the same execution check as registered commands. */
+export function runCommand(command: Command, beforeRun?: () => void): CommandResult {
+  const reason = command.available?.();
+  if (reason !== undefined) return { status: "unavailable", reason };
+  beforeRun?.();
+  const done = command.run();
+  if (done) done.catch((error: unknown) => console.warn(`command ${command.id} failed`, error));
+  return { status: "ran" };
 }
 
 /** The palette's import commands, and the source each reads. */
@@ -103,12 +115,13 @@ const missing = (have: unknown, what: string) =>
 export function registerCommands(shell: AppShell): void {
   const { commands: registry, workspace: w, legacy } = shell;
   const add = (
-    id: Action | "app.startScreen" | "app.quit",
+    id: Action | "app.startScreen" | "app.quit" | "hosts.add" | "palette.projects",
     label: string,
     group: CommandGroup,
     keywords: readonly string[],
     run: Command["run"],
     available?: Command["available"],
+    target?: string,
   ) =>
     registry.register({
       id,
@@ -117,6 +130,7 @@ export function registerCommands(shell: AppShell): void {
       keywords,
       run,
       ...(available ? { available } : {}),
+      ...(target ? { target } : {}),
     });
   const needTab = () => (w.activeTab ? undefined : NO_TAB);
   const needTerminal = () => (shell.activeController() ? undefined : NO_TERMINAL);
@@ -128,20 +142,27 @@ export function registerCommands(shell: AppShell): void {
       shell.focusActivePane();
     };
 
-  add("palette.open", "Show all commands", "App", ["search", "find"], () =>
+  add("palette.open", "Show all commands", "Navigate", ["search", "find"], () =>
     shell.setPaletteOpen(true),
+  );
+  add(
+    "palette.projects",
+    "Find a project or tab",
+    "Navigate",
+    ["switch project", "switch tab"],
+    () => shell.setPaletteOpen(true, "projects"),
   );
   add(
     "hosts.toggle",
     "Switch the sidebar between tree and rail",
-    "Hosts",
+    "Navigate",
     ["sidebar", "panel", "collapse", "expand", "hosts"],
     () => shell.toggleSidebar(),
   );
   add(
     "app.startScreen",
     "Open start screen",
-    "App",
+    "Navigate",
     ["start", "home", "restore"],
     () => {},
     () => "The Start screen arrives with M2-15",
@@ -149,15 +170,16 @@ export function registerCommands(shell: AppShell): void {
   add(
     "app.settings",
     "Settings",
-    "App",
+    "Settings",
     ["preferences", "options", "theme", "appearance"],
     () => shell.settings.open(),
     () => (shell.settings.available ? undefined : "Settings are not available in this window"),
+    "App",
   );
   add(
     "app.quit",
     "Quit Tauminus",
-    "App",
+    "Navigate",
     ["exit", "close"],
     () => {},
     () => "Quit needs the window lifecycle commands, which this build does not have yet",
@@ -166,14 +188,18 @@ export function registerCommands(shell: AppShell): void {
   add(
     "tab.new",
     "New local terminal",
-    "Tabs",
-    ["tab", "terminal", "shell", "local"],
-    refocus(() => void shell.newLocalTerminal()),
+    "Terminal & agents",
+    ["tab", "terminal", "shell", "local", "new tab"],
+    async () => {
+      await shell.newLocalTerminal();
+    },
+    undefined,
+    "This computer",
   );
   add(
     "tab.close",
     "Close tab",
-    "Tabs",
+    "Project & sessions",
     [],
     // Asks first when that ends what runs in the tab; the answer refocuses.
     () => {
@@ -185,7 +211,7 @@ export function registerCommands(shell: AppShell): void {
   add(
     "tab.next",
     "Next tab",
-    "Tabs",
+    "Project & sessions",
     [],
     refocus(() => w.cycleTab(1)),
     needTab,
@@ -193,7 +219,7 @@ export function registerCommands(shell: AppShell): void {
   add(
     "tab.previous",
     "Previous tab",
-    "Tabs",
+    "Project & sessions",
     [],
     refocus(() => w.cycleTab(-1)),
     needTab,
@@ -201,7 +227,7 @@ export function registerCommands(shell: AppShell): void {
   add(
     "tab.moveLeft",
     "Move tab left",
-    "Tabs",
+    "Project & sessions",
     ["reorder"],
     refocus(() => w.moveActiveTab(-1)),
     needTab,
@@ -209,7 +235,7 @@ export function registerCommands(shell: AppShell): void {
   add(
     "tab.moveRight",
     "Move tab right",
-    "Tabs",
+    "Project & sessions",
     ["reorder"],
     refocus(() => w.moveActiveTab(1)),
     needTab,
@@ -224,7 +250,7 @@ export function registerCommands(shell: AppShell): void {
   add(
     "pane.splitRight",
     "Split pane right",
-    "Panes",
+    "Project & sessions",
     ["vertical"],
     refocus(() => void shell.splitPane("row")),
     noSplit,
@@ -232,15 +258,28 @@ export function registerCommands(shell: AppShell): void {
   add(
     "pane.splitDown",
     "Split pane down",
-    "Panes",
+    "Project & sessions",
     ["horizontal"],
     refocus(() => void shell.splitPane("column")),
     noSplit,
   );
+  registry.register({
+    id: "pane.maximize" satisfies Action,
+    get label() {
+      const tab = w.activeTab;
+      return tab && shell.getState().maximized === tab.id ? "Restore panes" : "Maximise pane";
+    },
+    group: "Project & sessions",
+    keywords: ["full screen", "restore panes", "maximize", "maximise pane"],
+    run: () => shell.toggleMaximize(),
+    available: () =>
+      needTab() ??
+      (w.activeTab?.root.kind === "split" ? undefined : "Split the tab into panes first"),
+  });
   add(
     "pane.close",
     "Close pane",
-    "Panes",
+    "Project & sessions",
     [],
     // Asks first when that ends what runs in the pane; the answer refocuses.
     () => shell.requestClosePane(),
@@ -252,13 +291,13 @@ export function registerCommands(shell: AppShell): void {
     ["pane.focusUp", "Focus pane above", "up"],
     ["pane.focusDown", "Focus pane below", "down"],
   ] as const) {
-    add(id, label, "Panes", ["move"], () => w.focusNeighbor(side), needTab);
+    add(id, label, "Project & sessions", ["move"], () => w.focusNeighbor(side), needTab);
   }
 
   add(
     "terminal.copy",
     "Copy selection",
-    "Terminal",
+    "Terminal & agents",
     ["clipboard"],
     () => shell.copySelection(),
     needTerminal,
@@ -266,7 +305,7 @@ export function registerCommands(shell: AppShell): void {
   add(
     "terminal.paste",
     "Paste",
-    "Terminal",
+    "Terminal & agents",
     ["clipboard"],
     () => shell.pasteClipboard(),
     needTerminal,
@@ -274,7 +313,7 @@ export function registerCommands(shell: AppShell): void {
   add(
     "terminal.clear",
     "Clear scrollback",
-    "Terminal",
+    "Terminal & agents",
     ["reset"],
     () => shell.activeController()?.terminal.clear(),
     needTerminal,
@@ -282,7 +321,7 @@ export function registerCommands(shell: AppShell): void {
   add(
     "terminal.fillPassword",
     "Type this host's password at its prompt",
-    "Terminal",
+    "Terminal & agents",
     ["secret", "login"],
     () => shell.fillPassword(),
     needTerminal,
@@ -290,7 +329,7 @@ export function registerCommands(shell: AppShell): void {
   add(
     "terminal.complete",
     "Complete the command being typed",
-    "Terminal",
+    "Terminal & agents",
     ["suggest", "autocomplete"],
     () => void shell.activeController()?.complete(),
     needTerminal,
@@ -298,7 +337,7 @@ export function registerCommands(shell: AppShell): void {
   add(
     "broadcast.toggle",
     "Broadcast input: add or remove this pane",
-    "Terminal",
+    "Terminal & agents",
     ["type together"],
     refocus(() => {
       const pane = w.activeTab?.focused;
@@ -309,7 +348,7 @@ export function registerCommands(shell: AppShell): void {
   add(
     "broadcast.tab",
     "Broadcast input to every pane in this tab",
-    "Terminal",
+    "Terminal & agents",
     ["type together"],
     refocus(() => {
       const tab = w.activeTab;
@@ -320,14 +359,14 @@ export function registerCommands(shell: AppShell): void {
   add(
     "broadcast.off",
     "Stop broadcasting input",
-    "Terminal",
+    "Terminal & agents",
     ["type together"],
     refocus(() => shell.broadcast.clear()),
   );
   add(
     "recording.toggle",
     "Record this pane, or stop recording it",
-    "Terminal",
+    "Terminal & agents",
     ["capture"],
     () => shell.toggleRecording(),
     () => missing(shell.recordings, "Recording") ?? needTerminal(),
@@ -345,7 +384,7 @@ export function registerCommands(shell: AppShell): void {
   add(
     "tmux.newWindow",
     "New tmux window",
-    "Terminal",
+    "Terminal & agents",
     [],
     tmuxCall((client, control) => client.newWindow(control)),
     noTmux,
@@ -353,7 +392,7 @@ export function registerCommands(shell: AppShell): void {
   add(
     "tmux.detach",
     "Detach from tmux, leaving its windows running",
-    "Terminal",
+    "Terminal & agents",
     [],
     tmuxCall((client, control) => client.detach(control)),
     noTmux,
@@ -367,7 +406,7 @@ export function registerCommands(shell: AppShell): void {
     ["hosts.importSecureCrt", "Import hosts from SecureCRT"],
     ["hosts.importCsv", "Import hosts from a CSV file"],
   ] as const) {
-    add(id, label, "Hosts", ["import", "migrate"], () => {
+    add(id, label, "Host tools", ["import", "migrate"], () => {
       shell.showTree();
       const kind = IMPORTS[id];
       const done = kind === undefined ? shell.hosts.importConfig() : shell.hosts.importFrom(kind);
@@ -386,6 +425,13 @@ export function registerCommands(shell: AppShell): void {
     which: LegacyDialog,
     available?: Command["available"],
   ) => add(id, label, "Host tools", keywords, () => legacy.open(which), available);
+  add(
+    "hosts.add",
+    "Add host",
+    "Host tools",
+    ["new host", "connect", "ssh", "server", "remote"],
+    () => shell.addHost(),
+  );
   dialog("ssh.connect", "Connect to SSH host", ["ssh", "remote"], "connect");
   dialog("vault.open", "Open the vault", ["keys", "passwords", "identities"], "vault");
   add("vault.lock", "Lock the vault", "Host tools", ["keys", "passwords"], () => {
@@ -437,7 +483,7 @@ export function registerCommands(shell: AppShell): void {
   add(
     "updates.check",
     "Check for updates",
-    "App",
+    "Settings",
     ["version", "upgrade"],
     () => void shell.updates?.check(),
     () => missing(shell.updates, "Updates"),
@@ -445,7 +491,7 @@ export function registerCommands(shell: AppShell): void {
   add(
     "updates.auto",
     "Check for updates at start: turn on or off",
-    "App",
+    "Settings",
     ["version", "upgrade"],
     () => {
       const updates = shell.updates;

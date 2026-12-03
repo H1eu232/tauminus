@@ -1,0 +1,73 @@
+# SPDX-FileCopyrightText: 2026 Tauminus contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Screen rules for Codex, written against codex-cli 0.173.0 at 200 x 50. The
+# screens they were checked on are in tests/fixtures/codex. Patterns run in
+# multi-line mode.
+
+format = 1
+agent = "codex"
+version = 1
+
+# The command approval dialog: the question, the choices, the footer.
+# The same text quoted in the transcript has the composer (its prompt line
+# over the model and folder line) or the shortcuts hint below it. The
+# dialog's own first choice also starts with the prompt sign, but the line
+# under it holds no " · ".
+[[rule]]
+name = "command-approval"
+region = "rows"
+rows = 16
+pattern = '^ *Would you like to [^\n]*\?(?:\n.*){1,12}\n *Press enter to confirm or esc to cancel'
+unless = ['\? for shortcuts', '^› [^\n]*\n  [^\n]* · ']
+priority = 30
+activity = "needs-input"
+kind = "permission"
+
+# The title says an action is required but the dialog is not on the rows
+# read, so the kind is unknown. Below the dialog rule so the two never tie.
+# Codex puts the words after a blinking "[ ! ]" or "[ . ]" at the start of
+# the title; the task summary after it may hold the same words.
+[[rule]]
+name = "action-required-title"
+region = "title"
+pattern = '^\[ [!.] \] Action Required(?: \||$)'
+priority = 25
+activity = "needs-input"
+
+# A turn in progress: the status row offers to interrupt it.
+[[rule]]
+name = "working"
+region = "rows"
+rows = 12
+pattern = '^. Working \(.*esc to interrupt\)'
+priority = 20
+activity = "working"
+
+# The title starts with a spinner while a turn runs.
+[[rule]]
+name = "spinner-title"
+region = "title"
+pattern = '^[⠀-⣿] '
+priority = 20
+activity = "working"
+
+[[rule]]
+name = "shortcuts-hint"
+region = "rows"
+rows = 4
+pattern = '\? for shortcuts'
+unless = ['esc to interrupt']
+priority = 10
+activity = "idle"
+
+# The composer with text in it hides the hint: the composer row, then the
+# model and directory row under it.
+[[rule]]
+name = "composer"
+region = "rows"
+rows = 4
+pattern = '^› .*\n  \S[^\n]* · [^\n]*$'
+unless = ['esc to interrupt']
+priority = 10
+activity = "idle"

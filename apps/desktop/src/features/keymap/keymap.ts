@@ -26,6 +26,7 @@ export type Action =
   | "tab.moveRight"
   | "pane.splitRight"
   | "pane.splitDown"
+  | "pane.maximize"
   | "pane.close"
   | "pane.focusLeft"
   | "pane.focusRight"
@@ -75,6 +76,7 @@ export const ACTIONS: readonly Action[] = [
   "tab.moveRight",
   "pane.splitRight",
   "pane.splitDown",
+  "pane.maximize",
   "pane.close",
   "pane.focusLeft",
   "pane.focusRight",
@@ -130,6 +132,7 @@ const OTHER: Bindings = {
   "tab.moveRight": ["ctrl+shift+pagedown"],
   "pane.splitRight": ["ctrl+shift+d"],
   "pane.splitDown": ["ctrl+shift+e"],
+  "pane.maximize": ["ctrl+shift+enter"],
   "pane.close": ["ctrl+shift+x"],
   "pane.focusLeft": ["alt+arrowleft"],
   "pane.focusRight": ["alt+arrowright"],
@@ -182,6 +185,7 @@ const MAC: Bindings = {
   "tab.moveRight": ["meta+shift+arrowright"],
   "pane.splitRight": ["meta+d"],
   "pane.splitDown": ["meta+shift+d"],
+  "pane.maximize": ["meta+shift+enter"],
   "pane.close": ["meta+shift+w"],
   "pane.focusLeft": ["meta+alt+arrowleft"],
   "pane.focusRight": ["meta+alt+arrowright"],
@@ -230,6 +234,13 @@ export function defaultBindings(platform: Platform): Bindings {
 export function detectPlatform(userAgent: string): Platform {
   return /\bMac OS X\b|\bMacintosh\b/.test(userAgent) ? "mac" : "other";
 }
+
+/** Shell keys reserved by ADR 0040, including against user overrides. */
+export const TERMINAL_SHORTCUTS = {
+  "ctrl+c": "Interrupt",
+  "ctrl+l": "Clear screen",
+  "ctrl+r": "Reverse search",
+} as const;
 
 const MODIFIERS = ["ctrl", "alt", "shift", "meta"] as const;
 type Modifier = (typeof MODIFIERS)[number];
@@ -305,7 +316,7 @@ export interface Keymap {
   /** The action bound to the event's chord, if any. O(1). */
   match(event: Parameters<typeof chordOf>[0]): Action | undefined;
   /** Chords bound to an action, for display in menus and the palette. */
-  chords(action: Action): readonly string[];
+  chords(action: string): readonly string[];
 }
 
 export interface KeymapProblem {
@@ -329,13 +340,17 @@ export function buildKeymap(
   const problems: KeymapProblem[] = [];
   const user = validOverrides(overrides, problems);
   const byChord = new Map<string, Action>();
-  const byAction = new Map<Action, string[]>(ACTIONS.map((action) => [action, []]));
+  const byAction = new Map<string, string[]>(ACTIONS.map((action) => [action, []]));
   const userClaimed = new Set<string>();
 
   const claim = (action: Action, binding: string, fromUser: boolean) => {
     const chord = parseChord(binding);
     if (!chord) {
       problems.push({ action, binding, reason: "not a valid key chord" });
+      return;
+    }
+    if (Object.hasOwn(TERMINAL_SHORTCUTS, chord)) {
+      problems.push({ action, binding, reason: "passed to the terminal" });
       return;
     }
     const owner = byChord.get(chord);
@@ -402,6 +417,11 @@ const KEY_LABELS: Record<string, string> = {
   enter: "Enter",
   escape: "Esc",
   space: "Space",
+  comma: ",",
+  period: ".",
+  slash: "/",
+  minus: "-",
+  equal: "=",
 };
 
 function validOverrides(overrides: unknown, problems: KeymapProblem[]): Bindings {

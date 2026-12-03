@@ -37,12 +37,24 @@ test.beforeEach(async ({ page }) => {
 
 test("a snippet runs from the palette after its placeholders are filled in", async ({ page }) => {
   await newSnippet(page, "greet", "echo hello {{who:world}}", "Demo");
-  await palette(page, "Run snippet: Demo / greet");
+  await palette(page, "greet demo");
   const form = dialogs(page).named("Run Demo / greet");
   await expect(form.getByLabel("who")).toHaveValue("world");
   await form.getByLabel("who").fill("tauminus");
   await form.getByRole("button", { name: "Run" }).click();
   await expect(focusedScreen(page)).toContainText("hello tauminus");
+});
+
+test("explains why a snippet cannot run with every tab closed", async ({ page }) => {
+  await newSnippet(page, "greet", "echo hello {{who:world}}");
+  await frame(page).tabList.getByRole("button", { name: "Close Terminal" }).click();
+  await frame(page).closeTabDialog.getByRole("button", { name: "End process" }).click();
+  await expect(frame(page).tabs).toHaveCount(0);
+  const search = palettePage(page);
+  await search.runFromHeader("Run snippet: greet");
+  const paletteDialog = dialogs(page).named("Command palette");
+  await expect(paletteDialog.getByRole("status")).toHaveText("Open a terminal to run a snippet in");
+  await expect(dialogs(page).named("Run greet")).toHaveCount(0);
 });
 
 test("one without placeholders runs at once, and edits and deletes stick", async ({ page }) => {

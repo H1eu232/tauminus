@@ -51,6 +51,33 @@ fn names_ids_and_tags_are_validated() {
 }
 
 #[test]
+fn duplicating_a_host_preserves_settings_and_chooses_an_unused_label() {
+    let mut original = host("db", None);
+    original.label = Label::parse(&"é".repeat(MAX_LABEL)).unwrap();
+    original.origin = Some(Origin::parse("cloud:source").unwrap());
+    original.settings.user = Some(user("ops"));
+    original.startup = vec![SnippetId::parse("start").unwrap()];
+    original
+        .set_tags(vec![Tag::parse("prod").unwrap()])
+        .unwrap();
+    let mut inventory = Inventory::new(vec![], vec![original.clone()]).unwrap();
+
+    for number in [2, 3] {
+        let id = hid(&format!("db-{number}"));
+        inventory.duplicate_host(&original.id, id.clone()).unwrap();
+        let copy = inventory.host(&id).unwrap();
+        let expected = format!("{} ({number})", "é".repeat(MAX_LABEL - 4));
+        assert_eq!(copy.label.as_str(), expected);
+        assert_eq!(copy.settings, original.settings);
+        assert_eq!(copy.tags(), original.tags());
+        assert_eq!(copy.origin, None);
+        assert_eq!(copy.startup, []);
+    }
+
+    assert_eq!(inventory.host(&original.id), Some(&original));
+}
+
+#[test]
 fn tags_are_sorted_unique_and_bounded() {
     let mut h = host("h", None);
     let tags = ["web", "prod", "web"]

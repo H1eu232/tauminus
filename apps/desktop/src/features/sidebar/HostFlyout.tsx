@@ -1,16 +1,26 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useEffect, useEffectEvent, useLayoutEffect, useRef } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useEffectEvent,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 
 import { IconButton } from "@/design/Button.tsx";
 import { cx } from "@/design/cx.ts";
 import { composing, trapTab } from "@/design/focus.ts";
-import { Folder, PanelLeft, TerminalMark, Warning } from "@/design/icons.tsx";
+import { Folder, More, PanelLeft, TerminalMark, Warning } from "@/design/icons.tsx";
+import { useMenu } from "@/design/Menu.tsx";
 import { EDGE, clampToWindow } from "@/design/position.ts";
 import type { HostNode } from "@/features/hosts/host-tree.ts";
-import { PLACE_LABEL } from "@/features/hosts/HostTree.tsx";
+import { type MenuPresentation, PLACE_LABEL } from "@/features/hosts/HostTree.tsx";
+import { TabRenameField } from "@/features/workspace/TabActions.tsx";
 import type { ProjectView } from "@/ipc/index.ts";
 
 import { type FlyoutEntry, hostState } from "./rail.ts";
@@ -35,6 +45,9 @@ export interface HostFlyoutProps {
   titleOf: (tabId: string) => string;
   onPickProject: (project: ProjectView) => void;
   onPickTab: (tabId: string) => void;
+  renderProjectMenu?: (project: ProjectView, menu: MenuPresentation) => ReactNode;
+  renderTabMenu?: (tabId: string, menu: MenuPresentation, rename: () => void) => ReactNode;
+  onRenameTab?: (id: string, name: string) => void;
   /** Shows the full sidebar: the tree, or a narrow window's sheet. */
   onPin: () => void;
   /** `refocus` is true when focus should go back to the opener. */
@@ -63,11 +76,15 @@ export function HostFlyout({
   titleOf,
   onPickProject,
   onPickTab,
+  renderProjectMenu,
+  renderTabMenu,
+  onRenameTab,
   onPin,
   onClose,
   onFocusLost,
 }: HostFlyoutProps) {
   const ref = useRef<HTMLDialogElement>(null);
+  const menuId = useId();
 
   // Placed beside the opener, then kept in the window as the window or the
   // flyout's own size changes, such as a list that grows or an error that
@@ -121,7 +138,10 @@ export function HostFlyout({
   useEffect(() => {
     const root = ref.current;
     const outside = (t: EventTarget | null) =>
-      t instanceof Node && !root?.contains(t) && !opener.contains(t);
+      t instanceof Node &&
+      !root?.contains(t) &&
+      !opener.contains(t) &&
+      !(t instanceof Element && t.closest('[role="menu"]')?.id === menuId);
     const away = (e: PointerEvent) => {
       if (outside(e.target)) close(false);
     };
@@ -134,7 +154,7 @@ export function HostFlyout({
       document.removeEventListener("pointerdown", away);
       root?.removeEventListener("focusout", left);
     };
-  }, [opener]);
+  }, [menuId, opener]);
 
   // Keys go to the dialog's own listener: Escape, Tab kept inside, and
   // Up, Down, Home and End through the rows.
@@ -191,20 +211,18 @@ export function HostFlyout({
                 className="flex flex-col"
               >
                 {entry.kind === "project" ? (
-                  <button
-                    type="button"
-                    data-flyout-row
-                    aria-current={
+                  <FlyoutRow
+                    menuId={menuId}
+                    label={entry.project.name}
+                    current={
                       selectedProject === entry.project.id &&
                       !entry.tabs.some((t) => t.id === activeTab)
-                        ? "true"
-                        : undefined
                     }
-                    className={cx(
-                      "tm-flyout-row",
-                      selectedProject === entry.project.id && "is-selected",
-                    )}
-                    onClick={() => onPickProject(entry.project)}
+                    selected={selectedProject === entry.project.id}
+                    onPick={() => onPickProject(entry.project)}
+                    {...(renderProjectMenu && {
+                      menu: (props: MenuPresentation) => renderProjectMenu(entry.project, props),
+                    })}
                   >
                     <Folder className="shrink-0 text-muted" />
                     <span className="min-w-0 flex-1 truncate font-medium">
@@ -215,7 +233,7 @@ export function HostFlyout({
                         {entry.tabs.length}
                       </span>
                     )}
-                  </button>
+                  </FlyoutRow>
                 ) : (
                   <span className="tm-flyout-place">{PLACE_LABEL[entry.place]}</span>
                 )}
@@ -223,21 +241,26 @@ export function HostFlyout({
                   <ul className="flex flex-col">
                     {entry.tabs.map((tab) => (
                       <li key={tab.id} className="flex flex-col">
-                        <button
-                          type="button"
-                          data-flyout-row
-                          aria-current={tab.id === activeTab ? "true" : undefined}
-                          className={cx(
-                            "tm-flyout-row tm-flyout-tab",
-                            tab.id === activeTab && "is-selected",
-                          )}
-                          onClick={() => onPickTab(tab.id)}
+                        <FlyoutRow
+                          menuId={menuId}
+                          label={titleOf(tab.id) || "Terminal"}
+                          current={tab.id === activeTab}
+                          selected={tab.id === activeTab}
+                          tab
+                          onPick={() => onPickTab(tab.id)}
+                          {...(renderTabMenu && {
+                            menu: (props: MenuPresentation, rename: () => void) =>
+                              renderTabMenu(tab.id, props, rename),
+                          })}
+                          {...(onRenameTab && {
+                            onRename: (name: string) => onRenameTab(tab.id, name),
+                          })}
                         >
                           <TerminalMark className="shrink-0 text-muted" />
                           <span className="min-w-0 flex-1 truncate">
                             {titleOf(tab.id) || "Terminal"}
                           </span>
-                        </button>
+                        </FlyoutRow>
                       </li>
                     ))}
                   </ul>
@@ -252,12 +275,104 @@ export function HostFlyout({
   );
 }
 
+function FlyoutRow({
+  menuId,
+  label,
+  current,
+  selected,
+  tab = false,
+  onPick,
+  menu,
+  onRename,
+  children,
+}: {
+  menuId: string;
+  label: string;
+  current: boolean;
+  selected: boolean;
+  tab?: boolean;
+  onPick: () => void;
+  menu?: (props: MenuPresentation, rename: () => void) => ReactNode;
+  onRename?: (name: string) => void;
+  children: ReactNode;
+}) {
+  const actions = useMenu();
+  const button = useRef<HTMLButtonElement>(null);
+  const [renaming, setRenaming] = useState(false);
+  return (
+    <div data-flyout-item className="group flex min-w-0 items-center">
+      {renaming ? (
+        <TabRenameField
+          className="ml-7 w-full"
+          initial={label}
+          onDone={(name, unchanged) => {
+            if (name !== undefined && !unchanged) onRename?.(name);
+            setRenaming(false);
+            requestAnimationFrame(() => {
+              if (document.activeElement === document.body) button.current?.focus();
+            });
+          }}
+        />
+      ) : (
+        <button
+          ref={button}
+          type="button"
+          data-flyout-row
+          aria-current={current ? "true" : undefined}
+          className={cx("tm-flyout-row min-w-0", selected && "is-selected", tab && "tm-flyout-tab")}
+          onClick={onPick}
+          {...(menu && actions.triggerProps)}
+          onKeyDown={(event) => {
+            if (event.key === "F2" && onRename) {
+              event.preventDefault();
+              setRenaming(true);
+            } else if (menu) actions.triggerProps.onKeyDown(event);
+          }}
+        >
+          {children}
+        </button>
+      )}
+      {menu && (
+        <IconButton
+          size="sm"
+          label={`More actions for ${label}`}
+          icon={<More />}
+          className="shrink-0 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 aria-expanded:opacity-100 pointer-coarse:opacity-100"
+          {...actions.buttonProps}
+        />
+      )}
+      {menu &&
+        actions.at &&
+        menu(
+          {
+            id: menuId,
+            focusDisabled: true,
+            x: actions.at.x,
+            y: actions.at.y,
+            label: `Actions for ${label}`,
+            opener: actions.at.opener,
+            onClose: (refocus) => {
+              actions.close(false);
+              if (refocus) {
+                actions.at?.opener
+                  .closest("[data-flyout-item]")
+                  ?.querySelector<HTMLElement>(ROW)
+                  ?.focus();
+              }
+            },
+          },
+          () => setRenaming(true),
+        )}
+    </div>
+  );
+}
+
 /**
  * A key in the flyout: Escape closes it, Tab stays inside, and Up, Down,
  * Home and End move through the rows. O(R) for R rows.
  */
 function flyoutKey(e: KeyboardEvent, root: HTMLElement, close: (refocus: boolean) => void): void {
-  if (composing(e)) return;
+  if (composing(e) || (e.target instanceof HTMLInputElement && e.key !== "Tab")) return;
   if (e.key === "Escape") {
     e.preventDefault();
     e.stopPropagation();

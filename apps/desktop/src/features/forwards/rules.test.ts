@@ -3,17 +3,9 @@
 
 import { describe, expect, it } from "vitest";
 
-import type { ForwardSpec, HostView } from "@/ipc/index.ts";
+import type { ForwardSpec } from "@/ipc/index.ts";
 
-import {
-  describeRule,
-  matchRules,
-  newRow,
-  opensToNetwork,
-  ruleChoices,
-  ruleRow,
-  rulesToSave,
-} from "./rules.ts";
+import { describeRule, newRow, opensToNetwork, ruleRow, rulesToSave } from "./rules.ts";
 
 const local: ForwardSpec = {
   id: "pg",
@@ -79,38 +71,5 @@ describe("describeRule", () => {
     expect(describeRule({ ...local, kind: "dynamic", bind: "::1", port: 1080 })).toBe(
       "SOCKS proxy on [::1]:1080",
     );
-  });
-});
-
-function host(id: string, rules: string[]): Pick<HostView, "id" | "label" | "forwards"> {
-  return {
-    id,
-    label: id.toUpperCase(),
-    forwards: rules.map((label, i) => Object.assign({}, local, { id: `${id}${i}`, label })),
-  };
-}
-
-describe("matchRules", () => {
-  const choices = ruleChoices([host("db", ["postgres", "redis"]), host("web", ["socks"])]);
-
-  it("needs every word, in any order, across rule and host names", () => {
-    expect(matchRules(choices, "web socks", 50).map((c) => c.ruleId)).toEqual(["web0"]);
-    expect(matchRules(choices, "DB", 50).map((c) => c.ruleLabel)).toEqual(["postgres", "redis"]);
-    expect(matchRules(choices, "Start forward: postgres", 50).map((c) => c.ruleId)).toEqual([
-      "db0",
-    ]);
-    expect(matchRules(choices, "stop redis", 50)).toHaveLength(1);
-    expect(matchRules(choices, "mysql", 50)).toHaveLength(0);
-    expect(matchRules(choices, "forward", 50)).toHaveLength(3);
-  });
-
-  it("stops at the limit", () => {
-    const many = ruleChoices([
-      host(
-        "h",
-        Array.from({ length: 500 }, (_, i) => `r${i}`),
-      ),
-    ]);
-    expect(matchRules(many, "", 50)).toHaveLength(50);
   });
 });

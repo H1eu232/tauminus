@@ -13,8 +13,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use tauminus_domain::agent_status::Evidence;
 use tauminus_domain::{
-    BindAddress, Destination, Forward, LocalShell, ProcessName, SessionOptions, SshTarget,
+    BindAddress, Destination, Forward, HostRef, LocalShell, ProcessName, SessionOptions, SshTarget,
     TerminalSize,
 };
 use thiserror::Error;
@@ -643,6 +644,50 @@ pub trait OutputTap: Send + Sync + 'static {
     fn resize(&self, size: TerminalSize);
     /// The session ended, or the tap was taken off.
     fn end(&self);
+}
+
+/// Keeps a headless screen per agent pane and turns what the pane shows
+/// into evidence (ADR 0037): screen rules, and OSC 7501, OSC 9, OSC 777 and
+/// BEL from the same bytes.
+pub trait ScreenModel: Send + Sync + 'static {
+    /// Starts watching one pane of `agent` on `host`, `size` large. The tap
+    /// goes on the pane's session as [`crate::TapKind::Agent`]. Signals
+    /// arrive on `signals` until the tap ends, the last handle to the tap
+    /// is dropped, or the receiver is dropped.
+    /// The tap never waits: when the model falls behind it drops output and
+    /// sends [`PaneSignal::Gap`].
+    fn watch(
+        &self,
+        host: &HostRef,
+        agent: &str,
+        size: TerminalSize,
+        signals: mpsc::Sender<PaneSignal>,
+    ) -> Arc<dyn OutputTap>;
+}
+
+/// What the screen model of one pane reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneSignal {
+    /// `rule` names the screen rule behind [`Evidence::Screen`], for
+    /// Explain status; it is `None` for the other evidence.
+    Evidence {
+        evidence: Evidence,
+        rule: Option<RuleRef>,
+    },
+    /// Output was dropped before the model read it. Screen evidence stops
+    /// until the program redraws its whole screen; the state should be
+    /// marked with a gap in the screen source.
+    Gap,
+}
+
+/// The screen rule that matched, and the set it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleRef {
+    pub agent: String,
+    pub version: u32,
+    pub rule: String,
+    /// The set is the host's override, not the built-in or updated one.
+    pub overridden: bool,
 }
 
 /// Starts the local `mosh-client` toward a server the bootstrap started
@@ -1382,7 +1427,7 @@ pub enum ExecError {
 pub trait HostExec: Send + Sync + 'static {
     fn run<'a>(
         &'a self,
-        host: &'a tauminus_domain::HostRef,
+        host: &'a HostRef,
         request: ExecRequest,
     ) -> BoxFuture<'a, Result<ExecOutput, ExecError>>;
 }
@@ -1405,12 +1450,12 @@ pub trait HostFolders: Send + Sync + 'static {
     /// How the host writes paths.
     fn family<'a>(
         &'a self,
-        host: &'a tauminus_domain::HostRef,
+        host: &'a HostRef,
     ) -> BoxFuture<'a, Result<tauminus_domain::OsFamily, FolderProblem>>;
     /// `Ok` when `path` is a folder the account can list.
     fn probe<'a>(
         &'a self,
-        host: &'a tauminus_domain::HostRef,
+        host: &'a HostRef,
         path: &'a tauminus_domain::HostPath,
     ) -> BoxFuture<'a, Result<(), FolderProblem>>;
 }

@@ -250,6 +250,47 @@ fn hosts_commands_run_against_the_managed_state() {
 }
 
 #[test]
+fn duplicate_host_copies_saved_configuration_with_a_new_identity() {
+    let (app, _dir) = app("duplicate-host");
+    let snippets = call(
+        &app,
+        "snippet_save",
+        json!({"snippet": {"name": "hello", "body": "echo hello"}}),
+    )
+    .unwrap();
+    let saved = call(
+        &app,
+        "host_save",
+        json!({"host": {
+            "label": "db",
+            "address": "db.internal",
+            "tags": ["prod"],
+            "startup": [snippets[0]["id"]],
+            "settings": {"user": "ops", "port": 2222}
+        }}),
+    )
+    .unwrap();
+    let original = &saved["hosts"][0];
+    let id = original["id"].as_str().unwrap();
+    let result = call(&app, "host_duplicate", json!({"id": id})).unwrap();
+    let copy = result["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["label"] == "db (2)")
+        .unwrap();
+    assert_ne!(copy["id"], original["id"]);
+    let mut expected = original.clone();
+    expected["id"] = copy["id"].clone();
+    expected["label"] = json!("db (2)");
+    expected["startup"] = json!([]);
+    assert_eq!(&expected, copy);
+    assert!(result["hosts"].as_array().unwrap().contains(original));
+    assert_eq!(call(&app, "hosts_list", json!({})), Ok(result));
+    assert!(call(&app, "host_duplicate", json!({"id": "missing"})).is_err());
+}
+
+#[test]
 fn the_webview_cannot_add_a_proxy_command() {
     let (app, _dir) = app("proxy");
     let refused = call(
@@ -503,6 +544,10 @@ fn share_a_host(a: &App<tauri::test::MockRuntime>, target: &Value) -> String {
 fn held_until_reviewed(b: &App<tauri::test::MockRuntime>, host: &str) {
     // An open session on it keeps the safe values until then: the guard
     // on, and no history.
+    let duplicate = call(b, "host_duplicate", json!({"id": host})).unwrap_err();
+    assert_eq!(duplicate["code"], "needs_review", "{duplicate}");
+    let hosts = call(b, "hosts_list", json!({})).unwrap();
+    assert_eq!(hosts["hosts"].as_array().unwrap().len(), 1);
     let verdict = call(
         b,
         "guard_check",

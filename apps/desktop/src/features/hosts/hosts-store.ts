@@ -118,6 +118,10 @@ export class HostsStore {
     this.#setView(await this.#client.saveHost(host));
   }
 
+  async duplicateHost(id: string): Promise<void> {
+    this.#setView(await this.#client.duplicateHost(id));
+  }
+
   async deleteHost(id: string): Promise<void> {
     this.#setView(await this.#client.deleteHost(id));
   }

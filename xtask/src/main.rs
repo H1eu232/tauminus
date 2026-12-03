@@ -79,21 +79,37 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// The cargo runs of the Rust check, in order.
+const RUST_STEPS: &[&[&str]] = &[
+    &["fmt", "--all", "--check"],
+    &[
+        "clippy",
+        "--workspace",
+        "--all-targets",
+        "--locked",
+        "--",
+        "-D",
+        "warnings",
+    ],
+    &["test", "--workspace", "--locked"],
+    // Timing budgets hold in release builds only; debug runs check a looser
+    // bound.
+    &[
+        "test",
+        "--release",
+        "--locked",
+        "--package",
+        "tauminus-agents",
+        "--test",
+        "fixtures",
+    ],
+];
+
 fn rust(root: &Path) -> Result<()> {
-    cargo(root, &["fmt", "--all", "--check"])?;
-    cargo(
-        root,
-        &[
-            "clippy",
-            "--workspace",
-            "--all-targets",
-            "--locked",
-            "--",
-            "-D",
-            "warnings",
-        ],
-    )?;
-    cargo(root, &["test", "--workspace", "--locked"])
+    for step in RUST_STEPS {
+        cargo(root, step)?;
+    }
+    Ok(())
 }
 
 fn web(root: &Path) -> Result<()> {
@@ -225,6 +241,7 @@ fn layer_violations(metadata: &serde_json::Value) -> Vec<String> {
 /// domain, the app crate nor the desktop shell must be listed here, and adding
 /// one means changing ADR 0003 first (`### Edges between adapters`).
 const ADAPTERS: &[&str] = &[
+    "tauminus-agents",
     "tauminus-charset",
     "tauminus-cli",
     "tauminus-cloud",
@@ -341,7 +358,7 @@ fn run_command(command: &mut Command) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ADAPTERS, adapter_violations, layer_violations};
+    use super::{ADAPTERS, RUST_STEPS, adapter_violations, layer_violations};
 
     fn metadata(domain_deps: &[(&str, Option<&str>)]) -> serde_json::Value {
         let deps: Vec<_> = domain_deps
@@ -355,6 +372,21 @@ mod tests {
                 { "name": "tokio", "kind": null },
             ] },
         ] })
+    }
+
+    #[test]
+    fn the_rust_check_runs_the_agent_timing_test_in_release() {
+        assert!(RUST_STEPS.iter().any(|step| step.contains(&"--release")
+            && step.contains(&"tauminus-agents")
+            && step.contains(&"fixtures")));
+        // After the debug run, which builds what clippy did not.
+        let release = RUST_STEPS
+            .iter()
+            .position(|step| step.contains(&"--release"));
+        let debug = RUST_STEPS
+            .iter()
+            .position(|step| step == &["test", "--workspace", "--locked"]);
+        assert!(debug < release);
     }
 
     #[test]
@@ -445,9 +477,9 @@ mod tests {
 
     #[test]
     fn an_adapter_missing_from_the_table_must_be_added_to_adr_0003_first() {
-        let found = adapter_violations(&adapters(&[], &["tauminus-agents"]));
+        let found = adapter_violations(&adapters(&[], &["tauminus-forge"]));
         assert_eq!(found.len(), 1);
-        assert!(found[0].starts_with("tauminus-agents is not in the adapter table"));
+        assert!(found[0].starts_with("tauminus-forge is not in the adapter table"));
         assert!(found[0].contains("ADR 0003"));
     }
 

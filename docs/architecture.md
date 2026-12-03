@@ -9,7 +9,7 @@ parts are marked as planned and name the issue that builds them.
 
 ## Layout
 
-The Cargo workspace has 19 members: 17 crates under `crates/`, the desktop
+The Cargo workspace has 20 members: 18 crates under `crates/`, the desktop
 shell `apps/desktop/src-tauri` (package `tauminus-desktop`) and `xtask`.
 
 ```
@@ -17,6 +17,7 @@ Cargo.toml                 virtual workspace manifest
 crates/
   tauminus-domain/         rules and types, no I/O, no runtime
   tauminus-app/            use cases and ports
+  tauminus-agents/         adapter: a screen model per agent pane (vte, no scrollback) and the screen rule sets
   tauminus-charset/        adapter: host character sets to and from UTF-8, and other tools' file encodings
   tauminus-cli/            leaf: runs the user's own CLIs with a fixed argv, a deadline and capped output
   tauminus-cloud/          adapter: hosts from cloud accounts through the providers' CLIs
@@ -110,6 +111,7 @@ dependencies:
 
 | Adapter | Other `tauminus` crates it uses |
 |---|---|
+| `tauminus-agents` | app, domain |
 | `tauminus-charset` | domain |
 | `tauminus-cli` | none (leaf) |
 | `tauminus-cloud` | app, cli, domain |
@@ -132,9 +134,9 @@ direction only: `ssh` to `pty`, `ssh` to `mosh`, `mosh` to `pty`, `sync` to
 `store`. The `ssh` to `pty` and `ssh` to `mosh` edges are allowed and unused
 today. Any other edge between adapters needs the ADR 0003 list changed first.
 
-`tauminus-desktop` depends on 15 of the 17 crates. It does not use
-`tauminus-charset` directly or `tauminus-team`. It is the only crate that
-knows Tauri or specta.
+`tauminus-desktop` depends on 15 of the 18 crates. It does not use
+`tauminus-charset` directly, `tauminus-team`, or `tauminus-agents` (wired in
+by a later M5 issue). It is the only crate that knows Tauri or specta.
 
 ### Planned crates
 
@@ -143,12 +145,13 @@ changes the ADR 0003 table and `xtask` first.
 
 | Crate | Role | Milestone |
 |---|---|---|
-| `tauminus-agents` | adapter: launch plans per agent CLI, capability matrix, hook and notify parsers, journal reader, screen rules | M5 |
 | `tauminus-runtime` | adapter: tmux and Herdr inventory, listing parsers, attach and end commands, run through a `HostExec` port | M4 |
 | `tauminus-guard` | binary: the host helper that checks an agent's shell commands; depends on `tauminus-domain` only; static builds for Linux and macOS | M6 |
 
-The plan adds `tauminus-agents` to `tauminus-cli` and `tauminus-runtime` to
-`tauminus-cli` to the edge list. `tauminus-store` gains `state.rs`,
+`tauminus-agents` exists with its screen model and rule sets (issue #152);
+launch plans, the capability matrix, hook parsers and the journal reader land
+in it with later M5 issues. The plan adds `tauminus-agents` to `tauminus-cli`
+and `tauminus-runtime` to `tauminus-cli` to the edge list. `tauminus-store` gains `state.rs`,
 `projects.rs` and `settings.rs`. `tauminus-app` gains the use cases `Projects`,
 `Workspaces`, `SettingsBook` and `HostLinks`, among others. The full list is in
 [plan/epic.md section 3.1](plan/epic.md#31-target-crates).
@@ -314,6 +317,57 @@ not been reaped, and reaping happens only under that lock, so a pid that the
 kernel has released and reused is never signalled. Dropping a terminator
 terminates as well, so no shell outlives its session. A webview reload closes
 every session.
+
+### Agent screens
+
+`tauminus-agents` reads an agent pane's output for screen rules and OSC
+reports ([ADR 0037](adr/0037-agent-status-from-events.md)). It plugs into the
+pump as a second tap next to the recording tap (`TapKind::Agent`), behind the
+`ScreenModel` port, and nothing is wired to the desktop yet.
+
+```
+Pump ─tap─► PaneTap (never waits) ─bounded queue (256 KiB, 64 messages)─► worker task
+                                                                            │ vte grid, OSC scanner
+                                                                            │ rules at most every 100 ms
+                                                                            ▼
+                                                              mpsc<PaneSignal> to the consumer
+```
+
+- The grid is a `char` per cell with the main and alternate screens and no
+  scrollback: about 80 KiB at 50 x 200 with both screens allocated.
+- OSC 7501 reports go out at once. Of the reports in one chunk, the last
+  turn end (`done` or `error`) and the last report after it go out, in
+  output order, so a turn end followed by `idle` keeps both. OSC 9, OSC 777
+  and BEL in one chunk go out as one weak report.
+- Rules read the title and the last 24 rows that hold text. A screen no rule
+  matches, or two rules of the same priority with different reports, yields
+  nothing. Evidence goes out only when the outcome changes.
+- When the queue is full the tap drops output. The worker then sends a gap
+  and starts a blank grid that knows nothing of the real cursor, modes or
+  screen. The rules stay quiet until the stream has cleared the whole
+  screen (ED 2, ED 0 from a known top left, or entering the alternate
+  screen), set the cursor absolutely (CUP or HVP), and set origin mode,
+  autowrap, insert mode and the scroll region, one by one or with DECSTR.
+  RIS does all of it. ED 2 alone does not end the silence, since it leaves
+  the real cursor where it was, and text written before the cursor is known
+  needs a new clear. A move that depends on state still unknown makes the
+  cursor unknown again: a line feed or vertical move before the scroll
+  region is known, a tab before the tab stops are known (RIS or TBC 3), or
+  printing into the last column before autowrap is known. Text that DEC
+  line drawing maps needs a new clear while the active character set is
+  unknown (until designated and selected with SI or SO, or reset by
+  DECSTR or RIS).
+- Both built-in agents clear their whole screen only when they start and
+  exit, and neither sends DECSTR or sets every mode, so after a gap
+  mid-session their screen rules stay quiet for the rest of the session.
+  OSC 7501 reports still arrive. The consumer (issue #153) must ask the
+  program to redraw after a gap, with a resize that changes the size and
+  changes it back, or SIGWINCH. Whether that redraw brings the screen back
+  in sync depends on the agent and is not tested here.
+- Built-in rule sets live in `crates/tauminus-agents/rules/*.toml`, one per
+  agent, versioned. A host override replaces one agent's set on that host. A
+  set that fails to parse is refused with its line number and the previous
+  set stays active.
 
 ### Concurrency
 
@@ -546,6 +600,8 @@ fails closed. A guard check that fails or times out denies.
 | Save the host list | O(H + G): copy, serialize, one read for the conflict check, write; 44 ms at H = 10 000 | O(H + G) |
 | Search saved hosts, T words | O(H·T·L), most fields rejected in O(1) by a letter mask; under 60 ms at H = 10 000 with every field at its limit | O(H) cached haystacks |
 | Read ssh_config | O(n) in bytes read, at most 256 files and 8 MiB | O(n) |
+| Agent screen, feed n bytes | O(n) plus the grid work the bytes ask for | O(rows·cols), no scrollback |
+| Agent screen rules, R rules of U unless patterns over L bytes of tail | O(rows·cols) to read the tail, plus O(R·(1+U)·L) | O(L) reused between runs |
 
 ### The view side
 

@@ -5,7 +5,7 @@
 // the backend lists them. Without a client, or while the list cannot be
 // read, This computer still shows Home, so its tabs stay in reach.
 
-import type { ProjectView, ProjectsClient } from "@/ipc/index.ts";
+import type { ProjectCheck, ProjectView, ProjectsClient } from "@/ipc/index.ts";
 import { HOME_PROJECT } from "@/features/workspace/workspace.ts";
 
 export interface ProjectsSnapshot {
@@ -68,6 +68,19 @@ export class ProjectsStore {
         error: error instanceof Error ? error.message : String(error),
       });
     }
+  }
+
+  /** Inspect a local folder without opening a connection to a saved host. */
+  async checkLocal(project: ProjectView): Promise<ProjectCheck | undefined> {
+    if (project.host === null && project.path) return this.#client?.check(project.id);
+    return undefined;
+  }
+
+  async remove(id: string): Promise<void> {
+    if (!this.#client) throw new Error("Project storage is unavailable");
+    const projects = await this.#client.remove(id);
+    this.#loads++;
+    this.#set({ status: "ready", projects });
   }
 
   #set(snapshot: ProjectsSnapshot): void {

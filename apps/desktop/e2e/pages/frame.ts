@@ -83,7 +83,9 @@ export class FramePage {
   }
   /** The menu of a host's row, opened from its More actions button. */
   async openHostMenu(name: string): Promise<Locator> {
-    await this.sidebar.getByRole("button", { name: `More actions for ${name}` }).click();
+    await this.host(name)
+      .getByRole("button", { name: `More actions for ${name}` })
+      .click();
     const menu = this.page.getByRole("menu", { name: `Actions for ${name}` });
     await expect(menu).toBeVisible();
     return menu;

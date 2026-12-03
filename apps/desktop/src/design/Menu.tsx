@@ -32,6 +32,8 @@ export interface MenuItem {
 export type MenuEntry = MenuItem | "sep";
 
 export interface MenuProps {
+  id?: string;
+  focusDisabled?: boolean;
   x: number;
   y: number;
   label: string;
@@ -42,7 +44,7 @@ export interface MenuProps {
   opener?: HTMLElement;
 }
 
-const ITEM = '[role="menuitem"]:not([aria-disabled="true"])';
+const ITEM = '[role="menuitem"]';
 
 /**
  * A menu at a point. Up and Down move and wrap, Home and End jump, Escape
@@ -50,9 +52,19 @@ const ITEM = '[role="menuitem"]:not([aria-disabled="true"])';
  * list and shows its reason; a menu with no available item takes focus
  * itself, so Escape still closes it. The box is clamped 8 px inside the window.
  */
-export function Menu({ x, y, label, items, onClose, opener }: MenuProps) {
+export function Menu({
+  id,
+  x,
+  y,
+  label,
+  items,
+  onClose,
+  opener,
+  focusDisabled = false,
+}: MenuProps) {
   const ref = useRef<HTMLDivElement>(null);
   const baseId = useId();
+  const focusable = focusDisabled ? ITEM : `${ITEM}:not([aria-disabled="true"])`;
   const keys = uniqueKeys(items.map((it) => (it === "sep" ? "\u0000sep" : it.label)));
 
   useLayoutEffect(() => {
@@ -73,8 +85,8 @@ export function Menu({ x, y, label, items, onClose, opener }: MenuProps) {
     el.style.left = `${at.left}px`;
     el.style.top = `${at.top}px`;
     el.style.visibility = "visible";
-    (el.querySelector<HTMLElement>(ITEM) ?? el).focus();
-  }, [x, y]);
+    (el.querySelector<HTMLElement>(focusable) ?? el).focus();
+  }, [focusable, x, y]);
 
   useEffect(() => {
     const away = (e: PointerEvent) => {
@@ -95,7 +107,7 @@ export function Menu({ x, y, label, items, onClose, opener }: MenuProps) {
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (composing(e.nativeEvent)) return;
-    const els = Array.from(ref.current?.querySelectorAll<HTMLElement>(ITEM) ?? []);
+    const els = Array.from(ref.current?.querySelectorAll<HTMLElement>(focusable) ?? []);
     const i = els.findIndex((el) => el === document.activeElement);
     const move = (to: number) => {
       e.preventDefault();
@@ -115,6 +127,7 @@ export function Menu({ x, y, label, items, onClose, opener }: MenuProps) {
   return createPortal(
     <div
       ref={ref}
+      id={id}
       className="tm-menu"
       role="menu"
       aria-label={label}
@@ -153,9 +166,14 @@ export function Menu({ x, y, label, items, onClose, opener }: MenuProps) {
             }}
           >
             {it.icon}
-            <span id={`${baseId}-l${i}`}>{it.label}</span>
+            <span
+              id={`${baseId}-l${i}`}
+              className={focusDisabled ? "max-w-[65%] shrink-0 wrap-break-word" : undefined}
+            >
+              {it.label}
+            </span>
             {reason || it.hint ? (
-              <span className="tm-menu-note">
+              <span className={cx("tm-menu-note", focusDisabled && "min-w-0 wrap-anywhere")}>
                 {reason ? <small id={`${baseId}-${i}`}>{reason}</small> : null}
                 {it.hint ? <small id={`${baseId}-h${i}`}>{it.hint}</small> : null}
               </span>

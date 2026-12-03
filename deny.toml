@@ -78,6 +78,7 @@ allow-wildcard-paths = true
 deny = [
   { crate = "portable-pty", wrappers = ["tauminus-pty"], reason = "only the PTY adapter talks to the OS pseudo-terminal" },
   { crate = "russh", wrappers = ["tauminus-ssh"], reason = "only the SSH adapter speaks the SSH protocol" },
+  { crate = "vte", wrappers = ["tauminus-agents"], reason = "one place models agent screens; terminal views use xterm.js" },
   { crate = "encoding_rs", wrappers = ["tauminus-charset"], reason = "one place converts character sets" },
   { crate = "serialport", wrappers = ["tauminus-serial"], reason = "only the serial adapter opens ports" },
   { crate = "reqwest", wrappers = ["tauminus-sync", "tauri", "tauri-plugin-updater"], reason = "only the S3 sync target and the updater make outbound HTTP requests" },

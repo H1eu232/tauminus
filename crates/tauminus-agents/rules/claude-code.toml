@@ -1,0 +1,63 @@
+# SPDX-FileCopyrightText: 2026 Tauminus contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Screen rules for Claude Code, written against Claude Code 2.1.334 at
+# 200 x 50. The screens they were checked on are in
+# tests/fixtures/claude-code. Patterns run in multi-line mode.
+
+format = 1
+agent = "claude-code"
+version = 1
+
+# The tool permission dialog: the question, the numbered choices, the footer.
+# A live dialog is the last thing on screen; the same text quoted in the
+# transcript has the input box or its hint below it.
+[[rule]]
+name = "tool-permission"
+region = "rows"
+rows = 16
+pattern = '^ *Do you want to [^\n]*\?\n *(?:❯ +)?1\. Yes(?:\n.*){1,12}\n *Esc to cancel'
+unless = ['^─{20,}\n❯', '\? for shortcuts']
+priority = 30
+activity = "needs-input"
+kind = "permission"
+
+# The folder trust dialog at start.
+[[rule]]
+name = "folder-trust"
+region = "rows"
+rows = 16
+pattern = 'Is this a project you created or one you trust\?.*(?:\n.*){1,12}\n *Enter to confirm · Esc to cancel'
+unless = ['^─{20,}\n❯', '\? for shortcuts']
+priority = 30
+activity = "needs-input"
+kind = "permission"
+
+# A turn in progress: the footer offers to interrupt it.
+[[rule]]
+name = "working"
+region = "rows"
+rows = 6
+pattern = 'esc to interrupt'
+priority = 20
+activity = "working"
+
+# The input box between its two rules, with no dialog over it. The prompt
+# sign is followed by a no-break space.
+[[rule]]
+name = "prompt"
+region = "rows"
+rows = 8
+pattern = '^─{20,}\n❯(?:[ \x{a0}].*)?\n─{20,}$'
+unless = ['esc to interrupt']
+priority = 10
+activity = "idle"
+
+[[rule]]
+name = "shortcuts-hint"
+region = "rows"
+rows = 6
+pattern = '\? for shortcuts'
+unless = ['esc to interrupt']
+priority = 10
+activity = "idle"

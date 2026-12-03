@@ -3,6 +3,8 @@
 
 import "@/app/styles.css";
 
+import { Menu } from "@/design/Menu.tsx";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
@@ -81,7 +83,9 @@ async function show(overrides: Partial<HostTreeProps> = {}) {
         onSelectProject={(p) => calls.selected.push(p.id)}
         onActivateTab={(id) => calls.activated.push(id)}
         onNewTerminal={(p) => calls.newTerminal.push(p.id)}
-        hostMenu={(host) => [{ label: `Connect ${host.label}`, run: () => {} }]}
+        renderHostMenu={(host, props) => (
+          <Menu {...props} items={[{ label: `Connect ${host.label}`, run: () => {} }]} />
+        )}
         {...overrides}
       />
     </div>,
@@ -533,7 +537,9 @@ describe("HostTree", () => {
   it("leaves the row as it was when its menu is used", async () => {
     let connected = 0;
     await show({
-      hostMenu: (host) => [{ label: `Connect ${host.label}`, run: () => connected++ }],
+      renderHostMenu: (host, props) => (
+        <Menu {...props} items={[{ label: `Connect ${host.label}`, run: () => connected++ }]} />
+      ),
     });
     const web = item("web");
     await page.getByRole("button", { name: "More actions for web" }).click();

@@ -445,5 +445,5 @@ async fn a_recording_whose_session_ended_can_be_deleted() {
     // Nothing asked which panes record: delete must not think it still does.
     recordings.delete(meta.id.clone()).await.unwrap();
     // And a tap put on a session that ended is refused, not left unended.
-    assert!(sessions.set_tap(id, None).is_err());
+    assert!(sessions.set_tap(id, TapKind::Recording, None).is_err());
 }

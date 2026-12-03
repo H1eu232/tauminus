@@ -18,7 +18,7 @@ import { TabStrip } from "@/features/workspace/TabStrip.tsx";
 import { UpdateBanner } from "@/features/updates/UpdateBanner.tsx";
 import type { HostView } from "@/ipc/index.ts";
 
-import { CommandPalette } from "./CommandPalette.tsx";
+import { Palette } from "./Palette.tsx";
 import { Frame, useFrame } from "./Frame.tsx";
 import { statusHostOf } from "./frame.ts";
 import { Icon } from "./icons.tsx";
@@ -106,7 +106,7 @@ export function Root({ shell }: { shell: AppShell }) {
         onNavSheetChange={(open) => shell.setNavSheet(open)}
         onModeChange={(mode) => shell.setFrameMode(mode)}
         menu={menu}
-        onSearch={() => shell.setPaletteOpen(true)}
+        onSearch={() => shell.commands.run("palette.open")}
         onDismiss={() => shell.focusActivePane()}
         inspectorReason={NO_INSPECTOR}
         shortcuts={{
@@ -172,7 +172,7 @@ export function Root({ shell }: { shell: AppShell }) {
         />
       ) : null}
       <TabDialogs shell={shell} />
-      <CommandPalette shell={shell} />
+      <Palette shell={shell} />
       <LegacyDialogs shell={shell} />
       <TooltipLayer />
     </>

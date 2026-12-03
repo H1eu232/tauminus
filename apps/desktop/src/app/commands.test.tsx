@@ -2,14 +2,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { userEvent } from "vitest/browser";
+import { render } from "vitest-browser-react";
 
-import { ACTIONS } from "@/features/keymap/keymap.ts";
+import { ACTIONS, displayChord } from "@/features/keymap/keymap.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
+import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
+import type { ProjectsClient } from "@/ipc/index.ts";
 
 import { CommandRegistry } from "./commands.ts";
+import { Palette } from "./Palette.tsx";
 import { AppShell } from "./shell.ts";
 
 const shells: AppShell[] = [];
@@ -18,13 +23,14 @@ afterEach(() => {
 });
 
 /** A shell with no optional backend: sync, history, files and the rest are absent. */
-function bare(settings = false): AppShell {
+function bare(settings = false, userAgent = "test", projects?: ProjectsClient): AppShell {
   const made = new AppShell({
     ...(settings ? { settings: fakeSettings() } : {}),
+    ...(projects ? { projects } : {}),
     sessions: fakeSessions,
     hosts: fakeHosts(),
     vault: fakeVault(),
-    userAgent: "test",
+    userAgent,
     storage: localStorage,
     root: document.documentElement,
     clipboard: undefined,
@@ -37,7 +43,7 @@ const stub = (id: string, available?: () => string | undefined, run = () => {}) 
   id,
   label: id,
   keywords: [],
-  group: "App" as const,
+  group: "Navigate" as const,
   ...(available ? { available } : {}),
   run,
 });
@@ -95,16 +101,75 @@ describe("CommandRegistry", () => {
 });
 
 describe("the shell's commands", () => {
-  it("registers every former keymap action under its own id", () => {
-    // The 51 actions before #102: the 47 below, these 3 that #243 removed with the AI
-    // assistant, and the saved workspaces dialog that #106 removed.
-    const removed = ["ai.ask", "ai.explain", "ai.settings", "workspaces.open"];
-    expect(ACTIONS.length + removed.length).toBe(51);
-    for (const id of removed) expect(ACTIONS).not.toContain(id);
+  it.each(["Linux", "Macintosh"])(
+    "registers a handler for every shortcut action on %s",
+    (platform) => {
+      const app = bare(false, platform);
+      for (const action of ACTIONS) expect(app.commands.get(action)?.run).toBeTypeOf("function");
+    },
+  );
+
+  it.each(["Linux", "Macintosh"])(
+    "renders every command's active binding on %s",
+    async (platform) => {
+      const app = bare(false, platform);
+      app.setPaletteOpen(true);
+      await render(<Palette shell={app} />);
+      const options = Array.from(document.querySelectorAll('[role="option"]'));
+      for (const action of ACTIONS) {
+        if (action === "palette.open") continue;
+        const row = options.find((option) => option.id.endsWith(`-${action}`));
+        const chord = app.keymap.chords(action)[0];
+        expect(row).toBeDefined();
+        expect(row?.querySelector("kbd")?.textContent).toBe(
+          chord ? displayChord(chord, app.platform) : undefined,
+        );
+      }
+    },
+  );
+
+  it("shows a project load failure while other commands stay visible", async () => {
+    const app = bare(false, "test", {
+      ...fakeProjects({ home: "/home/me" }),
+      list: () => Promise.reject(new Error("offline")),
+    });
+    await app.projects.load();
+    app.setPaletteOpen(true);
+    const view = await render(<Palette shell={app} />);
+    await expect
+      .element(view.getByRole("status"))
+      .toHaveTextContent("Saved projects could not be loaded.");
+    await expect.element(view.getByRole("option", { name: /^New local terminal/u })).toBeVisible();
+  });
+
+  it("keeps the five latest commands in Recent", async () => {
     const app = bare();
-    const missing = ACTIONS.filter((action) => !app.commands.has(action));
-    expect(missing).toEqual([]);
-    expect(ACTIONS).toHaveLength(47);
+    const labels = ["One", "Two", "Three", "Four", "Five", "Six"].map((label) => `Sample ${label}`);
+    for (const label of labels) app.commands.register(stub(label));
+    const view = await render(
+      <>
+        <button type="button" onClick={() => app.setPaletteOpen(true)}>
+          Open palette
+        </button>
+        <Palette shell={app} />
+      </>,
+    );
+    const opener = view.getByRole("button", { name: "Open palette" });
+    const search = view.getByRole("combobox", { name: "Search commands" });
+    for (const label of labels) {
+      // oxlint-disable-next-line no-await-in-loop -- run commands in the order they become recent
+      await opener.click();
+      // oxlint-disable-next-line no-await-in-loop -- type into the open palette
+      await search.fill(label);
+      // oxlint-disable-next-line no-await-in-loop -- each command closes the palette
+      await userEvent.keyboard("{Enter}");
+    }
+    await opener.click();
+    const recent = view.getByRole("group", { name: "Recent" }).getByRole("option");
+    await expect.element(recent.first()).toHaveTextContent("Sample Six");
+    expect(recent.elements().map((option) => option.textContent)).toEqual(
+      labels.slice(1).toReversed(),
+    );
   });
 
   it("gives every command a label, and lists the legacy dialogs under Host tools", () => {
@@ -162,6 +227,21 @@ describe("the shell's commands", () => {
     expect(app.commands.run("tab.new")).toEqual({ status: "ran" });
     expect(app.workspace.getSnapshot().tabs).toHaveLength(1);
     expect(app.commands.run("pane.splitRight")).toEqual({ status: "ran" });
+  });
+
+  it("requires a split tab to switch between maximised and restored panes", () => {
+    const app = bare();
+    const id = "pane.maximize";
+    expect(app.commands.unavailableReason(id)).toBe("No tab is open");
+    app.commands.run("tab.new");
+    expect(app.commands.unavailableReason(id)).toBe("Split the tab into panes first");
+    app.workspace.split("row");
+    expect(app.commands.unavailableReason(id)).toBeUndefined();
+    expect(app.commands.get(id)?.label).toBe("Maximise pane");
+    app.commands.run(id);
+    expect(app.commands.get(id)?.label).toBe("Restore panes");
+    app.commands.run(id);
+    expect(app.commands.get(id)?.label).toBe("Maximise pane");
   });
 
   it("says why a file view needs a saved host", () => {

@@ -23,21 +23,16 @@ import {
   AsksInput,
   Close,
   Dot,
-  Info,
   Layers,
-  Maximize,
   More,
-  Pencil,
   Plus,
   RemoteMark,
-  Restore,
   SerialMark,
-  Share,
   SplitPane,
   TerminalMark,
   Warning,
 } from "@/design/icons.tsx";
-import { type MenuEntry, Menu, useMenu } from "@/design/Menu.tsx";
+import { Menu, useMenu } from "@/design/Menu.tsx";
 import { Pill } from "@/design/Pill.tsx";
 import { displayChord } from "@/features/keymap/keymap.ts";
 import { type Activity, mostUrgent } from "@/features/terminal/controller.ts";
@@ -45,12 +40,8 @@ import type { AppShell } from "@/app/shell.ts";
 
 import { paneIds } from "./layout.ts";
 import { type OriginKind, tabOriginOf } from "./origin.ts";
-import { MAX_TAB_NAME_BYTES, type Tab } from "./workspace.ts";
-
-/** Why Share session is unavailable (D23). */
-export const NO_RELAY = "Sharing needs a relay, which this build does not have";
-export const ONE_PANE = "Only one pane in this tab";
-export const ONE_PANE_CLOSE = "Only one pane; close the tab instead";
+import { TabRenameField, tabActions } from "./TabActions.tsx";
+import type { Tab } from "./workspace.ts";
 
 /** Each mark has its own shape and name, so none is told apart by color alone (D29). */
 const MARKS: Record<
@@ -228,8 +219,6 @@ export function TabStrip({ shell }: TabStripProps) {
   );
 }
 
-const withHint = (hint: string | undefined) => (hint ? { hint } : {});
-
 interface TabItemProps {
   shell: AppShell;
   tab: Tab;
@@ -314,42 +303,8 @@ function TabItem({
     .filter(Boolean)
     .join(" ");
 
-  const split = tab.root.kind === "split";
-  const chord = (action: Parameters<typeof shell.keymap.chords>[0]) => {
-    const first = shell.keymap.chords(action)[0];
-    return first ? displayChord(first, shell.platform) : undefined;
-  };
-  const closeChord = chord("tab.close");
-  const showFirst = (then: () => void) => () => {
-    workspace.activateTab(tab.id);
-    then();
-  };
-  const items: MenuEntry[] = [
-    {
-      label: maximized ? "Restore panes" : "Maximise pane",
-      icon: maximized ? <Restore /> : <Maximize />,
-      ...(split ? { run: showFirst(() => shell.toggleMaximize(tab.id)) } : { reason: ONE_PANE }),
-    },
-    {
-      label: "Close pane",
-      icon: <Close />,
-      ...withHint(chord("pane.close")),
-      ...(split
-        ? { run: showFirst(() => shell.commands.run("pane.close")) }
-        : { reason: ONE_PANE_CLOSE }),
-    },
-    { label: "Share session…", icon: <Share />, reason: NO_RELAY },
-    { label: "Session info", icon: <Info />, run: () => shell.showSessionInfo(tab.id) },
-    { label: "Rename tab", icon: <Pencil />, hint: "F2", run: onRename },
-    "sep",
-    {
-      // It asks first when that ends what runs in the tab.
-      label: "Close tab…",
-      icon: <Close />,
-      ...withHint(chord("tab.close")),
-      run: () => shell.requestCloseTab(tab.id),
-    },
-  ];
+  const closeBinding = shell.keymap.chords("tab.close")[0];
+  const closeChord = closeBinding && displayChord(closeBinding, shell.platform);
 
   return (
     <div
@@ -386,7 +341,8 @@ function TabItem({
         />
       )}
       {renaming ? (
-        <RenameField
+        <TabRenameField
+          className="mx-2 w-36"
           initial={tab.name ?? name}
           // Kept as it opened, a name read from the pane is not frozen into the
           // tab, even when the program changed its title meanwhile.
@@ -501,55 +457,11 @@ function TabItem({
           x={menu.at.x}
           y={menu.at.y}
           label={`Actions for ${name}`}
-          items={items}
+          items={tabActions(shell, tab, maximized, onRename)}
           onClose={menu.close}
           opener={menu.at.opener}
         />
       )}
     </div>
-  );
-}
-
-/**
- * The tab's name as a field: Enter or leaving keeps it, Escape drops it.
- * `onDone` also says whether the name is the one the field opened with.
- */
-function RenameField({
-  initial,
-  onDone,
-}: {
-  initial: string;
-  onDone: (name: string | undefined, unchanged: boolean) => void;
-}) {
-  const done = useRef(false);
-  // The name as it opened: a later title does not count as typed.
-  const [opened] = useState(initial);
-  const finish = (name: string | undefined) => {
-    if (done.current) return;
-    done.current = true;
-    onDone(name, name !== undefined && name.trim() === opened.trim());
-  };
-  return (
-    <input
-      // oxlint-disable-next-line jsx-a11y/no-autofocus -- the field opens on the user's request
-      autoFocus
-      aria-label="Tab name"
-      defaultValue={opened}
-      maxLength={MAX_TAB_NAME_BYTES}
-      className="mx-2 h-6 w-36 min-w-0 rounded border border-focus-border bg-surface-1 px-1.5 text-[13px] text-foreground outline-none"
-      onFocus={(event) => event.currentTarget.select()}
-      onKeyDown={(event) => {
-        event.stopPropagation();
-        if (event.nativeEvent.isComposing) return;
-        if (event.key === "Enter") {
-          event.preventDefault();
-          finish(event.currentTarget.value);
-        } else if (event.key === "Escape") {
-          event.preventDefault();
-          finish(undefined);
-        }
-      }}
-      onBlur={(event) => finish(event.currentTarget.value)}
-    />
   );
 }

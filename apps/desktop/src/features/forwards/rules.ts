@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import type { ForwardKindSpec, ForwardSpec, HostView } from "@/ipc/index.ts";
+import type { ForwardKindSpec, ForwardSpec } from "@/ipc/index.ts";
 
 /** One rule as the host editor holds it: text fields, checked on save. */
 export interface RuleRow {
@@ -131,47 +131,4 @@ export function describeRule(spec: ForwardSpec, port?: number | null): string {
 /** Narrows a `<select>` value to a rule kind. */
 export function isKind(value: string): value is ForwardKindSpec {
   return value === "local" || value === "remote" || value === "dynamic";
-}
-
-/** A saved rule as the palette searches it. */
-export interface RuleChoice {
-  readonly hostId: string;
-  readonly hostLabel: string;
-  readonly ruleId: string;
-  readonly ruleLabel: string;
-  /** What the palette shows for it, either verb, lowercased once. */
-  readonly words: string;
-}
-
-/** Every saved rule, for the palette. O(R), once per host list. */
-export function ruleChoices(
-  hosts: readonly Pick<HostView, "id" | "label" | "forwards">[],
-): RuleChoice[] {
-  return hosts.flatMap((host) =>
-    host.forwards.map((rule) => ({
-      hostId: host.id,
-      hostLabel: host.label,
-      ruleId: rule.id ?? "",
-      ruleLabel: rule.label,
-      words: `start stop forward: ${rule.label} (${host.label})`.toLowerCase(),
-    })),
-  );
-}
-
-/**
- * The first `limit` choices whose names hold every word typed, in list
- * order. O(R·w) for w words, stopping once `limit` are found.
- */
-export function matchRules(
-  choices: readonly RuleChoice[],
-  search: string,
-  limit: number,
-): RuleChoice[] {
-  const words = search.toLowerCase().split(/\s+/).filter(Boolean);
-  const found: RuleChoice[] = [];
-  for (const choice of choices) {
-    if (found.length === limit) break;
-    if (words.every((word) => choice.words.includes(word))) found.push(choice);
-  }
-  return found;
 }

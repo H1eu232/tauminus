@@ -35,7 +35,7 @@ test.beforeEach(async ({ page }) => {
 });
 
 test("a saved rule starts and stops from the palette", async ({ page }) => {
-  await palette(page, "Start forward: postgres");
+  await palette(page, "db postgres");
   const list = dialogs(page).named("Port forwarding");
   const postgres = list.getByRole("listitem").filter({ hasText: "postgres" });
   await expect(postgres).toContainText("localhost:41000 → localhost:5432 (from the server)");
@@ -51,7 +51,8 @@ test("a saved rule starts and stops from the palette", async ({ page }) => {
   );
   await page.keyboard.press("Escape");
   await page.keyboard.press("Control+Shift+P");
-  await expect(page.getByRole("option", { name: "Stop forward: postgres (db)" })).toBeVisible();
+  const stop = palettePage(page).options.filter({ hasText: "Stop forward: postgres" }).first();
+  await expect(stop.getByText("db", { exact: true })).toBeVisible();
 });
 
 test("a rule that cannot start says why", async ({ page }) => {

@@ -281,7 +281,9 @@ describe("Rail", () => {
     await expect.element(flyout("web")).toBeVisible();
     await projects.rename(api.id, "api-v2");
     await app.projects.load();
-    await expect.element(flyout("web").getByRole("button", { name: /api-v2/u })).toBeVisible();
+    await expect
+      .element(flyout("web").getByRole("button", { name: "api-v2", exact: true }))
+      .toBeVisible();
     await hosts.saveHost({ label: "beta", address: "beta.test", tags: [] });
     await app.hosts.load();
     await expect.element(flyout("web")).toBeVisible();

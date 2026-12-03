@@ -16,7 +16,8 @@ import { fakeVault, sharedFakeVault } from "@/ipc/fake-vault.ts";
 import type { ProjectView, SessionSpec } from "@/ipc/index.ts";
 
 import { paneIds } from "./layout.ts";
-import { NO_RELAY, PROD_LABEL } from "./TabStrip.tsx";
+import { NO_RELAY } from "./TabActions.tsx";
+import { PROD_LABEL } from "./TabStrip.tsx";
 import { HOME_TERMINAL } from "./workspace.ts";
 
 const shells: AppShell[] = [];

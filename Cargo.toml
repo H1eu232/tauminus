@@ -16,6 +16,7 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
+tauminus-agents = { path = "crates/tauminus-agents" }
 tauminus-app = { path = "crates/tauminus-app" }
 tauminus-charset = { path = "crates/tauminus-charset" }
 tauminus-cli = { path = "crates/tauminus-cli" }
@@ -54,6 +55,11 @@ zmodem2 = "=0.7.3"
 # Highlight and trigger patterns: linear-time matching, so output a host
 # sends cannot make a pattern backtrack.
 regex = "1.13.1"
+# Screen rule patterns: the engine under regex, used directly because its
+# meta::Regex reports the heap a compiled pattern holds, which bounds a rule
+# set's total size. Already in the tree through regex, same version.
+# MIT OR Apache-2.0.
+regex-automata = { version = "0.4.19", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm", "hybrid", "unicode", "perf-literal"] }
 # Checks a pattern's syntax without compiling it, for reading a file of them.
 regex-syntax = "0.8.11"
 serde = { version = "1.0", features = ["derive"] }
@@ -73,9 +79,18 @@ tauri-plugin-updater = { version = "2.14.0", default-features = false, features 
 open = "5.4.4"
 tauri-specta = { version = "=2.0.0-rc.25", features = ["derive", "typescript"] }
 thiserror = "2.0.21"
+# Agent screen rule sets: a TOML file per agent, read with spans so an
+# invalid rule is refused with its line. Already in the tree through
+# tauri-build. MIT OR Apache-2.0.
+toml = { version = "1.1.8", default-features = false, features = ["parse", "serde", "std"] }
 tokio = { version = "1.54.0", default-features = false }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# Cell widths for the agent screen model; already in the tree.
+unicode-width = "0.1.14"
+# The escape sequence parser under the agent screen model, without its `std`
+# feature so an OSC string is held in a fixed 1 KiB buffer. Apache-2.0 OR MIT.
+vte = { version = "0.15.0", default-features = false }
 zeroize = "1.9"
 
 [workspace.lints.rust]
