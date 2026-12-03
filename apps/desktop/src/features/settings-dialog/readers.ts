@@ -26,6 +26,11 @@ export function readLaunchMode(views: readonly SettingView[]): LaunchMode {
   return valueOf(views, "workspace.onLaunch") === "terminal" ? "terminal" : "restore";
 }
 
+/** Whether the first-launch hint has shown on this device (`start.hintShown`). */
+export function readHintShown(views: readonly SettingView[]): boolean {
+  return valueOf(views, "start.hintShown") === true;
+}
+
 /** Whether the collapsed sidebar shows names under host icons (`workspace.railLabels`). */
 export function readRailLabels(views: readonly SettingView[]): boolean {
   return valueOf(views, "workspace.railLabels") !== false;

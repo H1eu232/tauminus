@@ -54,7 +54,7 @@ exist only in the `e2e` build.
 
 | Scenario         | State                                                                                                                                    |
 | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `first-launch`   | Nothing saved. This computer only, with the first-run prompt in the sidebar.                                                             |
+| `first-launch`   | Nothing saved. This computer only, with the first-launch hint over the terminal.                                                         |
 | `local-only`     | No saved hosts, This computer's Windows home folder as the Home project.                                                                 |
 | `ten-hosts`      | This computer and the reference's nine saved hosts in four groups (Development, Production, Edge, Home lab), plus its 16 other projects. |
 | `tree-collapsed` | The ten hosts with every host closed.                                                                                                    |

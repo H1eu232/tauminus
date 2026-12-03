@@ -168,6 +168,15 @@ export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
     device: true,
   },
   {
+    id: "start.hintShown",
+    group: "start",
+    kind: { type: "bool" },
+    default: false,
+    apply: "now",
+    host: false,
+    device: true,
+  },
+  {
     id: "updates.auto",
     group: "updates",
     kind: { type: "bool" },

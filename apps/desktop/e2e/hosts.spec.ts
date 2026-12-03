@@ -14,7 +14,7 @@ const sidebar = (page: Page) => frame(page).sidebar;
 const focusedScreen = (page: Page) => frame(page).focusedScreen;
 
 async function importConfig(page: Page) {
-  await sidebar(page).getByRole("button", { name: "Import 3 hosts from ~/.ssh/config" }).click();
+  await frame(page).importSshConfig();
   await expect(sidebar(page).getByRole("status")).toHaveText(/Imported 3 hosts/);
 }
 
@@ -62,13 +62,13 @@ test.describe("saved hosts", () => {
     await expect(focusedScreen(page)).toContainText("$");
   });
 
-  test("offers to import ~/.ssh/config on first run", async ({ page }) => {
-    await expect(sidebar(page)).toContainText("No saved hosts yet.");
-    await importConfig(page);
+  test("the first-launch hint imports ~/.ssh/config", async ({ page }) => {
+    const hint = page.getByRole("region", { name: "Getting started" });
+    await hint.getByRole("button", { name: "Import from ~/.ssh/config" }).click();
+    await expect(sidebar(page).getByRole("status")).toHaveText(/Imported 3 hosts/);
     await Promise.all(
       ["prompt", "kbd", "changed"].map((name) => expect(frame(page).host(name)).toBeVisible()),
     );
-    await expect(sidebar(page)).not.toContainText("No saved hosts yet.");
   });
 
   test("imports another client's sessions from the menu and the palette", async ({ page }) => {
@@ -98,7 +98,8 @@ test.describe("saved hosts", () => {
     await dialog.getByLabel("Provider").selectOption("digitalOcean");
     await dialog.getByRole("button", { name: "List" }).click();
     await expect(dialog.getByText("web-1 203.0.113.7 (nyc3)")).toBeVisible();
-    await expect(sidebar(page)).toContainText("No saved hosts yet.");
+    // Listing saves nothing.
+    await expect(frame(page).host("web-1")).toHaveCount(0);
     await dialog.getByRole("button", { name: "Import" }).click();
     await expect(dialog).toHaveCount(0);
     await expect(sidebar(page).getByRole("status")).toHaveText(

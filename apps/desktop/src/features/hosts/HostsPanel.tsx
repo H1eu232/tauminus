@@ -291,7 +291,6 @@ export function HostsPanel({
 
   // O(H log H), once per Enter.
   const bestMatch = (text: string) => searchHosts(saved, text, store.groupName)[0]?.host;
-  const empty = state.status === "ready" && saved.length === 0 && state.view.groups.length === 0;
 
   return (
     <aside
@@ -478,11 +477,6 @@ export function HostsPanel({
             : undefined
         }
       />
-      {empty && !query.trim() && (
-        <div className="px-1.5 pb-2">
-          <FirstRun shell={shell} onAdd={() => setEditing({ kind: "host", host: undefined })} />
-        </div>
-      )}
       <div className="flex shrink-0 items-center gap-0.5 border-t border-line p-1.5">
         {footer}
         <span className="flex-1" />
@@ -547,42 +541,5 @@ export function HostsPanel({
         />
       )}
     </aside>
-  );
-}
-
-function FirstRun({ shell, onAdd }: { shell: AppShell; onAdd: () => void }) {
-  const store = shell.hosts;
-  const { configAliases } = useSyncExternalStore(store.subscribe, store.getSnapshot);
-  const [error, setError] = useState<string | undefined>();
-  return (
-    <div className="m-1 rounded-xl border border-dashed border-line-strong p-4">
-      <p className="mb-1 font-semibold">No saved hosts yet.</p>
-      <p className="mb-3 text-xs text-muted">Save a host once, then connect with one click.</p>
-      {configAliases > 0 && (
-        <Button
-          variant="primary"
-          className="mb-2 w-full"
-          onClick={() => {
-            store.importConfig().catch((e: unknown) => setError(String(e)));
-          }}
-        >
-          Import {configAliases} {configAliases === 1 ? "host" : "hosts"} from ~/.ssh/config
-        </Button>
-      )}
-      {configAliases > 0 && (
-        <p className="mb-3 text-xs text-faint">
-          Each host is read with ssh -G, as ssh itself would: Match exec lines in your config run
-          too.
-        </p>
-      )}
-      <Button className="w-full" onClick={onAdd}>
-        Add a host
-      </Button>
-      {error && (
-        <p role="alert" className="mt-2 text-error">
-          {error}
-        </p>
-      )}
-    </div>
   );
 }

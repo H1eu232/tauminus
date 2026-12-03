@@ -361,6 +361,7 @@ pub const READERS: &[&str] = &[
     "files.concurrent",
     "files.historyKeep",
     "layout.sidebarOpen",
+    "start.hintShown",
     "updates.auto",
     "updates.lastCheck",
     "vault.idleMinutes",
@@ -494,6 +495,18 @@ pub const BUILTIN: &[Definition] = &[
         group: "layout",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
+        apply: ApplyMode::Now,
+        host: false,
+        device: true,
+    },
+    // The first-launch hint has shown on this device (spec 3, 3-R9), so no
+    // later launch shows it. No control in the dialog: the launch that
+    // shows the hint sets it.
+    Definition {
+        id: "start.hintShown",
+        group: "start",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
         apply: ApplyMode::Now,
         host: false,
         device: true,
@@ -681,6 +694,17 @@ mod tests {
         assert_eq!(def.kind, Kind::Choice(&["restore", "terminal"]));
         assert_eq!(def.default.value(), Value::Text("restore".into()));
         assert!(def.device && !def.host);
+    }
+
+    #[test]
+    fn the_hint_mark_is_an_off_by_default_device_value_with_a_reader() {
+        let registry = Registry::builtin();
+        let def = registry.get("start.hintShown").unwrap();
+        assert_eq!(def.kind, Kind::Bool);
+        assert_eq!(def.default.value(), Value::Bool(false));
+        assert_eq!(def.apply, ApplyMode::Now);
+        assert!(def.device && !def.host);
+        assert!(READERS.contains(&"start.hintShown"));
     }
 
     #[test]

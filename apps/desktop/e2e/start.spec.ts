@@ -115,3 +115,61 @@ test("with New local terminal chosen, launch opens one shell and Restore session
   await expect(start(page)).toHaveCount(0);
   await expect(frame(page).tabs).toHaveCount(2);
 });
+
+test("the first-launch hint offers three ways on, and a dismissal survives a restart", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await frame(page).ready();
+  const hint = page.getByRole("region", { name: "Getting started" });
+  await expect(hint).toContainText("Local shell ready. Optional:");
+  await expect(hint.getByRole("button")).toHaveText([
+    "Connect SSH host",
+    "Import from ~/.ssh/config",
+    "Open a project",
+    "",
+  ]);
+  await hint.getByRole("button", { name: "Dismiss hint" }).click();
+  await expect(hint).toHaveCount(0);
+  await expect(frame(page).terminalInput.first()).toBeFocused();
+  await expect
+    .poll(() => page.evaluate(() => window.localStorage.getItem("tauminus.e2e.settings")))
+    .toContain('"start.hintShown":true');
+
+  // A restart with nothing saved is still a first launch; the hint stays closed.
+  await page.evaluate(() => window.sessionStorage.clear());
+  await page.reload();
+  await frame(page).ready();
+  await expect(frame(page).tabs).toHaveCount(1);
+  await expect(hint).toHaveCount(0);
+});
+
+test("the hint shows on the first launch only", async ({ page }) => {
+  await page.goto("/");
+  await frame(page).ready();
+  const hint = page.getByRole("region", { name: "Getting started" });
+  await expect(hint).toBeVisible();
+  // The launch after it finds the saved tab, so it is not the first.
+  await page.reload();
+  await frame(page).ready();
+  await expect(frame(page).tabs).toHaveCount(1);
+  await expect(hint).toHaveCount(0);
+});
+
+test("the hint shows once, even when it was never dismissed and nothing was saved", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await frame(page).ready();
+  const hint = page.getByRole("region", { name: "Getting started" });
+  await expect(hint).toBeVisible();
+  await expect
+    .poll(() => page.evaluate(() => window.localStorage.getItem("tauminus.e2e.settings")))
+    .toContain('"start.hintShown":true');
+  // Nothing saved, as after closing every tab: the launch looks like a first one.
+  await page.evaluate(() => window.sessionStorage.clear());
+  await page.reload();
+  await frame(page).ready();
+  await expect(frame(page).tabs).toHaveCount(1);
+  await expect(hint).toHaveCount(0);
+});

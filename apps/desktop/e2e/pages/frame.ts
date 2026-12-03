@@ -77,6 +77,14 @@ export class FramePage {
       .getByRole("treeitem", { name, exact: true })
       .and(this.page.locator('[aria-level="2"]'));
   }
+  /** Imports ~/.ssh/config from the bottom bar's Import hosts menu. */
+  async importSshConfig(): Promise<void> {
+    await this.sidebar.getByRole("button", { name: "Import hosts" }).click();
+    await this.sidebar
+      .getByRole("menu", { name: "Import hosts" })
+      .getByRole("menuitem", { name: "From ~/.ssh/config" })
+      .click();
+  }
   /** The bottom bar's button that opens the new host editor. */
   get addHostButton(): Locator {
     return this.sidebar.getByRole("button", { name: "Add host", exact: true });

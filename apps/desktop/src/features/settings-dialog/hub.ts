@@ -8,6 +8,7 @@ import { SettingsController } from "./controller.tsx";
 import {
   readAgentsRegion,
   readCloseBehavior,
+  readHintShown,
   readKeymap,
   readLaunchMode,
   readMinimizeBehavior,
@@ -47,6 +48,11 @@ export class SettingsHub {
 
   get available(): boolean {
     return this.client !== undefined;
+  }
+
+  /** The App scope was read, so a value here is the stored one, not a default. */
+  get read(): boolean {
+    return this.#read;
   }
 
   get views(): readonly SettingView[] {
@@ -91,6 +97,9 @@ export class SettingsHub {
 
   get launchMode() {
     return readLaunchMode(this.#views);
+  }
+  get hintShown() {
+    return readHintShown(this.#views);
   }
   get railLabels() {
     return readRailLabels(this.#views);

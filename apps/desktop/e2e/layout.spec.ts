@@ -19,7 +19,7 @@ async function noSideScroll(page: Page) {
 }
 
 async function importConfig(page: Page) {
-  await sidebar(page).getByRole("button", { name: "Import 3 hosts from ~/.ssh/config" }).click();
+  await frame(page).importSshConfig();
   await expect(sidebar(page).getByRole("status")).toHaveText(/Imported 3 hosts/);
 }
 
@@ -296,7 +296,7 @@ test("switches the theme in Settings, terminal included", async ({ page }) => {
 
 test("shows code as typed, without ligatures", async ({ page }) => {
   await page.goto("/");
-  await sidebar(page).getByRole("button", { name: "Import 3 hosts from ~/.ssh/config" }).click();
+  await frame(page).importSshConfig();
   await frame(page).connectHost("prompt");
   const fingerprint = dialogs(page).fingerprint;
   await expect(fingerprint).toBeVisible();

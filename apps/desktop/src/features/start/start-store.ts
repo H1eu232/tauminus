@@ -33,6 +33,11 @@ export interface StartState {
    * this device, as far as the app can tell.
    */
   readonly firstLaunch: boolean;
+  /**
+   * The first-launch hint stays hidden in this window: it showed on an
+   * earlier launch, the mark could not be read, or it was dismissed.
+   */
+  readonly hintHidden: boolean;
 }
 
 const INITIAL: StartState = {
@@ -40,6 +45,7 @@ const INITIAL: StartState = {
   restore: { kind: "none" },
   recents: { kind: "loading" },
   firstLaunch: false,
+  hintHidden: false,
 };
 
 /**
@@ -71,6 +77,10 @@ export class StartStore {
 
   setFirstLaunch(firstLaunch: boolean): void {
     this.#set({ firstLaunch });
+  }
+
+  setHintHidden(hintHidden: boolean): void {
+    if (this.#state.hintHidden !== hintHidden) this.#set({ hintHidden });
   }
 
   #set(change: Partial<StartState>): void {

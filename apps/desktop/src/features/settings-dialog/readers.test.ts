@@ -12,6 +12,7 @@ import {
   effectiveMinimizeBehavior,
   readAgentsRegion,
   readCloseBehavior,
+  readHintShown,
   readLaunchMode,
   readMinimizeBehavior,
   readRailLabels,
@@ -29,8 +30,10 @@ describe("readers", () => {
     expect(readCloseBehavior(before)).toBe("quit");
     expect(readMinimizeBehavior(before)).toBe("taskbar");
     expect(readShowAvatars(before)).toBe(true);
+    expect(readHintShown(before)).toBe(false);
     await client.set("appearance.avatars", false);
     await client.set("workspace.onLaunch", "terminal");
+    await client.set("start.hintShown", true);
     await client.set("workspace.railLabels", false);
     await client.set("workspace.agentsRegion", false);
     await client.set("workspace.closeButton", "tray");
@@ -42,10 +45,12 @@ describe("readers", () => {
     expect(readCloseBehavior(after)).toBe("tray");
     expect(readMinimizeBehavior(after)).toBe("tray");
     expect(readShowAvatars(after)).toBe(false);
+    expect(readHintShown(after)).toBe(true);
   });
 
   it("falls back to the defaults when the store holds none of them", () => {
     expect(readLaunchMode([])).toBe("restore");
+    expect(readHintShown([])).toBe(false);
     expect(readRailLabels([])).toBe(true);
     expect(readAgentsRegion([])).toBe(true);
     expect(readCloseBehavior([])).toBe("quit");

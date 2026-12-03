@@ -24,7 +24,6 @@ test.beforeEach(async ({ page }) => {
   await expect(screen(page)).toContainText("$");
 });
 
-const sidebar = (page: Page) => frame(page).sidebar;
 /** Cells a decoration colours in the focused pane, by their text. */
 const coloured = (page: Page) => screen(page).locator("span.xterm-decoration-top");
 
@@ -83,7 +82,7 @@ test("a pattern that cannot be one says why before it is saved", async ({ page }
 test("a group's set colours its hosts' panes and no other", async ({ page }) => {
   await newSet(page, "Errors", "ERROR");
   await dialog(page).getByRole("button", { name: "Close" }).click();
-  await sidebar(page).getByRole("button", { name: "Import 3 hosts from ~/.ssh/config" }).click();
+  await frame(page).importSshConfig();
   await frame(page).hostAction("prompt", "Edit group");
   const group = dialogs(page).named("Edit group SSH config");
   await group.getByText("Highlight sets", { exact: true }).click();

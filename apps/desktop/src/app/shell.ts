@@ -1492,6 +1492,7 @@ export class AppShell {
     this.start.setFirstLaunch(
       failed === undefined && !saved && hosts.status === "ready" && hosts.view.hosts.length === 0,
     );
+    this.#markHint();
     this.#stopSaving?.();
     this.#stopSaving = undefined;
     this.#heldWorkspace = undefined;
@@ -1567,6 +1568,45 @@ export class AppShell {
 
   #missingNote(result: OpenedSaved): string {
     return result.notes.join("; ") || "nothing was kept";
+  }
+
+  /**
+   * Decides whether the first-launch hint shows in this window, and marks
+   * it shown on the device the first time it does, so it shows once: a
+   * later launch that again finds nothing saved does not bring it back.
+   * Settings that could not be read keep it hidden, since the mark is
+   * unknown. A mark that cannot be saved is tried again on dismissal.
+   */
+  #markHint(): void {
+    const show =
+      this.start.getSnapshot().firstLaunch && this.settings.read && !this.settings.hintShown;
+    this.start.setHintHidden(!show);
+    if (show) {
+      this.#keepHintShown().catch((error: unknown) =>
+        console.warn("the first-launch hint could not be marked shown", error),
+      );
+    }
+  }
+
+  async #keepHintShown(): Promise<void> {
+    const client = this.settings.client;
+    if (!client) return;
+    this.settings.take(await client.set("start.hintShown", true));
+  }
+
+  /**
+   * Closes the first-launch hint. It hides at once; the mark that keeps it
+   * closed on later launches is saved again in case the launch's save
+   * failed, and a failure is reported.
+   */
+  async dismissHint(): Promise<void> {
+    this.start.setHintHidden(true);
+    if (this.settings.hintShown) return;
+    try {
+      await this.#keepHintShown();
+    } catch (error) {
+      this.#toast(`The hint may show again on the next launch: ${messageOf(error)}`);
+    }
   }
 
   /**

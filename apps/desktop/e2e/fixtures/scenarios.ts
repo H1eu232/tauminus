@@ -58,11 +58,11 @@ export const SCENARIOS: Record<ScenarioName, Scenario> = {
   "first-launch": {
     label: "First launch: nothing saved, This computer only",
     check: async (page) => {
-      await withSidebar(page, async () => {
-        await expect(
-          frame(page).sidebar.getByRole("button", { name: /^Import \d+ hosts/ }),
-        ).toBeVisible();
-      });
+      await expect(
+        page
+          .getByRole("region", { name: "Getting started" })
+          .getByRole("button", { name: "Import from ~/.ssh/config" }),
+      ).toBeVisible();
       await expect(frame(page).tabs).toHaveCount(1);
       await expect(frame(page).statusBar).toContainText("Local shell");
     },
