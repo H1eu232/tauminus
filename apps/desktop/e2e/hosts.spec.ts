@@ -72,7 +72,7 @@ test.describe("saved hosts", () => {
     const prompt = frame(page).host("prompt");
     await prompt.focus();
     await expect(prompt).toBeFocused();
-    await expect(prompt).toHaveAccessibleDescription("Host connection status unknown");
+    await expect(prompt).toHaveAccessibleDescription("Connecting");
   });
 
   test("imports another client's sessions from the menu and the palette", async ({ page }) => {

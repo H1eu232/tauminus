@@ -11,6 +11,7 @@
 import type {
   ConnectionView,
   ErrorClassView,
+  ErrorCode,
   KnownView,
   LinkView,
   HostRuntimeView,
@@ -241,4 +242,44 @@ export function offlineText(count: number): string {
 
 export function reconnectingText(count: number): string {
   return `${count} reconnecting`;
+}
+
+/** Why a saved host is not connected, from its link; `undefined` when connected. */
+export function linkReason(connection: ConnectionView): string | undefined {
+  switch (connection.kind) {
+    case "connected":
+      return undefined;
+    case "connecting":
+    case "reconnecting":
+      return "disconnected, reconnecting";
+    case "disabled":
+      return "the host is disabled";
+    default:
+      return connectionDetail(connection);
+  }
+}
+
+/**
+ * The class of a pane's connect failure (spec 4.3); `undefined` for codes
+ * that are not a connection failure, such as a cancelled prompt.
+ */
+export function errorClassOf(code: ErrorCode | undefined): ErrorClassView | undefined {
+  switch (code) {
+    case "connect_failed":
+      return "networkOrDns";
+    case "host_key_changed":
+    case "host_key_revoked":
+      return "hostKey";
+    case "auth_failed":
+    case "secret_unavailable":
+    case "vault_locked":
+    case "wrong_password":
+      return "authentication";
+    case "not_allowed":
+      return "missingPermission";
+    case "unsupported":
+      return "unsupportedPlatform";
+    default:
+      return undefined;
+  }
 }

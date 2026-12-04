@@ -68,9 +68,9 @@ test("a saved SSH pane stays selected and cached after the host link returns", a
   await page.keyboard.type("drop");
   await page.keyboard.press("Enter");
   const cached = page.getByTestId("cached-terminal");
-  await expect(cached).toContainText("SSH is available");
-  await expect(cached).toContainText("Current remote state is unavailable");
-  await expect(window.host("build box").locator("[data-status=stateUnavailable]")).toBeVisible();
+  await expect(cached).toContainText("Input is locked until the host reconnects");
+  await expect(cached).toContainText("Check failed: Current remote state is unavailable.");
+  await expect(window.host("build box").locator("[data-status=connected]")).toBeVisible();
   expect(await window.focusedPaneId()).toBe(pane);
   await expect(selectedTab).toHaveAttribute("aria-selected", "true");
   await expect(window.tabs).toHaveCount(1);
@@ -87,7 +87,7 @@ test("a saved SSH pane stays selected and cached after the host link returns", a
   await host.focus();
   await page.keyboard.press("Alt+ArrowDown");
   await expect.poll(position).toBe(previous + 1);
-  await expect(host.locator("[data-status=stateUnavailable]")).toBeVisible();
+  await expect(host.locator("[data-status=connected]")).toBeVisible();
   await expect(selectedTab).toHaveAttribute("aria-selected", "true");
   expect(await window.focusedPaneId()).toBe(pane);
   await expect(screen(page)).toContainText("before$");

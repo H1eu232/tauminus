@@ -6,7 +6,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { PRESS_FOCUS_ATTR } from "@/design/focus.ts";
 import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
 
-import { ConnectFailure } from "./ConnectFailure.tsx";
+import { PaneFailure } from "./PaneFailure.tsx";
 import { connectionDetail, connectionOf, runtimeIssue } from "@/features/hosts/host-status.ts";
 import type { CompletionState, TerminalController, TerminalStatus } from "./controller.ts";
 import { GuardQuestion } from "./GuardQuestion.tsx";
@@ -95,7 +95,7 @@ export function TerminalView({
             </button>
           </div>
         ) : remote ? (
-          <ConnectFailure
+          <PaneFailure
             target={controller.defaultTitle}
             code={status.code}
             message={status.message}
@@ -378,9 +378,14 @@ function cachedConnectionText(link: Extract<TerminalStatus, { kind: "cached" }>[
   if (link?.kind !== "status") return "The previous connection was lost.";
   if (link.connection.kind === "connected") {
     const issue = runtimeIssue(link.runtime);
-    return issue ? `${issue}.` : "The previous session has not been verified.";
+    return issue ? sentence(issue) : "The previous session has not been verified.";
   }
-  return `${connectionDetail(link.connection)}.`;
+  if (link.connection.kind === "disabled") return "This host is disabled.";
+  return sentence(connectionDetail(link.connection));
+}
+
+function sentence(text: string): string {
+  return text.endsWith(".") ? text : `${text}.`;
 }
 
 /**

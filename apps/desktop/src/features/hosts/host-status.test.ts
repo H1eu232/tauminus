@@ -9,6 +9,7 @@ import {
   ERROR_CLASSES,
   type HostStatusView,
   connectionIssues,
+  errorClassOf,
   freshnessText,
   offlineText,
   reconnectingText,
@@ -122,6 +123,18 @@ describe("host status", () => {
       /^Reconnecting, attempt 3, next try .+: The host did not answer in time\.$/,
     );
     expect(reason).toBe("The SSH link stopped answering");
+  });
+
+  it("puts each pane failure code in its class", () => {
+    expect(errorClassOf("connect_failed")).toBe("networkOrDns");
+    expect(errorClassOf("host_key_changed")).toBe("hostKey");
+    expect(errorClassOf("host_key_revoked")).toBe("hostKey");
+    expect(errorClassOf("secret_unavailable")).toBe("authentication");
+    expect(errorClassOf("vault_locked")).toBe("authentication");
+    expect(errorClassOf("not_allowed")).toBe("missingPermission");
+    expect(errorClassOf("unsupported")).toBe("unsupportedPlatform");
+    expect(errorClassOf("cancelled")).toBeUndefined();
+    expect(errorClassOf(undefined)).toBeUndefined();
   });
 
   it("reads runtime values as text", () => {

@@ -1476,6 +1476,11 @@ export class TerminalController {
     return this.#status;
   }
 
+  /** The saved host's link status once this pane watches it: the source of host state. */
+  get hostLink(): LinkView | undefined {
+    return this.#link;
+  }
+
   /** The backend's id for the session running now, if one is. */
   get sessionId(): number | undefined {
     return this.#session?.id;

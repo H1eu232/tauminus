@@ -7,7 +7,7 @@ import { type Keymap, type Platform, detectPlatform } from "@/features/keymap/ke
 import type { MenuAnchor } from "@/design/Menu.tsx";
 import { loadKeymap } from "@/features/keymap/editing.ts";
 import { ringBell } from "@/features/terminal/bell.ts";
-import { connectionOf } from "@/features/hosts/host-status.ts";
+import { connectionOf, linkReason } from "@/features/hosts/host-status.ts";
 import { TerminalController } from "@/features/terminal/controller.ts";
 import type { RecordedCommand } from "@/features/terminal/recorder.ts";
 import { ZmodemHub } from "@/features/terminal/zmodem.ts";
@@ -72,6 +72,7 @@ import { visibleText } from "@/features/terminal/visible-text.ts";
 import type { HighlightSource } from "@/features/terminal/highlighter.ts";
 import type {
   AnswerSpec,
+  ConnectionView,
   FilesClient,
   ForwardsClient,
   HistoryClient,
@@ -2860,8 +2861,17 @@ export class AppShell {
       .projects.find((p) => p.id === project.id && p.host === project.host);
   }
 
-  /** A live pane outweighs a failed one; an ordinary exit gives no connection evidence. */
+  /**
+   * Why a saved host is not connected. The host link decides when a pane
+   * watches it; otherwise a live pane outweighs a failed one, and an
+   * ordinary exit gives no connection evidence.
+   */
   disconnectedReason(hostId: string): string | undefined {
+    let link: ConnectionView | undefined;
+    this.workspace.forEachTerminal((terminal) => {
+      if (savedHostId(terminal.spec) === hostId) link ??= connectionOf(terminal.hostLink);
+    });
+    if (link) return linkReason(link);
     let connected = false;
     let reason: string | undefined;
     this.workspace.forEachTerminal((terminal) => {

@@ -66,6 +66,7 @@ test("blocks a changed host key and offers no way around it", async ({ page }) =
     "Warning: the host key for alice@changed.test has changed",
   );
   await expect(alert).toContainText("known_hosts:3");
+  await expect(alert).toContainText("The host key does not match the one on record.");
   await expect(alert.getByRole("button", { name: "Try again" })).toHaveCount(0);
 });
 
@@ -82,6 +83,9 @@ test("reports an unreachable host with next steps", async ({ page }) => {
   await connect(page, "nobody.test");
   const alert = page.getByRole("alert");
   await expect(alert.getByRole("heading")).toHaveText("Could not reach nobody.test");
+  await expect(alert).toContainText(
+    "The host name did not resolve or the network did not reach the host.",
+  );
   await expect(alert).toContainText("Check the host name and port");
 });
 

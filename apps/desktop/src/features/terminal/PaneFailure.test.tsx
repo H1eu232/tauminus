@@ -6,14 +6,54 @@ import { render } from "vitest-browser-react";
 
 import type { ErrorCode } from "@/ipc/index.ts";
 
-import { ConnectFailure } from "./ConnectFailure.tsx";
+import { PaneFailure } from "./PaneFailure.tsx";
+
+describe("PaneFailure", () => {
+  it("names the host key class and offers no way around it", async () => {
+    const view = await render(
+      <PaneFailure
+        target="db"
+        code="host_key_changed"
+        message="known_hosts:3"
+        onRetry={vi.fn<() => void>()}
+      />,
+    );
+    const alert = view.getByRole("alert");
+    await expect.element(alert).toHaveAttribute("data-class", "hostKey");
+    await expect
+      .element(alert.getByText("The host key does not match the one on record."))
+      .toBeVisible();
+    await expect.element(alert.getByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+  });
+
+  it("names the network class and allows a retry", async () => {
+    const onRetry = vi.fn<() => void>();
+    const view = await render(
+      <PaneFailure
+        target="nobody.test"
+        code="connect_failed"
+        message="could not resolve nobody.test"
+        onRetry={onRetry}
+      />,
+    );
+    const alert = view.getByRole("alert");
+    await expect.element(alert).toHaveAttribute("data-class", "networkOrDns");
+    await expect
+      .element(
+        alert.getByText("The host name did not resolve or the network did not reach the host."),
+      )
+      .toBeVisible();
+    await alert.getByRole("button", { name: "Try again" }).click();
+    expect(onRetry).toHaveBeenCalledOnce();
+  });
+});
 
 async function show(code: ErrorCode) {
   const onRetry = vi.fn<() => void>();
   const onNewSession = vi.fn<() => void>();
   const onRescan = vi.fn<() => void>();
   const view = await render(
-    <ConnectFailure
+    <PaneFailure
       target="web"
       code={code}
       message="the host said no"

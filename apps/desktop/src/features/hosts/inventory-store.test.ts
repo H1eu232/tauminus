@@ -25,7 +25,7 @@ import {
 } from "./inventory-store.ts";
 
 /** A link status with `connection` and the runtime the check gave. */
-function link(
+function linkStatus(
   connection: ConnectionView,
   runtime: HostRuntimeView = { kind: "unchecked" },
 ): LinkView {
@@ -38,8 +38,8 @@ function link(
     survivesReboot: "unknown",
   };
 }
-const CONNECTED = link({ kind: "connected" });
-const STATE_UNAVAILABLE = link({ kind: "connected" }, { kind: "checkFailed", reason: "x" });
+const CONNECTED = linkStatus({ kind: "connected" });
+const STATE_UNAVAILABLE = linkStatus({ kind: "connected" }, { kind: "checkFailed", reason: "x" });
 
 /** A link client the test drives: `emit` sends a status to every watcher of a host. */
 class Links implements HostLinkClient {
@@ -209,7 +209,8 @@ describe("a scan runs after each connect", () => {
     const links = new Links();
     const store = new InventoryStore(client, links);
     store.sync(["web"]);
-    for (const syncing of [false, true]) links.emit("web", link({ kind: "connecting", syncing }));
+    for (const syncing of [false, true])
+      links.emit("web", linkStatus({ kind: "connecting", syncing }));
     await settle();
     expect(client.scans).toEqual([]);
 
@@ -224,12 +225,12 @@ describe("a scan runs after each connect", () => {
 
     links.emit(
       "web",
-      link({ kind: "reconnecting", attempt: 1, retryAtMs: 5, reason: "x", class: "timeout" }),
+      linkStatus({ kind: "reconnecting", attempt: 1, retryAtMs: 5, reason: "x", class: "timeout" }),
     );
     links.emit("web", CONNECTED);
     await settle();
     expect(client.scans).toEqual(["web", "web"]);
-    links.emit("web", link({ kind: "disabled" }));
+    links.emit("web", linkStatus({ kind: "disabled" }));
     links.emit("web", { kind: "removed" });
     await settle();
     expect(client.scans).toHaveLength(2);
@@ -422,18 +423,18 @@ describe("what the tree says", () => {
   it("names a usable link", () => {
     expect(linkIsUp(CONNECTED)).toBe(true);
     expect(linkIsUp(STATE_UNAVAILABLE)).toBe(true);
-    expect(linkIsUp(link({ kind: "connecting", syncing: false }))).toBe(false);
+    expect(linkIsUp(linkStatus({ kind: "connecting", syncing: false }))).toBe(false);
     expect(linkIsUp(undefined)).toBe(false);
   });
 
   it("gives Rescan sessions a reason for every state it cannot run in", () => {
     const states: LinkView[] = [
-      link({ kind: "connecting", syncing: false }),
-      link({ kind: "connecting", syncing: true }),
-      link({ kind: "reconnecting", attempt: 1, retryAtMs: 0, reason: "x", class: "timeout" }),
-      link({ kind: "needsAttention", reason: "x", retryAtMs: null, class: "hostKey" }),
-      link({ kind: "unreachable", sinceMs: 0, reason: "x", class: "networkOrDns" }),
-      link({ kind: "disabled" }),
+      linkStatus({ kind: "connecting", syncing: false }),
+      linkStatus({ kind: "connecting", syncing: true }),
+      linkStatus({ kind: "reconnecting", attempt: 1, retryAtMs: 0, reason: "x", class: "timeout" }),
+      linkStatus({ kind: "needsAttention", reason: "x", retryAtMs: null, class: "hostKey" }),
+      linkStatus({ kind: "unreachable", sinceMs: 0, reason: "x", class: "networkOrDns" }),
+      linkStatus({ kind: "disabled" }),
       { kind: "removed" },
     ];
     const reasons = states.map((link) => rescanReason(link, false));

@@ -6,7 +6,7 @@ import { render } from "vitest-browser-react";
 
 import { fakeSync } from "@/ipc/fake-sync.ts";
 import { sharedFakeVault } from "@/ipc/fake-vault.ts";
-import { ConnectFailure } from "@/features/terminal/ConnectFailure.tsx";
+import { PaneFailure } from "@/features/terminal/PaneFailure.tsx";
 
 import { SyncDialog, visible } from "./SyncDialog.tsx";
 import { SyncStore } from "./sync-store.ts";
@@ -122,12 +122,12 @@ describe("visible", () => {
   });
 });
 
-describe("ConnectFailure", () => {
+describe("PaneFailure", () => {
   it("offers a review for a host another device changed, then retries", async () => {
     let retried = 0;
     let asked = 0;
     const screen = await render(
-      <ConnectFailure
+      <PaneFailure
         target="staging"
         code="needs_review"
         message="another device changed staging; review it before it is used"
