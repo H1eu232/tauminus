@@ -40,6 +40,7 @@ import { statusHostOf } from "./frame.ts";
 import { Icon } from "./icons.tsx";
 import { LegacyDialogs } from "./LegacyDialogs.tsx";
 import { type AppShell, paneProjectPath, sessionHost } from "./shell.ts";
+import { ConnectionCounts } from "@/features/hosts/ConnectionCounts.tsx";
 
 /**
  * The window's content: the frame, its sidebar, the tab bar and panes in the
@@ -161,6 +162,13 @@ export function Root({
     active ? paneProjectPath(workspace.terminal(pane)?.spec, active, projects.projects) : undefined;
   const watchRestartImpact = useCallback(() => shell.watchQuitImpact(), [shell]);
 
+  const sshHosts = useMemo(
+    () =>
+      hostSnapshot.view.hosts
+        .filter((h) => h.protocol === "ssh")
+        .map((h) => ({ id: h.id, name: h.label })),
+    [hostSnapshot.view.hosts],
+  );
   const settingsHosts = useMemo(
     () =>
       hostSnapshot.view.hosts.map((h) => ({ id: h.id, name: h.label, ssh: h.protocol === "ssh" })),
@@ -186,62 +194,61 @@ export function Root({
       <Frame
         status={statusHostOf(focusedSpec)}
         statusExtra={
-          (clipboardSkipped || clipboardBlocked || shell.updates) && (
-            <>
-              {shell.updates && (
-                <UpdateStatusMark
-                  store={shell.updates}
-                  onOpenUpdates={() => shell.settings.open({ group: "updates" })}
-                />
-              )}
-              {clipboardSkipped && (
-                <output>
-                  Skipped {clipboardSkipped.count} older clipboard
-                  {clipboardSkipped.count === 1 ? "write" : "writes"}
-                </output>
-              )}
-              {clipboardBlocked && focusedController ? (
-                <span
-                  data-testid="clipboard-blocked"
-                  className="flex items-center gap-2 text-[11px] text-muted"
+          <>
+            {shell.updates && (
+              <UpdateStatusMark
+                store={shell.updates}
+                onOpenUpdates={() => shell.settings.open({ group: "updates" })}
+              />
+            )}
+            <ConnectionCounts client={shell.hostLinks} hosts={sshHosts} />
+            {clipboardSkipped && (
+              <output>
+                Skipped {clipboardSkipped.count} older clipboard
+                {clipboardSkipped.count === 1 ? "write" : "writes"}
+              </output>
+            )}
+            {clipboardBlocked && focusedController ? (
+              <span
+                data-testid="clipboard-blocked"
+                className="flex items-center gap-2 text-[11px] text-muted"
+              >
+                <span>Clipboard write blocked</span>
+                <button
+                  type="button"
+                  className="underline decoration-line-strong underline-offset-2 hover:text-foreground"
+                  onClick={() => {
+                    void focusedController
+                      .allowClipboard("session")
+                      .catch((error: unknown) => shell.toast(messageOf(error)));
+                  }}
                 >
-                  <span>Clipboard write blocked</span>
+                  Allow for this session
+                </button>
+                {clipboardBlocked.hostId !== null ? (
                   <button
                     type="button"
                     className="underline decoration-line-strong underline-offset-2 hover:text-foreground"
                     onClick={() => {
                       void focusedController
-                        .allowClipboard("session")
+                        .allowClipboard("host")
                         .catch((error: unknown) => shell.toast(messageOf(error)));
                     }}
                   >
-                    Allow for this session
+                    Allow for this host
                   </button>
-                  {clipboardBlocked.hostId !== null ? (
-                    <button
-                      type="button"
-                      className="underline decoration-line-strong underline-offset-2 hover:text-foreground"
-                      onClick={() => {
-                        void focusedController
-                          .allowClipboard("host")
-                          .catch((error: unknown) => shell.toast(messageOf(error)));
-                      }}
-                    >
-                      Allow for this host
-                    </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    aria-label="Dismiss clipboard notice"
-                    className="hover:text-foreground"
-                    onClick={() => focusedController.dismissClipboardNotice()}
-                  >
-                    ×
-                  </button>
-                </span>
-              ) : undefined}
-            </>
-          )
+                ) : null}
+                <button
+                  type="button"
+                  aria-label="Dismiss clipboard notice"
+                  className="hover:text-foreground"
+                  onClick={() => focusedController.dismissClipboardNotice()}
+                >
+                  ×
+                </button>
+              </span>
+            ) : undefined}
+          </>
         }
         sidebarLayout={sidebar}
         onSidebarLayoutChange={(next) => shell.setSidebar(next)}

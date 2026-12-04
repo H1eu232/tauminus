@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import type { HostLinkClient, LinkView } from "./host-links.ts";
+import type { ConnectionView, HostLinkClient, LinkView, HostRuntimeView } from "./host-links.ts";
 import { type SessionClient, SessionCommandError } from "./sessions.ts";
 
 interface FakeLink {
@@ -12,23 +12,50 @@ interface FakeLink {
 
 const hosts = new Map<string, FakeLink>();
 
+/** A status as the backend's tracker builds it: cached from the first time it was not connected. */
+function view(previous: LinkView, connection: ConnectionView, runtime?: HostRuntimeView): LinkView {
+  const before = previous.kind === "status" ? previous : undefined;
+  const live = connection.kind === "connected" && runtime?.kind === "running";
+  return {
+    kind: "status",
+    connection,
+    runtime: runtime ?? before?.runtime ?? { kind: "unchecked" },
+    cachedAtMs: live ? null : (before?.cachedAtMs ?? Date.now()),
+    survivesLogout: "unknown",
+    survivesReboot: "unknown",
+  };
+}
+
+function connectionOf(link: FakeLink): ConnectionView["kind"] | undefined {
+  return link.status.kind === "status" ? link.status.connection.kind : undefined;
+}
+
 function linkFor(id: string): FakeLink {
   const current = hosts.get(id);
   if (current) return current;
-  const link: FakeLink = { status: { kind: "idle" }, listeners: new Set(), retry: undefined };
+  const link: FakeLink = {
+    status: view({ kind: "removed" }, { kind: "connecting", syncing: false }),
+    listeners: new Set(),
+    retry: undefined,
+  };
   hosts.set(id, link);
   return link;
 }
 
-function publish(link: FakeLink, status: LinkView): void {
+function publish(link: FakeLink, connection: ConnectionView, runtime?: HostRuntimeView): void {
   clearTimeout(link.retry);
   link.retry = undefined;
-  link.status = status;
-  for (const listener of link.listeners) listener(status);
+  link.status = view(link.status, connection, runtime);
+  for (const listener of link.listeners) listener(link.status);
 }
 
+/** Connected, but the host's state is not readable: the runtime axis says why. */
 function restored(link: FakeLink): void {
-  publish(link, { kind: "stateUnavailable", reason: "Current remote state is unavailable." });
+  publish(
+    link,
+    { kind: "connected" },
+    { kind: "checkFailed", reason: "Current remote state is unavailable." },
+  );
 }
 
 export const fakeHostLinks: HostLinkClient = {
@@ -40,17 +67,18 @@ export const fakeHostLinks: HostLinkClient = {
   },
   async reconnect(id) {
     const link = linkFor(id);
-    if (link.status.kind !== "disabled") restored(link);
+    if (connectionOf(link) !== "disabled") restored(link);
   },
   async cancel(id) {
     publish(linkFor(id), {
       kind: "unreachable",
       sinceMs: Date.now(),
       reason: "Connection cancelled",
+      class: "networkOrDns",
     });
   },
   async disable(id, disabled) {
-    publish(linkFor(id), { kind: disabled ? "disabled" : "idle" });
+    publish(linkFor(id), disabled ? { kind: "disabled" } : { kind: "connecting", syncing: false });
   },
 };
 
@@ -62,20 +90,26 @@ export function observeFakeSessions(sessions: SessionClient): SessionClient {
         return sessions.open(spec, size, events);
       }
       const link = linkFor(spec.hostId);
-      if (link.status.kind === "disabled") {
+      if (connectionOf(link) === "disabled") {
         throw new SessionCommandError({ code: "not_allowed", message: "This host is disabled" });
       }
       const session = await sessions.open(spec, size, {
         ...events,
         onExit: (code, lost) => {
-          if (lost && link.status.kind !== "disabled") {
-            publish(link, { kind: "reconnecting", attempt: 1, retryAtMs: Date.now() + 500 });
+          if (lost && connectionOf(link) !== "disabled") {
+            publish(link, {
+              kind: "reconnecting",
+              attempt: 1,
+              retryAtMs: Date.now() + 500,
+              reason: "The SSH link stopped answering",
+              class: "timeout",
+            });
             link.retry = setTimeout(() => restored(link), 500);
           }
           events.onExit(code, lost);
         },
       });
-      if (link.status.kind === "idle") restored(link);
+      if (connectionOf(link) === "connecting") restored(link);
       return session;
     },
   };

@@ -5,7 +5,9 @@ import { describe, expect, it } from "vitest";
 
 import { FAKE_SESSIONS, FakeSessionInventory } from "@/ipc/fake-inventory.ts";
 import type {
+  ConnectionView,
   HostLinkClient,
+  HostRuntimeView,
   LinkView,
   SessionInventoryClient,
   SessionInventoryView,
@@ -21,6 +23,23 @@ import {
   scanSummary,
   sessionKey,
 } from "./inventory-store.ts";
+
+/** A link status with `connection` and the runtime the check gave. */
+function link(
+  connection: ConnectionView,
+  runtime: HostRuntimeView = { kind: "unchecked" },
+): LinkView {
+  return {
+    kind: "status",
+    connection,
+    runtime,
+    cachedAtMs: null,
+    survivesLogout: "unknown",
+    survivesReboot: "unknown",
+  };
+}
+const CONNECTED = link({ kind: "connected" });
+const STATE_UNAVAILABLE = link({ kind: "connected" }, { kind: "checkFailed", reason: "x" });
 
 /** A link client the test drives: `emit` sends a status to every watcher of a host. */
 class Links implements HostLinkClient {
@@ -190,24 +209,27 @@ describe("a scan runs after each connect", () => {
     const links = new Links();
     const store = new InventoryStore(client, links);
     store.sync(["web"]);
-    for (const kind of ["idle", "connecting", "syncing"] as const) links.emit("web", { kind });
+    for (const syncing of [false, true]) links.emit("web", link({ kind: "connecting", syncing }));
     await settle();
     expect(client.scans).toEqual([]);
 
-    links.emit("web", { kind: "connected" });
+    links.emit("web", CONNECTED);
     await settle();
     expect(client.scans).toEqual(["web"]);
-    // Staying usable, or moving between the two usable states, scans nothing.
-    links.emit("web", { kind: "stateUnavailable", reason: "x" });
-    links.emit("web", { kind: "connected" });
+    // Staying connected, whatever the runtime check says, scans nothing.
+    links.emit("web", STATE_UNAVAILABLE);
+    links.emit("web", CONNECTED);
     await settle();
     expect(client.scans).toEqual(["web"]);
 
-    links.emit("web", { kind: "reconnecting", attempt: 1, retryAtMs: 5 });
-    links.emit("web", { kind: "connected" });
+    links.emit(
+      "web",
+      link({ kind: "reconnecting", attempt: 1, retryAtMs: 5, reason: "x", class: "timeout" }),
+    );
+    links.emit("web", CONNECTED);
     await settle();
     expect(client.scans).toEqual(["web", "web"]);
-    links.emit("web", { kind: "disabled" });
+    links.emit("web", link({ kind: "disabled" }));
     links.emit("web", { kind: "removed" });
     await settle();
     expect(client.scans).toHaveLength(2);
@@ -216,7 +238,7 @@ describe("a scan runs after each connect", () => {
   it("scans a host whose link is already usable when the tree first lists it", async () => {
     const client = fake();
     const links = new Links();
-    links.emit("web", { kind: "connected" });
+    links.emit("web", CONNECTED);
     const store = new InventoryStore(client, links);
     store.sync(["web"]);
     await settle();
@@ -239,7 +261,7 @@ describe("a scan runs after each connect", () => {
     const links = new Links();
     const store = new InventoryStore(client, links);
     store.sync(["web"]);
-    links.emit("web", { kind: "connected" });
+    links.emit("web", CONNECTED);
     await settle();
     expect(store.state("web").scanning).toBe(true);
     store.sync([]);
@@ -398,33 +420,30 @@ describe("every order of reads and scans over one host", () => {
 
 describe("what the tree says", () => {
   it("names a usable link", () => {
-    expect(linkIsUp({ kind: "connected" })).toBe(true);
-    expect(linkIsUp({ kind: "stateUnavailable", reason: "x" })).toBe(true);
-    expect(linkIsUp({ kind: "idle" })).toBe(false);
+    expect(linkIsUp(CONNECTED)).toBe(true);
+    expect(linkIsUp(STATE_UNAVAILABLE)).toBe(true);
+    expect(linkIsUp(link({ kind: "connecting", syncing: false }))).toBe(false);
     expect(linkIsUp(undefined)).toBe(false);
   });
 
   it("gives Rescan sessions a reason for every state it cannot run in", () => {
     const states: LinkView[] = [
-      { kind: "idle" },
-      { kind: "connecting" },
-      { kind: "syncing" },
-      { kind: "reconnecting", attempt: 1, retryAtMs: null },
-      { kind: "needsAttention", reason: "x", retryAtMs: null },
-      { kind: "unreachable", sinceMs: null, reason: "x" },
-      { kind: "disabled" },
+      link({ kind: "connecting", syncing: false }),
+      link({ kind: "connecting", syncing: true }),
+      link({ kind: "reconnecting", attempt: 1, retryAtMs: 0, reason: "x", class: "timeout" }),
+      link({ kind: "needsAttention", reason: "x", retryAtMs: null, class: "hostKey" }),
+      link({ kind: "unreachable", sinceMs: 0, reason: "x", class: "networkOrDns" }),
+      link({ kind: "disabled" }),
       { kind: "removed" },
     ];
     const reasons = states.map((link) => rescanReason(link, false));
     expect(reasons.every((reason) => typeof reason === "string" && reason.length > 0)).toBe(true);
     expect(new Set(reasons).size).toBeGreaterThan(5);
     expect(rescanReason(undefined, false)).toBe("Connect to this host first");
-    expect(rescanReason({ kind: "connected" }, false)).toBeUndefined();
-    expect(rescanReason({ kind: "stateUnavailable", reason: "x" }, false)).toBeUndefined();
+    expect(rescanReason(CONNECTED, false)).toBeUndefined();
+    expect(rescanReason(STATE_UNAVAILABLE, false)).toBeUndefined();
     // A running scan wins over a usable link.
-    expect(rescanReason({ kind: "connected" }, true)).toBe(
-      "A scan of this host is already running",
-    );
+    expect(rescanReason(CONNECTED, true)).toBe("A scan of this host is already running");
   });
 
   it("writes the summary the way the reference does", () => {

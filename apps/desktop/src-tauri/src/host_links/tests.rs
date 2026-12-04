@@ -441,35 +441,119 @@ fn a_failed_herdr_or_journal_read_is_incomplete_but_an_absence_is_complete() {
     assert_eq!(state.tmux.as_deref(), Some(&TmuxSessionScan::NotRunning));
 }
 
+fn snapshot(tmux: TmuxSessionScan) -> LinkStatus {
+    LinkStatus::Connected(Arc::new(HostSnapshot {
+        tmux,
+        herdr: HerdrScan::Absent,
+        journal: None,
+    }))
+}
+
+fn axes(view: &LinkView) -> (&ConnectionView, &HostRuntimeView, Option<f64>) {
+    match view {
+        LinkView::Status {
+            connection,
+            runtime,
+            cached_at_ms,
+            ..
+        } => (connection, runtime, *cached_at_ms),
+        LinkView::Removed => panic!("a status, not removal"),
+    }
+}
+
 #[test]
-fn a_connected_host_whose_herdr_core_needs_an_update_says_so_with_the_reason() {
-    let connected = |herdr| {
-        serde_json::to_value(LinkView::from(LinkStatus::Connected(Arc::new(
-            HostSnapshot {
-                tmux: TmuxSessionScan::NotRunning,
-                herdr,
-                journal: None,
-            },
-        ))))
-        .unwrap()
-    };
-    let old = connected(HerdrScan::NeedsUpdate {
-        version: "0.1.20".into(),
-    });
-    assert_eq!(old["kind"], "connected");
+fn status_axes_change_independently_and_freshness_follows_the_link() {
+    let mut tracker = StatusTracker::new();
+    let first = tracker.update(&LinkStatus::Connecting, 10);
     assert_eq!(
-        old["herdrNeedsUpdate"],
-        format!(
-            "Herdr 0.1.20 needs an update. {}",
-            crate::inventory::HERDR_RANGE
+        axes(&first).0,
+        &ConnectionView::Connecting { syncing: false }
+    );
+    assert_eq!(axes(&first).1, &HostRuntimeView::Unchecked);
+    assert_eq!(axes(&first).2, Some(10.0));
+
+    let live = tracker.update(&snapshot(TmuxSessionScan::NotRunning), 20);
+    assert_eq!(
+        axes(&live),
+        (
+            &ConnectionView::Connected,
+            &HostRuntimeView::NotRunning,
+            None
         )
     );
-    // It is not a running runtime, and an empty core says nothing of the kind.
-    assert_eq!(old.get("runtimes"), None);
-    let empty = connected(HerdrScan::Running {
-        version: "0.1.22".into(),
-        sessions: vec![],
-    });
-    assert_eq!(empty.get("herdrNeedsUpdate"), None);
-    assert_eq!(empty["runtimes"], json!(["herdr"]));
+
+    // A lost link: connection changes, the runtime keeps its last value and
+    // freshness reads Cached at the time of the loss.
+    let lost = tracker.update(
+        &LinkStatus::Reconnecting {
+            attempt: 1,
+            retry_at_ms: 1_500,
+            reason: "The SSH link stopped answering".into(),
+            class: ConnectionErrorClass::Timeout,
+        },
+        30,
+    );
+    let (connection, runtime, cached) = axes(&lost);
+    assert!(matches!(
+        connection,
+        ConnectionView::Reconnecting {
+            attempt: 1,
+            class: ErrorClassView::Timeout,
+            ..
+        }
+    ));
+    assert_eq!(runtime, &HostRuntimeView::NotRunning);
+    assert_eq!(cached, Some(30.0));
+
+    // Connected again but not yet refreshed keeps the cached time.
+    let syncing = tracker.update(&LinkStatus::Syncing, 40);
+    assert_eq!(axes(&syncing).2, Some(30.0));
+    let fresh = tracker.update(&snapshot(TmuxSessionScan::Sessions(Vec::new())), 50);
+    assert_eq!(
+        axes(&fresh),
+        (
+            &ConnectionView::Connected,
+            &HostRuntimeView::Running { version: None },
+            None
+        )
+    );
+}
+
+#[test]
+fn connected_host_whose_state_is_unreadable_keeps_connected() {
+    let mut tracker = StatusTracker::new();
+    tracker.update(&snapshot(TmuxSessionScan::NotRunning), 10);
+    let view = tracker.update(
+        &LinkStatus::StateUnavailable("tmux did not answer".to_owned().into()),
+        20,
+    );
+    assert_eq!(
+        axes(&view),
+        (
+            &ConnectionView::Connected,
+            &HostRuntimeView::CheckFailed {
+                reason: "tmux did not answer".into()
+            },
+            None
+        )
+    );
+}
+
+#[test]
+fn needs_attention_carries_its_class_to_the_view() {
+    let mut tracker = StatusTracker::new();
+    let view = tracker.update(
+        &LinkStatus::NeedsAttention {
+            reason: "host key changed".into(),
+            retry_at_ms: None,
+            class: ConnectionErrorClass::HostKey,
+        },
+        5,
+    );
+    let json = serde_json::to_value(&view).unwrap();
+    assert_eq!(json["kind"], "status");
+    assert_eq!(json["connection"]["kind"], "needsAttention");
+    assert_eq!(json["connection"]["class"], "hostKey");
+    assert_eq!(json["runtime"]["kind"], "unchecked");
+    assert_eq!(json["survivesLogout"], "unknown");
 }

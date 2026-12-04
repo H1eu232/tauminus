@@ -7,8 +7,10 @@ import { render } from "vitest-browser-react";
 
 import {
   type GridSize,
+  type ConnectionView,
   type HostLinkClient,
   type LinkView,
+  type HostRuntimeView,
   type SessionClient,
   SessionCommandError,
   type SessionEvents,
@@ -1822,6 +1824,21 @@ describe("TerminalController completing the command being typed", () => {
   });
 });
 
+/** A host link status as the backend streams it. */
+function linkStatus(
+  connection: ConnectionView,
+  runtime: HostRuntimeView = { kind: "unchecked" },
+): LinkView {
+  return {
+    kind: "status",
+    connection,
+    runtime,
+    cachedAtMs: Date.now(),
+    survivesLogout: "unknown",
+    survivesReboot: "unknown",
+  };
+}
+
 describe("saved panes with a host link", () => {
   const SSH: SessionSpec = {
     kind: "host",
@@ -1869,16 +1886,38 @@ describe("saved panes with a host link", () => {
       } finally {
         vi.useRealTimers();
       }
-      publish?.({ kind: "reconnecting", attempt: 1, retryAtMs: Date.now() + 1000 });
+      publish?.(
+        linkStatus({
+          kind: "reconnecting",
+          attempt: 1,
+          retryAtMs: Date.now() + 1000,
+          reason: "The SSH link stopped answering",
+          class: "timeout",
+        }),
+      );
       await expect.element(view.getByTestId("cached-terminal")).toBeVisible();
+      await expect
+        .element(view.getByText("Input is locked until the host reconnects", { exact: false }))
+        .toBeVisible();
       controller.type("while lost\r");
       controller.stopReconnecting();
       expect(cancel).toHaveBeenCalledWith("db");
       controller.reconnectNow();
       expect(reconnect).toHaveBeenCalledWith("db", expect.any(Function));
-      publish?.({ kind: "stateUnavailable", reason: "Remote sessions could not be verified." });
-      await expect.element(view.getByText("SSH is available.", { exact: false })).toBeVisible();
-      publish?.({ kind: "connected" });
+      // Connected, but the host's state is unreadable: the connection stays
+      // and the runtime axis says why.
+      publish?.(
+        linkStatus(
+          { kind: "connected" },
+          { kind: "checkFailed", reason: "Remote sessions could not be verified." },
+        ),
+      );
+      await expect
+        .element(
+          view.getByText("Check failed: Remote sessions could not be verified.", { exact: false }),
+        )
+        .toBeVisible();
+      publish?.(linkStatus({ kind: "connected" }));
       globalThis.dispatchEvent(new Event("online"));
       expect(sessions.opened).toHaveLength(1);
       expect(sessions.session.write.mock.calls).toEqual([["before\r"]]);

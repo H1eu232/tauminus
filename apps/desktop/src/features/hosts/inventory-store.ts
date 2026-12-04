@@ -14,8 +14,8 @@
 //      answer as it was and only adds its cause.
 //   2. One scan per host at a time: a scan asked while one runs joins it.
 //   3. A scan runs after each connect: the link going from not usable to
-//      usable (`connected`, or `stateUnavailable` where SSH is up and only the
-//      host state is missing). Staying usable runs nothing, and a link that
+//      usable (connection `connected`, whatever the runtime check says, so
+//      also when SSH is up and only the host state is missing). Staying usable runs nothing, and a link that
 //      goes down and up again runs one more. Nothing else starts a scan but
 //      Rescan and Retry.
 //   4. A read (`get`) during which a scan started or ended is dropped, since
@@ -34,6 +34,8 @@ import {
   type SessionInventoryView,
   SessionCommandError,
 } from "@/ipc/index.ts";
+
+import { connectionOf } from "./host-status.ts";
 
 export interface HostInventory {
   readonly scanning: boolean;
@@ -140,28 +142,25 @@ export function discoveryOf(snapshot: InventorySnapshot, host: string): Discover
   return message === undefined ? undefined : { kind: "failed", message };
 }
 
-/** A link on which a scan can run: SSH is up, with or without the host state. */
+/** A link on which a scan can run: SSH is up, whatever its runtime check says. */
 export function linkIsUp(link: LinkView | undefined): boolean {
-  return link?.kind === "connected" || link?.kind === "stateUnavailable";
+  return connectionOf(link)?.kind === "connected";
 }
 
 /** Why Rescan sessions is off, or `undefined` when it can run. */
 export function rescanReason(link: LinkView | undefined, scanning: boolean): string | undefined {
   if (scanning) return "A scan of this host is already running";
-  switch (link?.kind) {
+  if (link?.kind === "removed") return "This saved host was removed";
+  const connection = connectionOf(link);
+  switch (connection?.kind) {
     case "connected":
-    case "stateUnavailable":
       return undefined;
     case "connecting":
-      return "The host is connecting";
-    case "syncing":
-      return "The host state is being read";
+      return connection.syncing ? "The host state is being read" : "The host is connecting";
     case "reconnecting":
       return "The host is reconnecting";
     case "disabled":
       return "This host is disabled";
-    case "removed":
-      return "This saved host was removed";
     default:
       return "Connect to this host first";
   }

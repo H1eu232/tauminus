@@ -1,0 +1,244 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/**
+ * How a saved host's status reads in the view (spec 2.4, 4.3, 4.6).
+ *
+ * Connection, runtime and freshness are separate axes: each comes from its
+ * own field of the stream and changes without the others.
+ */
+
+import type {
+  ConnectionView,
+  ErrorClassView,
+  KnownView,
+  LinkView,
+  HostRuntimeView,
+} from "@/ipc/index.ts";
+
+export type HostStatusView = Extract<LinkView, { kind: "status" }>;
+
+/** The connection axis of a stream value; `undefined` before the first value and after removal. */
+export function connectionOf(link: LinkView | undefined): ConnectionView | undefined {
+  return link?.kind === "status" ? link.connection : undefined;
+}
+
+/** What the user can do about a failure. */
+export type FixAction =
+  | "reconnect"
+  | "editJumpHosts"
+  | "reviewSignIn"
+  | "reviewHostKey"
+  | "reviewPermission"
+  | "openUpdates"
+  | "showRequirements";
+
+interface ClassCopy {
+  readonly message: string;
+  readonly action: FixAction;
+  readonly label: string;
+}
+
+/** Each of the eight classes has its own message and action (spec 4.3-R1). */
+export const ERROR_CLASSES: Readonly<Record<ErrorClassView, ClassCopy>> = {
+  networkOrDns: {
+    message: "The host name did not resolve or the network did not reach the host.",
+    action: "reconnect",
+    label: "Reconnect",
+  },
+  timeout: {
+    message: "The host did not answer in time.",
+    action: "reconnect",
+    label: "Reconnect",
+  },
+  proxyOrJump: {
+    message: "The proxy or jump host did not pass the connection on.",
+    action: "editJumpHosts",
+    label: "Check jump hosts",
+  },
+  authentication: {
+    message: "Sign-in failed or needs you.",
+    action: "reviewSignIn",
+    label: "Sign in",
+  },
+  hostKey: {
+    message: "The host key does not match the one on record.",
+    action: "reviewHostKey",
+    label: "Review host key",
+  },
+  missingPermission: {
+    message: "This device is not allowed to open the connection.",
+    action: "reviewPermission",
+    label: "Review access",
+  },
+  runtimeNeedsUpdate: {
+    message: "The runtime on the host needs an update.",
+    action: "openUpdates",
+    label: "Open updates",
+  },
+  unsupportedPlatform: {
+    message: "The host's platform is not supported.",
+    action: "showRequirements",
+    label: "Show requirements",
+  },
+};
+
+export type ConnectionName =
+  | "Connecting"
+  | "Connected"
+  | "Reconnecting"
+  | "Needs attention"
+  | "Unreachable"
+  | "Disabled";
+
+const CONNECTION_NAMES: Readonly<Record<ConnectionView["kind"], ConnectionName>> = {
+  connecting: "Connecting",
+  connected: "Connected",
+  reconnecting: "Reconnecting",
+  needsAttention: "Needs attention",
+  unreachable: "Unreachable",
+  disabled: "Disabled",
+};
+
+export function connectionName(connection: ConnectionView): ConnectionName {
+  return CONNECTION_NAMES[connection.kind];
+}
+
+function clock(ms: number | null): string | undefined {
+  return ms === null ? undefined : new Date(ms).toLocaleTimeString();
+}
+
+/** Attempt, next try and reason (spec 2.4-R1). */
+export function connectionDetail(connection: ConnectionView): string {
+  switch (connection.kind) {
+    case "connecting":
+      return connection.syncing ? "Connecting, reading host state" : "Connecting";
+    case "connected":
+      return "Connected";
+    case "reconnecting": {
+      const next = clock(connection.retryAtMs);
+      return `Reconnecting, attempt ${connection.attempt}${next ? `, next try ${next}` : ""}: ${ERROR_CLASSES[connection.class].message}`;
+    }
+    case "needsAttention":
+      return `Needs attention: ${ERROR_CLASSES[connection.class].message}`;
+    case "unreachable": {
+      const since = clock(connection.sinceMs);
+      return `Unreachable${since ? ` since ${since}` : ""}: ${ERROR_CLASSES[connection.class].message}`;
+    }
+    default:
+      return connectionName(connection);
+  }
+}
+
+export function runtimeText(runtime: HostRuntimeView): string {
+  switch (runtime.kind) {
+    case "unchecked":
+      return "Runtime not checked yet";
+    case "running":
+      return runtime.version ? `Running ${runtime.version}` : "Running";
+    case "notRunning":
+      return "Not running";
+    case "needsUpdate":
+      return runtime.version ? `${runtime.version} needs update` : "Needs update";
+    default:
+      return `Check failed: ${runtime.reason}`;
+  }
+}
+
+/** The runtime issue that stops a terminal on a connected host (spec 2.4-R3). */
+export function runtimeIssue(runtime: HostRuntimeView): string | undefined {
+  return runtime.kind === "needsUpdate" || runtime.kind === "checkFailed"
+    ? runtimeText(runtime)
+    : undefined;
+}
+
+export function freshnessText(status: HostStatusView): string {
+  const at = clock(status.cachedAtMs);
+  return at === undefined ? "Live" : `Cached at ${at}`;
+}
+
+function known(value: KnownView): string {
+  return value === "yes" ? "Yes" : value === "no" ? "No" : "Unknown";
+}
+
+/** The tooltip and Host tools text: one line per axis (spec 2.4-R1, 4.6-R12). */
+export function statusLines(status: HostStatusView): string[] {
+  const lines = [connectionDetail(status.connection)];
+  const reason =
+    "reason" in status.connection && status.connection.reason
+      ? status.connection.reason
+      : undefined;
+  if (reason) lines.push(reason);
+  lines.push(runtimeText(status.runtime), freshnessText(status));
+  lines.push(
+    `Survives logout: ${known(status.survivesLogout)}. Survives reboot: ${known(status.survivesReboot)}.`,
+  );
+  return lines;
+}
+
+/** What the host row shows (spec 2.4-R1 to 2.4-R3). */
+export type RowStatus =
+  | { kind: "dot"; name: ConnectionName; tone: "live" | "pending"; runtimeIssue?: string }
+  | { kind: "reconnect"; name: "Unreachable" }
+  | { kind: "attention"; action: FixAction; label: string }
+  | { kind: "disabled" };
+
+export function rowStatus(status: HostStatusView): RowStatus {
+  const connection = status.connection;
+  switch (connection.kind) {
+    case "unreachable":
+      return { kind: "reconnect", name: "Unreachable" };
+    case "needsAttention": {
+      const copy = ERROR_CLASSES[connection.class];
+      return { kind: "attention", action: copy.action, label: "Needs attention" };
+    }
+    case "disabled":
+      return { kind: "disabled" };
+    case "connected": {
+      const issue = runtimeIssue(status.runtime);
+      return {
+        kind: "dot",
+        name: "Connected",
+        tone: "live",
+        ...(issue === undefined ? {} : { runtimeIssue: issue }),
+      };
+    }
+    default:
+      return { kind: "dot", name: connectionName(connection), tone: "pending" };
+  }
+}
+
+/** The status bar's connection counts with the names for its tooltip. */
+export interface ConnectionIssues {
+  offline: string[];
+  reconnecting: string[];
+}
+
+export function connectionIssues(
+  hosts: Iterable<{ name: string; status: LinkView | undefined }>,
+): ConnectionIssues {
+  const issues: ConnectionIssues = { offline: [], reconnecting: [] };
+  for (const { name, status } of hosts) {
+    if (status?.kind !== "status") continue;
+    switch (status.connection.kind) {
+      case "needsAttention":
+      case "unreachable":
+        issues.offline.push(name);
+        break;
+      case "reconnecting":
+        issues.reconnecting.push(name);
+        break;
+      default:
+        break;
+    }
+  }
+  return issues;
+}
+
+export function offlineText(count: number): string {
+  return `${count} ${count === 1 ? "host" : "hosts"} offline`;
+}
+
+export function reconnectingText(count: number): string {
+  return `${count} reconnecting`;
+}

@@ -1029,6 +1029,10 @@ export type CommandError = {
 	message: string,
 };
 
+export type ConnectionView = { kind: "connecting"; 
+/**  The link is up and the host's current state is being read. */
+syncing: boolean } | { kind: "connected" } | { kind: "reconnecting"; attempt: number; retryAtMs: number | null; reason: string; class: ErrorClassView } | { kind: "needsAttention"; reason: string; retryAtMs: number | null; class: ErrorClassView } | { kind: "unreachable"; sinceMs: number | null; reason: string; class: ErrorClassView } | { kind: "disabled" };
+
 export type CreateKindSpec = "file" | "dir";
 
 /**  The identity of a session a create made before it failed. */
@@ -1108,6 +1112,9 @@ export type EnvSpec = {
 	name: string,
 	value: string,
 };
+
+/**  The eight connection error classes of spec 4.3. */
+export type ErrorClassView = "networkOrDns" | "timeout" | "authentication" | "hostKey" | "proxyOrJump" | "missingPermission" | "runtimeNeedsUpdate" | "unsupportedPlatform";
 
 /**
  *  Stable error codes the view can branch on. Messages are for logs and may
@@ -1673,6 +1680,8 @@ export type HostOverridesView = {
 	values: OverrideView[],
 };
 
+export type HostRuntimeView = { kind: "unchecked" } | { kind: "running"; version: string | null } | { kind: "notRunning" } | { kind: "needsUpdate"; version: string | null } | { kind: "checkFailed"; reason: string };
+
 export type HostView = {
 	id: string,
 	label: string,
@@ -1862,6 +1871,8 @@ export type KeychainSpec = { kind: "unavailable"; reason: string } | { kind: "of
  */
 { kind: "on"; presence: boolean };
 
+export type KnownView = "yes" | "no" | "unknown";
+
 /**
  *  A connection typed in by hand that became an unavailable pane. The
  *  endpoint is shown once and not stored.
@@ -1940,35 +1951,12 @@ export type LinkTargetView = {
 	directory: boolean,
 };
 
-export type LinkView = LinkView_Serialize | LinkView_Deserialize;
-
-export type LinkView_Deserialize = ({ kind: "idle" }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "connecting" }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "syncing" }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "connected"; 
-/**
- *  Persistent runtimes (`"tmux"`, `"herdr"`) confirmed running by this
- *  connection's host snapshot.
- */
-runtimes?: string[]; 
-/**  Unix millisecond timestamp when this connection snapshot was observed. */
-observedMs?: number | null; 
-/**
- *  Why the host's Herdr core cannot be used: it runs a protocol or
- *  version outside the supported range (ADR 0044). Absent otherwise.
- */
-herdrNeedsUpdate?: string | null }) & { attempt?: never; reason?: never; retryAtMs?: never; sinceMs?: never } | ({ kind: "stateUnavailable"; reason: string }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "reconnecting"; attempt: number; retryAtMs: number | null }) & { herdrNeedsUpdate?: never; observedMs?: never; reason?: never; runtimes?: never; sinceMs?: never } | ({ kind: "needsAttention"; reason: string; retryAtMs: number | null }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "unreachable"; sinceMs: number | null; reason: string }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; retryAtMs?: never; runtimes?: never } | ({ kind: "disabled" }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "removed" }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never };
-
-export type LinkView_Serialize = ({ kind: "idle" }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "connecting" }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "syncing" }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "connected"; 
-/**
- *  Persistent runtimes (`"tmux"`, `"herdr"`) confirmed running by this
- *  connection's host snapshot.
- */
-runtimes?: string[]; 
-/**  Unix millisecond timestamp when this connection snapshot was observed. */
-observedMs?: number | null; 
-/**
- *  Why the host's Herdr core cannot be used: it runs a protocol or
- *  version outside the supported range (ADR 0044). Absent otherwise.
- */
-herdrNeedsUpdate?: string | null }) & { attempt?: never; reason?: never; retryAtMs?: never; sinceMs?: never } | ({ kind: "stateUnavailable"; reason: string }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "reconnecting"; attempt: number; retryAtMs: number | null }) & { herdrNeedsUpdate?: never; observedMs?: never; reason?: never; runtimes?: never; sinceMs?: never } | ({ kind: "needsAttention"; reason: string; retryAtMs: number | null }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "unreachable"; sinceMs: number | null; reason: string }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; retryAtMs?: never; runtimes?: never } | ({ kind: "disabled" }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never } | ({ kind: "removed" }) & { attempt?: never; herdrNeedsUpdate?: never; observedMs?: never; reason?: never; retryAtMs?: never; runtimes?: never; sinceMs?: never };
+/**  A saved host's status on its three axes (spec 2.4), as the view reads it. */
+export type LinkView = { kind: "status"; connection: ConnectionView; runtime: HostRuntimeView; 
+/**  `null` while live; the time the host was last known otherwise. */
+cachedAtMs: number | null; survivesLogout: KnownView; survivesReboot: KnownView } | 
+/**  The saved host was deleted; the stream ends. */
+{ kind: "removed" };
 
 /**  A folder's entries and where it is, so the view can go up. */
 export type Listing = {

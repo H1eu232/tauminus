@@ -11,11 +11,14 @@ use tauminus_app::host_links::{
     CheckedSnapshot, HerdrScan, HostLinks, HostSnapshot, IncompleteState, JournalCursor,
     LinkFailure, LinkSource, LinkStatus, TmuxSessionScan,
 };
-use tauminus_app::ports::{BoxFuture, ExecError, SshConnection};
+use tauminus_app::ports::{BoxFuture, Clock as _, ExecError, SshConnection, SystemClock};
 use tauminus_app::vault::{Vault, VaultError};
 use tauminus_app::{Connections, HostBook, Login, LoginError, SshHosts};
 use tauminus_domain::reconnect::Failure;
-use tauminus_domain::{HostId, Inventory, Protocol, UserName};
+use tauminus_domain::{
+    ConnectionErrorClass, Freshness, HostConnection, HostId, HostRuntime, HostStatus, Inventory,
+    Known, Protocol, UserName,
+};
 use tauri::{Manager, State, ipc::Channel};
 
 use crate::hosts::Hosts;
@@ -118,11 +121,13 @@ impl SavedSource {
             let inventory = self.hosts.reading().await;
             check_ssh(&inventory, host).map_err(|error| LinkFailure {
                 kind: Failure::UnsupportedPlatform,
+                class: ConnectionErrorClass::UnsupportedPlatform,
                 reason: error.message,
             })?;
         }
         let user = self.user.as_ref().ok_or_else(|| LinkFailure {
             kind: Failure::MissingPermission,
+            class: ConnectionErrorClass::MissingPermission,
             reason: "The local SSH user name is unavailable".into(),
         })?;
         let login =
@@ -131,14 +136,17 @@ impl SavedSource {
                 .map_err(|error| match error {
                     LoginError::Refused(reason) => LinkFailure {
                         kind: Failure::MissingPermission,
+                        class: ConnectionErrorClass::MissingPermission,
                         reason,
                     },
                     LoginError::Vault(VaultError::Locked) => LinkFailure {
                         kind: Failure::SignInRequired,
+                        class: ConnectionErrorClass::Authentication,
                         reason: "Sign-in needs you".into(),
                     },
                     error => LinkFailure {
                         kind: Failure::MissingPermission,
+                        class: ConnectionErrorClass::MissingPermission,
                         reason: error.to_string(),
                     },
                 })?;
@@ -149,6 +157,7 @@ impl SavedSource {
             .await
             .map_err(|error| LinkFailure {
                 kind: Failure::MissingPermission,
+                class: ConnectionErrorClass::MissingPermission,
                 reason: error.message,
             })?;
         Ok(login)
@@ -333,49 +342,116 @@ async fn control_link<F: Future<Output = bool>>(
     }
 }
 
-#[derive(Debug, Clone, Serialize, Type)]
+/// A saved host's status on its three axes (spec 2.4), as the view reads it.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
 pub(crate) enum LinkView {
-    Idle,
-    Connecting,
-    Syncing,
-    Connected {
-        /// Persistent runtimes (`"tmux"`, `"herdr"`) confirmed running by this
-        /// connection's host snapshot.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        #[specta(optional)]
-        runtimes: Vec<String>,
-        /// Unix millisecond timestamp when this connection snapshot was observed.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[specta(optional)]
-        observed_ms: Option<f64>,
-        /// Why the host's Herdr core cannot be used: it runs a protocol or
-        /// version outside the supported range (ADR 0044). Absent otherwise.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[specta(optional)]
-        herdr_needs_update: Option<String>,
+    Status {
+        connection: ConnectionView,
+        runtime: HostRuntimeView,
+        /// `null` while live; the time the host was last known otherwise.
+        cached_at_ms: Option<f64>,
+        survives_logout: KnownView,
+        survives_reboot: KnownView,
     },
-    StateUnavailable {
-        reason: String,
+    /// The saved host was deleted; the stream ends.
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum ConnectionView {
+    Connecting {
+        /// The link is up and the host's current state is being read.
+        syncing: bool,
     },
+    Connected,
     Reconnecting {
         attempt: u32,
         retry_at_ms: f64,
+        reason: String,
+        class: ErrorClassView,
     },
     NeedsAttention {
         reason: String,
         retry_at_ms: Option<f64>,
+        class: ErrorClassView,
     },
     Unreachable {
         since_ms: f64,
         reason: String,
+        class: ErrorClassView,
     },
     Disabled,
-    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum HostRuntimeView {
+    Unchecked,
+    Running { version: Option<String> },
+    NotRunning,
+    NeedsUpdate { version: Option<String> },
+    CheckFailed { reason: String },
+}
+
+/// The eight connection error classes of spec 4.3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ErrorClassView {
+    NetworkOrDns,
+    Timeout,
+    Authentication,
+    HostKey,
+    ProxyOrJump,
+    MissingPermission,
+    RuntimeNeedsUpdate,
+    UnsupportedPlatform,
+}
+
+impl From<ConnectionErrorClass> for ErrorClassView {
+    fn from(class: ConnectionErrorClass) -> Self {
+        match class {
+            ConnectionErrorClass::NetworkOrDns => Self::NetworkOrDns,
+            ConnectionErrorClass::Timeout => Self::Timeout,
+            ConnectionErrorClass::Authentication => Self::Authentication,
+            ConnectionErrorClass::HostKey => Self::HostKey,
+            ConnectionErrorClass::ProxyOrJump => Self::ProxyOrJump,
+            ConnectionErrorClass::MissingPermission => Self::MissingPermission,
+            ConnectionErrorClass::RuntimeNeedsUpdate => Self::RuntimeNeedsUpdate,
+            ConnectionErrorClass::UnsupportedPlatform => Self::UnsupportedPlatform,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum KnownView {
+    Yes,
+    No,
+    Unknown,
+}
+
+impl From<Known> for KnownView {
+    fn from(known: Known) -> Self {
+        match known {
+            Known::Yes => Self::Yes,
+            Known::No => Self::No,
+            Known::Unknown => Self::Unknown,
+        }
+    }
 }
 
 #[expect(
@@ -386,61 +462,129 @@ fn milliseconds(value: u64) -> f64 {
     value as f64
 }
 
-impl From<LinkStatus> for LinkView {
-    fn from(status: LinkStatus) -> Self {
-        match status {
-            LinkStatus::Idle => Self::Idle,
-            LinkStatus::Connecting => Self::Connecting,
-            LinkStatus::Syncing => Self::Syncing,
-            LinkStatus::Connected(snapshot) => {
-                let mut runtimes = Vec::new();
-                if matches!(snapshot.herdr, HerdrScan::Running { .. }) {
-                    runtimes.push("herdr".into());
-                }
-                if matches!(snapshot.tmux, TmuxSessionScan::Sessions(_)) {
-                    runtimes.push("tmux".into());
-                }
-                let observed_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .ok()
-                    .and_then(|d| u64::try_from(d.as_millis()).ok())
-                    .map(milliseconds);
-                let herdr_needs_update = match &snapshot.herdr {
-                    HerdrScan::NeedsUpdate { version } => Some(format!(
-                        "Herdr {version} needs an update. {}",
-                        crate::inventory::HERDR_RANGE
-                    )),
-                    _ => None,
-                };
-                Self::Connected {
-                    runtimes,
-                    observed_ms,
-                    herdr_needs_update,
-                }
+/// Folds link statuses into a [`HostStatus`]: connection and runtime come
+/// from each status, freshness from the order they arrive in.
+pub(crate) struct StatusTracker {
+    status: HostStatus,
+}
+
+impl StatusTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            status: HostStatus::connecting(),
+        }
+    }
+
+    pub(crate) fn update(&mut self, link: &LinkStatus, now_ms: u64) -> LinkView {
+        let (connection, view) = match link {
+            LinkStatus::Idle | LinkStatus::Connecting => (
+                HostConnection::Connecting,
+                ConnectionView::Connecting { syncing: false },
+            ),
+            LinkStatus::Syncing => (
+                HostConnection::Connecting,
+                ConnectionView::Connecting { syncing: true },
+            ),
+            LinkStatus::Connected(_) | LinkStatus::StateUnavailable(_) => {
+                (HostConnection::Connected, ConnectionView::Connected)
             }
-            LinkStatus::StateUnavailable(state) => Self::StateUnavailable {
-                reason: state.reason,
-            },
             LinkStatus::Reconnecting {
                 attempt,
                 retry_at_ms,
-            } => Self::Reconnecting {
-                attempt,
-                retry_at_ms: milliseconds(retry_at_ms),
-            },
+                reason,
+                class,
+            } => (
+                HostConnection::Reconnecting {
+                    attempt: *attempt,
+                    next_try_ms: *retry_at_ms,
+                    reason: *class,
+                },
+                ConnectionView::Reconnecting {
+                    attempt: *attempt,
+                    retry_at_ms: milliseconds(*retry_at_ms),
+                    reason: reason.clone(),
+                    class: (*class).into(),
+                },
+            ),
             LinkStatus::NeedsAttention {
                 reason,
                 retry_at_ms,
-            } => Self::NeedsAttention {
+                class,
+            } => (
+                HostConnection::NeedsAttention { reason: *class },
+                ConnectionView::NeedsAttention {
+                    reason: reason.clone(),
+                    retry_at_ms: retry_at_ms.map(milliseconds),
+                    class: (*class).into(),
+                },
+            ),
+            LinkStatus::Unreachable {
+                since_ms,
                 reason,
-                retry_at_ms: retry_at_ms.map(milliseconds),
-            },
-            LinkStatus::Unreachable { since_ms, reason } => Self::Unreachable {
-                since_ms: milliseconds(since_ms),
-                reason,
-            },
-            LinkStatus::Disabled => Self::Disabled,
+                class,
+            } => (
+                HostConnection::Unreachable {
+                    since_ms: *since_ms,
+                    reason: *class,
+                },
+                ConnectionView::Unreachable {
+                    since_ms: milliseconds(*since_ms),
+                    reason: reason.clone(),
+                    class: (*class).into(),
+                },
+            ),
+            LinkStatus::Disabled => (HostConnection::Disabled, ConnectionView::Disabled),
+        };
+        self.status.set_connection(connection, now_ms);
+        match link {
+            LinkStatus::Connected(snapshot) => {
+                self.status.set_runtime(runtime_of(snapshot));
+                self.status.refreshed();
+            }
+            // Connected, but the host's state could not be read: the
+            // connection stays and the runtime axis shows why (spec 2.4-R3).
+            LinkStatus::StateUnavailable(state) => {
+                self.status.set_runtime(HostRuntime::CheckFailed {
+                    reason: state.reason.clone(),
+                });
+            }
+            _ => {}
         }
+        LinkView::Status {
+            connection: view,
+            runtime: match &self.status.runtime {
+                HostRuntime::Unchecked => HostRuntimeView::Unchecked,
+                HostRuntime::Running { version } => HostRuntimeView::Running {
+                    version: version.clone(),
+                },
+                HostRuntime::NotRunning => HostRuntimeView::NotRunning,
+                HostRuntime::NeedsUpdate { version } => HostRuntimeView::NeedsUpdate {
+                    version: version.clone(),
+                },
+                HostRuntime::CheckFailed { reason } => HostRuntimeView::CheckFailed {
+                    reason: reason.clone(),
+                },
+            },
+            cached_at_ms: match self.status.freshness {
+                Freshness::Live => None,
+                Freshness::Cached { at_ms } => Some(milliseconds(at_ms)),
+            },
+            survives_logout: self.status.survival.logout.into(),
+            survives_reboot: self.status.survival.reboot.into(),
+        }
+    }
+}
+
+/// The runtime axis from a full host snapshot.
+fn runtime_of(snapshot: &HostSnapshot) -> HostRuntime {
+    if let HerdrScan::Running { version, .. } = &snapshot.herdr {
+        return HostRuntime::Running {
+            version: Some(version.clone()),
+        };
+    }
+    match snapshot.tmux {
+        TmuxSessionScan::Sessions(_) => HostRuntime::Running { version: None },
+        TmuxSessionScan::NotRunning | TmuxSessionScan::NotInstalled => HostRuntime::NotRunning,
     }
 }
 
@@ -478,9 +622,11 @@ pub(crate) async fn link_status(
         let mut status = links.links()?.status(&id);
         let channel = on_status.clone();
         let task = tauri::async_runtime::spawn(async move {
+            let mut tracker = StatusTracker::new();
             loop {
                 let current = status.borrow_and_update().clone();
-                if on_status.send(current.into()).is_err() || status.changed().await.is_err() {
+                let view = tracker.update(&current, SystemClock.unix_ms());
+                if on_status.send(view).is_err() || status.changed().await.is_err() {
                     break;
                 }
             }

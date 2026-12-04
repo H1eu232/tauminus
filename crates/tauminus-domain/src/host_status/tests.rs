@@ -10,7 +10,7 @@ fn axes_change_independently() {
     let mut s = HostStatus::connecting();
     s.set_connection(Connection::Connected, 1_000);
     s.set_runtime(Runtime::Running {
-        version: "3.6a".into(),
+        version: Some("3.6a".into()),
     });
     assert_eq!(s.freshness, Freshness::Live);
 
@@ -114,7 +114,7 @@ fn connected_host_with_runtime_issue_stays_connected() {
     assert!(s.runtime.blocks_terminal());
     assert!(
         !Runtime::Running {
-            version: "3.6a".into()
+            version: Some("3.6a".into())
         }
         .blocks_terminal()
     );

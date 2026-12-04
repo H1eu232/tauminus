@@ -7,6 +7,7 @@ import { PRESS_FOCUS_ATTR } from "@/design/focus.ts";
 import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
 
 import { ConnectFailure } from "./ConnectFailure.tsx";
+import { connectionDetail, connectionOf, runtimeIssue } from "@/features/hosts/host-status.ts";
 import type { CompletionState, TerminalController, TerminalStatus } from "./controller.ts";
 import { GuardQuestion } from "./GuardQuestion.tsx";
 import { PasteConfirmDialog } from "./PasteConfirmDialog.tsx";
@@ -312,7 +313,11 @@ function names(list: string[], more: number): string {
   return more > 0 ? `${list.join(", ")} and ${more} more` : list.join(", ");
 }
 
-/** A cached screen and its supervised host state. */
+/**
+ * A cached screen and its supervised host state (spec 4.6-R6, 4.6-R7): the
+ * time it was last known, and input locked until the host reconnects and
+ * sends a fresh screen.
+ */
 function CachedPane({
   status,
   controller,
@@ -320,23 +325,28 @@ function CachedPane({
   status: Extract<TerminalStatus, { kind: "cached" }>;
   controller: TerminalController;
 }) {
+  const removed = status.link?.kind === "removed";
+  const connection = connectionOf(status.link);
   const notice = status.error ?? cachedConnectionText(status.link);
-  const link = status.link;
-  const canOpen = link?.kind !== "disabled" && link?.kind !== "removed";
+  const canOpen = !removed && connection?.kind !== "disabled";
   const retrying =
-    link?.kind === "connecting" ||
-    link?.kind === "syncing" ||
-    link?.kind === "reconnecting" ||
-    (link?.kind === "needsAttention" && link.retryAtMs !== null);
+    connection?.kind === "connecting" ||
+    connection?.kind === "reconnecting" ||
+    (connection?.kind === "needsAttention" && connection.retryAtMs !== null);
+  const at =
+    status.link?.kind === "status" && status.link.cachedAtMs !== null
+      ? status.link.cachedAtMs
+      : status.since;
   return (
     <div
       data-testid="cached-terminal"
       className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-1 px-3 py-1 text-xs"
     >
       <output className="min-w-0 flex-1">
-        Cached since {new Date(status.since).toLocaleTimeString()}. {notice}
+        Cached at {new Date(at).toLocaleTimeString()}. Input is locked until the host reconnects and
+        sends a fresh screen. {notice}
       </output>
-      {link && canOpen && link.kind !== "connecting" && (
+      {connection && canOpen && connection.kind !== "connecting" && (
         <button
           type="button"
           className="btn btn-ghost btn-xs"
@@ -363,33 +373,14 @@ function CachedPane({
   );
 }
 
-function nextTry(time: number | null): string {
-  return time === null ? "" : ` Next try at ${new Date(time).toLocaleTimeString()}.`;
-}
-
 function cachedConnectionText(link: Extract<TerminalStatus, { kind: "cached" }>["link"]): string {
-  switch (link?.kind) {
-    case "connecting":
-      return "Connecting to the host.";
-    case "syncing":
-      return "Reading current host state.";
-    case "reconnecting":
-      return `Reconnecting to the host (try ${link.attempt}).${nextTry(link.retryAtMs)}`;
-    case "stateUnavailable":
-      return `SSH is available. ${link.reason}`;
-    case "connected":
-      return "The previous session has not been verified.";
-    case "needsAttention":
-      return `${link.reason}.${nextTry(link.retryAtMs)}`;
-    case "unreachable":
-      return link.reason;
-    case "disabled":
-      return "This host is disabled.";
-    case "removed":
-      return "The saved host was removed.";
-    default:
-      return "The previous connection was lost.";
+  if (link?.kind === "removed") return "The saved host was removed.";
+  if (link?.kind !== "status") return "The previous connection was lost.";
+  if (link.connection.kind === "connected") {
+    const issue = runtimeIssue(link.runtime);
+    return issue ? `${issue}.` : "The previous session has not been verified.";
   }
+  return `${connectionDetail(link.connection)}.`;
 }
 
 /**

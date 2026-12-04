@@ -7,6 +7,7 @@ import { type Keymap, type Platform, detectPlatform } from "@/features/keymap/ke
 import type { MenuAnchor } from "@/design/Menu.tsx";
 import { loadKeymap } from "@/features/keymap/editing.ts";
 import { ringBell } from "@/features/terminal/bell.ts";
+import { connectionOf } from "@/features/hosts/host-status.ts";
 import { TerminalController } from "@/features/terminal/controller.ts";
 import type { RecordedCommand } from "@/features/terminal/recorder.ts";
 import { ZmodemHub } from "@/features/terminal/zmodem.ts";
@@ -2868,13 +2869,14 @@ export class AppShell {
       const status = terminal.getStatus();
       if (status.kind === "running") connected = true;
       if (status.kind === "cached") {
-        const link = status.link;
-        if (link?.kind === "connected" || link?.kind === "stateUnavailable") {
+        const connection = connectionOf(status.link);
+        if (connection?.kind === "connected") {
           connected = true;
-        } else if (link?.kind === "connecting" || link?.kind === "reconnecting") {
+        } else if (connection?.kind === "connecting" || connection?.kind === "reconnecting") {
           reason = "disconnected, reconnecting";
         } else {
-          reason ??= link?.kind === "disabled" ? "the host is disabled" : "the connection was lost";
+          reason ??=
+            connection?.kind === "disabled" ? "the host is disabled" : "the connection was lost";
         }
       }
       if (status.kind === "exited" && status.lost) reason ??= "the connection was lost";

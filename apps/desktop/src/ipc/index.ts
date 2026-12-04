@@ -331,7 +331,14 @@ function wakeHostLinks(): void {
   void import("./bindings.ts").then(({ commands }) => commands.linkWake()).catch(() => undefined);
 }
 
-export type { HostLinkClient, LinkView } from "./host-links.ts";
+export type {
+  ConnectionView,
+  ErrorClassView,
+  HostLinkClient,
+  KnownView,
+  LinkView,
+  HostRuntimeView,
+} from "./host-links.ts";
 
 export async function hostLinksClient(): Promise<HostLinkClient> {
   if (import.meta.env.MODE === "e2e") {

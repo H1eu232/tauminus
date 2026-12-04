@@ -74,6 +74,7 @@ impl LinkSource for Source {
                     .await
                     .map_err(|error| LinkFailure {
                         kind: Failure::SignInRequired,
+                        class: ConnectionErrorClass::Authentication,
                         reason: error.to_string(),
                     })
             });
@@ -987,7 +988,8 @@ async fn an_automatic_password_prompt_needs_attention_without_an_answer_or_retry
             .await,
         LinkStatus::NeedsAttention {
             reason: "Sign-in needs you".into(),
-            retry_at_ms: None
+            retry_at_ms: None,
+            class: ConnectionErrorClass::Authentication,
         }
     );
     rig.links.wake();
@@ -1668,4 +1670,72 @@ async fn a_login_reads_the_identity_it_asked_the_gate_about_when_the_default_cha
     // The gate was asked about the identity the credentials were read for, and no other.
     assert_eq!(*gate.seen.lock().unwrap(), [Some(first.clone())]);
     assert_eq!(login.identity, Some(first));
+}
+
+#[test]
+fn connect_errors_map_to_the_eight_classes() {
+    use std::io::{Error, ErrorKind};
+    let cases = [
+        (
+            ConnectError::Resolve { host: "db".into() },
+            ConnectionErrorClass::NetworkOrDns,
+        ),
+        (
+            ConnectError::Refused {
+                host: "db".into(),
+                port: 22,
+            },
+            ConnectionErrorClass::NetworkOrDns,
+        ),
+        (
+            ConnectError::Timeout {
+                host: "db".into(),
+                port: 22,
+                seconds: 10,
+            },
+            ConnectionErrorClass::Timeout,
+        ),
+        (
+            ConnectError::Io(Error::from(ErrorKind::TimedOut)),
+            ConnectionErrorClass::Timeout,
+        ),
+        (
+            ConnectError::Proxy("jump closed".into()),
+            ConnectionErrorClass::ProxyOrJump,
+        ),
+        (
+            ConnectError::HostKeyRejected {
+                host: "db".into(),
+                port: 22,
+            },
+            ConnectionErrorClass::HostKey,
+        ),
+        (
+            ConnectError::AuthFailed {
+                endpoint: "db".into(),
+                tried: vec![],
+            },
+            ConnectionErrorClass::Authentication,
+        ),
+        (
+            ConnectError::HostDisabled,
+            ConnectionErrorClass::MissingPermission,
+        ),
+        (
+            ConnectError::Io(Error::from(ErrorKind::PermissionDenied)),
+            ConnectionErrorClass::MissingPermission,
+        ),
+    ];
+    for (error, class) in cases {
+        let failure = LinkFailure::from(error);
+        assert_eq!(failure.class, class, "{}", failure.reason);
+        // A passing class is retried by itself; every other class waits
+        // for the user.
+        assert_eq!(
+            failure.kind == Failure::Passing,
+            class.is_passing(),
+            "{}",
+            failure.reason
+        );
+    }
 }

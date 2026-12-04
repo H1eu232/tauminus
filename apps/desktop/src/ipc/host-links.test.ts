@@ -3,7 +3,23 @@
 
 import { expect, it, vi } from "vitest";
 
-import type { LinkView, commands as wireCommands } from "./bindings.ts";
+import type { ConnectionView, LinkView, commands as wireCommands } from "./bindings.ts";
+
+function status(connection: ConnectionView): LinkView {
+  return {
+    kind: "status",
+    connection,
+    runtime: { kind: "unchecked" },
+    cachedAtMs: null,
+    survivesLogout: "unknown",
+    survivesReboot: "unknown",
+  };
+}
+
+const IDLE = status({ kind: "connecting", syncing: false });
+const SYNCING = status({ kind: "connecting", syncing: true });
+const CONNECTED = status({ kind: "connected" });
+const DISABLED = status({ kind: "disabled" });
 
 const commands = vi.hoisted(() => ({
   linkStatus: vi.fn<typeof wireCommands.linkStatus>(),
@@ -38,9 +54,9 @@ it("shares a host stream and releases its own token after a replacement subscrib
   const stopOld = tauriHostLinks.subscribe("db", onOld, failed);
   const stopPeer = tauriHostLinks.subscribe("db", onPeer, failed);
   expect(commands.linkStatus).toHaveBeenCalledTimes(1);
-  commands.linkStatus.mock.calls[0]?.[1].onmessage({ kind: "idle" });
-  expect(onOld).toHaveBeenCalledWith({ kind: "idle" });
-  expect(onPeer).toHaveBeenCalledWith({ kind: "idle" });
+  commands.linkStatus.mock.calls[0]?.[1].onmessage(IDLE);
+  expect(onOld).toHaveBeenCalledWith(IDLE);
+  expect(onPeer).toHaveBeenCalledWith(IDLE);
   stopOld();
   expect(commands.linkStatusRelease).not.toHaveBeenCalled();
   stopPeer();
@@ -49,9 +65,9 @@ it("shares a host stream and releases its own token after a replacement subscrib
   expect(commands.linkStatus).toHaveBeenCalledTimes(2);
   registerOld({ status: "ok", data: 1 });
   await vi.waitFor(() => expect(commands.linkStatusRelease).toHaveBeenCalledWith("db", 1));
-  commands.linkStatus.mock.calls[0]?.[1].onmessage({ kind: "disabled" });
-  commands.linkStatus.mock.calls[1]?.[1].onmessage({ kind: "connecting" });
-  expect(onNext.mock.calls).toEqual([[{ kind: "connecting" }]]);
+  commands.linkStatus.mock.calls[0]?.[1].onmessage(DISABLED);
+  commands.linkStatus.mock.calls[1]?.[1].onmessage(SYNCING);
+  expect(onNext.mock.calls).toEqual([[SYNCING]]);
   stopNext();
   await vi.waitFor(() => expect(commands.linkStatusRelease).toHaveBeenCalledWith("db", 2));
   expect(failed).not.toHaveBeenCalled();
@@ -72,9 +88,9 @@ it("retires listeners for a removed host without swallowing a recreated host's s
 
   const stopNext = tauriHostLinks.subscribe("db", next, failed);
   stopOld();
-  commands.linkStatus.mock.calls[0]?.[1].onmessage({ kind: "connected" });
-  commands.linkStatus.mock.calls[1]?.[1].onmessage({ kind: "idle" });
-  expect(next.mock.calls).toEqual([[{ kind: "idle" }]]);
+  commands.linkStatus.mock.calls[0]?.[1].onmessage(CONNECTED);
+  commands.linkStatus.mock.calls[1]?.[1].onmessage(IDLE);
+  expect(next.mock.calls).toEqual([[IDLE]]);
   expect(old.mock.calls).toEqual([[{ kind: "removed" }]]);
   stopNext();
   await vi.waitFor(() =>

@@ -123,10 +123,17 @@ impl Connection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Runtime {
     Unchecked,
-    Running { version: String },
+    /// The version, when the runtime reports one.
+    Running {
+        version: Option<String>,
+    },
     NotRunning,
-    NeedsUpdate { version: Option<String> },
-    CheckFailed { reason: String },
+    NeedsUpdate {
+        version: Option<String>,
+    },
+    CheckFailed {
+        reason: String,
+    },
 }
 
 impl Runtime {
