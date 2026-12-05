@@ -6,6 +6,11 @@ import { page as browserPage, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { Root } from "@/app/Root.tsx";
+import {
+  connectedLink,
+  reconnectingLink,
+  stateUnavailableLink,
+} from "@/features/hosts/test-support.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
 import { HOME_TERMINAL, MAX_PANES } from "@/features/workspace/workspace.ts";
@@ -881,8 +886,8 @@ describe("the window list of one tab never acts on another", () => {
 });
 
 describe("a session whose SSH link was lost", () => {
-  const down: LinkView = { kind: "reconnecting", attempt: 1, retryAtMs: Date.now() + 1000 };
-  const up: LinkView = { kind: "connected" };
+  const down: LinkView = reconnectingLink(1, Date.now() + 1000);
+  const up: LinkView = connectedLink();
 
   it("shows Session info as disconnected until the control client reattaches", async () => {
     const { app, host, link } = await twoWindows();
@@ -1064,7 +1069,7 @@ describe("a session whose SSH link was lost", () => {
       "the link up while output is paused, then the loss",
       (l, lose) => {
         l.publish(down);
-        l.publish({ kind: "stateUnavailable", reason: "state is not read yet" });
+        l.publish(stateUnavailableLink("state is not read yet"));
         lose();
       },
     ],
@@ -1600,8 +1605,8 @@ async function twoWindows(link = links()) {
   return { app, host, link };
 }
 
-const DOWN: LinkView = { kind: "reconnecting", attempt: 1, retryAtMs: Date.now() + 1000 };
-const UP: LinkView = { kind: "connected" };
+const DOWN: LinkView = reconnectingLink(1, Date.now() + 1000);
+const UP: LinkView = connectedLink();
 
 describe("a detach the person asked for survives every way of reattaching", () => {
   it("does not reattach when the link drops after the request and returns before the end arrived", async () => {

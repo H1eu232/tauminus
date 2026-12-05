@@ -7,7 +7,7 @@ import { type Keymap, type Platform, detectPlatform } from "@/features/keymap/ke
 import type { MenuAnchor } from "@/design/Menu.tsx";
 import { loadKeymap } from "@/features/keymap/editing.ts";
 import { ringBell } from "@/features/terminal/bell.ts";
-import { connectionOf, linkReason } from "@/features/hosts/host-status.ts";
+import { connectionOf, linkReason, liveState } from "@/features/hosts/host-status.ts";
 import { TerminalController } from "@/features/terminal/controller.ts";
 import type { RecordedCommand } from "@/features/terminal/recorder.ts";
 import { ZmodemHub } from "@/features/terminal/zmodem.ts";
@@ -3404,15 +3404,16 @@ export class AppShell {
           const next = new Map(this.#state.hostLinks);
           next.set(id, link);
           let lastConfirmedRuntimes = this.#state.lastConfirmedRuntimes;
-          if (link.kind === "connected" && link.runtimes && link.runtimes.length > 0) {
-            const runtime = link.runtimes.includes("herdr")
+          const live = liveState(link);
+          if (live && live.runtimes.length > 0) {
+            const runtime = live.runtimes.includes("herdr")
               ? "herdr"
-              : link.runtimes.includes("tmux")
+              : live.runtimes.includes("tmux")
                 ? "tmux"
                 : undefined;
             if (runtime) {
               const updated = new Map(lastConfirmedRuntimes);
-              updated.set(id, { runtime, observedMs: link.observedMs ?? Date.now() });
+              updated.set(id, { runtime, observedMs: live.atMs ?? Date.now() });
               lastConfirmedRuntimes = updated;
             }
           }

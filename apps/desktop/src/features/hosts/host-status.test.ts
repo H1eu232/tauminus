@@ -28,13 +28,14 @@ import {
 function status(
   connection: ConnectionView,
   runtime: HostRuntimeView = { kind: "running", version: "3.6a" },
-  freshness: FreshnessView = { kind: "live" },
+  freshness: FreshnessView = { kind: "live", atMs: 1 },
 ): HostStatusView {
   return {
     kind: "status",
     connection,
     runtime,
     freshness,
+    runtimes: [],
     survivesLogout: "unknown",
     survivesReboot: "unknown",
   };

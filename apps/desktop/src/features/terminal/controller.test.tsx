@@ -1860,6 +1860,7 @@ function linkStatus(
     connection,
     runtime,
     freshness,
+    runtimes: [],
     survivesLogout: "unknown",
     survivesReboot: "unknown",
   };
@@ -1980,7 +1981,7 @@ describe("a cached runtime pane on a host link", () => {
   const FRESH = linkStatus(
     { kind: "connected" },
     { kind: "running", version: null },
-    { kind: "live" },
+    { kind: "live", atMs: 1 },
   );
 
   it("refuses input while cached, stays locked when only the link returns, and opens after the fresh screen", async () => {
@@ -1993,18 +1994,14 @@ describe("a cached runtime pane on a host link", () => {
     await expect.element(view.getByTestId("cached-terminal")).toBeVisible();
     controller.type("while cached\r");
 
-    // The link is back, but the host's state is not fresh: nothing reattaches.
-    links.publish(linkStatus({ kind: "connected" }, { kind: "running", version: null }));
-    expect(sessions.opened).toHaveLength(1);
-    expect(controller.status.kind).toBe("cached");
-
-    // Fresh host state: the same verified session attaches again, by its key.
-    links.publish(FRESH);
+    // The link is back, its host state not read yet: the same verified
+    // session attaches again by its key, and input stays locked.
+    links.publish(linkStatus({ kind: "connected" }, { kind: "unchecked" }, { kind: "neverRead" }));
     expect(sessions.opened).toHaveLength(2);
     expect(sessions.opened[1]?.spec).toEqual(VERIFIED);
     sessions.resolveOpen();
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
-    // Attached, but the screen is still the cached one: input stays locked.
+    await expect.element(view.getByTestId("cached-terminal")).not.toBeInTheDocument();
     controller.type("before the screen\r");
 
     // The session's fresh screen arrives: input opens in this same pane.
@@ -2012,7 +2009,6 @@ describe("a cached runtime pane on a host link", () => {
     controller.type("after\r");
     await vi.waitFor(() => expect(sessions.session.write).toHaveBeenCalledWith("after\r"));
     expect(sessions.session.write.mock.calls.map(([data]) => data)).toEqual(["after\r"]);
-    await expect.element(view.getByTestId("cached-terminal")).not.toBeInTheDocument();
   });
 
   it("never reopens a plain shell in place", async () => {

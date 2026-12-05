@@ -33,7 +33,8 @@ function linkStatus(
     kind: "status",
     connection,
     runtime,
-    freshness: { kind: "live" },
+    freshness: { kind: "live", atMs: 1 },
+    runtimes: [],
     survivesLogout: "unknown",
     survivesReboot: "unknown",
   };

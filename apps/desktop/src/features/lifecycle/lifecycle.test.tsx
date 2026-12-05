@@ -11,6 +11,7 @@ import { Root } from "@/app/Root.tsx";
 import { AppShell, specFor } from "@/app/shell.ts";
 import { tooltipText } from "@/design/Tooltip.tsx";
 import { resetTheme } from "@/design/test-support.tsx";
+import { connectedLink, connectingLink, unreachableLink } from "@/features/hosts/test-support.ts";
 import { SettingsDialog } from "@/features/settings-dialog/SettingsDialog.tsx";
 import { NO_TRAY_CLOSE_REASON } from "@/features/settings-dialog/catalog.ts";
 import { FakeLifecycle } from "@/ipc/fake-lifecycle.ts";
@@ -296,8 +297,8 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
       specOf: () => undefined,
       hosts: [devBox, prodBox],
       links: new Map<string, LinkView>([
-        ["h-dev", { kind: "connected" }],
-        ["h-prod", { kind: "unreachable", sinceMs: 1_700_000_000_000, reason: "timeout" }],
+        ["h-dev", connectedLink()],
+        ["h-prod", unreachableLink(1_700_000_000_000, "timeout")],
       ]),
       inventory: new Map([
         [
@@ -583,8 +584,8 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
       },
       hosts: [tmuxHost, staleHost],
       links: new Map<string, LinkView>([
-        ["h-tmux", { kind: "connected" }],
-        ["h-stale", { kind: "connected" }],
+        ["h-tmux", connectedLink()],
+        ["h-stale", connectedLink()],
       ]),
       inventory: new Map([
         [
@@ -800,9 +801,9 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
       specOf: (paneId) => (paneId === "p-edited" ? openedSpec : undefined),
       hosts: [baseHost, reconnectingHost, herdrHost],
       links: new Map<string, LinkView>([
-        ["h-edited", { kind: "idle" }],
-        ["h-reconn", { kind: "connected" }],
-        ["h-herdr", { kind: "connected", runtimes: ["herdr"] }],
+        ["h-edited", connectingLink()],
+        ["h-reconn", connectedLink()],
+        ["h-herdr", connectedLink(["herdr"])],
       ]),
       inventory: new Map([
         [
@@ -853,12 +854,9 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
       hosts: [stoppedTmuxHost, offlineHerdrHost],
       links: new Map<string, LinkView>([
         // Initial connection snapshot had tmux, but a newer settled scan says tmux stopped.
-        ["h-stopped", { kind: "connected", runtimes: ["tmux"] }],
+        ["h-stopped", connectedLink(["tmux"])],
         // Previously confirmed Herdr-only host is now unreachable.
-        [
-          "h-herdr-off",
-          { kind: "unreachable", sinceMs: 1_700_000_000_000, reason: "network down" },
-        ],
+        ["h-herdr-off", unreachableLink(1_700_000_000_000, "network down")],
       ]),
       inventory: new Map([
         [
@@ -944,16 +942,8 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
     await expect.poll(() => listeners.has("h-herdr-early")).toBe(true);
 
     // Host connects with Herdr, then goes unreachable BEFORE Quit is ever opened.
-    listeners.get("h-herdr-early")?.({
-      kind: "connected",
-      runtimes: ["herdr"],
-      observedMs: 1_700_000_000_000,
-    });
-    listeners.get("h-herdr-early")?.({
-      kind: "unreachable",
-      sinceMs: 1_700_000_060_000,
-      reason: "lost link",
-    });
+    listeners.get("h-herdr-early")?.(connectedLink(["herdr"], 1_700_000_000_000));
+    listeners.get("h-herdr-early")?.(unreachableLink(1_700_000_060_000, "lost link"));
 
     const earlyImpact = shell.quitImpact(() => "17:01");
     expect(earlyImpact.unknown).toEqual([
@@ -972,9 +962,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
       tabs: [],
       specOf: () => undefined,
       hosts: [flappedTmuxHost],
-      links: new Map<string, LinkView>([
-        ["h-flap", { kind: "connected", runtimes: ["tmux"], observedMs: 1_000 }],
-      ]),
+      links: new Map<string, LinkView>([["h-flap", connectedLink(["tmux"], 1_000)]]),
       inventory: new Map([
         [
           "h-flap",
@@ -1013,9 +1001,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
       tabs: [],
       specOf: () => undefined,
       hosts: [failedFirstScanHost],
-      links: new Map<string, LinkView>([
-        ["h-first-fail", { kind: "connected", runtimes: ["tmux"], observedMs: 1_000 }],
-      ]),
+      links: new Map<string, LinkView>([["h-first-fail", connectedLink(["tmux"], 1_000)]]),
       inventory: new Map([
         [
           "h-first-fail",

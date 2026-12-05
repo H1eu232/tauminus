@@ -24,6 +24,26 @@ export function connectionOf(link: LinkView | undefined): ConnectionView | undef
   return link?.kind === "status" ? link.connection : undefined;
 }
 
+/** A host's live state: when it was read, and the persistent runtimes it confirmed running. */
+export interface LiveState {
+  /** `null` only when the backend could not give the time. */
+  readonly atMs: number | null;
+  readonly runtimes: readonly string[];
+  /** The host's runtime core is outside the supported range. */
+  readonly needsUpdate: boolean;
+}
+
+/** The live state of a connected host whose state is fresh, if it is. */
+export function liveState(link: LinkView | undefined): LiveState | undefined {
+  if (link?.kind !== "status" || link.connection.kind !== "connected") return undefined;
+  if (link.freshness.kind !== "live") return undefined;
+  return {
+    atMs: link.freshness.atMs,
+    runtimes: link.runtimes,
+    needsUpdate: link.runtime.kind === "needsUpdate",
+  };
+}
+
 /** What the user can do about a failure. */
 export type FixAction =
   | "reconnect"

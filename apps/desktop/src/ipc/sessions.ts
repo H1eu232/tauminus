@@ -454,7 +454,8 @@ async function openRuntime(
             if (result.status === "ok") return result;
             // The host made the session before this failed: the tab keeps
             // its key, so a retry attaches it and never creates another.
-            const { created, ...error } = result.error;
+            const { created, ...rest } = result.error;
+            const error: CommandError = rest;
             if (created && created.witness !== null) {
               runtime?.created({ key: created.key, witness: created.witness });
             }

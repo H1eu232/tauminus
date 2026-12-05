@@ -17,6 +17,7 @@ function status(connection: ConnectionView): LinkView {
     connection,
     runtime: { kind: "unchecked" },
     freshness: { kind: "cached", atMs: 1_000 },
+    runtimes: [],
     survivesLogout: "unknown",
     survivesReboot: "unknown",
   };
@@ -153,6 +154,7 @@ describe("HostFixDialog", () => {
       },
       runtime: { kind: "running", version: "3.6a" },
       freshness: { kind: "cached", atMs: Date.UTC(2026, 0, 1, 11) },
+      runtimes: [],
       survivesLogout: "yes",
       survivesReboot: "unknown",
     };

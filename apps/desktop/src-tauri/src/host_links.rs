@@ -354,6 +354,9 @@ pub(crate) enum LinkView {
         connection: ConnectionView,
         runtime: HostRuntimeView,
         freshness: FreshnessView,
+        /// Persistent runtimes (`"tmux"`, `"herdr"`) the live host snapshot
+        /// confirmed running; empty unless freshness is live.
+        runtimes: Vec<String>,
         survives_logout: KnownView,
         survives_reboot: KnownView,
     },
@@ -477,65 +480,7 @@ impl StatusTracker {
     /// The view of `link`, with `fresh` the shared record of the host's last
     /// full state, so a late subscriber reads the same freshness and runtime.
     pub(crate) fn update(&mut self, link: &LinkStatus, fresh: &Fresh) -> LinkView {
-        let (connection, view) = match link {
-            LinkStatus::Idle | LinkStatus::Connecting => (
-                HostConnection::Connecting,
-                ConnectionView::Connecting { syncing: false },
-            ),
-            LinkStatus::Syncing => (
-                HostConnection::Connecting,
-                ConnectionView::Connecting { syncing: true },
-            ),
-            LinkStatus::Connected(_) | LinkStatus::StateUnavailable(_) => {
-                (HostConnection::Connected, ConnectionView::Connected)
-            }
-            LinkStatus::Reconnecting {
-                attempt,
-                retry_at_ms,
-                reason,
-                class,
-            } => (
-                HostConnection::Reconnecting {
-                    attempt: *attempt,
-                    next_try_ms: *retry_at_ms,
-                    reason: *class,
-                },
-                ConnectionView::Reconnecting {
-                    attempt: *attempt,
-                    retry_at_ms: milliseconds(*retry_at_ms),
-                    reason: reason.clone(),
-                    class: (*class).into(),
-                },
-            ),
-            LinkStatus::NeedsAttention {
-                reason,
-                retry_at_ms,
-                class,
-            } => (
-                HostConnection::NeedsAttention { reason: *class },
-                ConnectionView::NeedsAttention {
-                    reason: reason.clone(),
-                    retry_at_ms: retry_at_ms.map(milliseconds),
-                    class: (*class).into(),
-                },
-            ),
-            LinkStatus::Unreachable {
-                since_ms,
-                reason,
-                class,
-            } => (
-                HostConnection::Unreachable {
-                    since_ms: *since_ms,
-                    reason: *class,
-                },
-                ConnectionView::Unreachable {
-                    since_ms: milliseconds(*since_ms),
-                    reason: reason.clone(),
-                    class: (*class).into(),
-                },
-            ),
-            LinkStatus::Disabled => (HostConnection::Disabled, ConnectionView::Disabled),
-        };
+        let (connection, view) = connection_of(link);
         self.status.connection = connection;
         match link {
             LinkStatus::Connected(snapshot) => self.status.set_runtime(runtime_of(snapshot)),
@@ -578,16 +523,107 @@ impl StatusTracker {
                 },
             },
             freshness: match self.status.freshness {
-                Freshness::Live => FreshnessView::Live,
+                // The link records the read before it publishes it; the clock
+                // stands in only if it has not.
+                Freshness::Live => FreshnessView::Live {
+                    at_ms: milliseconds(fresh.at_ms.unwrap_or_else(now_ms)),
+                },
                 Freshness::Cached { at_ms } => FreshnessView::Cached {
                     at_ms: milliseconds(at_ms),
                 },
                 Freshness::NeverRead => FreshnessView::NeverRead,
             },
+            runtimes: match link {
+                LinkStatus::Connected(snapshot) => persistent_runtimes(snapshot),
+                _ => Vec::new(),
+            },
             survives_logout: self.status.survival.logout.into(),
             survives_reboot: self.status.survival.reboot.into(),
         }
     }
+}
+
+/// The connection axis of a link status, for the domain and for the view.
+fn connection_of(link: &LinkStatus) -> (HostConnection, ConnectionView) {
+    match link {
+        LinkStatus::Idle | LinkStatus::Connecting => (
+            HostConnection::Connecting,
+            ConnectionView::Connecting { syncing: false },
+        ),
+        LinkStatus::Syncing => (
+            HostConnection::Connecting,
+            ConnectionView::Connecting { syncing: true },
+        ),
+        LinkStatus::Connected(_) | LinkStatus::StateUnavailable(_) => {
+            (HostConnection::Connected, ConnectionView::Connected)
+        }
+        LinkStatus::Reconnecting {
+            attempt,
+            retry_at_ms,
+            reason,
+            class,
+        } => (
+            HostConnection::Reconnecting {
+                attempt: *attempt,
+                next_try_ms: *retry_at_ms,
+                reason: *class,
+            },
+            ConnectionView::Reconnecting {
+                attempt: *attempt,
+                retry_at_ms: milliseconds(*retry_at_ms),
+                reason: reason.clone(),
+                class: (*class).into(),
+            },
+        ),
+        LinkStatus::NeedsAttention {
+            reason,
+            retry_at_ms,
+            class,
+        } => (
+            HostConnection::NeedsAttention { reason: *class },
+            ConnectionView::NeedsAttention {
+                reason: reason.clone(),
+                retry_at_ms: retry_at_ms.map(milliseconds),
+                class: (*class).into(),
+            },
+        ),
+        LinkStatus::Unreachable {
+            since_ms,
+            reason,
+            class,
+        } => (
+            HostConnection::Unreachable {
+                since_ms: *since_ms,
+                reason: *class,
+            },
+            ConnectionView::Unreachable {
+                since_ms: milliseconds(*since_ms),
+                reason: reason.clone(),
+                class: (*class).into(),
+            },
+        ),
+        LinkStatus::Disabled => (HostConnection::Disabled, ConnectionView::Disabled),
+    }
+}
+
+/// The persistent runtimes a host snapshot shows running.
+fn persistent_runtimes(snapshot: &HostSnapshot) -> Vec<String> {
+    let mut runtimes = Vec::new();
+    if matches!(snapshot.herdr, HerdrScan::Running { .. }) {
+        runtimes.push("herdr".into());
+    }
+    if matches!(snapshot.tmux, TmuxSessionScan::Sessions(_)) {
+        runtimes.push("tmux".into());
+    }
+    runtimes
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 /// The freshness axis: live, cached at the time the host's state was last
@@ -599,8 +635,13 @@ impl StatusTracker {
     rename_all_fields = "camelCase"
 )]
 pub(crate) enum FreshnessView {
-    Live,
-    Cached { at_ms: f64 },
+    /// Read at `at_ms`, and the link still holds that state.
+    Live {
+        at_ms: f64,
+    },
+    Cached {
+        at_ms: f64,
+    },
     NeverRead,
 }
 

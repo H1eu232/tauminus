@@ -10,7 +10,8 @@ function status(connection: ConnectionView): LinkView {
     kind: "status",
     connection,
     runtime: { kind: "unchecked" },
-    freshness: { kind: "live" },
+    freshness: { kind: "live", atMs: 1 },
+    runtimes: [],
     survivesLogout: "unknown",
     survivesReboot: "unknown",
   };

@@ -193,14 +193,6 @@ function linkIsUp(link: LinkView | undefined): boolean {
 }
 
 /**
- * A link up with fresh host state (spec 4.6-R7): a cached pane reattaches
- * only on this, never on the connection coming back alone.
- */
-function linkIsFresh(link: LinkView | undefined): boolean {
-  return link?.kind === "status" && linkIsUp(link) && link.freshness.kind === "live";
-}
-
-/**
  * One terminal and the session behind it, independent of React.
  *
  * Views attach and detach; they never open or close the session. A pane can
@@ -751,17 +743,17 @@ export class TerminalController {
 
   /**
    * A session attached by its key does not stay cached when its link comes
-   * back with fresh host state: it attaches the same key and witness again,
-   * with `attach-session` and never `new-session`. The host is asked first,
-   * so a server that restarted shows its error, with New session, and not a
-   * stale screen. Only a link seen down since the pane was cached counts, or
-   * a reconnect the user asked for. Input stays locked until the session
-   * sends a fresh screen.
+   * back: it attaches the same key and witness again, with `attach-session`
+   * and never `new-session`. The host is asked first, so a server that
+   * restarted shows its error, with New session, and not a stale screen.
+   * Only a link seen down since the pane was cached counts, or a reconnect
+   * the user asked for. Input stays locked until the session sends a fresh
+   * screen (spec 4.6-R7).
    */
   #linkChanged(link: LinkView): void {
     const spec = this.#spec;
     if (this.#disposed || this.#status.kind !== "cached" || spec.kind !== "runtime") return;
-    if (!linkIsFresh(link)) return;
+    if (!linkIsUp(link)) return;
     if (!this.#linkWasDown) return;
     // Detached on purpose: the link coming back attaches nothing.
     if (this.#mayReattach?.() === false) return;

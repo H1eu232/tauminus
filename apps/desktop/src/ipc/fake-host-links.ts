@@ -27,7 +27,7 @@ function view(previous: LinkView, connection: ConnectionView, runtime?: HostRunt
   const live = connection.kind === "connected" && runtime?.kind === "running";
   const was = before?.freshness ?? { kind: "neverRead" };
   const freshness: FreshnessView = live
-    ? { kind: "live" }
+    ? { kind: "live", atMs: Date.now() }
     : was.kind === "live"
       ? { kind: "cached", atMs: Date.now() }
       : was;
@@ -36,6 +36,7 @@ function view(previous: LinkView, connection: ConnectionView, runtime?: HostRunt
     connection,
     runtime: runtime ?? before?.runtime ?? { kind: "unchecked" },
     freshness,
+    runtimes: [],
     survivesLogout: "unknown",
     survivesReboot: "unknown",
   };

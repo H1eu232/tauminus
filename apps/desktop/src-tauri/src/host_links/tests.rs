@@ -490,7 +490,7 @@ fn status_axes_change_independently_and_freshness_follows_the_link() {
         (
             &ConnectionView::Connected,
             &HostRuntimeView::NotRunning,
-            FreshnessView::Live
+            FreshnessView::Live { at_ms: 20.0 }
         )
     );
 
@@ -527,9 +527,18 @@ fn status_axes_change_independently_and_freshness_follows_the_link() {
         (
             &ConnectionView::Connected,
             &HostRuntimeView::Running { version: None },
-            FreshnessView::Live
+            FreshnessView::Live { at_ms: 50.0 }
         )
     );
+    // Only the live snapshot names the runtimes it confirmed running.
+    assert!(matches!(
+        &fresh_again,
+        LinkView::Status { runtimes, .. } if runtimes == &["tmux".to_owned()]
+    ));
+    assert!(matches!(
+        &syncing,
+        LinkView::Status { runtimes, .. } if runtimes.is_empty()
+    ));
 }
 
 #[test]

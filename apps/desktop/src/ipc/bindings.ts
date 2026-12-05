@@ -167,7 +167,7 @@ export const commands = {
 	hostOpenBegin: (hostId: string, kind: HostOpenKind) => typedError<number, CommandError>(__TAURI_INVOKE("host_open_begin", { hostId, kind })),
 	hostOpenCancel: (attempt: number) => __TAURI_INVOKE<boolean>("host_open_cancel", { attempt }),
 	hostsList: () => typedError<HostsView, CommandError>(__TAURI_INVOKE("hosts_list")),
-	linkStatus: (id: string, onStatus: Channel<LinkView_Deserialize>) => typedError<number, CommandError>(__TAURI_INVOKE("link_status", { id, onStatus })),
+	linkStatus: (id: string, onStatus: Channel<LinkView>) => typedError<number, CommandError>(__TAURI_INVOKE("link_status", { id, onStatus })),
 	linkStatusRelease: (id: string, subscription: number) => typedError<null, CommandError>(__TAURI_INVOKE("link_status_release", { id, subscription })),
 	linkReconnect: (id: string, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("link_reconnect", { id, onPrompt })),
 	linkCancel: (id: string) => typedError<null, CommandError>(__TAURI_INVOKE("link_cancel", { id })),
@@ -1382,7 +1382,9 @@ export type ForwardState = {
  *  The freshness axis: live, cached at the time the host's state was last
  *  fresh, or never read (spec 2.4-R1, 4.6-R6).
  */
-export type FreshnessView = { kind: "live" } | { kind: "cached"; atMs: number | null } | { kind: "neverRead" };
+export type FreshnessView = 
+/**  Read at `at_ms`, and the link still holds that state. */
+{ kind: "live"; atMs: number | null } | { kind: "cached"; atMs: number | null } | { kind: "neverRead" };
 
 export type FsEntryView = {
 	/**  Host component name; never join onto a local path without `local_name`. */
@@ -1963,7 +1965,12 @@ export type LinkTargetView = {
 };
 
 /**  A saved host's status on its three axes (spec 2.4), as the view reads it. */
-export type LinkView = { kind: "status"; connection: ConnectionView; runtime: HostRuntimeView; freshness: FreshnessView; survivesLogout: KnownView; survivesReboot: KnownView } | 
+export type LinkView = { kind: "status"; connection: ConnectionView; runtime: HostRuntimeView; freshness: FreshnessView; 
+/**
+ *  Persistent runtimes (`"tmux"`, `"herdr"`) the live host snapshot
+ *  confirmed running; empty unless freshness is live.
+ */
+runtimes: string[]; survivesLogout: KnownView; survivesReboot: KnownView } | 
 /**  The saved host was deleted; the stream ends. */
 { kind: "removed" };
 

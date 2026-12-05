@@ -9,6 +9,7 @@
 // confirmed by current per-runtime evidence; offline or rescanning hosts
 // retain their last confirmed runtime and state last seen / unknown).
 
+import { type LiveState, connectionOf, liveState } from "@/features/hosts/host-status.ts";
 import type { HostInventory } from "@/features/hosts/inventory-store.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
 import type { Tab } from "@/features/workspace/workspace.ts";
@@ -117,7 +118,7 @@ function inventoryHasTmux(view: NonNullable<HostInventory["view"]>): boolean {
   );
 }
 
-type ConnectedLink = Extract<LinkView, { kind: "connected" }>;
+type ConnectedLink = LiveState;
 
 /** What the newest observation says of a host's Herdr core. */
 type HerdrObservation = "running" | "absent" | "unknown";
@@ -151,21 +152,21 @@ function newestHerdr(link: ConnectedLink, inventory: HostInventory | undefined):
   const view = inventory?.view;
   const fact = view?.runtimes.find((r) => r.kind === "herdr");
   const factMs = fact?.observedMs ?? view?.scannedMs ?? null;
-  if (fact && view && factMs != null && (link.observedMs == null || factMs >= link.observedMs)) {
+  if (fact && view && factMs != null && (link.atMs === null || factMs >= link.atMs)) {
     if (fact.state === "absent") return "absent";
     if (fact.state !== "running") return "unknown";
     const failedMs = view.failure?.atMs;
     const laterFailure = inventory?.error !== undefined || (failedMs != null && failedMs > factMs);
     return laterFailure ? "unknown" : "running";
   }
-  if ((link.runtimes ?? []).includes("herdr")) return "running";
-  if (link.herdrNeedsUpdate) return "unknown";
+  if (link.runtimes.includes("herdr")) return "running";
+  if (link.needsUpdate) return "unknown";
   return fact === undefined || fact.state === "absent" ? "absent" : "unknown";
 }
 
 /**
  * Whether `inventory.view` holds a **successful** scan observation made at or
- * after the connection's initial runtime snapshot (`link.observedMs`).
+ * after the connection's initial runtime snapshot (`link.atMs`).
  * A failed first scan has `scannedMs === null` and is NEVER newer than a
  * positive connection snapshot.
  */
@@ -174,8 +175,8 @@ function inventoryIsNewerOrEqual(
   view: NonNullable<HostInventory["view"]>,
 ): boolean {
   if (view.scannedMs == null) return false;
-  if (link.observedMs == null) return true;
-  return view.scannedMs >= link.observedMs;
+  if (link.atMs === null) return true;
+  return view.scannedMs >= link.atMs;
 }
 
 /**
@@ -185,17 +186,18 @@ function inventoryIsNewerOrEqual(
  *   ([`observedHerdr`]). An absent or unknown newest read is never overruled by
  *   an older one, and rows kept from an earlier read stay last-known.
  * - **tmux:** ordered by timestamp between a successful `inventory.view`
- *   (`scannedMs != null`) and `link.observedMs`.
+ *   (`scannedMs != null`) and `link.atMs`.
  *   - A newer successful scan confirming no tmux server overrides an older
  *     connection snapshot, even if a later scan fails.
  *   - A failed first scan (`scannedMs == null`) never discards a positive tmux
  *     result from the current connection.
  */
 function confirmedRunningRuntime(
-  link: LinkView | undefined,
+  linkView: LinkView | undefined,
   inventory: HostInventory | undefined,
 ): PersistentRuntime | undefined {
-  if (link?.kind !== "connected") return undefined;
+  const link = liveState(linkView);
+  if (!link) return undefined;
 
   if (observedHerdr(link, inventory) === "running") return "herdr";
 
@@ -219,7 +221,7 @@ function confirmedRunningRuntime(
 
   // No successful inventory scan is newer than the connection snapshot (including
   // when the first scan failed with `scannedMs: null`): trust the current connection.
-  if ((link.runtimes ?? []).includes("tmux")) return "tmux";
+  if (link.runtimes.includes("tmux")) return "tmux";
   return undefined;
 }
 
@@ -252,10 +254,11 @@ function knownPersistentRuntime(
 
 /** Whether a clean, settled connected scan affirmatively ruled out any running persistent server. */
 function confirmedNoRunningServer(
-  link: LinkView | undefined,
+  linkView: LinkView | undefined,
   inventory: HostInventory | undefined,
 ): boolean {
-  if (link?.kind !== "connected") return false;
+  const link = liveState(linkView);
+  if (!link) return false;
   if (inventory?.scanning) return false;
   const view = inventory?.view;
   if (!view || view.sessions.length > 0) return false;
@@ -263,7 +266,7 @@ function confirmedNoRunningServer(
   // than the exec scan's.
   if (observedHerdr(link, inventory) !== "absent") return false;
   // Even if a later scan failed (attaching `view.failure`), a prior good scan
-  // at or after `link.observedMs` that confirmed no server is still newer than
+  // at or after `link.atMs` that confirmed no server is still newer than
   // the initial connection snapshot.
   if (!inventoryIsNewerOrEqual(link, view)) return false;
   return !view.runtimes.some((r) => r.kind === "tmux" && r.state === "running");
@@ -340,7 +343,8 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
     const runtime = knownPersistentRuntime(inv, hasPersistentPane, lastConfirmed);
     if (!runtime) continue;
 
-    const sinceMs = link?.kind === "unreachable" ? link.sinceMs : null;
+    const connection = connectionOf(link);
+    const sinceMs = connection?.kind === "unreachable" ? connection.sinceMs : null;
     const lastSeenMs = sinceMs ?? inv?.view?.scannedMs ?? lastConfirmed?.observedMs ?? null;
     unknown.push({
       hostId: host.id,
