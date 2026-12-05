@@ -1027,6 +1027,11 @@ export type CloudSkipped = {
 export type CommandError = {
 	code: ErrorCode,
 	message: string,
+	/**
+	 *  For a failed connect, which of the eight classes of spec 4.3 it is,
+	 *  so the pane names the real cause rather than one per code.
+	 */
+	class?: ErrorClassView | null,
 };
 
 export type ConnectionView = { kind: "connecting"; 
@@ -1372,6 +1377,12 @@ export type ForwardState = {
 	/**  An Apply is under way. */
 	applying: boolean,
 };
+
+/**
+ *  The freshness axis: live, cached at the time the host's state was last
+ *  fresh, or never read (spec 2.4-R1, 4.6-R6).
+ */
+export type FreshnessView = { kind: "live" } | { kind: "cached"; atMs: number | null } | { kind: "neverRead" };
 
 export type FsEntryView = {
 	/**  Host component name; never join onto a local path without `local_name`. */
@@ -1952,9 +1963,7 @@ export type LinkTargetView = {
 };
 
 /**  A saved host's status on its three axes (spec 2.4), as the view reads it. */
-export type LinkView = { kind: "status"; connection: ConnectionView; runtime: HostRuntimeView; 
-/**  `null` while live; the time the host was last known otherwise. */
-cachedAtMs: number | null; survivesLogout: KnownView; survivesReboot: KnownView } | 
+export type LinkView = { kind: "status"; connection: ConnectionView; runtime: HostRuntimeView; freshness: FreshnessView; survivesLogout: KnownView; survivesReboot: KnownView } | 
 /**  The saved host was deleted; the stream ends. */
 { kind: "removed" };
 

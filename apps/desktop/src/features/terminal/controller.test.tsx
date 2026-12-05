@@ -8,6 +8,7 @@ import { render } from "vitest-browser-react";
 import {
   type GridSize,
   type ConnectionView,
+  type FreshnessView,
   type HostLinkClient,
   type LinkView,
   type HostRuntimeView,
@@ -1102,6 +1103,30 @@ describe("TerminalController with TerminalView", () => {
     expect(screen.getByRole("button", { name: "Try again" }).query()).toBeNull();
   });
 
+  it("names a refused jump host from the class the backend gives", async () => {
+    const sessions = new FakeSessions();
+    const controller = new TerminalController(sessions, {
+      spec: {
+        kind: "ssh",
+        target: { destination: { user: "a", host: "db", port: 22 }, route: { kind: "direct" } },
+      },
+    });
+    controllers.push(controller);
+    const screen = await mount(controller);
+    sessions.rejectOpen(
+      new SessionCommandError({
+        code: "connect_failed",
+        message: "jump host bastion refused the forward",
+        class: "proxyOrJump",
+      }),
+    );
+    await expect
+      .element(screen.getByRole("heading", { name: "Could not reach a@db through its jump host" }))
+      .toBeVisible();
+    await expect.element(screen.getByRole("alert")).toHaveAttribute("data-class", "proxyOrJump");
+    await expect.element(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+  });
+
   it("closes the session on dispose, not on unmount", async () => {
     const { sessions, controller } = setup();
     const screen = await mount(controller);
@@ -1828,12 +1853,13 @@ describe("TerminalController completing the command being typed", () => {
 function linkStatus(
   connection: ConnectionView,
   runtime: HostRuntimeView = { kind: "unchecked" },
+  freshness: FreshnessView = { kind: "cached", atMs: Date.now() },
 ): LinkView {
   return {
     kind: "status",
     connection,
     runtime,
-    cachedAtMs: Date.now(),
+    freshness,
     survivesLogout: "unknown",
     survivesReboot: "unknown",
   };
@@ -1926,6 +1952,86 @@ describe("saved panes with a host link", () => {
       expect(unsubscribe).toHaveBeenCalledOnce();
     },
   );
+});
+
+/** A host link client whose status the test publishes. */
+function linked() {
+  let publish: ((value: LinkView) => void) | undefined;
+  const hostLinks: HostLinkClient = {
+    subscribe(_id, status) {
+      publish = status;
+      return () => {};
+    },
+    reconnect: async () => {},
+    cancel: async () => {},
+    async disable() {},
+  };
+  return { hostLinks, publish: (view: LinkView) => publish?.(view) };
+}
+
+describe("a cached runtime pane on a host link", () => {
+  const VERIFIED: SessionSpec = {
+    kind: "runtime",
+    hostId: "db",
+    label: "Database",
+    key: { instance: "tmux:1:2", runtimeId: "$0" },
+    witness: 3,
+  };
+  const FRESH = linkStatus(
+    { kind: "connected" },
+    { kind: "running", version: null },
+    { kind: "live" },
+  );
+
+  it("refuses input while cached, stays locked when only the link returns, and opens after the fresh screen", async () => {
+    const links = linked();
+    const { sessions, controller } = setup({ spec: VERIFIED, hostLinks: links.hostLinks });
+    const view = await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    sessions.events.onExit(null, true);
+    await expect.element(view.getByTestId("cached-terminal")).toBeVisible();
+    controller.type("while cached\r");
+
+    // The link is back, but the host's state is not fresh: nothing reattaches.
+    links.publish(linkStatus({ kind: "connected" }, { kind: "running", version: null }));
+    expect(sessions.opened).toHaveLength(1);
+    expect(controller.status.kind).toBe("cached");
+
+    // Fresh host state: the same verified session attaches again, by its key.
+    links.publish(FRESH);
+    expect(sessions.opened).toHaveLength(2);
+    expect(sessions.opened[1]?.spec).toEqual(VERIFIED);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    // Attached, but the screen is still the cached one: input stays locked.
+    controller.type("before the screen\r");
+
+    // The session's fresh screen arrives: input opens in this same pane.
+    sessions.events.onOutput(new TextEncoder().encode("$ "));
+    controller.type("after\r");
+    await vi.waitFor(() => expect(sessions.session.write).toHaveBeenCalledWith("after\r"));
+    expect(sessions.session.write.mock.calls.map(([data]) => data)).toEqual(["after\r"]);
+    await expect.element(view.getByTestId("cached-terminal")).not.toBeInTheDocument();
+  });
+
+  it("never reopens a plain shell in place", async () => {
+    const links = linked();
+    const spec: SessionSpec = {
+      kind: "host",
+      hostId: "db",
+      label: "Database",
+      target: { destination: { user: "ops", host: "db", port: 22 }, route: { kind: "direct" } },
+    };
+    const { sessions, controller } = setup({ spec, hostLinks: links.hostLinks });
+    await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    sessions.events.onExit(null, true);
+    links.publish(FRESH);
+    expect(sessions.opened).toHaveLength(1);
+    expect(controller.status.kind).toBe("cached");
+  });
 });
 
 describe("TerminalController showing a tmux pane", () => {

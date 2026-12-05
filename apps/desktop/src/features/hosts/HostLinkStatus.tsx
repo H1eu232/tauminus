@@ -11,8 +11,12 @@ import type { AnswerSpec, HostLinkClient, LinkView, PromptKind } from "@/ipc/ind
 import {
   ERROR_CLASSES,
   type HostStatusView,
+  type RowFix,
   connectionDetail,
+  freshnessText,
+  knownText,
   rowStatus,
+  runtimeText,
   statusLines,
 } from "./host-status.ts";
 
@@ -111,7 +115,9 @@ export function useHostReconnect(client: HostLinkClient | undefined) {
 /**
  * A saved host's status on its row (spec 2.4-R1 to 2.4-R3): a dot with a name
  * while it connects or is connected, Reconnect when it is unreachable, Needs
- * attention when the user must fix something, and the word Disabled.
+ * attention when the user must fix something, and the word Disabled. A
+ * failure whose class has its own fix (a refused jump host) also offers that
+ * fix while it retries or is unreachable.
  */
 export function HostLinkStatus({
   client,
@@ -145,23 +151,40 @@ export function HostLinkStatus({
   }
   const tip = statusLines(link).join("\n");
   const row = rowStatus(link);
+  const fixButton = (fix: RowFix | undefined) =>
+    fix && (
+      <button
+        type="button"
+        className="btn btn-ghost btn-xs shrink-0 text-warn"
+        aria-label={`${fix.label} for ${name}`}
+        onClick={(event) => {
+          event.stopPropagation();
+          onNeedsAttention(link);
+        }}
+      >
+        {fix.label}
+      </button>
+    );
   switch (row.kind) {
     case "reconnect":
       return (
-        <button
-          type="button"
-          id={descriptionId}
-          data-tip={tip}
-          data-status="unreachable"
-          className="btn btn-ghost btn-xs shrink-0"
-          aria-label={`Reconnect ${name}. ${connectionDetail(link.connection)}`}
-          onClick={(event) => {
-            event.stopPropagation();
-            onReconnect();
-          }}
-        >
-          Reconnect
-        </button>
+        <span className="flex shrink-0 items-center gap-1">
+          {fixButton(row.fix)}
+          <button
+            type="button"
+            id={descriptionId}
+            data-tip={tip}
+            data-status="unreachable"
+            className="btn btn-ghost btn-xs shrink-0"
+            aria-label={`Reconnect ${name}. ${connectionDetail(link.connection)}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              onReconnect();
+            }}
+          >
+            Reconnect
+          </button>
+        </span>
       );
     case "attention":
       return (
@@ -201,6 +224,7 @@ export function HostLinkStatus({
           data-status={link.connection.kind}
         >
           {row.runtimeIssue && <span className="text-xs text-warn">{row.runtimeIssue}</span>}
+          {fixButton(row.fix)}
           <span
             aria-hidden="true"
             className={`size-1.5 rounded-full ${
@@ -224,7 +248,9 @@ const HEADINGS = {
 } as const;
 
 /**
- * The fix for a host that needs attention (spec 2.4-R2, 4.3-R1). A changed
+ * A host's connection details and the fix for its failure (spec 2.4-R1,
+ * 2.4-R2, 4.3-R1): connection with attempt, next try and reason, runtime,
+ * freshness and survival, with the class's action and Reconnect. A changed
  * host key opens this review, never a toast; the Verify identity step of
  * Add host replaces the key review when it lands.
  */
@@ -244,7 +270,7 @@ export function HostFixDialog({
   const connection = status.connection;
   const klass = "class" in connection ? connection.class : undefined;
   const copy = klass ? ERROR_CLASSES[klass] : undefined;
-  const action = copy?.action ?? "reconnect";
+  const action = copy?.action;
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
   const alive = useRef(true);
@@ -268,14 +294,15 @@ export function HostFixDialog({
       },
     );
   };
-  const canConnect =
-    action === "reconnect" ||
-    action === "reviewSignIn" ||
-    action === "reviewHostKey" ||
-    action === "reviewPermission";
+  const reviews =
+    action === "reviewSignIn" || action === "reviewHostKey" || action === "reviewPermission";
+  // Reconnect stays wherever the link is not up, beside a class's own fix.
+  const canReconnect =
+    !reviews && connection.kind !== "connected" && connection.kind !== "disabled";
+  const reason = "reason" in connection && connection.reason ? connection.reason : undefined;
   return (
     <Dialog
-      title={`${HEADINGS[action]}: ${name}`}
+      title={action ? `${HEADINGS[action]}: ${name}` : `Connection: ${name}`}
       size="sm"
       onClose={onClose}
       footer={
@@ -283,7 +310,6 @@ export function HostFixDialog({
           <Button onClick={onClose}>Close</Button>
           {action === "editJumpHosts" && (
             <Button
-              variant="primary"
               onClick={() => {
                 onEditHost();
                 onClose();
@@ -292,9 +318,14 @@ export function HostFixDialog({
               Edit host
             </Button>
           )}
-          {canConnect && (
+          {reviews && (
             <Button variant="primary" busy={busy} onClick={reconnect}>
               Review and connect
+            </Button>
+          )}
+          {canReconnect && (
+            <Button variant="primary" busy={busy} onClick={reconnect}>
+              Reconnect
             </Button>
           )}
         </>
@@ -302,9 +333,19 @@ export function HostFixDialog({
     >
       <div className="flex flex-col gap-2 text-sm">
         {copy && <p>{copy.message}</p>}
-        {"reason" in connection && connection.reason && (
-          <p className="font-mono text-xs break-words text-muted">{connection.reason}</p>
-        )}
+        {reason && <p className="font-mono text-xs break-words text-muted">{reason}</p>}
+        <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+          <dt className="text-muted">Connection</dt>
+          <dd>{connectionDetail(connection)}</dd>
+          <dt className="text-muted">Runtime</dt>
+          <dd>{runtimeText(status.runtime)}</dd>
+          <dt className="text-muted">Freshness</dt>
+          <dd>{freshnessText(status)}</dd>
+          <dt className="text-muted">Survives logout</dt>
+          <dd>{knownText(status.survivesLogout)}</dd>
+          <dt className="text-muted">Survives reboot</dt>
+          <dd>{knownText(status.survivesReboot)}</dd>
+        </dl>
         {failure && (
           <p role="alert" className="text-error">
             {failure}

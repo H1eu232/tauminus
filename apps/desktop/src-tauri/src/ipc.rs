@@ -12,6 +12,8 @@ use tauminus_app::ports::{OutputSink, SinkClosed};
 use tauminus_domain::{SessionId, TerminalSize};
 use tauri::ipc::{Channel, InvokeResponseBody, IpcResponse};
 
+use crate::host_links::ErrorClassView;
+
 /// One batch of terminal output. Sent as raw bytes, so JavaScript receives an
 /// `ArrayBuffer` rather than a JSON array of numbers.
 #[derive(Debug)]
@@ -166,6 +168,10 @@ pub(crate) enum ErrorCode {
 pub(crate) struct CommandError {
     pub(crate) code: ErrorCode,
     pub(crate) message: String,
+    /// For a failed connect, which of the eight classes of spec 4.3 it is,
+    /// so the pane names the real cause rather than one per code.
+    #[specta(optional)]
+    pub(crate) class: Option<ErrorClassView>,
 }
 
 impl CommandError {
@@ -173,7 +179,15 @@ impl CommandError {
         Self {
             code,
             message: message.into(),
+            class: None,
         }
+    }
+
+    /// The same error, naming the connection error class it belongs to.
+    #[must_use]
+    pub(crate) fn with_class(mut self, class: impl Into<ErrorClassView>) -> Self {
+        self.class = Some(class.into());
+        self
     }
 }
 

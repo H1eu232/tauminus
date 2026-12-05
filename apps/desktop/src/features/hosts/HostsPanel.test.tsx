@@ -159,7 +159,7 @@ function linkStatus(
     kind: "status",
     connection,
     runtime,
-    cachedAtMs: null,
+    freshness: { kind: "live" },
     survivesLogout: "unknown",
     survivesReboot: "unknown",
   };
@@ -716,6 +716,35 @@ describe("HostsPanel", () => {
       },
     });
     await expect.poll(names).toEqual(["This computer", "Home", "web", "ui", "api"]);
+  });
+
+  it("shows a host's connection details from its menu, and follows them while open", async () => {
+    const links = new DrivenLinks();
+    const { app } = await setup({ links });
+    await show(app);
+    await page.getByRole("button", { name: "More actions for web" }).click();
+    await expect
+      .element(page.getByRole("menuitem", { name: "Connection details…" }))
+      .toHaveAttribute("aria-disabled", "true");
+    await userEvent.keyboard("{Escape}");
+    links.emit(
+      linkStatus({
+        kind: "reconnecting",
+        attempt: 3,
+        retryAtMs: Date.now() + 60_000,
+        reason: "The SSH link stopped answering",
+        class: "timeout",
+      }),
+    );
+    await page.getByRole("button", { name: "More actions for web" }).click();
+    await page.getByRole("menuitem", { name: "Connection details…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Reconnect: web" });
+    await expect.element(dialog.getByText(/^Reconnecting, attempt 3, next try /)).toBeVisible();
+    await expect.element(dialog.getByText("Runtime not checked yet")).toBeVisible();
+    links.emit(linkStatus({ kind: "connected" }, { kind: "running", version: null }));
+    const live = page.getByRole("dialog", { name: "Connection: web" });
+    await expect.element(live).toBeVisible();
+    await expect.element(live.getByText("Live")).toBeVisible();
   });
 
   describe("session scans", () => {

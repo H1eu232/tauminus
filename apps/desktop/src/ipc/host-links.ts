@@ -7,6 +7,7 @@ import {
   type CommandError,
   type ConnectionView,
   type ErrorClassView,
+  type FreshnessView,
   type KnownView,
   type LinkView,
   type HostRuntimeView,
@@ -14,7 +15,7 @@ import {
 } from "./bindings.ts";
 import { type PromptHandler, SessionCommandError, promptChannel } from "./sessions.ts";
 
-export type { ConnectionView, ErrorClassView, KnownView, LinkView, HostRuntimeView };
+export type { ConnectionView, ErrorClassView, FreshnessView, HostRuntimeView, KnownView, LinkView };
 
 export interface HostLinkClient {
   subscribe(

@@ -98,6 +98,7 @@ export function TerminalView({
           <PaneFailure
             target={controller.defaultTitle}
             code={status.code}
+            errorClass={status.errorClass}
             message={status.message}
             docked={runtime || status.afterLoss === true}
             {...(runtime && controller.newSession ? { onNewSession: controller.newSession } : {})}
@@ -333,10 +334,8 @@ function CachedPane({
     connection?.kind === "connecting" ||
     connection?.kind === "reconnecting" ||
     (connection?.kind === "needsAttention" && connection.retryAtMs !== null);
-  const at =
-    status.link?.kind === "status" && status.link.cachedAtMs !== null
-      ? status.link.cachedAtMs
-      : status.since;
+  // The time this pane's own screen was last live, not the host's.
+  const at = status.since;
   return (
     <div
       data-testid="cached-terminal"

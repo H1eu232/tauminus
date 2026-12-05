@@ -404,3 +404,30 @@ fn server_output_in_an_error_is_short_and_plain() {
     assert_eq!(said.chars().count(), 2 * 1024 + 1);
     assert!(said.ends_with('…'));
 }
+
+#[test]
+fn a_failed_connect_names_its_class_beside_its_code() {
+    let cases = [
+        (
+            ConnectError::Timeout {
+                host: "db".into(),
+                port: 22,
+                seconds: 10,
+            },
+            "timeout",
+        ),
+        (
+            ConnectError::Proxy("the jump host refused forwarding".into()),
+            "proxyOrJump",
+        ),
+        (ConnectError::Resolve { host: "db".into() }, "networkOrDns"),
+    ];
+    for (error, class) in cases {
+        let json = serde_json::to_value(connect_failed(&error)).unwrap();
+        // One code for all three, so the pane reads the class.
+        assert_eq!(json["code"], "connect_failed");
+        assert_eq!(json["class"], class, "{error}");
+    }
+    let other = serde_json::to_value(CommandError::new(ErrorCode::NotFound, "gone")).unwrap();
+    assert!(other["class"].is_null());
+}

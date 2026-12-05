@@ -1,7 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import type { ConnectionView, HostLinkClient, LinkView, HostRuntimeView } from "./host-links.ts";
+import type {
+  ConnectionView,
+  FreshnessView,
+  HostLinkClient,
+  HostRuntimeView,
+  LinkView,
+} from "./host-links.ts";
 import { type SessionClient, SessionCommandError } from "./sessions.ts";
 
 interface FakeLink {
@@ -12,15 +18,24 @@ interface FakeLink {
 
 const hosts = new Map<string, FakeLink>();
 
-/** A status as the backend's tracker builds it: cached from the first time it was not connected. */
+/**
+ * A status as the backend's tracker builds it: live while a fresh state is
+ * in, cached from the moment it left that, and never read before the first.
+ */
 function view(previous: LinkView, connection: ConnectionView, runtime?: HostRuntimeView): LinkView {
   const before = previous.kind === "status" ? previous : undefined;
   const live = connection.kind === "connected" && runtime?.kind === "running";
+  const was = before?.freshness ?? { kind: "neverRead" };
+  const freshness: FreshnessView = live
+    ? { kind: "live" }
+    : was.kind === "live"
+      ? { kind: "cached", atMs: Date.now() }
+      : was;
   return {
     kind: "status",
     connection,
     runtime: runtime ?? before?.runtime ?? { kind: "unchecked" },
-    cachedAtMs: live ? null : (before?.cachedAtMs ?? Date.now()),
+    freshness,
     survivesLogout: "unknown",
     survivesReboot: "unknown",
   };

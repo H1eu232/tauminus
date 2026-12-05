@@ -148,7 +148,11 @@ impl Runtime {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Freshness {
     Live,
-    Cached { at_ms: u64 },
+    Cached {
+        at_ms: u64,
+    },
+    /// No full state of the host was read yet: nothing shown is live.
+    NeverRead,
 }
 
 /// Yes, No or Unknown (spec 4.6-R12).
@@ -210,7 +214,7 @@ impl HostStatus {
         Self {
             connection: Connection::Connecting,
             runtime: Runtime::Unchecked,
-            freshness: Freshness::Live,
+            freshness: Freshness::NeverRead,
             survival: Survival::default(),
         }
     }

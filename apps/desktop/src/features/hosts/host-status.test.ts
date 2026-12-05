@@ -3,7 +3,13 @@
 
 import { describe, expect, it } from "vitest";
 
-import type { ConnectionView, ErrorClassView, LinkView, HostRuntimeView } from "@/ipc/index.ts";
+import type {
+  ConnectionView,
+  ErrorClassView,
+  FreshnessView,
+  HostRuntimeView,
+  LinkView,
+} from "@/ipc/index.ts";
 
 import {
   ERROR_CLASSES,
@@ -13,6 +19,7 @@ import {
   freshnessText,
   offlineText,
   reconnectingText,
+  rowFix,
   rowStatus,
   runtimeText,
   statusLines,
@@ -21,13 +28,13 @@ import {
 function status(
   connection: ConnectionView,
   runtime: HostRuntimeView = { kind: "running", version: "3.6a" },
-  cachedAtMs: number | null = null,
+  freshness: FreshnessView = { kind: "live" },
 ): HostStatusView {
   return {
     kind: "status",
     connection,
     runtime,
-    cachedAtMs,
+    freshness,
     survivesLogout: "unknown",
     survivesReboot: "unknown",
   };
@@ -48,7 +55,7 @@ describe("host status", () => {
   it("changes connection, runtime and freshness independently", () => {
     const base = status({ kind: "connected" });
     const runtimeOnly = { ...base, runtime: { kind: "needsUpdate", version: "2.9" } as const };
-    const cachedOnly = { ...base, cachedAtMs: 1_000 };
+    const cachedOnly = { ...base, freshness: { kind: "cached", atMs: 1_000 } as const };
     const lines = statusLines(base);
     const runtimeLines = statusLines(runtimeOnly);
     const cachedLines = statusLines(cachedOnly);
@@ -61,6 +68,7 @@ describe("host status", () => {
     expect(cachedLines[2]).not.toBe(lines[2]);
     expect(freshnessText(base)).toBe("Live");
     expect(freshnessText(cachedOnly)).toMatch(/^Cached at /);
+    expect(freshnessText({ ...base, freshness: { kind: "neverRead" } })).toBe("Not read yet");
   });
 
   it("gives each of the eight error classes its own message and action", () => {
@@ -107,6 +115,33 @@ describe("host status", () => {
       name: "Connecting",
       tone: "pending",
     });
+  });
+
+  it("offers a refused jump host its fix beside Reconnect while it retries or is down", () => {
+    const refused = {
+      kind: "unreachable",
+      sinceMs: 0,
+      reason: "the jump host refused forwarding",
+      class: "proxyOrJump",
+    } as const;
+    const fix = { action: "editJumpHosts", label: "Check jump hosts" };
+    expect(rowStatus(status(refused))).toEqual({ kind: "reconnect", name: "Unreachable", fix });
+    expect(
+      rowStatus(
+        status({
+          kind: "reconnecting",
+          attempt: 2,
+          retryAtMs: 0,
+          reason: "x",
+          class: "proxyOrJump",
+        }),
+      ),
+    ).toMatchObject({ kind: "dot", name: "Reconnecting", fix });
+    // Network and timeout are fixed by Reconnect alone.
+    expect(
+      rowFix({ kind: "unreachable", sinceMs: 0, reason: "x", class: "timeout" }),
+    ).toBeUndefined();
+    expect(rowFix({ kind: "connected" })).toBeUndefined();
   });
 
   it("puts attempt, next try and reason in the detail", () => {

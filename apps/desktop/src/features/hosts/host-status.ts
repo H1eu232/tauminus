@@ -154,11 +154,19 @@ export function runtimeIssue(runtime: HostRuntimeView): string | undefined {
 }
 
 export function freshnessText(status: HostStatusView): string {
-  const at = clock(status.cachedAtMs);
-  return at === undefined ? "Live" : `Cached at ${at}`;
+  switch (status.freshness.kind) {
+    case "live":
+      return "Live";
+    case "cached": {
+      const at = clock(status.freshness.atMs);
+      return at === undefined ? "Cached" : `Cached at ${at}`;
+    }
+    default:
+      return "Not read yet";
+  }
 }
 
-function known(value: KnownView): string {
+export function knownText(value: KnownView): string {
   return value === "yes" ? "Yes" : value === "no" ? "No" : "Unknown";
 }
 
@@ -172,23 +180,46 @@ export function statusLines(status: HostStatusView): string[] {
   if (reason) lines.push(reason);
   lines.push(runtimeText(status.runtime), freshnessText(status));
   lines.push(
-    `Survives logout: ${known(status.survivesLogout)}. Survives reboot: ${known(status.survivesReboot)}.`,
+    `Survives logout: ${knownText(status.survivesLogout)}. Survives reboot: ${knownText(status.survivesReboot)}.`,
   );
   return lines;
 }
 
+/** A class-specific fix the row offers besides Reconnect. */
+export interface RowFix {
+  action: FixAction;
+  label: string;
+}
+
 /** What the host row shows (spec 2.4-R1 to 2.4-R3). */
 export type RowStatus =
-  | { kind: "dot"; name: ConnectionName; tone: "live" | "pending"; runtimeIssue?: string }
-  | { kind: "reconnect"; name: "Unreachable" }
+  | {
+      kind: "dot";
+      name: ConnectionName;
+      tone: "live" | "pending";
+      runtimeIssue?: string;
+      fix?: RowFix;
+    }
+  | { kind: "reconnect"; name: "Unreachable"; fix?: RowFix }
   | { kind: "attention"; action: FixAction; label: string }
   | { kind: "disabled" };
 
+/**
+ * The fix of a failure's class when it is more than Reconnect: a refused
+ * jump host keeps retrying, yet its settings are where it is fixed (4.3-R1).
+ */
+export function rowFix(connection: ConnectionView): RowFix | undefined {
+  if (!("class" in connection)) return undefined;
+  const copy = ERROR_CLASSES[connection.class];
+  return copy.action === "reconnect" ? undefined : { action: copy.action, label: copy.label };
+}
+
 export function rowStatus(status: HostStatusView): RowStatus {
   const connection = status.connection;
+  const fix = rowFix(connection);
   switch (connection.kind) {
     case "unreachable":
-      return { kind: "reconnect", name: "Unreachable" };
+      return { kind: "reconnect", name: "Unreachable", ...(fix ? { fix } : {}) };
     case "needsAttention": {
       const copy = ERROR_CLASSES[connection.class];
       return { kind: "attention", action: copy.action, label: "Needs attention" };
@@ -205,7 +236,12 @@ export function rowStatus(status: HostStatusView): RowStatus {
       };
     }
     default:
-      return { kind: "dot", name: connectionName(connection), tone: "pending" };
+      return {
+        kind: "dot",
+        name: connectionName(connection),
+        tone: "pending",
+        ...(fix ? { fix } : {}),
+      };
   }
 }
 

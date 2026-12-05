@@ -194,7 +194,7 @@ impl From<ConnectError> for LinkFailure {
 }
 
 /// The class of spec 4.3 a connect error belongs to.
-fn error_class(error: &ConnectError) -> ConnectionErrorClass {
+pub fn error_class(error: &ConnectError) -> ConnectionErrorClass {
     match error {
         ConnectError::Timeout { .. } => ConnectionErrorClass::Timeout,
         ConnectError::Proxy(_) => ConnectionErrorClass::ProxyOrJump,
@@ -287,6 +287,7 @@ struct Control {
 
 struct Link {
     status: watch::Sender<LinkStatus>,
+    fresh: Arc<Mutex<Fresh>>,
     runner: Option<Runner>,
 }
 
@@ -294,8 +295,62 @@ impl Default for Link {
     fn default() -> Self {
         Self {
             status: watch::Sender::new(LinkStatus::Idle),
+            fresh: Arc::default(),
             runner: None,
         }
+    }
+}
+
+/// The last full state of a host and when it was fresh.
+#[derive(Debug, Clone, Default)]
+pub struct Fresh {
+    /// Unix milliseconds the link last held fresh state: the time of the
+    /// snapshot while it is [`LinkStatus::Connected`], the moment it left
+    /// that state otherwise. `None` before any full state was read.
+    pub at_ms: Option<u64>,
+    /// The last full state read, kept while the link is down.
+    pub snapshot: Option<Arc<HostSnapshot>>,
+}
+
+/// The last fresh state, kept with the shared link so every view, however
+/// late it subscribes, reads the same snapshot and time (spec 2.4-R1, 4.6-R6).
+#[derive(Debug, Clone)]
+pub struct LastFresh(Arc<Mutex<Fresh>>);
+
+impl LastFresh {
+    /// O(1) and a reference count.
+    pub fn get(&self) -> Fresh {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// The worker's status, which records the last fresh state before each
+/// change so a reader never sees a status newer than that record.
+struct StatusOut {
+    status: watch::Sender<LinkStatus>,
+    fresh: Arc<Mutex<Fresh>>,
+}
+
+impl StatusOut {
+    fn borrow(&self) -> watch::Ref<'_, LinkStatus> {
+        self.status.borrow()
+    }
+
+    fn send_replace(&self, next: LinkStatus) -> LinkStatus {
+        let was_fresh = matches!(*self.status.borrow(), LinkStatus::Connected(_));
+        {
+            let mut fresh = self.fresh.lock().unwrap_or_else(PoisonError::into_inner);
+            if let LinkStatus::Connected(snapshot) = &next {
+                fresh.snapshot = Some(Arc::clone(snapshot));
+                fresh.at_ms = Some(SystemClock.unix_ms());
+            } else if was_fresh {
+                fresh.at_ms = Some(SystemClock.unix_ms());
+            }
+        }
+        self.status.send_replace(next)
     }
 }
 
@@ -337,6 +392,11 @@ impl HostLinks {
 
     pub fn status(&self, host: &HostId) -> watch::Receiver<LinkStatus> {
         self.entry(host, |link| link.status.subscribe())
+    }
+
+    /// When `host`'s state was last fresh; shared by every subscriber.
+    pub fn last_fresh(&self, host: &HostId) -> LastFresh {
+        self.entry(host, |link| LastFresh(Arc::clone(&link.fresh)))
     }
 
     /// Starts monitoring after an explicit open, without prompting or
@@ -385,7 +445,15 @@ impl HostLinks {
     fn command(&self, host: &HostId, command: Command) -> impl Future<Output = bool> + use<> {
         let commands = self.entry(host, |link| {
             link.runner
-                .get_or_insert_with(|| self.spawn(host, link.status.clone()))
+                .get_or_insert_with(|| {
+                    self.spawn(
+                        host,
+                        StatusOut {
+                            status: link.status.clone(),
+                            fresh: Arc::clone(&link.fresh),
+                        },
+                    )
+                })
                 .commands
                 .clone()
         });
@@ -400,7 +468,7 @@ impl HostLinks {
         get(links.entry(host.clone()).or_default())
     }
 
-    fn spawn(&self, host: &HostId, status: watch::Sender<LinkStatus>) -> Runner {
+    fn spawn(&self, host: &HostId, status: StatusOut) -> Runner {
         let (commands, receiver) = mpsc::channel(8);
         let wake = Arc::new(Notify::new());
         let worker = Worker {
@@ -439,7 +507,7 @@ struct Worker {
     host: HostId,
     connections: Arc<Connections>,
     source: Arc<dyn LinkSource>,
-    status: watch::Sender<LinkStatus>,
+    status: StatusOut,
     work: BoxFuture<'static, Progress>,
     heartbeat: BoxFuture<'static, ()>,
     lease: Option<Arc<dyn SshConnection>>,

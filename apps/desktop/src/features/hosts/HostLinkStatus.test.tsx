@@ -16,7 +16,7 @@ function status(connection: ConnectionView): LinkView {
     kind: "status",
     connection,
     runtime: { kind: "unchecked" },
-    cachedAtMs: 1_000,
+    freshness: { kind: "cached", atMs: 1_000 },
     survivesLogout: "unknown",
     survivesReboot: "unknown",
   };
@@ -47,7 +47,9 @@ function fakeClient(initial: Record<string, LinkView>) {
   return { client, publish, reconnect };
 }
 
-function Row({ client }: { client: HostLinkClient }) {
+const ignore = () => {};
+
+function Row({ client, onEditHost = ignore }: { client: HostLinkClient; onEditHost?: () => void }) {
   const [fixing, setFixing] = useState<HostStatusView>();
   const reconnect = vi.fn<() => void>();
   return (
@@ -65,7 +67,7 @@ function Row({ client }: { client: HostLinkClient }) {
           name="db"
           status={fixing}
           onReconnect={() => client.reconnect("db", async () => ({ kind: "cancel" }))}
-          onEditHost={() => {}}
+          onEditHost={onEditHost}
           onClose={() => setFixing(undefined)}
         />
       )}
@@ -108,6 +110,73 @@ describe("HostLinkStatus", () => {
       .toBeVisible();
     publish("db", status({ kind: "disabled" }));
     await expect.element(view.getByText("Disabled")).toBeVisible();
+  });
+});
+
+describe("a refused jump host", () => {
+  it("keeps Reconnect on the row and opens the jump host fix from it", async () => {
+    const { client, reconnect } = fakeClient({
+      db: status({
+        kind: "unreachable",
+        sinceMs: 0,
+        reason: "the jump host bastion refused forwarding",
+        class: "proxyOrJump",
+      }),
+    });
+    const onEditHost = vi.fn<() => void>();
+    const view = await render(<Row client={client} onEditHost={onEditHost} />);
+    await expect
+      .element(view.getByRole("button", { name: /^Reconnect db\. Unreachable/ }))
+      .toBeVisible();
+    await view.getByRole("button", { name: "Check jump hosts for db" }).click();
+    const dialog = view.getByRole("dialog", { name: "Check jump hosts: db" });
+    await expect
+      .element(dialog.getByText("The proxy or jump host did not pass the connection on."))
+      .toBeVisible();
+    // Both the class's own fix and Reconnect are there.
+    await expect.element(dialog.getByRole("button", { name: "Edit host" })).toBeVisible();
+    await dialog.getByRole("button", { name: "Reconnect" }).click();
+    expect(reconnect).toHaveBeenCalledWith("db", expect.any(Function));
+  });
+});
+
+describe("HostFixDialog", () => {
+  it("shows attempt, next try and reason with runtime and freshness", async () => {
+    const reconnecting: HostStatusView = {
+      kind: "status",
+      connection: {
+        kind: "reconnecting",
+        attempt: 3,
+        retryAtMs: Date.UTC(2026, 0, 1, 12),
+        reason: "The SSH link stopped answering",
+        class: "timeout",
+      },
+      runtime: { kind: "running", version: "3.6a" },
+      freshness: { kind: "cached", atMs: Date.UTC(2026, 0, 1, 11) },
+      survivesLogout: "yes",
+      survivesReboot: "unknown",
+    };
+    const view = await render(
+      <HostFixDialog
+        name="db"
+        status={reconnecting}
+        onReconnect={async () => {}}
+        onEditHost={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    const dialog = view.getByRole("dialog", { name: "Reconnect: db" });
+    await expect
+      .element(
+        dialog.getByText(
+          /^Reconnecting, attempt 3, next try .+: The host did not answer in time\.$/,
+        ),
+      )
+      .toBeVisible();
+    await expect.element(dialog.getByText("The SSH link stopped answering")).toBeVisible();
+    await expect.element(dialog.getByText("Running 3.6a")).toBeVisible();
+    await expect.element(dialog.getByText(/^Cached at /)).toBeVisible();
+    await expect.element(dialog.getByRole("button", { name: "Reconnect" })).toBeVisible();
   });
 });
 

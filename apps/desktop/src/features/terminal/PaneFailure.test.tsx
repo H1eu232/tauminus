@@ -46,6 +46,44 @@ describe("PaneFailure", () => {
     await alert.getByRole("button", { name: "Try again" }).click();
     expect(onRetry).toHaveBeenCalledOnce();
   });
+
+  it("names a timeout the backend classed, not the code's usual class", async () => {
+    const view = await render(
+      <PaneFailure
+        target="slow"
+        code="connect_failed"
+        errorClass="timeout"
+        message="timed out after 15s"
+        onRetry={vi.fn<() => void>()}
+      />,
+    );
+    const alert = view.getByRole("alert");
+    await expect.element(alert).toHaveAttribute("data-class", "timeout");
+    await expect
+      .element(alert.getByRole("heading", { name: "slow did not answer in time" }))
+      .toBeVisible();
+    await expect.element(alert.getByRole("button", { name: "Try again" })).toBeVisible();
+  });
+
+  it("names a refused jump host and points at the host's jump hosts", async () => {
+    const view = await render(
+      <PaneFailure
+        target="db"
+        code="connect_failed"
+        errorClass="proxyOrJump"
+        message="bastion refused the forward"
+        onRetry={vi.fn<() => void>()}
+      />,
+    );
+    const alert = view.getByRole("alert");
+    await expect.element(alert).toHaveAttribute("data-class", "proxyOrJump");
+    await expect
+      .element(alert.getByRole("heading", { name: "Could not reach db through its jump host" }))
+      .toBeVisible();
+    await expect
+      .element(alert.getByText("Check the jump hosts in this host's settings.", { exact: false }))
+      .toBeVisible();
+  });
 });
 
 async function show(code: ErrorCode) {

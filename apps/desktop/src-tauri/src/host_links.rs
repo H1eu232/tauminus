@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::Serialize;
 use specta::Type;
 use tauminus_app::host_links::{
-    CheckedSnapshot, HerdrScan, HostLinks, HostSnapshot, IncompleteState, JournalCursor,
+    CheckedSnapshot, Fresh, HerdrScan, HostLinks, HostSnapshot, IncompleteState, JournalCursor,
     LinkFailure, LinkSource, LinkStatus, TmuxSessionScan,
 };
-use tauminus_app::ports::{BoxFuture, Clock as _, ExecError, SshConnection, SystemClock};
+use tauminus_app::ports::{BoxFuture, ExecError, SshConnection};
 use tauminus_app::vault::{Vault, VaultError};
 use tauminus_app::{Connections, HostBook, Login, LoginError, SshHosts};
 use tauminus_domain::reconnect::Failure;
@@ -353,8 +353,7 @@ pub(crate) enum LinkView {
     Status {
         connection: ConnectionView,
         runtime: HostRuntimeView,
-        /// `null` while live; the time the host was last known otherwise.
-        cached_at_ms: Option<f64>,
+        freshness: FreshnessView,
         survives_logout: KnownView,
         survives_reboot: KnownView,
     },
@@ -475,7 +474,9 @@ impl StatusTracker {
         }
     }
 
-    pub(crate) fn update(&mut self, link: &LinkStatus, now_ms: u64) -> LinkView {
+    /// The view of `link`, with `fresh` the shared record of the host's last
+    /// full state, so a late subscriber reads the same freshness and runtime.
+    pub(crate) fn update(&mut self, link: &LinkStatus, fresh: &Fresh) -> LinkView {
         let (connection, view) = match link {
             LinkStatus::Idle | LinkStatus::Connecting => (
                 HostConnection::Connecting,
@@ -535,12 +536,9 @@ impl StatusTracker {
             ),
             LinkStatus::Disabled => (HostConnection::Disabled, ConnectionView::Disabled),
         };
-        self.status.set_connection(connection, now_ms);
+        self.status.connection = connection;
         match link {
-            LinkStatus::Connected(snapshot) => {
-                self.status.set_runtime(runtime_of(snapshot));
-                self.status.refreshed();
-            }
+            LinkStatus::Connected(snapshot) => self.status.set_runtime(runtime_of(snapshot)),
             // Connected, but the host's state could not be read: the
             // connection stays and the runtime axis shows why (spec 2.4-R3).
             LinkStatus::StateUnavailable(state) => {
@@ -548,8 +546,22 @@ impl StatusTracker {
                     reason: state.reason.clone(),
                 });
             }
-            _ => {}
+            // Down: the runtime is the last one the host reported.
+            _ => {
+                if let Some(snapshot) = &fresh.snapshot {
+                    self.status.set_runtime(runtime_of(snapshot));
+                }
+            }
         }
+        // Live only while the link holds a fresh full state; otherwise the
+        // time that state was last fresh, the same for every subscriber.
+        self.status.freshness = if matches!(link, LinkStatus::Connected(_)) {
+            Freshness::Live
+        } else {
+            fresh
+                .at_ms
+                .map_or(Freshness::NeverRead, |at_ms| Freshness::Cached { at_ms })
+        };
         LinkView::Status {
             connection: view,
             runtime: match &self.status.runtime {
@@ -565,14 +577,31 @@ impl StatusTracker {
                     reason: reason.clone(),
                 },
             },
-            cached_at_ms: match self.status.freshness {
-                Freshness::Live => None,
-                Freshness::Cached { at_ms } => Some(milliseconds(at_ms)),
+            freshness: match self.status.freshness {
+                Freshness::Live => FreshnessView::Live,
+                Freshness::Cached { at_ms } => FreshnessView::Cached {
+                    at_ms: milliseconds(at_ms),
+                },
+                Freshness::NeverRead => FreshnessView::NeverRead,
             },
             survives_logout: self.status.survival.logout.into(),
             survives_reboot: self.status.survival.reboot.into(),
         }
     }
+}
+
+/// The freshness axis: live, cached at the time the host's state was last
+/// fresh, or never read (spec 2.4-R1, 4.6-R6).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Type)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum FreshnessView {
+    Live,
+    Cached { at_ms: f64 },
+    NeverRead,
 }
 
 /// The runtime axis from a full host snapshot.
@@ -620,12 +649,13 @@ pub(crate) async fn link_status(
             CommandError::new(ErrorCode::Internal, "Link status id space exhausted")
         })?;
         let mut status = links.links()?.status(&id);
+        let last_fresh = links.links()?.last_fresh(&id);
         let channel = on_status.clone();
         let task = tauri::async_runtime::spawn(async move {
             let mut tracker = StatusTracker::new();
             loop {
                 let current = status.borrow_and_update().clone();
-                let view = tracker.update(&current, SystemClock.unix_ms());
+                let view = tracker.update(&current, &last_fresh.get());
                 if on_status.send(view).is_err() || status.changed().await.is_err() {
                     break;
                 }

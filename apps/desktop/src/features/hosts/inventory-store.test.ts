@@ -33,7 +33,7 @@ function linkStatus(
     kind: "status",
     connection,
     runtime,
-    cachedAtMs: null,
+    freshness: { kind: "live" },
     survivesLogout: "unknown",
     survivesReboot: "unknown",
   };

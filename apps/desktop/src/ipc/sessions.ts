@@ -8,6 +8,7 @@ import {
   type CommandError,
   type EndpointSpec,
   type EndView,
+  type ErrorClassView,
   type ErrorCode,
   type GridSize,
   type HostOpenKind,
@@ -200,11 +201,14 @@ export function promptChannel(ask: PromptHandler | undefined): Channel<PromptReq
 /** A failed session command, carrying the stable code from the backend. */
 export class SessionCommandError extends Error {
   readonly code: ErrorCode;
+  /** For a failed connect, its class of spec 4.3, which the code alone does not tell. */
+  readonly errorClass: ErrorClassView | undefined;
 
   constructor(error: CommandError) {
     super(error.message);
     this.name = "SessionCommandError";
     this.code = error.code;
+    this.errorClass = error.class ?? undefined;
   }
 }
 

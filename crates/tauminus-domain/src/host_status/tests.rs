@@ -8,7 +8,11 @@ use super::*;
 #[test]
 fn axes_change_independently() {
     let mut s = HostStatus::connecting();
+    assert_eq!(s.freshness, Freshness::NeverRead);
     s.set_connection(Connection::Connected, 1_000);
+    // Connected is not live before the host's state was read.
+    assert_eq!(s.freshness, Freshness::NeverRead);
+    assert!(s.refreshed());
     s.set_runtime(Runtime::Running {
         version: Some("3.6a".into()),
     });
@@ -49,10 +53,21 @@ fn connected_does_not_read_live_until_refreshed() {
         5,
     );
     assert!(!s.refreshed());
+    // Never read: losing a link it never had does not invent a cached time.
+    assert_eq!(s.freshness, Freshness::NeverRead);
     s.set_connection(Connection::Connected, 10);
-    assert_eq!(s.freshness, Freshness::Cached { at_ms: 5 });
     assert!(s.refreshed());
     assert_eq!(s.freshness, Freshness::Live);
+    s.set_connection(
+        Connection::Unreachable {
+            since_ms: 20,
+            reason: ErrorClass::Timeout,
+        },
+        20,
+    );
+    assert_eq!(s.freshness, Freshness::Cached { at_ms: 20 });
+    s.set_connection(Connection::Connected, 30);
+    assert_eq!(s.freshness, Freshness::Cached { at_ms: 20 });
 }
 
 #[test]

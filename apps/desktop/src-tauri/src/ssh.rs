@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use tauminus_app::host_links::error_class;
 use tauminus_app::ports::{Answer, BoxFuture, ConnectError, Credentials, Prompt, Prompter};
 use tauminus_app::{
     Connections, Forwards, Login, LoginError, SessionManager, SshOpenError, SshSessions,
@@ -524,7 +525,7 @@ pub(crate) fn connect_failed(error: &ConnectError) -> CommandError {
         | ConnectError::Io(_) => ErrorCode::ConnectFailed,
         ConnectError::Protocol(_) => ErrorCode::ProtocolError,
     };
-    CommandError::new(code, error.to_string())
+    CommandError::new(code, error.to_string()).with_class(error_class(error))
 }
 
 /// Connects to an SSH host and opens a shell. Questions for the user arrive
