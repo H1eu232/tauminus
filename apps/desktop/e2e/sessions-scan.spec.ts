@@ -26,7 +26,7 @@ async function connected(page: Page, name: string, address: string): Promise<voi
   await editor.getByRole("button", { name: "Save" }).click();
   await ui.connectHost(name);
   await expect(ui.focusedScreen).toContainText(`Welcome to ${address}`);
-  await expect(ui.host(name).locator("[data-status=stateUnavailable]")).toBeVisible();
+  await expect(ui.host(name).locator("[data-status=connected]")).toBeVisible();
 }
 
 test("a scan runs after connect, a failed rescan keeps the sessions and offers Retry", async ({
