@@ -173,6 +173,9 @@ export type TerminalStatus =
       projectFolder?: true;
     };
 
+/** A markerless attach over a cached screen, as the Cached bar shows it. */
+export type LiveSessionStep = "offered" | "waiting" | "ready";
+
 /** An inaccessible project folder prevents starting a restored pane in another directory. */
 export class RestoreFolderError extends Error {}
 
@@ -367,6 +370,19 @@ export class TerminalController {
   #asideShown = false;
   /** The person asked to discard the cached screen and show the live session. */
   #discarding = false;
+  /**
+   * xterm applied the reset that discarded the cached screen: from then on
+   * the screen holds only what the attach wrote, read only, and the bar says
+   * so. `#discardedAt` is how much of the attach xterm had parsed then.
+   */
+  #discardShown = false;
+  #discardedAt = 0;
+  /**
+   * xterm parsed output of the attach after that reset. A client that marks
+   * no first screen gives no other sign: the person reads the screen and
+   * takes input (`takeInput`); nothing opens it by itself.
+   */
+  #discardDrawn = false;
   /** When the screen was cached, for the Cached bar. */
   #cachedSince: number | undefined;
   /** Set while a pointer event is being handled, so its keys stay here. */
@@ -619,6 +635,7 @@ export class TerminalController {
         if (first?.epoch === this.#openEpoch) {
           this.#sessionParsed += bytes;
           this.#checkDrawn();
+          this.#checkDiscardDrawn();
         }
         if (first) {
           first.bytes -= bytes;
@@ -978,11 +995,13 @@ export class TerminalController {
   }
 
   /**
-   * Discards the cached screen, its scrollback too, and shows the session as
-   * a newly opened pane shows it: a full reset, then every byte the attach
-   * wrote from its start, and input open. The reset waits for the streams
-   * before this attach to be parsed, so none of their output lands after
-   * it.
+   * Discards the cached screen, its scrollback too, and shows the session's
+   * output from the attach's start: a full reset, then every byte the attach
+   * wrote. The reset waits for the streams before this attach to be parsed,
+   * so none of their output lands after it. Input stays locked: the client
+   * says nowhere when its screen is complete, and a redraw may still be on
+   * its way, so the person takes input once the screen shows what they
+   * expect (`takeInput`, spec 4.6-R7).
    */
   showLiveSession(): void {
     if (!this.canShowLiveSession) return;
@@ -992,7 +1011,10 @@ export class TerminalController {
       this.#asidePending = undefined;
       if (this.#disposed || epoch !== this.#openEpoch) return;
       this.terminal.write("\u001bc\u001b[3J", () => {
-        if (epoch === this.#openEpoch) this.#screenFresh();
+        if (epoch !== this.#openEpoch) return;
+        this.#discardShown = true;
+        this.#discardedAt = this.#sessionParsed;
+        this.#notify();
       });
       const waiting = this.#held ?? [];
       this.#held = undefined;
@@ -1001,6 +1023,45 @@ export class TerminalController {
     if (this.#onlyCurrentOutput()) apply();
     else this.#asidePending = apply;
     this.#notify();
+    this.focus();
+  }
+
+  /** The discarded pane's attach drew after the reset: the person may take input. */
+  #checkDiscardDrawn(): void {
+    if (!this.#discardShown || this.#discardDrawn) return;
+    if (this.#sessionParsed <= this.#discardedAt) return;
+    this.#discardDrawn = true;
+    this.#notify();
+  }
+
+  /**
+   * The cached screen was discarded and the screen shows the session's own
+   * output, read only: its client never says when its screen is complete.
+   */
+  get liveSessionReadOnly(): boolean {
+    return (
+      !this.#disposed &&
+      this.#staleScreen &&
+      this.#discarding &&
+      this.#discardShown &&
+      this.#session !== undefined &&
+      !this.#opening
+    );
+  }
+
+  /**
+   * Output of the attach reached the discarded screen since its reset: the
+   * person sees what the session sent and may take input. Before that the
+   * screen holds nothing of the session, and input is not offered.
+   */
+  get canTakeInput(): boolean {
+    return this.liveSessionReadOnly && this.#discardDrawn;
+  }
+
+  /** The person read the live screen and takes input over it. */
+  takeInput(): void {
+    if (!this.canTakeInput) return;
+    this.#screenFresh();
     this.focus();
   }
 
@@ -2087,6 +2148,18 @@ export class TerminalController {
 
   getStatus = (): TerminalStatus => this.#status;
 
+  /**
+   * Where a markerless attach stands for the Cached bar, as a primitive for
+   * `useSyncExternalStore`: `offered` (Show live session), `waiting` (cache
+   * discarded, nothing drawn since), `ready` (Take input). The view reads it
+   * through the store, since a getter read in memoized JSX goes stale.
+   */
+  getLiveSession = (): LiveSessionStep | undefined => {
+    if (this.canShowLiveSession) return "offered";
+    if (!this.liveSessionReadOnly) return undefined;
+    return this.#discardDrawn ? "ready" : "waiting";
+  };
+
   /** The question waiting for the user, if any. For `useSyncExternalStore`. */
   getPrompt = (): PromptKind | undefined => this.#prompts[0]?.prompt;
 
@@ -2477,6 +2550,9 @@ export class TerminalController {
     this.#asidePending = undefined;
     this.#asideShown = false;
     this.#discarding = false;
+    this.#discardShown = false;
+    this.#discardedAt = 0;
+    this.#discardDrawn = false;
     // Over a cached screen, this attach's output waits for its answer.
     this.#held = this.#staleScreen ? [] : undefined;
     // A pane that took the place of another waits for that one's session to
@@ -2570,7 +2646,8 @@ export class TerminalController {
           // Attached again by a client that marks no first screen: nothing
           // says when its screen is complete. The cached screen stays, input
           // stays locked and the output stays held until the person shows
-          // the live session (`showLiveSession`).
+          // the live session (`showLiveSession`), and then until they take
+          // input over it (`takeInput`).
           this.#held = held;
           this.#showCached();
         } else if (this.#staleScreen && this.#ptyAttach && setAside) {

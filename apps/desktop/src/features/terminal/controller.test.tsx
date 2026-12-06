@@ -2190,12 +2190,49 @@ describe("a cached runtime pane on a host link", () => {
     await expect.element(view.getByText(/never says when its screen is complete/u)).toBeVisible();
     expect(controller.canShowLive).toBe(false);
     await view.getByRole("button", { name: "Show live session" }).click();
-    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
     // The cached screen is gone, its scrollback too: the pane shows what the
-    // attach wrote from its start, as a newly opened pane does.
+    // attach wrote from its start, read only.
     await vi.waitFor(() => expect(viewportText(controller)).toContain("press a key"));
     expect(viewportText(controller)).not.toContain("cached top");
     expect(scrollbackText(controller)).not.toContain("cached top");
+    expect(controller.status.kind).toBe("cached");
+    await userEvent.keyboard("b");
+    expect(sent(sessions)).toBe("");
+    // The person reads the screen and takes input.
+    await view.getByRole("button", { name: "Take input" }).click();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    await userEvent.keyboard("c");
+    await expect.poll(() => sent(sessions)).toBe("c");
+  });
+
+  it("keeps input locked after Show live session while the redraw is withheld", async () => {
+    const { sessions, controller, view } = await markerless();
+    // The client acknowledged and nothing else came: no output is held.
+    await view.getByRole("button", { name: "Show live session" }).click();
+    await vi.waitFor(() => expect(controller.liveSessionReadOnly).toBe(true));
+    // The reset is applied, the screen is blank, and nothing opens input:
+    // neither the reset, nor time, nor a key.
+    expect(viewportText(controller)).not.toContain("cached top");
+    expect(controller.canTakeInput).toBe(false);
+    await expect
+      .element(view.getByText(/Input stays locked until the session draws its screen/u))
+      .toBeVisible();
+    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
+    await userEvent.keyboard("{Control>}c{/Control}");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await parsed();
+    expect(sent(sessions)).toBe("");
+    expect(controller.status.kind).toBe("cached");
+    expect(controller.terminal.options.disableStdin).toBe(true);
+    // The redraw arrives: it shows, and input still waits for the person.
+    sessions.events.onOutput(bytesOf("\u001b[H\u001b[2J$ vim\r\npress a key"));
+    await vi.waitFor(() => expect(viewportText(controller)).toContain("press a key"));
+    await expect.element(view.getByRole("button", { name: "Take input" })).toBeVisible();
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
+    expect(controller.terminal.options.disableStdin).toBe(true);
+    await view.getByRole("button", { name: "Take input" }).click();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
     await userEvent.keyboard("b");
     await expect.poll(() => sent(sessions)).toBe("b");
   });
@@ -2213,13 +2250,16 @@ describe("a cached runtime pane on a host link", () => {
     controller.showLiveSession();
     await parsed();
     // The reset waits for the old output still in the lane.
-    expect(controller.status.kind).toBe("cached");
+    expect(controller.liveSessionReadOnly).toBe(false);
     await drain();
-    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    await vi.waitFor(() => expect(controller.liveSessionReadOnly).toBe(true));
     await drain();
     expect(viewportText(controller)).not.toContain("old text");
     expect(scrollbackText(controller)).not.toContain("old text");
     expect(viewportText(controller)).toContain("$");
+    // Still read only: the person takes input.
+    expect(controller.status.kind).toBe("cached");
+    expect(controller.terminal.options.disableStdin).toBe(true);
   });
 
   it("sets the cached screen aside only after the old stream's queued output, and says so only then", async () => {
@@ -2521,11 +2561,15 @@ describe("a Herdr session whose link comes back", () => {
     expect(viewportText(controller)).not.toContain("herdr>");
     expect(controller.status.kind).toBe("cached");
     expect(controller.terminal.options.disableStdin).toBe(true);
-    // The person shows the live session: the pane shows what it drew, and
-    // takes input.
+    // The person shows the live session: the pane shows what it drew, read
+    // only, and input opens when the person takes it.
     controller.showLiveSession();
-    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
     await vi.waitFor(() => expect(viewportText(controller)).toContain("herdr>"));
+    await vi.waitFor(() => expect(controller.canTakeInput).toBe(true));
+    expect(controller.status.kind).toBe("cached");
+    expect(controller.terminal.options.disableStdin).toBe(true);
+    controller.takeInput();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
     expect(controller.terminal.options.disableStdin).toBe(false);
     controller.dispose();
   });

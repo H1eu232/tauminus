@@ -8,7 +8,12 @@ import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
 
 import { PaneFailure } from "./PaneFailure.tsx";
 import { connectionDetail, connectionOf, runtimeIssue } from "@/features/hosts/host-status.ts";
-import type { CompletionState, TerminalController, TerminalStatus } from "./controller.ts";
+import type {
+  CompletionState,
+  LiveSessionStep,
+  TerminalController,
+  TerminalStatus,
+} from "./controller.ts";
 import { GuardQuestion } from "./GuardQuestion.tsx";
 import { HerdrWaiting } from "./HerdrWaiting.tsx";
 import { PasteConfirmDialog } from "./PasteConfirmDialog.tsx";
@@ -43,6 +48,7 @@ export function TerminalView({
 }: TerminalViewProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const status = useSyncExternalStore(controller.subscribe, controller.getStatus);
+  const liveSession = useSyncExternalStore(controller.subscribe, controller.getLiveSession);
   const prompt = useSyncExternalStore(controller.subscribe, controller.getPrompt);
   const guardRequest = useSyncExternalStore(controller.subscribe, controller.getGuardRequest);
   const pasteRequest = useSyncExternalStore(controller.subscribe, controller.getPasteRequest);
@@ -85,7 +91,9 @@ export function TerminalView({
           Connecting to {controller.defaultTitle}…
         </output>
       )}
-      {status.kind === "cached" && <CachedPane status={status} controller={controller} />}
+      {status.kind === "cached" && (
+        <CachedPane status={status} liveSession={liveSession} controller={controller} />
+      )}
       {controller.restoredLocal && status.kind === "running" && (
         <output className="border-t border-line px-3 py-1 text-xs text-muted">
           The previous local shell ended. A new shell is running.
@@ -397,9 +405,11 @@ function names(list: string[], more: number): string {
  */
 function CachedPane({
   status,
+  liveSession,
   controller,
 }: {
   status: Extract<TerminalStatus, { kind: "cached" }>;
+  liveSession: LiveSessionStep | undefined;
   controller: TerminalController;
 }) {
   const removed = status.link?.kind === "removed";
@@ -412,7 +422,7 @@ function CachedPane({
     (connection?.kind === "needsAttention" && connection.retryAtMs !== null);
   // The time this pane's own screen was last live, not the host's.
   const at = status.since;
-  if (controller.canShowLiveSession) {
+  if (liveSession === "offered") {
     return (
       <div
         data-testid="cached-terminal"
@@ -421,7 +431,7 @@ function CachedPane({
         <output className="min-w-0 flex-1">
           Attached again. This session&apos;s client never says when its screen is complete, so the
           cached screen stays and input is locked. Show the live session to discard the cached
-          screen and its scrollback, and use the pane as a newly opened one.
+          screen and its scrollback; input stays locked until you take it.
         </output>
         <button
           type="button"
@@ -430,6 +440,34 @@ function CachedPane({
         >
           Show live session
         </button>
+        {controller.openFresh && (
+          <button type="button" className="btn btn-ghost btn-xs" onClick={controller.openFresh}>
+            New terminal
+          </button>
+        )}
+      </div>
+    );
+  }
+  if (liveSession === "waiting" || liveSession === "ready") {
+    return (
+      <div
+        data-testid="cached-terminal"
+        className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-1 px-3 py-1 text-xs"
+      >
+        <output className="min-w-0 flex-1">
+          {liveSession === "ready"
+            ? "The screen above is the session's live output, read only. Its client never says when the screen is complete: take input once it shows what you expect."
+            : "The cached screen is discarded. Input stays locked until the session draws its screen."}
+        </output>
+        {liveSession === "ready" && (
+          <button
+            type="button"
+            className="btn btn-primary btn-xs"
+            onClick={() => controller.takeInput()}
+          >
+            Take input
+          </button>
+        )}
         {controller.openFresh && (
           <button type="button" className="btn btn-ghost btn-xs" onClick={controller.openFresh}>
             New terminal
