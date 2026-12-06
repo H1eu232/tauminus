@@ -412,24 +412,18 @@ function CachedPane({
     (connection?.kind === "needsAttention" && connection.retryAtMs !== null);
   // The time this pane's own screen was last live, not the host's.
   const at = status.since;
-  if (controller.canTakeInput) {
+  const readOnly = controller.liveReadOnly;
+  if (readOnly) {
     return (
       <div
         data-testid="cached-terminal"
         className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-1 px-3 py-1 text-xs"
       >
         <output className="min-w-0 flex-1">
-          Attached again. The cached screen is in the scrollback, and the screen above is the
-          session&apos;s own. Its client does not say when it is complete: once it shows what you
-          expect, take input.
+          {readOnly === "marked"
+            ? "Attached again. The cached screen is in the scrollback, and the screen above is the session's own, read only until the session says it is complete."
+            : "Attached again. The cached screen is in the scrollback, and the screen above is the session's own, read only: its client never says when its screen is complete, so input stays locked. Open a new terminal to type."}
         </output>
-        <button
-          type="button"
-          className="btn btn-primary btn-xs"
-          onClick={() => controller.takeInput()}
-        >
-          Take input
-        </button>
         {controller.openFresh && (
           <button type="button" className="btn btn-ghost btn-xs" onClick={controller.openFresh}>
             New terminal

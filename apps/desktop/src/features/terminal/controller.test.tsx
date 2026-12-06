@@ -2100,7 +2100,7 @@ describe("a cached runtime pane on a host link", () => {
     }
   });
 
-  it("keeps an attach that marks no first screen locked until the person takes input over its own screen", async () => {
+  it("keeps an attach that marks no first screen read only, its own screen included", async () => {
     const { links, sessions, controller, view } = await cachedPane("cached top\r\n");
     links.publish(FRESH);
     expect(sessions.opened).toHaveLength(2);
@@ -2122,27 +2122,26 @@ describe("a cached runtime pane on a host link", () => {
     expect(scrollbackText(controller)).toContain("cached top");
     expect(viewportText(controller).trim()).toBe("");
     expect(controller.status.kind).toBe("cached");
-    expect(controller.canTakeInput).toBe(false);
-    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
+    expect(controller.liveReadOnly).toBe("unmarked");
     await userEvent.keyboard("a");
     expect(sent(sessions)).toBe("");
-    // The client draws: the screen is the session's own, and the person
-    // may take input over it.
+    // The client draws: the screen is the session's own, but nothing says
+    // it is complete, so it stays read only.
     sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[H$ "));
     await parsed();
     expect(viewportText(controller)).toContain("$");
     expect(controller.status.kind).toBe("cached");
-    await expect.element(view.getByText(/the screen above is the session.s own/u)).toBeVisible();
-    await view.getByRole("button", { name: "Take input" }).click();
-    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    await expect.element(view.getByText(/never says when its screen is complete/u)).toBeVisible();
+    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
+    expect(controller.terminal.options.disableStdin).toBe(true);
     await userEvent.keyboard("b");
-    await expect.poll(() => sent(sessions)).toBe("b");
+    expect(sent(sessions)).toBe("");
   });
 
-  it("offers Take input over a blank redraw of an attach that marks no first screen, never over a mode alone", async () => {
+  it("keeps a markerless attach locked through its screen clear and the redraw that comes after it", async () => {
     const { links, sessions, controller, view } = await cachedPane("cached top\r\n");
     links.publish(FRESH);
-    // tmux 3.1c with its status line off, over a program that waits for a key.
+    // tmux 3.1c clears the screen before it sends the pane's redraw.
     sessions.opened[1]?.events.runtime?.attached({
       key: VERIFIED.key,
       witness: VERIFIED.witness,
@@ -2152,16 +2151,21 @@ describe("a cached runtime pane on a host link", () => {
     sessions.resolveOpen();
     sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[?25l\u001b[?1h\u001b="));
     await parsed();
-    expect(controller.canTakeInput).toBe(false);
-    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
-    // Its redraw of an empty screen: an erase, and nothing printed.
+    // The clear alone: an empty screen that is not complete.
     sessions.events.onOutput(bytesOf("\u001b[H\u001b[2J\u001b[K"));
     await parsed();
     expect(viewportText(controller).trim()).toBe("");
-    await view.getByRole("button", { name: "Take input" }).click();
-    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(controller.status.kind).toBe("cached");
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
+    // The redraw, in a later batch.
+    sessions.events.onOutput(bytesOf("\u001b[Hvim: press a key"));
+    await parsed();
+    expect(viewportText(controller)).toContain("press a key");
+    expect(controller.status.kind).toBe("cached");
+    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
     await userEvent.keyboard("b");
-    await expect.poll(() => sent(sessions)).toBe("b");
+    expect(sent(sessions)).toBe("");
   });
 
   it("sets the cached screen aside only after the old stream's queued output", async () => {
@@ -2208,10 +2212,69 @@ describe("a cached runtime pane on a host link", () => {
     // The old output went with the cached screen, after it was parsed.
     expect(scrollbackText(controller)).toContain("old text");
     expect(viewportText(controller)).not.toContain("old text");
-    expect(controller.canTakeInput).toBe(false);
+    expect(controller.status.kind).toBe("cached");
     await userEvent.keyboard("a");
     expect(sent(sessions)).toBe("");
   });
+
+  it.each([
+    ["on the normal screen", "old text\r\n\u001b[1;5r"],
+    ["on the alternate screen", "\u001b[?1049h\u001b[Hold text\r\n\u001b[1;5r"],
+  ])(
+    "sets the cached screen aside after old output that set scroll margins %s",
+    async (_where, old) => {
+      // A lane whose turns run only when the test lets them.
+      const tasks: (() => void)[] = [];
+      const output = new OutputScheduler({
+        slice: 1024,
+        direct: 1,
+        turnMs: 1000,
+        stallMs: 60_000,
+        post: (task) => tasks.push(task),
+        hidden: () => false,
+      });
+      const drain = async () => {
+        for (let turn = 0; turn < 6; turn += 1) {
+          while (tasks.length > 0) tasks.shift()?.();
+          // oxlint-disable-next-line no-await-in-loop -- each turn waits for xterm
+          await parsed();
+        }
+      };
+      const links = linked();
+      const { sessions, controller } = setup({
+        spec: VERIFIED,
+        hostLinks: links.hostLinks,
+        output,
+      });
+      const view = await mount(controller);
+      sessions.resolveOpen();
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      // The old stream's last output, still in the lane at the loss, sets
+      // a scroll region after the loss reset the modes.
+      sessions.events.onOutput(bytesOf(old));
+      sessions.events.onExit(null, true);
+      await expect.element(view.getByTestId("cached-terminal")).toBeVisible();
+      links.publish(FRESH);
+      sessions.opened[1]?.events.runtime?.attached({
+        key: VERIFIED.key,
+        witness: VERIFIED.witness,
+        path: "pty",
+        firstScreenMark: false,
+      });
+      sessions.resolveOpen();
+      await parsed();
+      // An acknowledgement alone.
+      sessions.events.onOutput(bytesOf("\u001b[?25l"));
+      await drain();
+      expect(controller.terminal.buffer.active.type).toBe("normal");
+      expect(viewportText(controller)).not.toContain("old text");
+      expect(viewportText(controller)).not.toContain("connection lost");
+      expect(controller.status.kind).toBe("cached");
+      await view.getByTestId("terminal-host").click();
+      await userEvent.keyboard("a");
+      expect(sent(sessions)).toBe("");
+    },
+  );
 
   it("keeps the lock through a scrollback clear and a bare screen clear, until the redraw's mark", async () => {
     const { links, sessions, controller } = await cachedPane("cached top\r\n");
@@ -2280,7 +2343,10 @@ describe("a cached runtime pane on a host link", () => {
     expect(scrollbackText(controller)).toContain("cached top");
     expect(viewportText(controller)).not.toContain("cached top");
     expect(controller.status.kind).toBe("cached");
-    expect(controller.canTakeInput).toBe(false);
+    expect(controller.liveReadOnly).toBe("marked");
+    await expect
+      .element(view.getByText(/read only until the session says it is complete/u))
+      .toBeVisible();
     await userEvent.keyboard("a");
     expect(sent(sessions)).toBe("");
     sessions.events.onOutput(bytesOf("live$ "));
@@ -2291,7 +2357,7 @@ describe("a cached runtime pane on a host link", () => {
     await expect.poll(() => sent(sessions)).toBe("b");
   });
 
-  it("offers Take input after Show live screen once the new attach drew, when its mark never comes", async () => {
+  it("keeps the live screen read only after Show live screen when its mark never comes", async () => {
     const { links, sessions, controller, view } = await cachedPane("cached top\r\n");
     links.publish(FRESH);
     sessions.opened[1]?.events.runtime?.attached({
@@ -2311,12 +2377,15 @@ describe("a cached runtime pane on a host link", () => {
     });
     sessions.resolveOpen();
     await parsed();
-    expect(controller.canTakeInput).toBe(false);
     sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[Hlive$ "));
     await parsed();
-    await view.getByRole("button", { name: "Take input" }).click();
-    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(viewportText(controller)).toContain("live$");
     expect(viewportText(controller)).not.toContain("cached top");
+    expect(controller.status.kind).toBe("cached");
+    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
+    await view.getByTestId("terminal-host").click();
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
   });
 
   it("takes keys only after the attach resolves, when the screen came first", async () => {
@@ -2457,15 +2526,14 @@ describe("a Herdr session whose link comes back", () => {
     await vi.waitFor(() => expect(controller.status.kind).toBe("cached"));
     await parsed();
     expect(controller.terminal.options.disableStdin).toBe(true);
-    expect(controller.canTakeInput).toBe(false);
-    // Only once the client drew may the person take input over it.
+    expect(controller.liveReadOnly).toBe("unmarked");
+    // Its client draws, and nothing says the screen is complete: it stays
+    // read only.
     sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[Hherdr> "));
-    await vi.waitFor(() => expect(controller.canTakeInput).toBe(true));
+    await parsed();
     expect(viewportText(controller)).toContain("herdr>");
+    expect(controller.status.kind).toBe("cached");
     expect(controller.terminal.options.disableStdin).toBe(true);
-    controller.takeInput();
-    expect(controller.status.kind).toBe("running");
-    expect(controller.terminal.options.disableStdin).toBe(false);
     controller.dispose();
   });
 

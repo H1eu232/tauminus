@@ -233,6 +233,18 @@ function linkIsUp(link: LinkView | undefined): boolean {
  * Output bytes go from the session channel straight into xterm.js. Only the
  * coarse status is observable state.
  */
+/**
+ * Ends a stream's escape and link, leaves the alternate screen, and turns
+ * off the modes a session sets: soft reset (margins, origin, insert mode),
+ * mouse reports, application cursor keys and bracketed paste.
+ */
+function plainModes(terminal: Terminal): string {
+  // Leaving the alternate screen also restores the cursor saved on
+  // entering it; on the normal screen that would jump to the top.
+  const alternate = terminal.buffer.active.type === "alternate" ? "\u001b[?1049l" : "";
+  return `\u0018\u001b]8;;\u0007${alternate}\u001b[!p\u001b[?1000l\u001b[?1002l\u001b[?1003l\u001b[?1006l\u001b[?1l\u001b[?2004l`;
+}
+
 export class TerminalController {
   readonly terminal: Terminal;
   /** What the session opens: the runtime spec of a created session once it is attached. */
@@ -347,15 +359,6 @@ export class TerminalController {
    * the person takes input over.
    */
   #asidePending: (() => void) | undefined;
-  /**
-   * After the cached screen went aside, this attach's output erased part of
-   * the screen (`CSI J` other than the scrollback's `CSI 3 J`, or `CSI K`):
-   * a client's redraw, even of an empty screen, does; an acknowledgement or
-   * a mode switch does not.
-   */
-  #clientErased = false;
-  /** The Cached bar was drawn again for Take input, for this attach. */
-  #askShown = false;
   /** When the screen was cached, for the Cached bar. */
   #cachedSince: number | undefined;
   /** Set while a pointer event is being handled, so its keys stay here. */
@@ -608,7 +611,6 @@ export class TerminalController {
         if (first?.epoch === this.#openEpoch) {
           this.#sessionParsed += bytes;
           this.#checkDrawn();
-          this.#checkAskable();
         }
         if (first) {
           first.bytes -= bytes;
@@ -734,21 +736,6 @@ export class TerminalController {
         void this.#refreshGhost();
       });
     }
-    // An erase parsed from the current attach's output once the cached
-    // screen went aside: its client is drawing (see `#clientErased`).
-    const erased = () => {
-      if (
-        this.#cacheAside &&
-        this.#outputEpochs[0]?.epoch === this.#openEpoch &&
-        this.#sessionParsed < this.#sessionWritten
-      )
-        this.#clientErased = true;
-      return false;
-    };
-    this.terminal.parser.registerCsiHandler({ final: "J" }, (params) =>
-      params[0] === 3 ? false : erased(),
-    );
-    this.terminal.parser.registerCsiHandler({ final: "K" }, erased);
     // iTerm2 shell integration identifies itself separately from its OSC 133
     // prompt marks. Remember only a bounded shell name for this session.
     this.terminal.parser.registerOscHandler(1337, (data) => {
@@ -948,57 +935,27 @@ export class TerminalController {
   }
 
   /**
-   * The cached screen is in the scrollback, and the screen shows what this
-   * attach drew, all of it applied: input opens when the person, who sees
-   * the session's own screen, takes it. Never on an acknowledgement or a
-   * mode alone, which draw nothing. A first screen's mark still opens input
-   * by itself when it comes.
+   * The cached screen is in the scrollback and the screen shows this
+   * attach's output, read only: input opens on its first screen's mark and
+   * on nothing else. `"unmarked"` for a client that has no mark (tmux before
+   * 3.2 on a PTY, a Herdr client), whose screen is never known complete, so
+   * input stays locked; `"marked"` while a marked attach's mark is awaited.
    */
-  get canTakeInput(): boolean {
-    return (
-      !this.#disposed &&
-      this.#staleScreen &&
-      this.#cacheAside &&
-      this.#session !== undefined &&
-      !this.#opening &&
-      this.#sessionWritten > 0 &&
-      this.#sessionParsed >= this.#sessionWritten &&
-      (this.#clientErased || this.#screenShowsSomething())
-    );
+  get liveReadOnly(): "marked" | "unmarked" | undefined {
+    if (
+      this.#disposed ||
+      !this.#staleScreen ||
+      !this.#cacheAside ||
+      this.#session === undefined ||
+      this.#opening
+    )
+      return undefined;
+    return this.#unmarked ? "unmarked" : "marked";
   }
 
   /** Every byte xterm still has to parse is the current attach's. */
   #onlyCurrentOutput(): boolean {
     return this.#outputEpochs.every((queued) => queued.epoch === this.#openEpoch);
-  }
-
-  /** The person saw the session's own screen, and takes input. */
-  takeInput(): void {
-    if (!this.canTakeInput) return;
-    this.#screenFresh();
-    this.focus();
-  }
-
-  /** Whether any cell on screen holds a character. O(rows × cols). */
-  #screenShowsSomething(): boolean {
-    const buffer = this.terminal.buffer.active;
-    for (let row = 0; row < this.terminal.rows; row += 1) {
-      if (
-        buffer
-          .getLine(buffer.baseY + row)
-          ?.translateToString(true)
-          .trim()
-      )
-        return true;
-    }
-    return false;
-  }
-
-  /** Draws the Cached bar again once Take input is there, the first time. */
-  #checkAskable(): void {
-    if (this.#askShown || !this.canTakeInput) return;
-    this.#askShown = true;
-    this.#showCached();
   }
 
   /**
@@ -1019,11 +976,17 @@ export class TerminalController {
 
   /**
    * Moves the cached screen into the scrollback, where it stays readable,
-   * and leaves an empty screen for the live one.
+   * and leaves an empty screen for the live one. Old output parsed after
+   * the loss may have entered the alternate screen, set scroll margins or
+   * turned modes on again: the normal screen with its full height is
+   * restored first, or line feeds would scroll only a region of it and
+   * leave old rows on the screen.
    */
   #setCacheAside(): void {
     const rows = this.terminal.rows;
-    this.terminal.write(`\u001b[${rows};1H${"\n".repeat(rows)}\u001b[H`);
+    this.terminal.write(
+      `${plainModes(this.terminal)}\u001b[r\u001b[${rows};1H${"\n".repeat(rows)}\u001b[H`,
+    );
   }
 
   /** Shows the Cached bar again over the stale screen, or brings it up to date. */
@@ -2460,8 +2423,6 @@ export class TerminalController {
     this.#unmarked = false;
     this.#cacheAside = false;
     this.#asidePending = undefined;
-    this.#clientErased = false;
-    this.#askShown = false;
     // Over a cached screen, this attach's output waits for its answer.
     this.#held = this.#staleScreen ? [] : undefined;
     // A pane that took the place of another waits for that one's session to
@@ -2555,10 +2516,10 @@ export class TerminalController {
           // Attached again by a client with no first screen to wait for, or
           // the person set the cached screen aside: it goes to the
           // scrollback, and the screen shows the session's own output alone.
-          // Input stays locked until the mark, or until the person takes it
-          // over what the session drew. The output stays held until the
-          // streams before this one are parsed, so none of theirs lands
-          // after the cached screen went.
+          // Input stays locked until the mark, which a client with none
+          // never sends. The output stays held until the streams before this
+          // one are parsed, so none of theirs lands after the cached screen
+          // went.
           this.#cacheAside = true;
           this.#held = held;
           this.#asidePending = () => {
@@ -2568,7 +2529,6 @@ export class TerminalController {
             this.#held = undefined;
             this.#setCacheAside();
             for (const data of waiting) this.#write(data);
-            this.#checkAskable();
           };
           this.#showCached();
           if (this.#onlyCurrentOutput()) this.#asidePending();
@@ -2618,13 +2578,7 @@ export class TerminalController {
 
   /** Keep the screen and close terminal modes and pending work from the old stream. */
   #lost(): void {
-    // Leaving the alternate screen also restores the cursor saved on
-    // entering it; on the normal screen that would jump to the top.
-    const alternate = this.terminal.buffer.active.type === "alternate" ? "\u001b[?1049l" : "";
-    this.terminal.write(
-      `\u0018\u001b]8;;\u0007${alternate}\u001b[!p\u001b[?1000l\u001b[?1002l\u001b[?1003l\u001b[?1006l\u001b[?1l\u001b[?2004l` +
-        "\r\n\u001b[2m[connection lost]\u001b[0m\r\n",
-    );
+    this.terminal.write(`${plainModes(this.terminal)}\r\n\u001b[2m[connection lost]\u001b[0m\r\n`);
     this.#guardRequest?.resolve(false);
     this.#guardRequest = undefined;
     this.#pasteQueue = [];
