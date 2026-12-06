@@ -92,8 +92,8 @@ pub struct Attached {
     /// whose terminal-overrides take `Sync` away, and nothing on the stream
     /// tells that apart from a slow redraw. A pane waiting for a fresh screen
     /// keeps its cached screen and its lock until the mark; once the person
-    /// showed the live screen and the mark is overdue, the person may take
-    /// input once its redraw reached the last row and went quiet. Without a
+    /// showed the live screen and the mark is overdue, only the person opens
+    /// input, by taking it over that screen. Without a
     /// mark to wait for, the cached screen goes to the scrollback before the attach's
     /// output, which holds only the client's own (the login's is dropped),
     /// and input stays locked until the person takes it over that screen.

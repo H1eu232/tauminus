@@ -2040,6 +2040,23 @@ function redraw(controller: TerminalController, lines: readonly string[], status
   return `\u001b[H${body.join("\r\n")}${cursor}`;
 }
 
+/**
+ * Waits until the terminal's size held for a while: the bar under a cached
+ * pane changes with its step, and the rows with it, which a redraw built
+ * for the old size would not fit.
+ */
+async function settledSize(controller: TerminalController): Promise<void> {
+  const size = () => `${controller.terminal.cols}x${controller.terminal.rows}`;
+  await vi.waitFor(
+    async () => {
+      const before = size();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(size()).toBe(before);
+    },
+    { timeout: 5000 },
+  );
+}
+
 /** A few turns of the event loop and a frame, for output to be parsed. */
 function parsed(): Promise<unknown> {
   return new Promise((resolve) => setTimeout(resolve, 100));
@@ -2059,16 +2076,11 @@ describe("a cached runtime pane on a host link", () => {
     { kind: "live", atMs: 1 },
   );
 
-  async function cachedPane(
-    screen?: string,
-    timing: { markWaitMs?: number; settleMs?: number } = {},
-  ) {
+  async function cachedPane(screen?: string, timing: { markWaitMs?: number } = {}) {
     const links = linked();
-    // A short quiet window, for the tests that are not about it.
     const { sessions, controller } = setup({
       spec: VERIFIED,
       hostLinks: links.hostLinks,
-      settleMs: 50,
       ...timing,
     });
     const view = await mount(controller);
@@ -2145,8 +2157,8 @@ describe("a cached runtime pane on a host link", () => {
     });
 
   /** A pane cached over "cached top", attached again by a client that marks no first screen. */
-  const markerless = async (settleMs?: number) => {
-    const pane = await cachedPane("cached top\r\n", settleMs === undefined ? {} : { settleMs });
+  const markerless = async () => {
+    const pane = await cachedPane("cached top\r\n");
     pane.links.publish(FRESH);
     attachedAs(pane.sessions, 1, false);
     pane.sessions.resolveOpen();
@@ -2245,19 +2257,19 @@ describe("a cached runtime pane on a host link", () => {
     await expect.poll(() => sent(sessions)).toBe("c");
   });
 
-  it("keeps input locked after Show live session while the redraw is withheld", async () => {
+  it("keeps input locked after Show live session until the person takes it", async () => {
     const { sessions, controller, view } = await markerless();
     // The client acknowledged and nothing else came: no output is held.
     await view.getByRole("button", { name: "Show live session" }).click();
     await vi.waitFor(() => expect(controller.liveSessionReadOnly).toBe(true));
-    // The reset is applied, the screen is blank, and nothing opens input:
-    // neither the reset, nor time, nor a key.
+    // The reset is applied and the screen is blank. The bar says nothing
+    // tells when the screen is complete, and leaves input to the person:
+    // neither the reset, nor time, nor a key opens it.
     expect(viewportText(controller)).not.toContain("cached top");
-    expect(controller.canTakeInput).toBe(false);
     await expect
-      .element(view.getByText(/Input stays locked until the session redraws its whole screen/u))
+      .element(view.getByText(/Its client does not say when the screen is complete/u))
       .toBeVisible();
-    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
+    await expect.element(view.getByRole("button", { name: "Take input" })).toBeVisible();
     await userEvent.keyboard("{Control>}c{/Control}");
     await new Promise((resolve) => setTimeout(resolve, 50));
     await parsed();
@@ -2265,24 +2277,21 @@ describe("a cached runtime pane on a host link", () => {
     expect(controller.status.kind).toBe("cached");
     expect(controller.terminal.options.disableStdin).toBe(true);
     // Herdr's acknowledgement (focus reporting on), a focus report and an
-    // erase arrive with the redraw still withheld: they draw nothing, so
-    // nothing is offered and keys still go nowhere.
+    // erase, then the redraw: none of it opens input, and keys still go
+    // nowhere.
     sessions.events.onOutput(bytesOf("\u001b[?1004h\u001b[I\u001b[O\u001b[H\u001b[2J\u001b[K"));
     await parsed();
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(controller.getLiveSession()).toBe("waiting");
-    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
     await userEvent.keyboard("{Control>}c{/Control}");
     await parsed();
     expect(sent(sessions)).toBe("");
-    // The redraw arrives: it shows, and input still waits for the person.
     sessions.events.onOutput(
       bytesOf(`\u001b[2J${redraw(controller, ["$ vim", "press a key"], "herdr")}`),
     );
     await vi.waitFor(() => expect(viewportText(controller)).toContain("press a key"));
-    await expect.element(view.getByRole("button", { name: "Take input" })).toBeVisible();
+    await new Promise((resolve) => setTimeout(resolve, 300));
     await userEvent.keyboard("a");
     expect(sent(sessions)).toBe("");
+    expect(controller.status.kind).toBe("cached");
     expect(controller.terminal.options.disableStdin).toBe(true);
     await view.getByRole("button", { name: "Take input" }).click();
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
@@ -2292,64 +2301,65 @@ describe("a cached runtime pane on a host link", () => {
     await expect.poll(() => sent(sessions)).toBe("\u001b[Ib");
   });
 
-  it("offers Take input only once the redraw reached the last row and went quiet", async () => {
-    // Long enough that a loaded machine still sees the steps in between.
-    const QUIET_MS = 1500;
-    const LATER = { timeout: QUIET_MS * 4 };
-    const { sessions, controller, view } = await markerless(QUIET_MS);
+  it("keeps a redraw held after the line feed into its last row locked, however long it waits", async () => {
+    const { sessions, controller, view } = await markerless();
     await view.getByRole("button", { name: "Show live session" }).click();
     await vi.waitFor(() => expect(controller.liveSessionReadOnly).toBe(true));
+    await settledSize(controller);
     const full = redraw(controller, ["$ vim", "press a key"], "[0] 0:vim*");
-    // The redraw's printable first rows come, and the rest is withheld.
-    const cut = full.indexOf("\r\n", full.indexOf("press a key"));
-    sessions.events.onOutput(bytesOf(full.slice(0, cut)));
+    // A split PTY without Sync: the redraw stops right after the line feed
+    // into its last row, the status line still to come.
+    const held = full.lastIndexOf("\r\n") + 2;
+    sessions.events.onOutput(bytesOf(full.slice(0, held)));
     await vi.waitFor(() => expect(viewportText(controller)).toContain("press a key"));
-    // Quiet for longer than the settle window: the last row is not drawn,
-    // so nothing is offered, a take is refused, and keys go nowhere.
-    await new Promise((resolve) => setTimeout(resolve, QUIET_MS * 1.5));
-    expect(controller.getLiveSession()).toBe("waiting");
-    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
-    controller.takeInput();
-    expect(controller.status.kind).toBe("cached");
+    expect(controller.terminal.buffer.active.cursorY).toBe(controller.terminal.rows - 1);
+    // Quiet for a long while: nothing takes it as complete, and keys go
+    // nowhere.
+    await new Promise((resolve) => setTimeout(resolve, 1000));
     await view.getByTestId("terminal-host").click();
     await userEvent.keyboard("a");
+    await parsed();
     expect(sent(sessions)).toBe("");
-    // The rest arrives: offered once it has been quiet for the window.
-    sessions.events.onOutput(bytesOf(full.slice(cut)));
-    await vi.waitFor(() => expect(viewportText(controller)).toContain("[0] 0:vim*"));
-    expect(controller.getLiveSession()).toBe("waiting");
-    await expect.element(view.getByRole("button", { name: "Take input" }), LATER).toBeVisible();
-    // Output after the offer takes it back at once, and a take then is
-    // refused: the click checks again.
-    sessions.events.onOutput(bytesOf("\u001b[2;12H!"));
-    expect(controller.getLiveSession()).toBe("waiting");
-    controller.takeInput();
     expect(controller.status.kind).toBe("cached");
-    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
-    // Quiet again, offered again.
-    await expect.element(view.getByRole("button", { name: "Take input" }), LATER).toBeVisible();
-    await view.getByRole("button", { name: "Take input" }).click();
-    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
-    expect(viewportText(controller)).toContain("press a key!");
+    expect(controller.terminal.options.disableStdin).toBe(true);
+    // The status line comes, then quiet again: still the person's call.
+    sessions.events.onOutput(bytesOf(full.slice(held)));
+    await vi.waitFor(() => expect(viewportText(controller)).toContain("[0] 0:vim*"));
+    await new Promise((resolve) => setTimeout(resolve, 500));
     await userEvent.keyboard("b");
-    await expect.poll(() => sent(sessions)).toBe("b");
+    await parsed();
+    expect(sent(sessions)).toBe("");
+    expect(controller.status.kind).toBe("cached");
   });
 
-  it("keeps input locked when only the cursor reaches the last row of a blank screen", async () => {
-    const { sessions, controller, view } = await markerless(100);
+  it("takes input over a session that keeps redrawing, and keeps it through the updates", async () => {
+    const { sessions, controller, view } = await markerless();
     await view.getByRole("button", { name: "Show live session" }).click();
     await vi.waitFor(() => expect(controller.liveSessionReadOnly).toBe(true));
-    // A size probe moves the cursor to the bottom and draws nothing, and
-    // the cursor leaves it for a prompt at the top: a prefix of a redraw.
-    sessions.events.onOutput(bytesOf("\u001b[999;999H\u001b[6n"));
-    sessions.events.onOutput(bytesOf("\u001b[1;1H$ "));
-    await parsed();
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(controller.getLiveSession()).toBe("waiting");
-    // tmux with `status off` redraws: its rows, then CR LF to the last row.
-    sessions.events.onOutput(bytesOf(redraw(controller, ["$ "])));
-    await vi.waitFor(() => expect(controller.getLiveSession()).toBe("ready"));
-    expect(controller.status.kind).toBe("cached");
+    sessions.events.onOutput(bytesOf(redraw(controller, ["top", "load 0"], "monitor")));
+    // A monitor that updates its screen every 20 ms, far more often than
+    // any quiet window would allow.
+    let tick = 0;
+    const updates = setInterval(() => {
+      tick += 1;
+      sessions.events.onOutput(bytesOf(`\u001b[2;1Hload ${tick}\u001b[K`));
+    }, 20);
+    try {
+      await vi.waitFor(() => expect(viewportText(controller)).toContain("load 3"));
+      // The offer stays through the updates, and the person takes input.
+      await expect.element(view.getByRole("button", { name: "Take input" })).toBeVisible();
+      await view.getByRole("button", { name: "Take input" }).click();
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      // Later updates never lock it again.
+      const after = tick;
+      await vi.waitFor(() => expect(tick).toBeGreaterThan(after + 5));
+      expect(controller.status.kind).toBe("running");
+      expect(controller.terminal.options.disableStdin).toBe(false);
+      await userEvent.keyboard("q");
+      await expect.poll(() => sent(sessions)).toBe("q");
+    } finally {
+      clearInterval(updates);
+    }
   });
 
   it("discards the cached screen only after the old stream's queued output", async () => {
@@ -2518,7 +2528,7 @@ describe("a cached runtime pane on a host link", () => {
     return pane;
   };
 
-  it("offers Take input in the same pane once a marked attach's mark is overdue and its screen is drawn", async () => {
+  it("offers Take input in the same pane once a marked attach's mark is overdue", async () => {
     const { sessions, controller, view } = await markedLive(300);
     // The redraw comes at once, without its mark: within the bound the
     // mark is still awaited and nothing is offered.
@@ -2534,8 +2544,8 @@ describe("a cached runtime pane on a host link", () => {
     await view.getByTestId("terminal-host").click();
     await userEvent.keyboard("a");
     expect(sent(sessions)).toBe("");
-    // Past the bound a redraw that reached the last row and went quiet is
-    // enough to offer input, here.
+    // Past the bound the mark is taken as unavailable: input is the
+    // person's to take, here.
     await expect.element(view.getByRole("button", { name: "Take input" })).toBeVisible();
     expect(controller.status.kind).toBe("cached");
     expect(controller.terminal.options.disableStdin).toBe(true);
@@ -2547,26 +2557,26 @@ describe("a cached runtime pane on a host link", () => {
     await expect.poll(() => sent(sessions)).toBe("b");
   });
 
-  it("keeps a marked live screen locked past the bound until the session draws", async () => {
+  it("keeps a marked live screen locked past the bound until the person takes input", async () => {
     const { sessions, controller, view } = await markedLive(100);
-    // Modes and an erase alone, then quiet past the bound.
+    // Modes and an erase alone, then quiet past the bound: the offer is the
+    // person's, and nothing else opens input.
     sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[?1004h\u001b[H\u001b[2J"));
     await parsed();
-    await vi.waitFor(() => expect(controller.getLiveSession()).toBe("waiting"));
+    await vi.waitFor(() => expect(controller.getLiveSession()).toBe("ready"));
     await expect
-      .element(view.getByText(/Input stays locked until the session redraws its whole screen/u))
+      .element(view.getByText(/Its client does not say when the screen is complete/u))
       .toBeVisible();
-    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
     await view.getByTestId("terminal-host").click();
     await userEvent.keyboard("{Control>}c{/Control}");
     await parsed();
     expect(sent(sessions)).toBe("");
-    // tmux with `status off`: the redraw reaches the last row with CR LF
-    // and clears it, and writes nothing there.
+    // tmux with `status off` redraws, and stays quiet: still locked.
     sessions.events.onOutput(bytesOf(redraw(controller, ["live$ "])));
-    await expect.element(view.getByRole("button", { name: "Take input" })).toBeVisible();
+    await new Promise((resolve) => setTimeout(resolve, 300));
     await userEvent.keyboard("a");
     expect(sent(sessions)).toBe("");
+    expect(controller.status.kind).toBe("cached");
     await view.getByRole("button", { name: "Take input" }).click();
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
     await userEvent.keyboard("b");
@@ -2717,7 +2727,7 @@ describe("a Herdr session whose link comes back", () => {
       async disable() {},
     };
     const startHerdr = vi.fn<(ask: unknown) => Promise<void>>(async () => {});
-    const { sessions, controller } = setup({ spec: HERDR, hostLinks, startHerdr, settleMs: 50 });
+    const { sessions, controller } = setup({ spec: HERDR, hostLinks, startHerdr });
     await mount(controller);
     sessions.resolveOpen();
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));

@@ -140,18 +140,6 @@ const ACK_RETRY_MS = 100;
  * as for a client that marks nothing.
  */
 const MARK_WAIT_MS = 2000;
-/**
- * How long a redrawn live screen must stay quiet, no byte of the attach
- * written or parsed, before Take input is offered, in ms. Nothing on the
- * wire says a client's redraw is complete; a pause is the best sign left.
- */
-const SETTLE_MS = 300;
-/**
- * The CSI finals before which the cursor's row is checked for the bottom of
- * the screen: the moves, the erases and SGR that a redraw writes between
- * its rows (tmux 3.4 ends each row with EL and reaches the next with CR LF).
- */
-const BOTTOM_CHECKS = "ABCDEFGHJKdefm`";
 
 /**
  * What happened in a pane while no one looked at it, most urgent last:
@@ -200,7 +188,7 @@ export type TerminalStatus =
  * quiet yet), `scrolled` (it has, and the person reads the scrollback
  * above it), `ready` (Take input).
  */
-export type LiveSessionStep = "offered" | "marking" | "waiting" | "scrolled" | "ready";
+export type LiveSessionStep = "offered" | "marking" | "scrolled" | "ready";
 
 /** An inaccessible project folder prevents starting a restored pane in another directory. */
 export class RestoreFolderError extends Error {}
@@ -402,28 +390,6 @@ export class TerminalController {
    * so.
    */
   #discardShown = false;
-  /**
-   * The emptied screen (`#discardShown`, `#asideShown`) is watched for a
-   * redraw of the whole of it, from the reset on. A redraw goes top to
-   * bottom, so it is whole once it reached the last row: a cell written
-   * there (tmux's status line), or the cursor arriving there while a cell
-   * is written anywhere (tmux with `status off` reaches its last row with
-   * CR LF and clears it with EL). An acknowledgement, a mode set, a report
-   * or an erase writes no cell, and a printed prefix of the redraw does not
-   * reach the last row.
-   */
-  #bottomWatched = false;
-  /** The cursor's row when a sequence was last looked at, for `#bottomWatched`. */
-  #cursorRow = 0;
-  /** The redraw reached the last row; see `#bottomWatched`. */
-  #bottomReached = false;
-  /**
-   * No byte of the attach was written or parsed for `#settleMs`. Any new
-   * output clears it, and the timer sets it again.
-   */
-  #settled = false;
-  #settleTimer: ReturnType<typeof setTimeout> | undefined;
-  readonly #settleMs: number;
   /** The live screen of a marked attach waited `#markWaitMs` for its mark in vain. */
   #markOverdue = false;
   #markTimer: ReturnType<typeof setTimeout> | undefined;
@@ -617,15 +583,12 @@ export class TerminalController {
       clipboardGate?: ClipboardGateClient;
       /** How long a marked live screen waits for its mark; `MARK_WAIT_MS` by default. */
       markWaitMs?: number;
-      /** How long a redrawn live screen stays quiet before Take input; `SETTLE_MS` by default. */
-      settleMs?: number;
       /** Called after a per-host clipboard allow persists updated host settings. */
       onClipboardHostAllowed?: (hostId: string, settings: readonly SettingView[]) => void;
     } = {},
   ) {
     this.#sessions = sessions;
     this.#markWaitMs = options.markWaitMs ?? MARK_WAIT_MS;
-    this.#settleMs = options.settleMs ?? SETTLE_MS;
     this.#zmodem = options.zmodem;
     this.#stopZmodem = options.zmodem?.subscribe(() => this.#notify());
     this.#spec = options.spec ?? LOCAL;
@@ -686,13 +649,11 @@ export class TerminalController {
         if (first?.epoch === this.#openEpoch) {
           this.#sessionParsed += bytes;
           this.#checkDrawn();
-          this.#checkBottom();
         }
         if (first) {
           first.bytes -= bytes;
           if (!first.bytes) this.#outputEpochs.shift();
         }
-        this.#restartSettle();
         if (this.#asidePending && this.#onlyCurrentOutput()) this.#asidePending();
         this.#parsedBytes += bytes;
         const ready = this.#acks.add(bytes);
@@ -813,23 +774,10 @@ export class TerminalController {
         void this.#refreshGhost();
       });
     }
-    // A redraw on an emptied live screen passes its last row: the cursor's
-    // row is looked at before each move, erase or SGR and after each line
-    // feed, while the screen is watched. O(1) per sequence.
-    const atBottom = () => {
-      if (!this.#bottomWatched) return false;
-      const row = this.terminal.buffer.active.cursorY;
-      const arrived = row >= this.terminal.rows - 1 && this.#cursorRow < row;
-      this.#cursorRow = row;
-      // On arrival only, so a cursor that stays on the last row costs no scans.
-      if (arrived && this.#screenWritten()) this.#bottomDone();
-      return false;
-    };
-    for (const final of BOTTOM_CHECKS) this.terminal.parser.registerCsiHandler({ final }, atBottom);
-    this.terminal.onLineFeed(atBottom);
-    // The live screen's evidence holds only for the screen in view.
+    // Take input is offered only while the live screen is in view.
     this.terminal.onScroll(() => {
-      if (this.#bottomReached && this.#staleScreen) this.#notify();
+      const step = this.getLiveSession();
+      if (step === "ready" || step === "scrolled") this.#notify();
     });
     // iTerm2 shell integration identifies itself separately from its OSC 133
     // prompt marks. Remember only a bounded shell name for this session.
@@ -1070,8 +1018,8 @@ export class TerminalController {
    * wrote. The reset waits for the streams before this attach to be parsed,
    * so none of their output lands after it. Input stays locked: the client
    * says nowhere when its screen is complete, and a redraw may still be on
-   * its way, so the person takes input once the screen shows what they
-   * expect (`takeInput`, spec 4.6-R7).
+   * its way, so only the person opens input, once the screen shows what
+   * they expect (`takeInput`, spec 4.6-R7).
    */
   showLiveSession(): void {
     if (!this.canShowLiveSession) return;
@@ -1083,7 +1031,6 @@ export class TerminalController {
       this.terminal.write("\u001bc\u001b[3J", () => {
         if (epoch !== this.#openEpoch) return;
         this.#discardShown = true;
-        this.#watchBottom();
         this.#notify();
       });
       const waiting = this.#held ?? [];
@@ -1094,91 +1041,6 @@ export class TerminalController {
     else this.#asidePending = apply;
     this.#notify();
     this.focus();
-  }
-
-  /**
-   * The emptied screen starts to be watched for its redraw, and the quiet
-   * after it is timed from now.
-   */
-  #watchBottom(): void {
-    this.#bottomWatched = true;
-    this.#cursorRow = this.terminal.buffer.active.cursorY;
-    this.#bottomReached = false;
-    this.#restartSettle();
-  }
-
-  /**
-   * After a parsed chunk of the attach: the redraw reached the last row of
-   * the emptied screen (see `#bottomWatched`). O(cols) per chunk, and
-   * O(rows × cols) while the cursor is on the last row, only until it holds.
-   */
-  #checkBottom(): void {
-    if (this.#disposed || !this.#bottomWatched) return;
-    const last = this.terminal.rows - 1;
-    if (
-      this.#rowWritten(last) ||
-      (this.terminal.buffer.active.cursorY >= last && this.#screenWritten())
-    ) {
-      this.#bottomDone();
-    }
-  }
-
-  #bottomDone(): void {
-    this.#bottomReached = true;
-    this.#bottomWatched = false;
-  }
-
-  /**
-   * Whether `row` of the screen holds a written cell: a printed character,
-   * a space too. An erase, a scroll and a reset leave null cells (code 0),
-   * so after the screen was emptied a written cell is the attach's drawing.
-   * O(cols).
-   */
-  #rowWritten(row: number): boolean {
-    const buffer = this.terminal.buffer.active;
-    const line = buffer.getLine(buffer.baseY + row);
-    if (line === undefined) return false;
-    const cell = buffer.getNullCell();
-    for (let column = 0; column < line.length; column += 1) {
-      if (line.getCell(column, cell)?.getCode()) return true;
-    }
-    return false;
-  }
-
-  /** Whether any row of the screen holds a written cell. O(rows × cols). */
-  #screenWritten(): boolean {
-    for (let row = 0; row < this.terminal.rows; row += 1) {
-      if (this.#rowWritten(row)) return true;
-    }
-    return false;
-  }
-
-  /**
-   * Output of the attach was written or parsed over a stale screen: the
-   * live screen is not quiet, and Take input waits `#settleMs` more. The
-   * timer settles only with nothing left to parse; the parse that empties
-   * the queue restarts it. O(1).
-   */
-  #restartSettle(): void {
-    if (this.#disposed || !this.#staleScreen) return;
-    clearTimeout(this.#settleTimer);
-    const was = this.#settled;
-    this.#settled = false;
-    this.#settleTimer = setTimeout(() => {
-      this.#settleTimer = undefined;
-      if (this.#disposed || !this.#staleScreen || this.#outputEpochs.length > 0) return;
-      this.#settled = true;
-      this.#notify();
-    }, this.#settleMs);
-    if (was) this.#notify();
-  }
-
-  /**
-   * The redraw of the emptied screen reached its last row, nothing of the
-   * attach is left to parse, and the screen has been quiet for `#settleMs`.
-   */
-  #liveSettled(): boolean {
-    return this.#bottomReached && this.#settled && this.#outputEpochs.length === 0;
   }
 
   /** The viewport shows the live screen, not the scrollback above it. */
@@ -1194,9 +1056,9 @@ export class TerminalController {
 
   /**
    * The live screen of a marked attach starts waiting for its mark. Past the
-   * bound the mark is taken as unavailable: Take input is offered in this
-   * pane as for a client that marks nothing (`canTakeInput`), and the mark
-   * still opens input if it comes.
+   * bound the mark is taken as unavailable (a `Sync` that terminal-overrides
+   * took away): the pane is left to the person, as for a client that marks
+   * nothing (`canTakeInput`), and the mark still opens input if it comes.
    */
   #waitForMark(): void {
     clearTimeout(this.#markTimer);
@@ -1224,10 +1086,13 @@ export class TerminalController {
   }
 
   /**
-   * The person may take input over the live screen: its redraw reached the
-   * last row and went quiet (`#liveSettled`), and the viewport shows that
-   * screen. No client says when its redraw is complete, so this is the
-   * strongest sign there is, and the person confirms it by reading.
+   * The person may take input over the live screen of a client that says
+   * nowhere when its screen is complete (`liveSessionReadOnly`, or a marked
+   * attach whose mark is overdue), while the viewport shows that screen and
+   * not the scrollback. Nothing in the client's output tells a complete
+   * redraw from a paused one, so the app claims neither: the screen stays
+   * read only until the person, who reads it, takes input, and output after
+   * that never locks it again.
    */
   get canTakeInput(): boolean {
     return this.getLiveSession() === "ready";
@@ -1235,8 +1100,8 @@ export class TerminalController {
 
   /**
    * The person read the live screen and takes input over it. Checked again
-   * now, not only when the button showed: output since then, or a scroll
-   * into the scrollback, keeps input locked.
+   * now, not only when the button showed: a scroll into the scrollback
+   * keeps input locked.
    */
   takeInput(): void {
     if (!this.canTakeInput) return;
@@ -1301,9 +1166,6 @@ export class TerminalController {
     this.#staleScreen = false;
     clearTimeout(this.#markTimer);
     this.#markTimer = undefined;
-    clearTimeout(this.#settleTimer);
-    this.#settleTimer = undefined;
-    this.#bottomWatched = false;
     if (this.#status.kind === "cached") {
       this.#setStatus({ kind: "running" });
     } else {
@@ -2343,7 +2205,6 @@ export class TerminalController {
       if (!this.liveReadOnly) return undefined;
       if (!this.#markOverdue) return "marking";
     }
-    if (!this.#liveSettled()) return "waiting";
     return this.#atLiveScreen() ? "ready" : "scrolled";
   };
 
@@ -2625,7 +2486,6 @@ export class TerminalController {
     }
     this.#disposed = true;
     clearTimeout(this.#markTimer);
-    clearTimeout(this.#settleTimer);
     this.#stopSuggestions?.();
     this.#clearGhost();
     this.#suggestCache = undefined;
@@ -2740,11 +2600,6 @@ export class TerminalController {
     this.#asideShown = false;
     this.#discarding = false;
     this.#discardShown = false;
-    this.#bottomWatched = false;
-    this.#bottomReached = false;
-    this.#settled = false;
-    clearTimeout(this.#settleTimer);
-    this.#settleTimer = undefined;
     this.#markOverdue = false;
     clearTimeout(this.#markTimer);
     this.#markTimer = undefined;
@@ -2862,7 +2717,6 @@ export class TerminalController {
             this.#setCacheAside(() => {
               if (!current()) return;
               this.#asideShown = true;
-              this.#watchBottom();
               this.#waitForMark();
               this.#showCached();
             });
@@ -3003,7 +2857,6 @@ export class TerminalController {
       return;
     }
     this.#sessionWritten += data.byteLength;
-    this.#restartSettle();
     if (this.#controlPane) {
       // A query may straddle two chunks: the end of the last goes first.
       const seen = new Uint8Array(this.#queryTail.length + data.length);

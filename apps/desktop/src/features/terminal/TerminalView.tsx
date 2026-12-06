@@ -400,11 +400,10 @@ function names(list: string[], more: number): string {
 
 /** What the Cached bar says at each step of a live screen over a cached one. */
 const LIVE_TEXT: readonly (readonly [LiveSessionStep, string])[] = [
-  ["waiting", "Input stays locked until the session redraws its whole screen and goes quiet."],
   ["scrolled", "Scroll to the live screen to take input."],
   [
     "ready",
-    "The screen above is the session's live output, read only. The session redrew it down to the last row and has been quiet since. Take input once it shows what you expect.",
+    "The screen above is the session's live output, read only. Its client does not say when the screen is complete, so input stays locked until you take it. Take input once the screen shows what you expect.",
   ],
 ];
 
@@ -458,11 +457,10 @@ function CachedPane({
       </div>
     );
   }
-  if (liveSession === "waiting" || liveSession === "scrolled" || liveSession === "ready") {
+  if (liveSession === "scrolled" || liveSession === "ready") {
     // Every step's text and button take the same cell, the others hidden,
-    // so the bar keeps one height through the steps. A taller or shorter
-    // bar resizes the terminal, the session redraws for it, and that output
-    // would take the offer back again.
+    // so the bar keeps one height when the person scrolls: a taller or
+    // shorter bar would resize the terminal and the session would redraw.
     const shown = (step: LiveSessionStep) =>
       `col-start-1 row-start-1 ${step === liveSession ? "" : "invisible"}`;
     return (
