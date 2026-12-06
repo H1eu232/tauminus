@@ -53,6 +53,11 @@ pub struct Attached {
     /// For a Herdr terminal: its name and space, from the record the check
     /// verified. None for a tmux session.
     pub origin: Option<HerdrOrigin>,
+    /// The session marks where its first screen is complete
+    /// ([`TerminalEvent::Drawn`]). A client that cannot say it (tmux before
+    /// 3.2 on a PTY, a Herdr client) marks nothing: a pane that waits for a
+    /// fresh screen then needs the person to take input.
+    pub first_screen_mark: bool,
 }
 
 /// A Herdr terminal's name and the space its label names, as its verified
@@ -482,11 +487,12 @@ impl TmuxSessions {
             created_seconds: probe.created,
         };
         let utf8 = login.target.session.encoding == Encoding::Utf8;
-        let attached = |how| Attached {
+        let attached = |how, first_screen_mark| Attached {
             key: request.key.clone(),
             witness: probe.created,
             how,
             origin: None,
+            first_screen_mark,
         };
         if choose_path(probe.version, utf8, &probe.window_panes) == AttachPath::Control {
             let command = verified_tmux_attach(&identity, Attach::Control).ok_or_else(|| {
@@ -499,7 +505,7 @@ impl TmuxSessions {
                 .open_client(login, request.size, topology, stream, true)
                 .await
             {
-                Ok(opened) => return Ok(attached(AttachedHow::Control(opened))),
+                Ok(opened) => return Ok(attached(AttachedHow::Control(opened), true)),
                 // A window was split, or tmux changed its mind about the
                 // version, between the probe and the attach: the session
                 // opens with tmux's own client, again verified.
@@ -525,11 +531,11 @@ impl TmuxSessions {
         let stream = tokio::time::timeout(ANSWER, connection.open_shell(request.size, &options))
             .await
             .map_err(|_| TmuxError::CheckFailed("The host did not answer.".into()))??;
-        let stream = confirm_client(
+        let (stream, marked) = confirm_client(
             stream,
             &attach_acknowledgement(&nonce),
             &attach_refusal(&nonce),
-            sync,
+            sync.then(|| attach_start(&nonce)).as_deref(),
         )
         .await?;
         let session = self.sessions.attach(
@@ -542,7 +548,7 @@ impl TmuxSessions {
                 transfers: false,
             },
         );
-        Ok(attached(AttachedHow::Pty(session)))
+        Ok(attached(AttachedHow::Pty(session), marked))
     }
 }
 
@@ -604,11 +610,15 @@ impl Drop for Unconfirmed {
 /// is found. Confirmed, everything but the marker goes on to the view in
 /// order; refused, or failed, none of it is shown.
 ///
-/// With `sync` the client was given the `sync` feature, and the stream marks
-/// its first screen ([`TerminalEvent::Drawn`]) right where tmux ends its
-/// redraw ([`RedrawEnd`]), which may be before or after the
-/// acknowledgement. Without it nothing marks the first screen: an older tmux
-/// says nowhere where its redraw ends.
+/// With `start`, the marker the outer shell writes right before it runs a
+/// client that has the `sync` feature, the stream marks its first screen
+/// ([`TerminalEvent::Drawn`]) right where tmux ends its redraw
+/// ([`RedrawEnd`]), which may be before or after the acknowledgement. Only
+/// what follows the start is searched: a banner or a shell's startup output
+/// before tmux ran may hold a synchronized pair of its own. The start
+/// marker is not shown. Gives whether the stream marks its first screen:
+/// not without `start` (an older tmux says nowhere where its redraw ends),
+/// nor when no start came before the acknowledgement.
 ///
 /// # Errors
 /// [`Change::Mismatch`] for the refusal, [`TmuxError::AttachUnavailable`] for
@@ -617,8 +627,8 @@ pub(super) async fn confirm_client(
     stream: TerminalStream,
     acknowledgement: &[u8],
     refusal: &[u8],
-    sync: bool,
-) -> Result<TerminalStream, TmuxError> {
+    start: Option<&[u8]>,
+) -> Result<(TerminalStream, bool), TmuxError> {
     let TerminalStream {
         input,
         mut events,
@@ -679,15 +689,26 @@ pub(super) async fn confirm_client(
         }
     }
     // Decided: what came before the acknowledgement and what followed it go
-    // on to the view, the acknowledgement itself not.
+    // on to the view, the acknowledgement itself not. tmux's output begins
+    // at the start marker, which is not shown either: only from there on is
+    // a redraw's end looked for.
     let after = greeting_end + marker.len();
-    let mut shown = held[..greeting_end].to_vec();
+    let started =
+        start.and_then(|start| find(&held[..greeting_end], start).map(|at| (at, at + start.len())));
+    let (login, mut shown) = match started {
+        Some((at, end)) => (held[..at].to_vec(), held[end..greeting_end].to_vec()),
+        None => (Vec::new(), held[..greeting_end].to_vec()),
+    };
     shown.extend_from_slice(&held[after..]);
+    let scoped = started.is_some();
     let mut guard = guard;
     let terminator = guard.0.take();
     let (forward, relayed) = mpsc::channel(64);
     tokio::spawn(async move {
-        let mut redraw = sync.then(RedrawEnd::default);
+        if !login.is_empty() && forward.send(TerminalEvent::Output(login)).await.is_err() {
+            return;
+        }
+        let mut redraw = scoped.then(RedrawEnd::default);
         if !shown.is_empty() && !relay(&forward, &mut redraw, shown).await {
             return;
         }
@@ -701,11 +722,14 @@ pub(super) async fn confirm_client(
             }
         }
     });
-    Ok(TerminalStream {
-        input,
-        events: relayed,
-        terminator: terminator.unwrap_or_else(|| Box::new(NoTerminator)),
-    })
+    Ok((
+        TerminalStream {
+            input,
+            events: relayed,
+            terminator: terminator.unwrap_or_else(|| Box::new(NoTerminator)),
+        },
+        scoped,
+    ))
 }
 
 /// Where `needle` first occurs in `haystack`. O(n m).

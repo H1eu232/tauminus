@@ -44,7 +44,8 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::connections::{DialPermit, Login};
 use crate::host_access::{
-    Attach, Guarded, SshHosts, attach_acknowledgement, attach_refusal, verified_tmux_attach,
+    Attach, Guarded, SshHosts, attach_acknowledgement, attach_refusal, attach_start,
+    verified_tmux_attach,
 };
 use crate::host_links::TmuxSessionIdentity;
 #[cfg(test)]

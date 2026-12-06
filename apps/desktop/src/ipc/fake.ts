@@ -479,11 +479,11 @@ export const fakeSessions: SessionClient = {
     }
     if (spec.kind === "runtime" || spec.kind === "runtime-new") {
       const { fakeRuntime } = await import("./fake-runtime.ts");
-      return fakeRuntime.open(spec, size, events, (banner, record) => {
+      return fakeRuntime.open(spec, size, events, (banner, record, drawn = true) => {
         const id = nextId;
         nextId += 1;
         fakeOutputTaps.set(id, record);
-        return new FakeShell(id, size, events, banner, true);
+        return new FakeShell(id, size, events, banner, drawn);
       });
     }
     const banner =

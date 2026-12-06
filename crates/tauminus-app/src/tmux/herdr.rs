@@ -290,6 +290,8 @@ impl TmuxSessions {
             witness,
             how: AttachedHow::Pty(session),
             origin: Some(origin),
+            // A Herdr client says nowhere where its first screen ends.
+            first_screen_mark: false,
         })
     }
 }

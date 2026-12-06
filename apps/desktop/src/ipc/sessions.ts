@@ -151,6 +151,11 @@ export type RuntimeAttached = {
       path: "pty";
       /** A Herdr terminal's name and space, from the record its check read. */
       herdr?: { session: string; space?: string };
+      /**
+       * The stream marks where its first screen is complete. Not for tmux
+       * before 3.2 or a Herdr client, which say nowhere where it ends.
+       */
+      firstScreenMark: boolean;
     }
   | {
       path: "control";
@@ -503,6 +508,7 @@ async function openRuntime(
       path: "pty",
       key: view.key,
       witness: view.witness ?? 0,
+      firstScreenMark: view.firstScreenMark,
       ...(herdr
         ? {
             herdr: {

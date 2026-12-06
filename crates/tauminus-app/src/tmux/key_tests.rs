@@ -523,6 +523,23 @@ fn words(command: &str) -> Vec<String> {
 }
 
 /// What reaches the reader of a PTY attach in the shape the test chose.
+/// The outer shell writes where tmux's output begins, right before it runs
+/// tmux, when the command asks.
+fn write_start(to_app: &mpsc::Sender<TerminalEvent>, options: &SessionOptions, args: &[String]) {
+    if options
+        .command
+        .as_deref()
+        .is_some_and(|c| c.contains("tauminus-start"))
+    {
+        let nonce = nonce_of(args).expect("a pty attach carries its nonce");
+        to_app
+            .try_send(TerminalEvent::Output(
+                format!("\x1b]777;tauminus-start;{nonce}\x07").into_bytes(),
+            ))
+            .unwrap();
+    }
+}
+
 /// The client's redraw, between synchronized-output marks with `sync`.
 fn draw(to_app: &mpsc::Sender<TerminalEvent>, stream: PtyStream, sync: bool) {
     let mut first = Vec::new();
@@ -763,6 +780,7 @@ impl SshConnection for Host {
                 }
                 Outcome::Attach(_) => {
                     let stream = self.state().pty_stream;
+                    write_start(&to_app, options, &args);
                     // A client with the sync feature gets its redraw between
                     // synchronized-output marks, as tmux 3.2 and later write.
                     let sync = args
@@ -1220,6 +1238,34 @@ async fn tmuxs_own_client_marks_its_first_screen_where_the_redraw_ends_after_the
 }
 
 #[tokio::test]
+async fn a_synchronized_pair_in_the_logins_banner_is_not_the_redraws_end() {
+    // The login's shell prints a banner with a synchronized pair of its own
+    // before tmux runs; tmux's redraw comes after the acknowledgement.
+    let total = 20 * 1024;
+    let (rig, key, witness) = pty_rig();
+    rig.host.state().pty_greeting = Some(b"\x1b[?2026hWelcome\x1b[?2026l\r\n".to_vec());
+    rig.host.state().pty_stream = PtyStream::RedrawAfterAck(total);
+    let sink = Sink::default();
+    let attached = rig
+        .attach_into(&rig.login, &key, Some(witness), sink.clone())
+        .await
+        .unwrap();
+    assert!(attached.first_screen_mark);
+    until_drawn(&rig, &attached, &sink).await;
+    let drawn = sink.drawn();
+    assert_eq!(drawn.len(), 1, "{drawn:?}");
+    let bytes = sink.bytes();
+    // The mark follows tmux's whole redraw, not the banner's pair.
+    let screen = &bytes[..drawn[0]];
+    assert!(screen.starts_with(b"\x1b[?2026hWelcome"));
+    let redrawn: usize = screen.iter().map(|b| usize::from(*b == b'x')).sum();
+    assert_eq!(redrawn, total);
+    // Neither marker is shown.
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(!text.contains("tauminus-start") && !text.contains("tauminus-ack"));
+}
+
+#[tokio::test]
 async fn an_old_tmux_client_marks_no_first_screen() {
     let mut server = Server::new("3.1c");
     let session = server.add("work", &[1]);
@@ -1231,6 +1277,8 @@ async fn an_old_tmux_client_marks_no_first_screen() {
         .await
         .unwrap();
     assert!(!is_control(&attached));
+    // The view is told: a pane waiting for a fresh screen asks the person.
+    assert!(!attached.first_screen_mark);
     until_drawn(&rig, &attached, &sink).await;
     // tmux before 3.2 says nowhere where its redraw ends: nothing is taken
     // for its end.
@@ -1527,9 +1575,10 @@ async fn an_acknowledgement_cut_across_two_chunks_is_found() {
             events,
             terminator: Box::new(Ended),
         };
-        let mut confirmed = attach::confirm_client(stream, &marker, b"MISMATCH x", false)
+        let (mut confirmed, scoped) = attach::confirm_client(stream, &marker, b"MISMATCH x", None)
             .await
             .unwrap();
+        assert!(!scoped);
         let mut all = Vec::new();
         while let Ok(Some(TerminalEvent::Output(bytes))) =
             tokio::time::timeout(Duration::from_millis(50), confirmed.events.recv()).await

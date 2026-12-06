@@ -321,6 +321,10 @@ pub(crate) enum RuntimeAttachedView {
         session: SessionHandle,
         /// A Herdr terminal's name and space, from the record its check read.
         herdr: Option<HerdrOriginView>,
+        /// The stream sends an empty chunk where its first screen is
+        /// complete. Without it (tmux before 3.2, a Herdr client) nothing
+        /// says so, and a pane waiting for a fresh screen asks the person.
+        first_screen_mark: bool,
     },
 }
 
@@ -438,6 +442,7 @@ fn attached_view(attached: tauminus_app::Attached) -> Result<RuntimeAttachedView
                 session: origin.session,
                 space: origin.space,
             }),
+            first_screen_mark: attached.first_screen_mark,
         },
     })
 }

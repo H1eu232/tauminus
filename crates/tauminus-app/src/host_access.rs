@@ -2903,7 +2903,7 @@ pub(crate) use herdr_cli::{
     GATE_GO, HerdrAction, HerdrReply, HerdrRescan, HerdrStatus, herdr_attach_command, read_gate,
 };
 pub(crate) use tmux_scan::{
-    Attach, Guarded, attach_acknowledgement, attach_refusal, check_create_request,
+    Attach, Guarded, attach_acknowledgement, attach_refusal, attach_start, check_create_request,
     verified_tmux_attach,
 };
 pub(crate) use tmux_scan::{ServerVersion, read_server_version, server_version_request};

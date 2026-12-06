@@ -582,6 +582,14 @@ pub(crate) fn attach_acknowledgement(nonce: &str) -> Vec<u8> {
     format!("\u{1b}]777;tauminus-ack;{nonce}\u{7}").into_bytes()
 }
 
+/// Where tmux's own client begins on this attempt's terminal: the outer
+/// shell writes it right before it runs tmux, so what comes before is the
+/// login's (a banner, a shell's startup output) and what follows is tmux's.
+/// Made of the attempt's nonce, as the acknowledgement.
+pub(crate) fn attach_start(nonce: &str) -> Vec<u8> {
+    format!("\u{1b}]777;tauminus-start;{nonce}\u{7}").into_bytes()
+}
+
 /// What this attempt prints when the guard failed and nothing attached.
 pub(crate) fn attach_refusal(nonce: &str) -> Vec<u8> {
     format!("MISMATCH {nonce}").into_bytes()
@@ -651,7 +659,23 @@ pub(crate) fn verified_tmux_attach(
         .iter()
         .copied()
         .chain(["if-shell", "-F", "-t", &target, &guard, &attach, &otherwise]);
-    tmux_command(wire, args).ok()
+    let mut request = tmux_request(wire, args);
+    if let Attach::Pty { nonce, .. } = how {
+        // The start of tmux's output on this terminal, written by the outer
+        // shell right before it runs tmux. The nonce is in two parts, so the
+        // whole marker is in no echo of the command.
+        let (first, second) = nonce.split_at(nonce.len() / 2);
+        let script = request.argv.get_mut(2)?;
+        if script.matches("exec tmux").count() != 1 {
+            return None;
+        }
+        *script = script.replacen(
+            "exec tmux",
+            &format!("printf '\\033]777;tauminus-start;%s%s\\007' {first} {second}; exec tmux"),
+            1,
+        );
+    }
+    remote_command(&request).ok()
 }
 
 fn parse(host: &HostId, output: &ExecOutput) -> Result<TmuxSessionScan, ExecError> {

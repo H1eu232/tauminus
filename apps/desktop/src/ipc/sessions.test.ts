@@ -283,11 +283,23 @@ describe("opening a saved host", () => {
   it("returns the session of a tmux client on a PTY and attaches no pane", async () => {
     commands.hostOpenBegin.mockResolvedValueOnce(ok(20));
     commands.runtimeAttach.mockResolvedValueOnce(
-      ok({ path: "pty", key: KEY, witness: 1700000005, session: 61, herdr: null }),
+      ok({
+        path: "pty",
+        key: KEY,
+        witness: 1700000005,
+        session: 61,
+        herdr: null,
+        firstScreenMark: true,
+      }),
     );
     const { opened, tmux } = savedOpen(TMUX);
     await expect(opened).resolves.toMatchObject({ id: 61 });
-    expect(tmux.attached).toHaveBeenCalledWith({ path: "pty", key: KEY, witness: 1700000005 });
+    expect(tmux.attached).toHaveBeenCalledWith({
+      path: "pty",
+      key: KEY,
+      witness: 1700000005,
+      firstScreenMark: true,
+    });
     expect(commands.runtimePaneAttach).not.toHaveBeenCalled();
   });
 
@@ -300,6 +312,7 @@ describe("opening a saved host", () => {
         witness: 1700000005,
         session: 64,
         herdr: { session: "train", space: null },
+        firstScreenMark: false,
       }),
     );
     const { opened, tmux } = savedOpen(TMUX);
@@ -309,13 +322,21 @@ describe("opening a saved host", () => {
       key: KEY,
       witness: 1700000005,
       herdr: { session: "train" },
+      firstScreenMark: false,
     });
   });
 
   it("sends the key and witness to an attach and a ticket of the runtime kind", async () => {
     commands.hostOpenBegin.mockResolvedValueOnce(ok(21));
     commands.runtimeAttach.mockResolvedValueOnce(
-      ok({ path: "pty", key: KEY, witness: 1700000005, session: 62, herdr: null }),
+      ok({
+        path: "pty",
+        key: KEY,
+        witness: 1700000005,
+        session: 62,
+        herdr: null,
+        firstScreenMark: true,
+      }),
     );
     await savedOpen(TMUX).opened;
     expect(commands.hostOpenBegin).toHaveBeenCalledWith("db", "runtime");
@@ -333,7 +354,14 @@ describe("opening a saved host", () => {
     commands.hostOpenBegin.mockResolvedValueOnce(ok(22));
     commands.runtimeCreate.mockResolvedValueOnce({
       status: "ok",
-      data: { path: "pty", key: KEY, witness: 1700000006, session: 63, herdr: null },
+      data: {
+        path: "pty",
+        key: KEY,
+        witness: 1700000006,
+        session: 63,
+        herdr: null,
+        firstScreenMark: true,
+      },
     });
     const { opened } = savedOpen({
       kind: "runtime-new",

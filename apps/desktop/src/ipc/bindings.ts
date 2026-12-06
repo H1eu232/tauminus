@@ -2489,7 +2489,13 @@ total: number } |
 /**  tmux's own client on a PTY: one session streams to the channels given. */
 { path: "pty"; key: SessionKeyView; witness: number | null; session: SessionHandle; 
 /**  A Herdr terminal's name and space, from the record its check read. */
-herdr: HerdrOriginView | null };
+herdr: HerdrOriginView | null; 
+/**
+ *  The stream sends an empty chunk where its first screen is
+ *  complete. Without it (tmux before 3.2, a Herdr client) nothing
+ *  says so, and a pane waiting for a fresh screen asks the person.
+ */
+firstScreenMark: boolean };
 
 /**
  *  A failed create. When the host had made the session already, `created`

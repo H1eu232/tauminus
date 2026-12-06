@@ -318,6 +318,13 @@ export class TerminalController {
   #drawnAt: number | undefined;
   /** xterm has applied the current session's first screen. */
   #screenDrawn = false;
+  /**
+   * The current attach marks no first screen (tmux before 3.2 on a PTY, a
+   * Herdr client): a stale screen opens only when the person takes input.
+   */
+  #unmarked = false;
+  /** When the screen was cached, for the Cached bar. */
+  #cachedSince: number | undefined;
   /** Set while a pointer event is being handled, so its keys stay here. */
   #fromPointer = false;
   /** What the shell's OSC 133 marks say. */
@@ -874,6 +881,42 @@ export class TerminalController {
     this.#screenFresh();
   }
 
+  /**
+   * The attach is live and marks no first screen: input opens when the
+   * person, who sees the screen, takes it.
+   */
+  get canTakeInput(): boolean {
+    return (
+      !this.#disposed &&
+      this.#staleScreen &&
+      this.#unmarked &&
+      this.#session !== undefined &&
+      !this.#opening
+    );
+  }
+
+  /** The person saw the screen of an attach that marks none, and takes input. */
+  takeInput(): void {
+    if (!this.canTakeInput) return;
+    this.#screenFresh();
+    this.focus();
+  }
+
+  /** Shows the Cached bar again over the stale screen, or brings it up to date. */
+  #showCached(): void {
+    if (this.#status.kind === "cached") {
+      // A new status, so the view draws the bar again with Take input.
+      this.#setStatus({ ...this.#status });
+      return;
+    }
+    this.#setStatus({
+      kind: "cached",
+      since: this.#cachedSince ?? Date.now(),
+      link: this.#link,
+      error: this.#linkError,
+    });
+  }
+
   #screenFresh(): void {
     if (this.#disposed || !this.#staleScreen || !this.#session) return;
     this.#staleScreen = false;
@@ -896,9 +939,8 @@ export class TerminalController {
     if (this.#status.kind !== "failed" || this.#status.waiting !== true) return;
     if (spec.kind !== "runtime") return;
     this.#setSpec({ ...(origin ? withOrigin(spec, origin) : spec), waiting: false });
-    // A Herdr client marks no end to its first screen: the person's Rescan,
-    // after the pane said what it does, is what opens its keys.
-    this.#staleScreen = false;
+    // The cached screen stays locked: a Herdr client marks no first screen,
+    // so once attached the Cached bar asks the person to take input.
     this.retry();
   }
 
@@ -963,6 +1005,7 @@ export class TerminalController {
   #attached(info: RuntimeAttached): void {
     if (this.#disposed) return;
     this.#controlPane = info.path === "control";
+    this.#unmarked = info.path === "pty" && !info.firstScreenMark;
     const spec = this.#spec;
     if (spec.kind === "runtime-new") {
       this.#setSpec({
@@ -2290,6 +2333,7 @@ export class TerminalController {
     this.#sessionParsed = 0;
     this.#drawnAt = undefined;
     this.#screenDrawn = false;
+    this.#unmarked = false;
     // A pane that took the place of another waits for that one's session to
     // close first, so the two never hold the session limit at once.
     const gate = this.#openGate;
@@ -2376,7 +2420,11 @@ export class TerminalController {
           this.terminal.write("\u001b[2m[connected again]\u001b[0m\r\n");
           this.#afterLoss = false;
         }
-        if (this.#staleScreen) {
+        if (this.#staleScreen && this.#unmarked) {
+          // Attached again, by a client that marks no first screen: the
+          // Cached bar stays and asks the person, who sees the screen.
+          this.#showCached();
+        } else if (this.#staleScreen) {
           // Attached again: the Cached bar and the lock stay until the
           // session's own screen is in.
           if (this.#status.kind !== "cached") this.#setStatus({ kind: "running" });
@@ -2437,6 +2485,7 @@ export class TerminalController {
       this.#watchLink();
       if (!linkIsUp(this.#link)) this.#linkWasDown = true;
       this.lockUntilFreshScreen();
+      this.#cachedSince = now;
       this.#setStatus({ kind: "cached", since: now, link: this.#link, error: this.#linkError });
       // The link may have gone down and come back before this loss arrived.
       if (this.#link) this.#linkChanged(this.#link);

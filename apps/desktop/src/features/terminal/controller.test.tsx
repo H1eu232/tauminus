@@ -2062,6 +2062,51 @@ describe("a cached runtime pane on a host link", () => {
     }
   });
 
+  it("asks the person to take input when the attach marks no first screen", async () => {
+    const { links, sessions, controller, view } = await cachedPane();
+    links.publish(FRESH);
+    expect(sessions.opened).toHaveLength(2);
+    // tmux before 3.2 on a PTY: its redraw has no end to find.
+    sessions.opened[1]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: false,
+    });
+    sessions.resolveOpen();
+    sessions.events.onOutput(bytesOf("\u001b[H\u001b[2J$ "));
+    await parsed();
+    // However long it waits, nothing opens by itself.
+    expect(controller.status.kind).toBe("cached");
+    expect(controller.canTakeInput).toBe(true);
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
+    await expect.element(view.getByText(/does not say when its screen is complete/u)).toBeVisible();
+    await view.getByRole("button", { name: "Take input" }).click();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(controller.terminal.options.disableStdin).toBe(false);
+    await userEvent.keyboard("b");
+    await expect.poll(() => sent(sessions)).toBe("b");
+  });
+
+  it("offers no Take input to an attach that marks its first screen", async () => {
+    const { links, sessions, controller } = await cachedPane();
+    links.publish(FRESH);
+    sessions.opened[1]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: true,
+    });
+    sessions.resolveOpen();
+    await parsed();
+    expect(controller.canTakeInput).toBe(false);
+    controller.takeInput();
+    expect(controller.status.kind).toBe("cached");
+    sessions.events.onOutput(DRAWN);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+  });
+
   it("takes keys only after the attach resolves, when the screen came first", async () => {
     const { links, sessions, controller } = await cachedPane();
     links.publish(FRESH);
@@ -2184,9 +2229,20 @@ describe("a Herdr session whose link comes back", () => {
     controller.rescanHerdr();
     await vi.waitFor(() => expect(sessions.opened).toHaveLength(2));
     expect(sessions.opened[1]?.spec).toMatchObject({ key: { runtimeId: "t1" }, waiting: false });
-    // A Herdr client marks no first screen: the Rescan opens its keys.
+    // A Herdr client marks no first screen: attached, the cached screen
+    // stays locked, and the Cached bar asks the person to take input.
+    sessions.opened[1]?.events.runtime?.attached({
+      key: { instance: "herdr:core", runtimeId: "t1" },
+      witness: HERDR.witness,
+      path: "pty",
+      firstScreenMark: false,
+    });
     sessions.resolveOpen();
-    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    await vi.waitFor(() => expect(controller.status.kind).toBe("cached"));
+    expect(controller.canTakeInput).toBe(true);
+    expect(controller.terminal.options.disableStdin).toBe(true);
+    controller.takeInput();
+    expect(controller.status.kind).toBe("running");
     expect(controller.terminal.options.disableStdin).toBe(false);
     controller.dispose();
   });
@@ -2202,6 +2258,7 @@ describe("a Herdr session whose link comes back", () => {
         witness: HERDR.witness,
         path: "pty",
         herdr,
+        firstScreenMark: false,
       });
     attached({ session: "train", space: "s1" });
     expect(controller.spec).toMatchObject({ session: "train", space: "s1" });

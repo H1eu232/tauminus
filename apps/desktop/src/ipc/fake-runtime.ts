@@ -532,7 +532,12 @@ async function paneFree(client: Client, window: number): Promise<void> {
 }
 
 /** A shell the fake draws a window in, by the fake shell factory of `fake.ts`. */
-export type NewShell = (banner: string, record: (text: string) => void) => TerminalSession;
+/** `drawn`: the shell marks its first screen, as tmux panes do; a Herdr one does not. */
+export type NewShell = (
+  banner: string,
+  record: (text: string) => void,
+  drawn?: boolean,
+) => TerminalSession;
 
 async function showWindow(
   hostId: string,
@@ -659,7 +664,7 @@ function herdrAttach(
   }
   const key = keyOf(spec.hostId, core.instance, found.id);
   if (held.has(key)) throw fail("already_exists", "this session is already open");
-  const shell = newShell(`[herdr ${found.name}]\r\n`, () => {});
+  const shell = newShell(`[herdr ${found.name}]\r\n`, () => {}, false);
   let live = true;
   const end = () => {
     live = false;
@@ -684,6 +689,7 @@ function herdrAttach(
       session: found.name,
       ...(found.space === undefined ? {} : { space: found.space }),
     },
+    firstScreenMark: false,
   });
   return shell;
 }
@@ -836,7 +842,7 @@ export const fakeRuntime = {
         if (live) end();
         await close();
       };
-      events.runtime?.attached({ path: "pty", ...info });
+      events.runtime?.attached({ path: "pty", ...info, firstScreenMark: true });
       return shell;
     }
     const control = nextControl;
