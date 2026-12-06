@@ -133,6 +133,13 @@ import { type FiredBatch, type TriggerSource, TriggerWatcher } from "./trigger-w
 
 /** Delay before retrying an acknowledgement whose IPC call failed. */
 const ACK_RETRY_MS = 100;
+/**
+ * How long a live screen shown over a marked attach waits for its first
+ * screen's mark, in ms. tmux writes none to a client whose
+ * terminal-overrides take `Sync` away; past this, the pane offers Take input
+ * as for a client that marks nothing.
+ */
+const MARK_WAIT_MS = 2000;
 
 /**
  * What happened in a pane while no one looked at it, most urgent last:
@@ -173,8 +180,14 @@ export type TerminalStatus =
       projectFolder?: true;
     };
 
-/** A markerless attach over a cached screen, as the Cached bar shows it. */
-export type LiveSessionStep = "offered" | "waiting" | "ready";
+/**
+ * A reattach over a cached screen, as the Cached bar shows it: `offered`
+ * (a client that marks no first screen: Show live session), `marking` (the
+ * live screen of a marked attach, waiting for its mark), `waiting` (the
+ * screen is emptied and nothing drawn yet, or the mark is overdue), `ready`
+ * (drawn: Take input).
+ */
+export type LiveSessionStep = "offered" | "marking" | "waiting" | "ready";
 
 /** An inaccessible project folder prevents starting a restored pane in another directory. */
 export class RestoreFolderError extends Error {}
@@ -373,16 +386,19 @@ export class TerminalController {
   /**
    * xterm applied the reset that discarded the cached screen: from then on
    * the screen holds only what the attach wrote, read only, and the bar says
-   * so. `#discardedAt` is how much of the attach xterm had parsed then.
+   * so.
    */
   #discardShown = false;
-  #discardedAt = 0;
   /**
-   * xterm parsed output of the attach after that reset. A client that marks
-   * no first screen gives no other sign: the person reads the screen and
-   * takes input (`takeInput`); nothing opens it by itself.
+   * The emptied screen (`#discardShown`, `#asideShown`) holds a cell the
+   * attach wrote: the session drew on it. An acknowledgement, a mode set, a
+   * report or an erase writes none. Only then is Take input offered.
    */
-  #discardDrawn = false;
+  #liveDrawn = false;
+  /** The live screen of a marked attach waited `#markWaitMs` for its mark in vain. */
+  #markOverdue = false;
+  #markTimer: ReturnType<typeof setTimeout> | undefined;
+  readonly #markWaitMs: number;
   /** When the screen was cached, for the Cached bar. */
   #cachedSince: number | undefined;
   /** Set while a pointer event is being handled, so its keys stay here. */
@@ -570,11 +586,14 @@ export class TerminalController {
       ring?: () => void;
       /** Backend-enforced OSC 52 clipboard policy gate. */
       clipboardGate?: ClipboardGateClient;
+      /** How long a marked live screen waits for its mark; `MARK_WAIT_MS` by default. */
+      markWaitMs?: number;
       /** Called after a per-host clipboard allow persists updated host settings. */
       onClipboardHostAllowed?: (hostId: string, settings: readonly SettingView[]) => void;
     } = {},
   ) {
     this.#sessions = sessions;
+    this.#markWaitMs = options.markWaitMs ?? MARK_WAIT_MS;
     this.#zmodem = options.zmodem;
     this.#stopZmodem = options.zmodem?.subscribe(() => this.#notify());
     this.#spec = options.spec ?? LOCAL;
@@ -635,7 +654,7 @@ export class TerminalController {
         if (first?.epoch === this.#openEpoch) {
           this.#sessionParsed += bytes;
           this.#checkDrawn();
-          this.#checkDiscardDrawn();
+          this.#checkLiveDrawn();
         }
         if (first) {
           first.bytes -= bytes;
@@ -1013,7 +1032,6 @@ export class TerminalController {
       this.terminal.write("\u001bc\u001b[3J", () => {
         if (epoch !== this.#openEpoch) return;
         this.#discardShown = true;
-        this.#discardedAt = this.#sessionParsed;
         this.#notify();
       });
       const waiting = this.#held ?? [];
@@ -1026,12 +1044,47 @@ export class TerminalController {
     this.focus();
   }
 
-  /** The discarded pane's attach drew after the reset: the person may take input. */
-  #checkDiscardDrawn(): void {
-    if (!this.#discardShown || this.#discardDrawn) return;
-    if (this.#sessionParsed <= this.#discardedAt) return;
-    this.#discardDrawn = true;
+  /** The attach drew on the emptied screen: the person may take input. */
+  #checkLiveDrawn(): void {
+    if (this.#disposed || this.#liveDrawn || !this.#staleScreen) return;
+    if (!this.#discardShown && !this.#asideShown) return;
+    if (!this.#screenWritten()) return;
+    this.#liveDrawn = true;
     this.#notify();
+  }
+
+  /**
+   * Whether the screen holds a written cell: a printed character, a space
+   * too. An erase, a scroll and a reset leave null cells (code 0), so after
+   * the screen was emptied a written cell is the attach's drawing. O(rows ×
+   * cols), run per parsed chunk only until it holds.
+   */
+  #screenWritten(): boolean {
+    const buffer = this.terminal.buffer.active;
+    const cell = buffer.getNullCell();
+    for (let row = 0; row < this.terminal.rows; row += 1) {
+      const line = buffer.getLine(buffer.baseY + row);
+      if (line === undefined) continue;
+      for (let column = 0; column < line.length; column += 1) {
+        if (line.getCell(column, cell)?.getCode()) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * The live screen of a marked attach starts waiting for its mark. Past the
+   * bound the mark is taken as unavailable: the drawn-screen rule offers
+   * Take input in this pane, and the mark still opens input if it comes.
+   */
+  #waitForMark(): void {
+    clearTimeout(this.#markTimer);
+    this.#markTimer = setTimeout(() => {
+      this.#markTimer = undefined;
+      if (this.#disposed || !this.#staleScreen) return;
+      this.#markOverdue = true;
+      this.#notify();
+    }, this.#markWaitMs);
   }
 
   /**
@@ -1055,7 +1108,7 @@ export class TerminalController {
    * screen holds nothing of the session, and input is not offered.
    */
   get canTakeInput(): boolean {
-    return this.liveSessionReadOnly && this.#discardDrawn;
+    return this.getLiveSession() === "ready";
   }
 
   /** The person read the live screen and takes input over it. */
@@ -1120,6 +1173,8 @@ export class TerminalController {
   #screenFresh(): void {
     if (this.#disposed || !this.#staleScreen || !this.#session) return;
     this.#staleScreen = false;
+    clearTimeout(this.#markTimer);
+    this.#markTimer = undefined;
     if (this.#status.kind === "cached") {
       this.#setStatus({ kind: "running" });
     } else {
@@ -2149,15 +2204,16 @@ export class TerminalController {
   getStatus = (): TerminalStatus => this.#status;
 
   /**
-   * Where a markerless attach stands for the Cached bar, as a primitive for
-   * `useSyncExternalStore`: `offered` (Show live session), `waiting` (cache
-   * discarded, nothing drawn since), `ready` (Take input). The view reads it
-   * through the store, since a getter read in memoized JSX goes stale.
+   * Where a reattach over a cached screen stands for the Cached bar, as a
+   * primitive for `useSyncExternalStore`. The view reads it through the
+   * store, since a getter read in memoized JSX goes stale.
    */
   getLiveSession = (): LiveSessionStep | undefined => {
     if (this.canShowLiveSession) return "offered";
-    if (!this.liveSessionReadOnly) return undefined;
-    return this.#discardDrawn ? "ready" : "waiting";
+    if (this.liveSessionReadOnly) return this.#liveDrawn ? "ready" : "waiting";
+    if (!this.liveReadOnly) return undefined;
+    if (!this.#markOverdue) return "marking";
+    return this.#liveDrawn ? "ready" : "waiting";
   };
 
   /** The question waiting for the user, if any. For `useSyncExternalStore`. */
@@ -2437,6 +2493,7 @@ export class TerminalController {
       return;
     }
     this.#disposed = true;
+    clearTimeout(this.#markTimer);
     this.#stopSuggestions?.();
     this.#clearGhost();
     this.#suggestCache = undefined;
@@ -2551,8 +2608,10 @@ export class TerminalController {
     this.#asideShown = false;
     this.#discarding = false;
     this.#discardShown = false;
-    this.#discardedAt = 0;
-    this.#discardDrawn = false;
+    this.#liveDrawn = false;
+    this.#markOverdue = false;
+    clearTimeout(this.#markTimer);
+    this.#markTimer = undefined;
     // Over a cached screen, this attach's output waits for its answer.
     this.#held = this.#staleScreen ? [] : undefined;
     // A pane that took the place of another waits for that one's session to
@@ -2667,6 +2726,7 @@ export class TerminalController {
             this.#setCacheAside(() => {
               if (!current()) return;
               this.#asideShown = true;
+              this.#waitForMark();
               this.#showCached();
             });
             for (const data of waiting) this.#write(data);

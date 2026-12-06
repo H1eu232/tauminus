@@ -456,8 +456,8 @@ function CachedPane({
       >
         <output className="min-w-0 flex-1">
           {liveSession === "ready"
-            ? "The screen above is the session's live output, read only. Its client never says when the screen is complete: take input once it shows what you expect."
-            : "The cached screen is discarded. Input stays locked until the session draws its screen."}
+            ? "The screen above is the session's live output, read only. Nothing says when it is complete: take input once it shows what you expect."
+            : "The cached screen is set aside. Input stays locked until the session draws its screen."}
         </output>
         {liveSession === "ready" && (
           <button
@@ -476,7 +476,7 @@ function CachedPane({
       </div>
     );
   }
-  if (controller.liveReadOnly) {
+  if (liveSession === "marking") {
     return (
       <div
         data-testid="cached-terminal"

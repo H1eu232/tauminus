@@ -2033,9 +2033,13 @@ describe("a cached runtime pane on a host link", () => {
     { kind: "live", atMs: 1 },
   );
 
-  async function cachedPane(screen?: string) {
+  async function cachedPane(screen?: string, markWaitMs?: number) {
     const links = linked();
-    const { sessions, controller } = setup({ spec: VERIFIED, hostLinks: links.hostLinks });
+    const { sessions, controller } = setup({
+      spec: VERIFIED,
+      hostLinks: links.hostLinks,
+      ...(markWaitMs === undefined ? {} : { markWaitMs }),
+    });
     const view = await mount(controller);
     sessions.resolveOpen();
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
@@ -2224,6 +2228,17 @@ describe("a cached runtime pane on a host link", () => {
     expect(sent(sessions)).toBe("");
     expect(controller.status.kind).toBe("cached");
     expect(controller.terminal.options.disableStdin).toBe(true);
+    // Herdr's acknowledgement (focus reporting on), a focus report and an
+    // erase arrive with the redraw still withheld: they draw nothing, so
+    // nothing is offered and keys still go nowhere.
+    sessions.events.onOutput(bytesOf("\u001b[?1004h\u001b[I\u001b[O\u001b[H\u001b[2J\u001b[K"));
+    await parsed();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(controller.getLiveSession()).toBe("waiting");
+    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
+    await userEvent.keyboard("{Control>}c{/Control}");
+    await parsed();
+    expect(sent(sessions)).toBe("");
     // The redraw arrives: it shows, and input still waits for the person.
     sessions.events.onOutput(bytesOf("\u001b[H\u001b[2J$ vim\r\npress a key"));
     await vi.waitFor(() => expect(viewportText(controller)).toContain("press a key"));
@@ -2234,7 +2249,9 @@ describe("a cached runtime pane on a host link", () => {
     await view.getByRole("button", { name: "Take input" }).click();
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
     await userEvent.keyboard("b");
-    await expect.poll(() => sent(sessions)).toBe("b");
+    // The session turned focus reporting on: xterm reports the focus only
+    // once input is open, and nothing typed before went out.
+    await expect.poll(() => sent(sessions)).toBe("\u001b[Ib");
   });
 
   it("discards the cached screen only after the old stream's queued output", async () => {
@@ -2384,7 +2401,77 @@ describe("a cached runtime pane on a host link", () => {
     await expect.poll(() => sent(sessions)).toBe("b");
   });
 
-  it("keeps the live screen read only after Show live screen when its mark never comes", async () => {
+  /**
+   * A pane cached over "cached top", attached again by a marked client whose
+   * mark never comes (terminal-overrides took `Sync` away), shown live with
+   * Show live screen, its mark awaited for `markWaitMs`.
+   */
+  const markedLive = async (markWaitMs: number) => {
+    const pane = await cachedPane("cached top\r\n", markWaitMs);
+    const { links, sessions, view } = pane;
+    links.publish(FRESH);
+    attachedAs(sessions, 1, true);
+    sessions.resolveOpen();
+    await view.getByRole("button", { name: "Show live screen" }).click();
+    await vi.waitFor(() => expect(sessions.opened).toHaveLength(3));
+    attachedAs(sessions, 2, true);
+    sessions.resolveOpen();
+    await parsed();
+    return pane;
+  };
+
+  it("offers Take input in the same pane once a marked attach's mark is overdue and its screen is drawn", async () => {
+    const { sessions, controller, view } = await markedLive(300);
+    // The redraw comes at once, without its mark: within the bound the
+    // mark is still awaited and nothing is offered.
+    sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[Hlive$ "));
+    await parsed();
+    expect(controller.getLiveSession()).toBe("marking");
+    await expect
+      .element(view.getByText(/read only until the session says it is complete/u))
+      .toBeVisible();
+    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
+    await view.getByTestId("terminal-host").click();
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
+    // Past the bound the drawn screen is enough to offer input, here.
+    await expect.element(view.getByRole("button", { name: "Take input" })).toBeVisible();
+    expect(controller.status.kind).toBe("cached");
+    expect(controller.terminal.options.disableStdin).toBe(true);
+    await view.getByRole("button", { name: "Take input" }).click();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(sessions.opened).toHaveLength(3);
+    expect(viewportText(controller)).toContain("live$");
+    await userEvent.keyboard("b");
+    await expect.poll(() => sent(sessions)).toBe("b");
+  });
+
+  it("keeps a marked live screen locked past the bound until the session draws", async () => {
+    const { sessions, controller, view } = await markedLive(100);
+    // Modes and an erase alone, then quiet past the bound.
+    sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[?1004h\u001b[H\u001b[2J"));
+    await parsed();
+    await vi.waitFor(() => expect(controller.getLiveSession()).toBe("waiting"));
+    await expect
+      .element(view.getByText(/Input stays locked until the session draws its screen/u))
+      .toBeVisible();
+    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
+    await view.getByTestId("terminal-host").click();
+    await userEvent.keyboard("{Control>}c{/Control}");
+    await parsed();
+    expect(sent(sessions)).toBe("");
+    sessions.events.onOutput(bytesOf("live$ "));
+    await expect.element(view.getByRole("button", { name: "Take input" })).toBeVisible();
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
+    await view.getByRole("button", { name: "Take input" }).click();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    await userEvent.keyboard("b");
+    // Focus reporting is on: its report goes out with input, not before.
+    await expect.poll(() => sent(sessions)).toBe("\u001b[Ib");
+  });
+
+  it("keeps the live screen read only after Show live screen while its mark is awaited", async () => {
     const { links, sessions, controller, view } = await cachedPane("cached top\r\n");
     links.publish(FRESH);
     sessions.opened[1]?.events.runtime?.attached({
