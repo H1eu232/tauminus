@@ -73,9 +73,9 @@ impl From<TmuxError> for CommandError {
                 return Self::new(ErrorCode::Unsupported, message)
                     .with_class(ErrorClassView::RuntimeNeedsUpdate);
             }
-            TmuxError::NotInstalled | TmuxError::Split | TmuxError::NotStarted => {
-                ErrorCode::Unsupported
-            }
+            // A missing tmux is installed on the host; the platform is fine.
+            TmuxError::NotInstalled | TmuxError::NotStarted => ErrorCode::RuntimeMissing,
+            TmuxError::Split => ErrorCode::Unsupported,
             TmuxError::Refused(_) => ErrorCode::ProtocolError,
             TmuxError::WindowGone => ErrorCode::WindowGone,
             TmuxError::WindowChanged => ErrorCode::WindowChanged,

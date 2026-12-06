@@ -1346,6 +1346,27 @@ async fn a_full_redraw_before_the_acknowledgement_is_no_sign_of_failure() {
                 .count(),
             before
         );
+        // The first screen is marked once, after all that came before the
+        // acknowledgement. The view acknowledges what it parsed, as xterm
+        // does, so a large screen does not hold the mark behind flow control.
+        let AttachedHow::Pty(id) = attached.how else {
+            unreachable!("not a control client");
+        };
+        let mut acknowledged = 0;
+        for _ in 0..400 {
+            if !sink.drawn().is_empty() {
+                break;
+            }
+            let shown = sink.bytes().len();
+            if shown > acknowledged {
+                let _ = rig.sessions.acknowledge(id, shown - acknowledged);
+                acknowledged = shown;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let drawn = sink.drawn();
+        assert_eq!(drawn.len(), 1, "{before}: {drawn:?}");
+        assert!(drawn[0] >= before, "{before}: {drawn:?}");
     }
 }
 

@@ -105,7 +105,7 @@ async function show(code: ErrorCode) {
 
 describe("an old runtime core", () => {
   it("names the runtime update and offers it beside a retry", async () => {
-    const onUpdateRuntime = vi.fn<() => void>();
+    const onFixRuntime = vi.fn<() => void>();
     const view = await render(
       <PaneFailure
         target="web"
@@ -113,7 +113,7 @@ describe("an old runtime core", () => {
         errorClass="runtimeNeedsUpdate"
         message="tmux 3.1 is too old to start sessions: 3.2 or later is needed"
         onRetry={vi.fn<() => void>()}
-        onUpdateRuntime={onUpdateRuntime}
+        onFixRuntime={onFixRuntime}
       />,
     );
     const alert = view.getByRole("alert");
@@ -122,7 +122,32 @@ describe("an old runtime core", () => {
       .element(alert.getByRole("heading", { name: "The runtime on web needs an update" }))
       .toBeVisible();
     await alert.getByRole("button", { name: "Update the runtime" }).click();
-    expect(onUpdateRuntime).toHaveBeenCalledOnce();
+    expect(onFixRuntime).toHaveBeenCalledOnce();
+    await expect.element(alert.getByRole("button", { name: "Try again" })).toBeVisible();
+  });
+});
+
+describe("a host without tmux", () => {
+  it("names the missing tmux, not the platform, and offers to install it", async () => {
+    const onFixRuntime = vi.fn<() => void>();
+    const view = await render(
+      <PaneFailure
+        target="web"
+        code="runtime_missing"
+        message="tmux is not installed, or not on the login shell's PATH"
+        onRetry={vi.fn<() => void>()}
+        onFixRuntime={onFixRuntime}
+      />,
+    );
+    const alert = view.getByRole("alert");
+    await expect
+      .element(alert.getByRole("heading", { name: "tmux is not installed on web" }))
+      .toBeVisible();
+    expect(alert.element().textContent).toContain("Install tmux 3.2 or later on the host");
+    expect(alert.element().textContent).not.toContain("platform");
+    expect(alert.element().getAttribute("data-class")).toBeNull();
+    await alert.getByRole("button", { name: "Install tmux" }).click();
+    expect(onFixRuntime).toHaveBeenCalledOnce();
     await expect.element(alert.getByRole("button", { name: "Try again" })).toBeVisible();
   });
 });

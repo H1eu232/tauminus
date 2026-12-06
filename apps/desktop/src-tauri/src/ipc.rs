@@ -115,6 +115,10 @@ pub(crate) enum ErrorCode {
     /// This host cannot do it: an old tmux, say. The view takes the
     /// plain way instead.
     Unsupported,
+    /// The host has no runtime to run the session: tmux is not installed,
+    /// or not on the login shell's PATH. Installing it is the fix, not
+    /// another platform.
+    RuntimeMissing,
     /// The state of the session forbids it, such as a transfer that is
     /// still running.
     NotAllowed,
@@ -245,6 +249,12 @@ impl OutputSink for ChannelSink {
             exit_code: None,
             lost: true,
         });
+    }
+
+    /// An empty chunk on the output channel, in order with the output: the
+    /// session's first screen is complete in what came before it.
+    fn send_drawn(&self) {
+        let _ = self.output.send(OutputChunk(Vec::new()));
     }
 }
 

@@ -726,15 +726,15 @@ pub(crate) async fn link_status(
         streams.next_id = subscription.checked_add(1).ok_or_else(|| {
             CommandError::new(ErrorCode::Internal, "Link status id space exhausted")
         })?;
-        let mut status = links.links()?.status(&id);
-        let last_fresh = links.links()?.last_fresh(&id);
+        let mut link = links.links()?.watch(&id);
         let channel = on_status.clone();
         let task = tauri::async_runtime::spawn(async move {
             let mut tracker = StatusTracker::new();
             loop {
-                let current = status.borrow_and_update().clone();
-                let view = tracker.update(&current, &last_fresh.get());
-                if on_status.send(view).is_err() || status.changed().await.is_err() {
+                // The status and the fresh state published with it.
+                let (current, fresh) = link.current();
+                let view = tracker.update(&current, &fresh);
+                if on_status.send(view).is_err() || link.changed().await.is_err() {
                     break;
                 }
             }

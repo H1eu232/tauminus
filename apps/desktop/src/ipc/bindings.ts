@@ -1153,6 +1153,12 @@ export type ErrorCode = "invalid_argument" | "not_found" |
  */
 "unsupported" | 
 /**
+ *  The host has no runtime to run the session: tmux is not installed,
+ *  or not on the login shell's PATH. Installing it is the fix, not
+ *  another platform.
+ */
+"runtime_missing" | 
+/**
  *  The state of the session forbids it, such as a transfer that is
  *  still running.
  */

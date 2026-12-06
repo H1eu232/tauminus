@@ -20,7 +20,7 @@ interface TerminalViewProps {
   /** Shows the review of the pane's saved host, then retries. */
   onReview?: (retry: () => void, host: string | undefined) => void;
   /** Opens where the host's runtime is updated, for a core too old to use. */
-  onUpdateRuntime?: (host: string | undefined) => void;
+  onFixRuntime?: (host: string | undefined) => void;
   /** The folder of the pane's own project, for the prod guard and paste questions. */
   project?: string | undefined;
   /** The tab's shown name, for paste target confirmation. */
@@ -36,7 +36,7 @@ export function TerminalView({
   className,
   onUnlockVault,
   onReview,
-  onUpdateRuntime,
+  onFixRuntime,
   project,
   tab,
 }: TerminalViewProps) {
@@ -108,12 +108,10 @@ export function TerminalView({
             onRetry={() => controller.retry()}
             {...(controller.rescan ? { onRescan: controller.rescan } : {})}
             {...(onUnlockVault ? { onUnlockVault } : {})}
-            {...(onUpdateRuntime
+            {...(onFixRuntime
               ? {
-                  onUpdateRuntime: () =>
-                    onUpdateRuntime(
-                      "hostId" in controller.spec ? controller.spec.hostId : undefined,
-                    ),
+                  onFixRuntime: () =>
+                    onFixRuntime("hostId" in controller.spec ? controller.spec.hostId : undefined),
                 }
               : {})}
             {...(onReview

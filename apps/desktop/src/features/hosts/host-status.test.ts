@@ -171,7 +171,10 @@ describe("host status", () => {
     expect(errorClassOf("secret_unavailable")).toBe("authentication");
     expect(errorClassOf("vault_locked")).toBe("authentication");
     expect(errorClassOf("not_allowed")).toBe("missingPermission");
-    expect(errorClassOf("unsupported")).toBe("unsupportedPlatform");
+    expect(errorClassOf("unsupported_platform")).toBe("unsupportedPlatform");
+    // Something this host cannot do here, or a missing runtime, is no platform.
+    expect(errorClassOf("unsupported")).toBeUndefined();
+    expect(errorClassOf("runtime_missing")).toBeUndefined();
     expect(errorClassOf("cancelled")).toBeUndefined();
     expect(errorClassOf(undefined)).toBeUndefined();
   });

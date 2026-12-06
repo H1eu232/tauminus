@@ -55,6 +55,11 @@ impl fmt::Debug for TerminalInput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalEvent {
     Output(Vec<u8>),
+    /// The screen the session starts from is complete in the output before
+    /// this; what follows is new output. A stream that draws a screen when it
+    /// attaches (a tmux pane) sends it once, right after that screen, so the
+    /// view can tell its first screen from what a program prints next.
+    Drawn,
     /// The remote side reported that the program ended. `code` is `None` when the platform
     /// reports no exit status, for example after a signal. A stream that carries a remote
     /// exit report (an SSH channel) sends this only for a report the server made.
@@ -154,6 +159,9 @@ pub trait OutputSink: Send + Sync + 'static {
     fn send_lost(&self) {
         self.send_exit(None);
     }
+    /// The session's first screen is complete in the output sent before
+    /// this. A view that does not tell screens apart ignores it.
+    fn send_drawn(&self) {}
 }
 
 /// A future the adapter returns from an object-safe trait. SSH connects and
@@ -598,6 +606,7 @@ impl ExecChannelStream {
                     TerminalEvent::Exited { code } => ExecEvent::Exited { code },
                     TerminalEvent::Closed => break,
                     TerminalEvent::Lost => ExecEvent::Lost,
+                    TerminalEvent::Drawn => continue,
                 };
                 ended |= matches!(event, ExecEvent::Exited { .. } | ExecEvent::Lost);
                 let _ = tx.send(event).await;

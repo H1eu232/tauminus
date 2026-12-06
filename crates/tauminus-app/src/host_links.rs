@@ -312,23 +312,39 @@ pub struct Fresh {
     pub snapshot: Option<Arc<HostSnapshot>>,
 }
 
-/// The last fresh state, kept with the shared link so every view, however
-/// late it subscribes, reads the same snapshot and time (spec 2.4-R1, 4.6-R6).
-#[derive(Debug, Clone)]
-pub struct LastFresh(Arc<Mutex<Fresh>>);
+/// A view's subscription to a link: its status together with the last fresh
+/// state, kept with the shared link so every view, however late it
+/// subscribes, reads the same snapshot and time (spec 2.4-R1, 4.6-R6).
+///
+/// The link publishes a status and its fresh record in one step, under the
+/// record's lock, and [`LinkWatch::current`] reads both under it: a status
+/// is never read with the time of a newer or an older state.
+#[derive(Debug)]
+pub struct LinkWatch {
+    status: watch::Receiver<LinkStatus>,
+    fresh: Arc<Mutex<Fresh>>,
+}
 
-impl LastFresh {
-    /// O(1) and a reference count.
-    pub fn get(&self) -> Fresh {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+impl LinkWatch {
+    /// The status and the fresh record published with it, marked seen. O(1)
+    /// and a reference count.
+    pub fn current(&mut self) -> (LinkStatus, Fresh) {
+        let fresh = self.fresh.lock().unwrap_or_else(PoisonError::into_inner);
+        let status = self.status.borrow_and_update().clone();
+        (status, fresh.clone())
+    }
+
+    /// Waits for a status not yet seen.
+    ///
+    /// # Errors
+    /// When the link is gone.
+    pub async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+        self.status.changed().await
     }
 }
 
-/// The worker's status, which records the last fresh state before each
-/// change so a reader never sees a status newer than that record.
+/// The worker's status, which it publishes with the last fresh state in one
+/// step, so a reader never pairs a status with another state's record.
 struct StatusOut {
     status: watch::Sender<LinkStatus>,
     fresh: Arc<Mutex<Fresh>>,
@@ -340,12 +356,16 @@ impl StatusOut {
     }
 
     fn send_replace(&self, next: LinkStatus) -> LinkStatus {
+        // The record and the status change under one lock: a
+        // [`LinkWatch::current`] sees both before or both after.
+        let mut fresh = self.fresh.lock().unwrap_or_else(PoisonError::into_inner);
         if let LinkStatus::Connected(snapshot) = &next {
-            let mut fresh = self.fresh.lock().unwrap_or_else(PoisonError::into_inner);
             fresh.snapshot = Some(Arc::clone(snapshot));
             fresh.at_ms = Some(SystemClock.unix_ms());
         }
-        self.status.send_replace(next)
+        let previous = self.status.send_replace(next);
+        drop(fresh);
+        previous
     }
 }
 
@@ -389,9 +409,13 @@ impl HostLinks {
         self.entry(host, |link| link.status.subscribe())
     }
 
-    /// When `host`'s state was last fresh; shared by every subscriber.
-    pub fn last_fresh(&self, host: &HostId) -> LastFresh {
-        self.entry(host, |link| LastFresh(Arc::clone(&link.fresh)))
+    /// `host`'s status with its last fresh state, read together; the record
+    /// is shared by every subscriber.
+    pub fn watch(&self, host: &HostId) -> LinkWatch {
+        self.entry(host, |link| LinkWatch {
+            status: link.status.subscribe(),
+            fresh: Arc::clone(&link.fresh),
+        })
     }
 
     /// Starts monitoring after an explicit open, without prompting or

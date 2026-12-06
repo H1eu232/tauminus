@@ -334,7 +334,9 @@ export function errorClassOf(code: ErrorCode | undefined): ErrorClassView | unde
       return "authentication";
     case "not_allowed":
       return "missingPermission";
-    case "unsupported":
+    // Only a platform the host cannot run on; a missing or old runtime, or an
+    // action this host cannot take, is not one.
+    case "unsupported_platform":
       return "unsupportedPlatform";
     default:
       return undefined;

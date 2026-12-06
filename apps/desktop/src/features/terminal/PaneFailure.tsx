@@ -20,8 +20,11 @@ interface PaneFailureProps {
   onReview?: (retry: () => void) => void;
   /** Reads the host's sessions again, to see what an unconfirmed request did. */
   onRescan?: () => void;
-  /** Opens where the host's runtime is updated, for a core too old to use. */
-  onUpdateRuntime?: () => void;
+  /**
+   * Opens where the host's runtime is installed or updated: for a tmux that
+   * is missing or too old to use.
+   */
+  onFixRuntime?: () => void;
 }
 
 /**
@@ -39,7 +42,7 @@ export function PaneFailure({
   onUnlockVault,
   onReview,
   onRescan,
-  onUpdateRuntime,
+  onFixRuntime,
 }: PaneFailureProps) {
   const klass = errorClass ?? errorClassOf(code);
   const danger = klass === "hostKey";
@@ -81,9 +84,14 @@ export function PaneFailure({
             Review the change
           </button>
         )}
-        {klass === "runtimeNeedsUpdate" && onUpdateRuntime && (
-          <button type="button" onClick={onUpdateRuntime} className="btn btn-primary mr-2">
+        {klass === "runtimeNeedsUpdate" && onFixRuntime && (
+          <button type="button" onClick={onFixRuntime} className="btn btn-primary mr-2">
             Update the runtime
+          </button>
+        )}
+        {code === "runtime_missing" && onFixRuntime && (
+          <button type="button" onClick={onFixRuntime} className="btn btn-primary mr-2">
+            Install tmux
           </button>
         )}
         {unconfirmed && onRescan && (
@@ -142,6 +150,10 @@ function heading(
       return `Cannot check the sessions on ${target}`;
     case "unconfirmed":
       return `Not confirmed on ${target}`;
+    case "runtime_missing":
+      return `tmux is not installed on ${target}`;
+    case "unsupported":
+      return `${target} cannot open this session here`;
     default:
       return `Could not connect to ${target}`;
   }
@@ -186,6 +198,10 @@ function advice(code: ErrorCode | undefined, klass: ErrorClassView | undefined):
       return "The tab stays here with what it showed. Nothing was attached or created; try the check again.";
     case "unconfirmed":
       return "The request was sent, and the link ended before the host answered, so it may have run. Nothing is sent again. Rescan the sessions to see what the host has.";
+    case "runtime_missing":
+      return "Sessions on this host run in tmux, which is missing or not on the login shell's PATH. Nothing was attached or created. Install tmux 3.2 or later on the host, then try again.";
+    case "unsupported":
+      return "Nothing was attached or created. The reason is below.";
     default:
       return "The server or a proxy ended the connection unexpectedly.";
   }

@@ -639,6 +639,8 @@ pub(super) async fn confirm_client(
                     ));
                 }
             }
+            // Not sent before the acknowledgement; the client's own is below.
+            Some(TerminalEvent::Drawn) => {}
             // The link dropped, which is not the person cancelling.
             Some(TerminalEvent::Lost) => {
                 return Err(TmuxError::CheckFailed(
@@ -663,6 +665,12 @@ pub(super) async fn confirm_client(
     let (forward, relayed) = mpsc::channel(64);
     tokio::spawn(async move {
         if !shown.is_empty() && forward.send(TerminalEvent::Output(shown)).await.is_err() {
+            return;
+        }
+        // tmux's own client marks no end of its redraw. The acknowledgement
+        // is written once attach-session ran, after tmux began to draw: what
+        // came before it is the closest to the first screen the stream knows.
+        if forward.send(TerminalEvent::Drawn).await.is_err() {
             return;
         }
         while let Some(event) = events.recv().await {

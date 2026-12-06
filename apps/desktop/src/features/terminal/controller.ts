@@ -198,13 +198,6 @@ function linkIsFresh(link: LinkView | undefined): boolean {
 }
 
 /**
- * How long a recovered session's output must stay quiet before its screen
- * counts as redrawn. A greeting before the redraw, or a redraw in several
- * chunks, keeps input locked until the last of it is on screen.
- */
-export const FRESH_SCREEN_SETTLE_MS = 150;
-
-/**
  * One terminal and the session behind it, independent of React.
  *
  * Views attach and detach; they never open or close the session. A pane can
@@ -282,11 +275,16 @@ export class TerminalController {
    * fresh screen, even once it is attached again (spec 4.6-R7).
    */
   #staleScreen = false;
-  /** While the screen is stale: the open after it resolved. */
-  #recoveredOpen = false;
-  /** While the screen is stale: bytes of the new session xterm has parsed. */
-  #recoveredBytes = 0;
-  #freshTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Bytes of the current session given to xterm, and those it parsed. */
+  #sessionWritten = 0;
+  #sessionParsed = 0;
+  /**
+   * Where the current session's first screen ends: the bytes written before
+   * the backend's mark that it was complete. `undefined` before the mark.
+   */
+  #drawnAt: number | undefined;
+  /** xterm has applied the current session's first screen. */
+  #screenDrawn = false;
   /** Set while a pointer event is being handled, so its keys stay here. */
   #fromPointer = false;
   /** What the shell's OSC 133 marks say. */
@@ -518,9 +516,9 @@ export class TerminalController {
       },
       (bytes) => {
         const first = this.#outputEpochs[0];
-        if (this.#staleScreen && first?.epoch === this.#openEpoch) {
-          this.#recoveredBytes += bytes;
-          this.#maybeFresh();
+        if (first?.epoch === this.#openEpoch) {
+          this.#sessionParsed += bytes;
+          this.#checkDrawn();
         }
         if (first) {
           first.bytes -= bytes;
@@ -797,21 +795,31 @@ export class TerminalController {
    */
   lockUntilFreshScreen(): void {
     this.#staleScreen = true;
-    this.#recoveredOpen = false;
-    this.#recoveredBytes = 0;
-    clearTimeout(this.#freshTimer);
     this.terminal.options.disableStdin = this.#inputLocked();
   }
 
+  /** Input waits for this pane's session to send a fresh screen. */
+  get awaitingFreshScreen(): boolean {
+    return this.#staleScreen;
+  }
+
+  /** The current session's first screen is in once xterm parsed up to its mark. */
+  #checkDrawn(): void {
+    if (this.#screenDrawn || this.#drawnAt === undefined) return;
+    if (this.#sessionParsed < this.#drawnAt) return;
+    this.#screenDrawn = true;
+    this.#maybeFresh();
+  }
+
   /**
-   * A stale screen counts as fresh once the open after it resolved, its
-   * output was parsed and stayed quiet, and the host's state is fresh.
+   * A stale screen counts as fresh once the open after it resolved, xterm
+   * applied that session's first screen up to the backend's mark, and the
+   * host's state is fresh. What the session prints after does not matter.
    */
   #maybeFresh(): void {
-    clearTimeout(this.#freshTimer);
-    if (!this.#staleScreen || !this.#recoveredOpen || this.#recoveredBytes === 0) return;
+    if (!this.#staleScreen || !this.#session || !this.#screenDrawn) return;
     if (this.#savedLinkHost && this.#hostLinks && !linkIsFresh(this.#link)) return;
-    this.#freshTimer = setTimeout(() => this.#screenFresh(), FRESH_SCREEN_SETTLE_MS);
+    this.#screenFresh();
   }
 
   #screenFresh(): void {
@@ -2013,7 +2021,6 @@ export class TerminalController {
       return;
     }
     this.#disposed = true;
-    clearTimeout(this.#freshTimer);
     this.#stopSuggestions?.();
     this.#clearGhost();
     this.#suggestCache = undefined;
@@ -2104,6 +2111,11 @@ export class TerminalController {
     // The backend counts output per session, from its first byte, which
     // may be parsed before `open` returns.
     this.#parsedBytes = 0;
+    // The new session's first screen is its own to mark.
+    this.#sessionWritten = 0;
+    this.#sessionParsed = 0;
+    this.#drawnAt = undefined;
+    this.#screenDrawn = false;
     // A pane that took the place of another waits for that one's session to
     // close first, so the two never hold the session limit at once.
     const gate = this.#openGate;
@@ -2179,7 +2191,6 @@ export class TerminalController {
         if (this.#staleScreen) {
           // Attached again: the Cached bar and the lock stay until the
           // session's own screen is in.
-          this.#recoveredOpen = true;
           if (this.#status.kind !== "cached") this.#setStatus({ kind: "running" });
           this.#maybeFresh();
         } else {
@@ -2296,6 +2307,14 @@ export class TerminalController {
     if (this.#disposed) {
       return;
     }
+    // An empty chunk is the backend's mark that the session's first screen
+    // is complete in what came before it (a tmux pane's redraw).
+    if (data.byteLength === 0) {
+      this.#drawnAt ??= this.#sessionWritten;
+      this.#checkDrawn();
+      return;
+    }
+    this.#sessionWritten += data.byteLength;
     if (this.#controlPane) {
       // A query may straddle two chunks: the end of the last goes first.
       const seen = new Uint8Array(this.#queryTail.length + data.length);

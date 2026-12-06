@@ -28,7 +28,7 @@ import { loadKeymap } from "@/features/keymap/editing.ts";
 import { ENTER_GUARD_MS } from "@/design/focus.ts";
 
 import { ACK_THRESHOLD_BYTES } from "./ack-batcher.ts";
-import { FRESH_SCREEN_SETTLE_MS, TerminalController, mostUrgent } from "./controller.ts";
+import { TerminalController, mostUrgent } from "./controller.ts";
 import { OutputScheduler } from "./output-scheduler.ts";
 import type { RecordedCommand } from "./recorder.ts";
 import { ZmodemHub, SETTLE } from "./zmodem.ts";
@@ -1975,6 +1975,16 @@ function sent(sessions: FakeSessions): string {
   return sessions.session.write.mock.calls.map(([data]) => data).join("");
 }
 
+function bytesOf(value: string): Uint8Array {
+  return new TextEncoder().encode(value);
+}
+/** The backend's mark that the session's first screen is complete. */
+const DRAWN = new Uint8Array(0);
+/** A few turns of the event loop and a frame, for output to be parsed. */
+function parsed(): Promise<unknown> {
+  return new Promise((resolve) => setTimeout(resolve, 100));
+}
+
 describe("a cached runtime pane on a host link", () => {
   const VERIFIED: SessionSpec = {
     kind: "runtime",
@@ -2001,7 +2011,7 @@ describe("a cached runtime pane on a host link", () => {
     return { links, sessions, controller, view };
   }
 
-  it("keeps the Cached bar and the lock through a greeting and the redraw, then takes keys", async () => {
+  it("keeps the Cached bar and the lock through a greeting, and opens on the first screen's mark", async () => {
     const { links, sessions, controller, view } = await cachedPane();
     await userEvent.keyboard("a");
 
@@ -2011,16 +2021,18 @@ describe("a cached runtime pane on a host link", () => {
     expect(sessions.opened).toHaveLength(2);
     expect(sessions.opened[1]?.spec).toEqual(VERIFIED);
     sessions.resolveOpen();
-    sessions.events.onOutput(new TextEncoder().encode("Welcome to db\r\n"));
+    // A greeting, then quiet: no screen is marked, so nothing opens, even
+    // once the host's state is fresh.
+    sessions.events.onOutput(bytesOf("Welcome to db\r\n"));
+    links.publish(FRESH);
+    await parsed();
     await userEvent.keyboard("b");
-    await new Promise((resolve) => setTimeout(resolve, FRESH_SCREEN_SETTLE_MS * 2));
-    // Attached, a greeting on screen, but the host's state is not fresh.
     expect(controller.status.kind).toBe("cached");
     await expect.element(view.getByTestId("cached-terminal")).toBeVisible();
 
-    // Fresh host state, then the redraw: keys open once it is on screen.
-    links.publish(FRESH);
-    sessions.events.onOutput(new TextEncoder().encode("\u001b[H\u001b[2J$ "));
+    // The redraw and its mark: keys open once xterm applied it.
+    sessions.events.onOutput(bytesOf("\u001b[H\u001b[2J$ "));
+    sessions.events.onOutput(DRAWN);
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
     expect(controller.terminal.options.disableStdin).toBe(false);
     await expect.element(view.getByTestId("cached-terminal")).not.toBeInTheDocument();
@@ -2028,13 +2040,36 @@ describe("a cached runtime pane on a host link", () => {
     await expect.poll(() => sent(sessions)).toBe("c");
   });
 
-  it("takes keys only after the attach resolves, when the redraw came first", async () => {
+  it("opens on the mark however busy the output after it, and never before the host is fresh", async () => {
+    const { links, sessions, controller } = await cachedPane();
+    links.publish(linkStatus({ kind: "connected" }, { kind: "unchecked" }, { kind: "neverRead" }));
+    sessions.resolveOpen();
+    sessions.events.onOutput(bytesOf("\u001b[H\u001b[2J$ top"));
+    sessions.events.onOutput(DRAWN);
+    // A program that prints all the time, as top does.
+    const busy = setInterval(() => sessions.events.onOutput(bytesOf("\u001b[Hload 0.42")), 10);
+    try {
+      await parsed();
+      // The screen is in, the host's state is not read: still locked.
+      expect(controller.status.kind).toBe("cached");
+      links.publish(FRESH);
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      expect(controller.terminal.options.disableStdin).toBe(false);
+      await userEvent.keyboard("{Control>}c{/Control}");
+      await expect.poll(() => sent(sessions)).toBe("\u0003");
+    } finally {
+      clearInterval(busy);
+    }
+  });
+
+  it("takes keys only after the attach resolves, when the screen came first", async () => {
     const { links, sessions, controller } = await cachedPane();
     links.publish(FRESH);
     expect(sessions.opened).toHaveLength(2);
-    // The redraw arrives before the attach returns.
-    sessions.events.onOutput(new TextEncoder().encode("\u001b[H\u001b[2J$ "));
-    await new Promise((resolve) => setTimeout(resolve, FRESH_SCREEN_SETTLE_MS * 2));
+    // The redraw and its mark arrive before the attach returns.
+    sessions.events.onOutput(bytesOf("\u001b[H\u001b[2J$ "));
+    sessions.events.onOutput(DRAWN);
+    await parsed();
     await userEvent.keyboard("x");
     expect(controller.status.kind).toBe("cached");
 
@@ -2045,20 +2080,24 @@ describe("a cached runtime pane on a host link", () => {
     await expect.poll(() => sent(sessions)).toBe("y");
   });
 
-  it("keeps a pane that took a cached one's place locked until its fresh screen", async () => {
+  it("keeps a pane that took a cached one's place locked until its first screen's mark", async () => {
     const links = linked();
     const { sessions, controller } = setup({ spec: VERIFIED, hostLinks: links.hostLinks });
     controller.lockUntilFreshScreen();
+    expect(controller.awaitingFreshScreen).toBe(true);
     const view = await mount(controller);
     sessions.resolveOpen();
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
     await view.getByTestId("terminal-host").click();
+    links.publish(FRESH);
+    sessions.events.onOutput(bytesOf("$ "));
+    await parsed();
     await userEvent.keyboard("k");
     expect(controller.terminal.options.disableStdin).toBe(true);
 
-    links.publish(FRESH);
-    sessions.events.onOutput(new TextEncoder().encode("$ "));
+    sessions.events.onOutput(DRAWN);
     await vi.waitFor(() => expect(controller.terminal.options.disableStdin).toBe(false));
+    expect(controller.awaitingFreshScreen).toBe(false);
     await userEvent.keyboard("m");
     await expect.poll(() => sent(sessions)).toBe("m");
   });

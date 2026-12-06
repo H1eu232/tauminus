@@ -111,6 +111,13 @@ interface Record {
   /** The pane that is attaching the key again after its link returned. */
   reattaching?: PaneId | undefined;
   /**
+   * The session is coming back after its link returned: every pane made for
+   * it stays locked until its own session sent a fresh screen, as the cached
+   * pane it stands in for was (spec 4.6-R7). Cleared once no pane it shows
+   * waits for one.
+   */
+  recovering?: boolean;
+  /**
    * Not every window could be shown as a pane (no slot was free): the tab
    * keeps one pane under a bar until capacity frees and all of them fit.
    */
@@ -509,7 +516,29 @@ export class RuntimeTabs {
     const fresh = this.#host.workspace.replacePane(pane, this.#specFor(record, view), (t) =>
       settled(t),
     );
-    if (fresh) this.#swap(record, window, pane, fresh);
+    if (fresh) {
+      this.#made(record, fresh);
+      this.#swap(record, window, pane, fresh);
+    }
+  }
+
+  /**
+   * A pane was made for `record`'s windows: while the session recovers from
+   * a lost link it is locked as the pane it took over from, so no key reaches
+   * the session before xterm shows its screen. O(1).
+   */
+  #made(record: Record, pane: PaneId): void {
+    if (record.recovering === true) this.#host.workspace.terminal(pane)?.lockUntilFreshScreen();
+  }
+
+  /** The session recovered once no pane it shows waits for a fresh screen. O(w). */
+  #settleRecovery(record: Record): void {
+    if (record.recovering !== true) return;
+    const { workspace } = this.#host;
+    const panes = [record.primary, ...record.shown.values()];
+    if (panes.every((pane) => workspace.terminal(pane)?.awaitingFreshScreen !== true)) {
+      record.recovering = false;
+    }
   }
 
   #swap(record: Record, window: number, from: PaneId, to: PaneId): void {
@@ -527,6 +556,7 @@ export class RuntimeTabs {
     const { workspace } = this.#host;
     const outer = this.#reconciling;
     this.#reconciling = true;
+    this.#settleRecovery(record);
     // One function of the windows now and the room now: the layout is worked
     // out afresh at every change of either, and only a window that finds no
     // slot degrades it to one pane under a bar.
@@ -561,12 +591,14 @@ export class RuntimeTabs {
           this.#specFor(record, view),
         );
         if (opened.ok && opened.pane) {
+          this.#made(record, opened.pane);
           record.shown.set(window, opened.pane);
           last = opened.pane;
           flip += 1;
         } else if (gone !== undefined && !goneUsed && workspace.terminal(gone)) {
           const fresh = workspace.replacePane(gone, this.#specFor(record, view));
           if (fresh !== undefined) {
+            this.#made(record, fresh);
             goneUsed = true;
             record.shown.set(window, fresh);
             if (record.primary === gone) record.primary = fresh;
@@ -654,8 +686,10 @@ export class RuntimeTabs {
     }
     if (fresh === undefined) return;
     // The pane it replaces was cached and locked: so is this one, until its
-    // own session has sent a fresh screen. Keys typed before are never sent.
-    workspace.terminal(fresh)?.lockUntilFreshScreen();
+    // own session has sent a fresh screen, and so is every pane the tab makes
+    // for the session's windows meanwhile. Keys typed before are never sent.
+    record.recovering = true;
+    this.#made(record, fresh);
     record.reattaching = fresh;
     if (record.primary === paneId) record.primary = fresh;
   }
@@ -909,6 +943,7 @@ export class RuntimeTabs {
       settled(t),
     );
     if (fresh) {
+      this.#made(record, fresh);
       this.#swap(record, window, pane, fresh);
     } else {
       record.active = was;

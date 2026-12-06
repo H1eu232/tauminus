@@ -625,23 +625,50 @@ async fn heartbeat_probes_after_five_seconds_and_loses_a_silent_link_ten_seconds
 #[tokio::test(start_paused = true)]
 async fn the_link_keeps_its_last_fresh_state_for_late_subscribers() {
     let mut rig = Rig::new(Snapshot::Fresh);
-    let last = rig.links.last_fresh(&rig.host);
-    assert!(last.get().at_ms.is_none());
-    assert!(last.get().snapshot.is_none());
+    let mut last = rig.links.watch(&rig.host);
+    assert!(last.current().1.at_ms.is_none());
+    assert!(last.current().1.snapshot.is_none());
     let connection = rig.online().await;
-    let read_at = last.get().at_ms;
+    let read_at = last.current().1.at_ms;
     assert!(read_at.is_some());
-    // Some time after the read, the link is lost.
-    std::thread::sleep(Duration::from_millis(5));
+    // Some time after the read, by the wall clock the record keeps, the
+    // link is lost.
+    while SystemClock.unix_ms() <= read_at.unwrap() {
+        tokio::task::yield_now().await;
+    }
     connection.disconnect();
     rig.wait_for(|status| matches!(status, LinkStatus::Reconnecting { .. }))
         .await;
     // Down, the link still has the state it read and the time it read it,
     // not the time of the loss; a handle taken now reads the same.
-    let late = rig.links.last_fresh(&rig.host).get();
+    let late = rig.links.watch(&rig.host).current().1;
     assert!(late.snapshot.is_some());
     assert_eq!(late.at_ms, read_at);
-    assert_eq!(late.at_ms, last.get().at_ms);
+    assert_eq!(late.at_ms, last.current().1.at_ms);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connected_status_is_read_with_the_time_of_its_own_snapshot() {
+    let mut rig = Rig::new(Snapshot::Fresh);
+    let mut view = rig.links.watch(&rig.host);
+    let mut read = Vec::new();
+    // Two reads of the host, one per connection: each connected status is
+    // read with the record of that very snapshot.
+    for _ in 0..2 {
+        let connection = rig.online().await;
+        let (status, fresh) = view.current();
+        let LinkStatus::Connected(snapshot) = &status else {
+            panic!("connected: {status:?}");
+        };
+        let recorded = fresh.snapshot.expect("a connected status has its record");
+        assert!(Arc::ptr_eq(snapshot, &recorded));
+        assert!(fresh.at_ms.is_some());
+        read.push(recorded);
+        connection.disconnect();
+        rig.wait_for(|status| matches!(status, LinkStatus::Reconnecting { .. }))
+            .await;
+    }
+    assert!(!Arc::ptr_eq(&read[0], &read[1]));
 }
 
 #[tokio::test(start_paused = true)]

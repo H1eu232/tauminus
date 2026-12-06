@@ -132,11 +132,18 @@ class FakeShell implements TerminalSession {
     return this.#marked ? `\u001b]133;A\u0007${PROMPT}\u001b]133;B\u0007` : PROMPT;
   }
 
-  constructor(id: number, size: GridSize, events: SessionEvents, banner = "") {
+  /**
+   * `drawn`: as the backend's tmux panes, an empty chunk marks that the first
+   * screen (the banner and the prompt) is complete.
+   */
+  constructor(id: number, size: GridSize, events: SessionEvents, banner = "", drawn = false) {
     this.id = id;
     this.#size = size;
     this.#events = events;
-    queueMicrotask(() => this.#print(banner + this.#prompt));
+    queueMicrotask(() => {
+      this.#print(banner + this.#prompt);
+      if (drawn && !this.#ended) events.onOutput(new Uint8Array(0));
+    });
   }
 
   async write(data: string): Promise<void> {
@@ -451,7 +458,7 @@ export const fakeSessions: SessionClient = {
         const id = nextId;
         nextId += 1;
         fakeOutputTaps.set(id, record);
-        return new FakeShell(id, size, events, banner);
+        return new FakeShell(id, size, events, banner, true);
       });
     }
     const banner =

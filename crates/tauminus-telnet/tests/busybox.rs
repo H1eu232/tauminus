@@ -112,6 +112,7 @@ async fn wait_for(stream: &mut TerminalStream, seen: &mut String, needle: &str) 
                 Some(TerminalEvent::Output(chunk)) => {
                     seen.push_str(&String::from_utf8_lossy(&chunk));
                 }
+                Some(TerminalEvent::Drawn) => {}
                 Some(
                     TerminalEvent::Exited { .. } | TerminalEvent::Closed | TerminalEvent::Lost,
                 )
@@ -162,7 +163,7 @@ async fn a_shell_over_telnet_sees_the_window_size_echoes_and_ends() {
                 Some(TerminalEvent::Exited { code }) => return code,
                 Some(TerminalEvent::Closed) => return None,
                 Some(TerminalEvent::Lost) => panic!("the shell ended; nothing was lost"),
-                Some(TerminalEvent::Output(_)) => {}
+                Some(TerminalEvent::Output(_) | TerminalEvent::Drawn) => {}
                 None => panic!("stream closed without an exit"),
             }
         }
@@ -240,7 +241,7 @@ async fn a_server_that_never_reads_cannot_keep_a_session_open() {
                     TerminalEvent::Exited { .. } | TerminalEvent::Closed | TerminalEvent::Lost,
                 )
                 | None => return,
-                Some(TerminalEvent::Output(_)) => {}
+                Some(TerminalEvent::Output(_) | TerminalEvent::Drawn) => {}
             }
         }
     })

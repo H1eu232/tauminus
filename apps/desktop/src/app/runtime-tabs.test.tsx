@@ -1046,6 +1046,38 @@ describe("a session whose SSH link was lost", () => {
     await waitFor(() => expect(screen(shown)).toContain("window 3"));
   });
 
+  it("keeps the pane made for the window the bar showed locked until its own fresh screen", async () => {
+    const link = links();
+    const { app, host } = await setup({ hostLinks: link.client });
+    app.attachRuntimeSession(host.id, keyOf(host.id, "$2"), witness("$2"));
+    await waitFor(() => expect(app.runtimeTabs.getBars().size).toBe(1));
+    const tabId = app.workspace.activeTab!.id;
+    const bar = () => app.runtimeTabs.getBars().get(tabId);
+    const focused = () => app.workspace.terminal(app.workspace.activeTab!.focused)!;
+    await waitFor(() => expect(focused().getStatus().kind).toBe("running"));
+    await app.runtimeTabs.switchWindow(tabId, 3);
+    await waitFor(() => expect(bar()?.active).toBe(3));
+    await waitFor(() => expect(focused().getStatus().kind).toBe("running"));
+    const before = attaches().length;
+    fakeRuntimeControls.loseLink(host.id);
+    link.publish(down);
+    await waitFor(() => expect(focused().getStatus().kind).toBe("cached"));
+    // The link is up, the host's state not read yet: the session attaches
+    // again, and the pane made for window 3 in place of the one that opened
+    // the client is locked, as the cached pane was.
+    link.publish(stateUnavailableLink("state is not read yet"));
+    await waitFor(() => expect(attaches()).toHaveLength(before + 1));
+    await waitFor(() => expect(screen(focused())).toContain("window 3"));
+    await settle();
+    expect(bar()?.active).toBe(3);
+    expect(focused().awaitingFreshScreen).toBe(true);
+    expect(focused().terminal.options.disableStdin).toBe(true);
+    // Its screen is in, and the host's state is fresh: keys go to it.
+    link.publish(up);
+    await waitFor(() => expect(focused().awaitingFreshScreen).toBe(false));
+    expect(focused().terminal.options.disableStdin).toBe(false);
+  });
+
   // The link channel and the terminal loss are two streams: either may speak
   // first, and each may repeat.
   const orderings: [string, (link: ReturnType<typeof links>, lose: () => void) => void][] = [

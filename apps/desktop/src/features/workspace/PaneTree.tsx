@@ -46,7 +46,7 @@ interface PaneTreeProps {
   onUnlockVault?: ((retry: () => void) => void) | undefined;
   onReview?: ((retry: () => void, host: string | undefined) => void) | undefined;
   /** Opens where the host's runtime is updated, for a core too old to use. */
-  onUpdateRuntime?: ((host: string | undefined) => void) | undefined;
+  onFixRuntime?: ((host: string | undefined) => void) | undefined;
   /** Shows every pane again; offered while a maximised tab hides one that needs the user. */
   onRestore?: (() => void) | undefined;
   /** The room the panes have, in px, each time it changes. */
@@ -73,7 +73,7 @@ export function PaneTree({
   maximized = false,
   onUnlockVault,
   onReview,
-  onUpdateRuntime,
+  onFixRuntime,
   onRestore,
   onSpace,
   projectOf,
@@ -108,7 +108,7 @@ export function PaneTree({
         broadcast={broadcast}
         onUnlockVault={onUnlockVault}
         onReview={onReview}
-        onUpdateRuntime={onUpdateRuntime}
+        onFixRuntime={onFixRuntime}
         projectOf={projectOf}
       />
       {filling !== undefined && (
@@ -209,7 +209,7 @@ function Node({
   broadcast,
   onUnlockVault,
   onReview,
-  onUpdateRuntime,
+  onFixRuntime,
   projectOf,
 }: NodeProps) {
   if (node.kind === "pane") {
@@ -224,7 +224,7 @@ function Node({
         broadcast={broadcast}
         onUnlockVault={onUnlockVault}
         onReview={onReview}
-        onUpdateRuntime={onUpdateRuntime}
+        onFixRuntime={onFixRuntime}
         projectOf={projectOf}
       />
     );
@@ -248,7 +248,7 @@ function Node({
       broadcast={broadcast}
       onUnlockVault={onUnlockVault}
       onReview={onReview}
-      onUpdateRuntime={onUpdateRuntime}
+      onFixRuntime={onFixRuntime}
       projectOf={projectOf}
       hidden={hidden}
       onLayoutChanged={onLayoutChanged}
@@ -272,7 +272,7 @@ function SplitGroup({
   broadcast,
   onUnlockVault,
   onReview,
-  onUpdateRuntime,
+  onFixRuntime,
   projectOf,
   hidden,
   onLayoutChanged,
@@ -323,7 +323,7 @@ function SplitGroup({
               broadcast={broadcast}
               onUnlockVault={onUnlockVault}
               onReview={onReview}
-              onUpdateRuntime={onUpdateRuntime}
+              onFixRuntime={onFixRuntime}
               projectOf={projectOf}
             />
           </Panel>
@@ -406,7 +406,7 @@ function TerminalPane({
   broadcast,
   onUnlockVault,
   onReview,
-  onUpdateRuntime,
+  onFixRuntime,
   projectOf,
 }: {
   workspace: Workspace<TerminalController, SessionSpec>;
@@ -419,7 +419,7 @@ function TerminalPane({
   broadcast: Broadcast | undefined;
   onUnlockVault: ((retry: () => void) => void) | undefined;
   onReview: ((retry: () => void, host: string | undefined) => void) | undefined;
-  onUpdateRuntime: ((host: string | undefined) => void) | undefined;
+  onFixRuntime: ((host: string | undefined) => void) | undefined;
   projectOf: ((paneId: PaneId) => string | undefined) | undefined;
 }) {
   const controller = workspace.terminal(paneId);
@@ -482,7 +482,7 @@ function TerminalPane({
         className="min-h-0 flex-1"
         {...(onUnlockVault ? { onUnlockVault } : {})}
         {...(onReview ? { onReview } : {})}
-        {...(onUpdateRuntime ? { onUpdateRuntime } : {})}
+        {...(onFixRuntime ? { onFixRuntime } : {})}
         project={projectOf?.(paneId)}
         tab={tabName ?? (title || controller.defaultTitle || "Terminal")}
       />

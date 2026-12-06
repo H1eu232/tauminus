@@ -833,6 +833,14 @@ impl<S: OutputSink> Pump<S> {
                     self.sink.send_lost();
                     Step::Stop
                 }
+                // In order with the output: the screen before it goes first.
+                Some(TerminalEvent::Drawn) => {
+                    let step = self.flush();
+                    if !matches!(step, Step::Stop) {
+                        self.sink.send_drawn();
+                    }
+                    step
+                }
                 // No exit report (a close, or the stream is gone): the pane shows the session
                 // as closed, as it did for an exit without a status.
                 Some(TerminalEvent::Closed) | None => {
