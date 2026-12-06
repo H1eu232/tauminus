@@ -658,44 +658,48 @@ pub(crate) async fn runtime_create<R: tauri::Runtime>(
     let monitor = crate::host_links::start_after_open(&hosts, &links, &host).await;
     let created = std::sync::Mutex::new(None);
     let progress = tauminus_app::CreateProgress::default();
-    let attached = opening
-        .run(
-            async {
-                check_saved_host(&hosts, &host).await?;
-                let dial = connections
-                    .reserve_dial(&host)
-                    .await
-                    .map_err(SshOpenError::from)?;
-                let login = login(&hosts, &vault, &gate, &id).await?;
-                let access = ssh_hosts(&app)?;
-                let sink = ChannelSink {
-                    output: on_output,
-                    exit: on_exit,
-                };
-                tmux.create(
-                    dial,
-                    &login,
-                    &name,
-                    folder.as_deref(),
-                    &token,
-                    size,
-                    prompter(&broker, on_prompt),
-                    ChannelTopology(on_topology),
-                    sink,
-                    &access,
-                    &progress,
-                )
+    // Boxed: the attach's future is too large to keep on the stack.
+    let attached = Box::pin(opening.run(
+        async {
+            check_saved_host(&hosts, &host).await?;
+            let dial = connections
+                .reserve_dial(&host)
                 .await
-                .map_err(|error| {
-                    if let Some(view) = created_of(&error) {
-                        *created.lock().unwrap_or_else(PoisonError::into_inner) = Some(view);
-                    }
-                    CommandError::from(error)
-                })
-            },
-            |attached| close_attached(&tmux, &sessions, attached),
-        )
-        .await;
+                .map_err(SshOpenError::from)?;
+            let mut login = login(&hosts, &vault, &gate, &id).await?;
+            login.target.session.shell = app
+                .state::<crate::preflight::PreflightState>()
+                .saved_shell(&login)
+                .await;
+            let access = ssh_hosts(&app)?;
+            let sink = ChannelSink {
+                output: on_output,
+                exit: on_exit,
+            };
+            tmux.create(
+                dial,
+                &login,
+                &name,
+                folder.as_deref(),
+                &token,
+                size,
+                prompter(&broker, on_prompt),
+                ChannelTopology(on_topology),
+                sink,
+                &access,
+                &progress,
+            )
+            .await
+            .map_err(|error| {
+                if let Some(view) = created_of(&error) {
+                    *created.lock().unwrap_or_else(PoisonError::into_inner) = Some(view);
+                }
+                CommandError::from(error)
+            })
+        },
+        |attached| close_attached(&tmux, &sessions, attached),
+    ))
+    .await;
     if let Some(monitor) = monitor {
         let _ = monitor.await;
     }

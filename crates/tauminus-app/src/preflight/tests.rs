@@ -754,6 +754,53 @@ async fn checked_under(preflight: &Preflight, binding: &str, at: i64) -> HostInv
 }
 
 #[tokio::test]
+async fn saved_host_checks_the_live_server_separately_from_the_installed_tmux_client() {
+    let cases = [
+        (
+            "3.1c\n",
+            0,
+            true,
+            Some(tauminus_domain::preflight::TMUX_SERVER_TOO_OLD),
+        ),
+        (
+            "unreadable\n",
+            0,
+            false,
+            Some(tauminus_domain::preflight::TMUX_SERVER_UNVERIFIED),
+        ),
+        (
+            "no server running on /tmp/tmux-1000/default\n",
+            1,
+            false,
+            None,
+        ),
+        ("3.4\n", 0, false, None),
+    ];
+    let mut responses = Vec::new();
+    for (server, code, _, _) in cases {
+        let mut scan = round("found\tfish\t/bin/fish\t4\tunknown\tyes\n");
+        scan[7] = output("found\ttmux\t/usr/bin/tmux\ttmux 3.2\tunknown\tno\n");
+        responses.extend(scan);
+        let mut reply = output(server).unwrap();
+        reply.code = Some(code);
+        responses.push(Ok(reply));
+    }
+    let (preflight, exec, bind) = setup_bound(responses);
+    bind.set("endpoint");
+    for (at, (_, _, needs_update, note)) in cases.into_iter().enumerate() {
+        let inventory = checked_under(&preflight, "endpoint", i64::try_from(at).unwrap()).await;
+        let runtimes = inventory.probe("runtimes").unwrap();
+        assert_eq!(runtimes.data[0].version.as_deref(), Some("3.2"));
+        assert_eq!(runtimes.reason.as_deref(), note);
+        assert_eq!(inventory.tmux_control().needs_update, needs_update);
+        assert_eq!(
+            exec.requests.lock().unwrap().last().unwrap().argv,
+            crate::host_access::server_version_request().argv
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_repointed_host_returns_no_facts_from_its_previous_endpoint() {
     let mut responses = round("found\tfish\t/bin/fish\t4\tunknown\tyes\n");
     responses.extend(round("found\tzsh\t/bin/zsh\t5\tunknown\tyes\n"));

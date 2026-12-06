@@ -375,7 +375,13 @@ export async function hostLinksClient(): Promise<HostLinkClient> {
 /** The hosts client for this build; the `e2e` build keeps hosts in memory. */
 export async function hostsClient(): Promise<HostsClient> {
   if (import.meta.env.MODE === "e2e") {
-    return (await import("./fake-hosts.ts")).fakeHosts(globalThis.sessionStorage);
+    const [{ fakeHosts }, { setFakeProjectHosts }] = await Promise.all([
+      import("./fake-hosts.ts"),
+      import("./fake-seed.ts"),
+    ]);
+    const client = fakeHosts(globalThis.sessionStorage);
+    setFakeProjectHosts(() => client.ids());
+    return client;
   }
   return (await import("./hosts.ts")).tauriHosts;
 }

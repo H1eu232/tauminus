@@ -3099,6 +3099,77 @@ async fn create_makes_a_detached_session_and_attaches_it_without_dash_a() {
 }
 
 #[tokio::test]
+async fn create_launches_the_selected_shell_with_its_arguments() {
+    let mut rig = rig(Server::new("3.4"));
+    rig.login.target.session.shell = Some(("/bin/zsh".into(), vec!["-l".into()]));
+    rig.create("work", None).await.unwrap();
+    let seen = rig.host.seen();
+    let command = seen
+        .iter()
+        .map(Seen::args)
+        .find(|args| args.first().is_some_and(|a| a == "new-session"))
+        .unwrap();
+    assert!(
+        command.ends_with(&[
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "exec '/bin/zsh' '-l'".to_owned()
+        ]),
+        "{command:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_real_tmux_pane_executes_the_chosen_program_and_arguments() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let shell = dir.path().join("chosen shell's path");
+    let output = dir.path().join("observed");
+    std::fs::write(&shell, "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$2\" > \"$1\"\n").unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let argument = "one literal argument ; $HOME";
+    let mut rig = rig(Server::new("3.4"));
+    rig.login.target.session.shell = Some((
+        shell.to_str().unwrap().into(),
+        vec![output.to_str().unwrap().into(), argument.into()],
+    ));
+    rig.create("work", None).await.unwrap();
+    let seen = rig.host.seen();
+    let command = seen
+        .iter()
+        .map(Seen::args)
+        .find(|args| args.first().is_some_and(|a| a == "new-session"))
+        .unwrap();
+    let result = tokio::process::Command::new("tmux")
+        .args(["-f", "/dev/null", "-S"])
+        .arg(dir.path().join("socket"))
+        .args(command)
+        .env_remove("TMUX")
+        .env("SHELL", "/bin/sh")
+        .output()
+        .await;
+    let launched = match result {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        other => other.unwrap(),
+    };
+    assert!(
+        launched.status.success(),
+        "{}",
+        String::from_utf8_lossy(&launched.stderr)
+    );
+    let expected = format!("{}\n{argument}\n", shell.display());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while std::fs::read_to_string(&output).as_deref().ok() != Some(&expected) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn a_folder_is_escaped_so_tmux_never_runs_a_command_found_in_its_name() {
     // tmux expands `-c` as a format, and `#(...)` runs a command. A directory
     // name on a shared host is the host's to choose, so each `#` is doubled.

@@ -420,6 +420,7 @@ impl SshHosts {
         folder: Option<&str>,
         token: &str,
         launch: Option<&Launch<'_>>,
+        shell: Option<&(String, Vec<String>)>,
         sent: &Arc<AtomicBool>,
         admission: Option<&AdmissionFence>,
     ) -> Result<(TmuxSessionIdentity, Option<LaunchPane>), TmuxError> {
@@ -447,7 +448,26 @@ impl SshHosts {
             None if version.code == Some(127) => return Err(TmuxError::NotInstalled),
             None => return Err(unreadable()),
         }
-        let args = new_session_args(name, token, folder, launch);
+        let mut args = new_session_args(name, token, folder, launch);
+        let pane_command = shell.map(|(path, args)| {
+            std::iter::once(path)
+                .chain(args)
+                .fold(String::from("exec"), |mut command, word| {
+                    command.push(' ');
+                    command.push_str(&super::sh_quote(word));
+                    command
+                })
+        });
+        if let Some(command) = &pane_command {
+            // Multiple arguments make tmux exec directly. The fixed POSIX shell
+            // reads the quoted command regardless of the server's default shell.
+            args.extend([
+                "--".to_owned(),
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                command.to_owned(),
+            ]);
+        }
         let command =
             created_tmux_command(args.iter().map(String::as_str)).map_err(|e| exec_failure(&e))?;
         let output = self
@@ -807,6 +827,7 @@ impl SshHosts {
                 start.folder.as_deref(),
                 start.session.as_str(),
                 Some(&launch),
+                None,
                 sent,
                 Some(fence),
             )

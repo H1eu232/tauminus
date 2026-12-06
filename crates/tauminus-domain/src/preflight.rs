@@ -43,6 +43,10 @@ pub enum CheckStatus {
     Failed,
 }
 
+pub const TMUX_SERVER_TOO_OLD: &str = "the running tmux server requires version 3.2 or later";
+pub const TMUX_SERVER_UNVERIFIED: &str =
+    "Could not verify the running tmux server. Retry preflight or continue without persistence.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignIn {
     Unknown,
@@ -164,18 +168,18 @@ impl HostInventory {
         if version < crate::TmuxVersion::MIN {
             return Self::capability(true, false, "tmux control mode requires tmux 3.2 or later");
         }
-        if self
-            .tmux_package
-            .as_ref()
-            .and_then(|p| p.server_version.as_deref())
-            .and_then(crate::TmuxVersion::parse)
-            .is_some_and(|v| v < crate::TmuxVersion::MIN)
+        if probe.reason.as_deref() == Some(TMUX_SERVER_UNVERIFIED) {
+            return Self::capability(false, false, TMUX_SERVER_UNVERIFIED);
+        }
+        if probe.reason.as_deref() == Some(TMUX_SERVER_TOO_OLD)
+            || self
+                .tmux_package
+                .as_ref()
+                .and_then(|p| p.server_version.as_deref())
+                .and_then(crate::TmuxVersion::parse)
+                .is_some_and(|v| v < crate::TmuxVersion::MIN)
         {
-            return Self::capability(
-                true,
-                false,
-                "the running tmux server requires version 3.2 or later",
-            );
+            return Self::capability(true, false, TMUX_SERVER_TOO_OLD);
         }
         Self::capability(
             false,

@@ -316,6 +316,7 @@ impl TmuxSessions {
                         folder,
                         token,
                         None,
+                        login.target.session.shell.as_ref(),
                         &sent,
                         None,
                     )

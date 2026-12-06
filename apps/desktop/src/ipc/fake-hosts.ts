@@ -60,7 +60,7 @@ export function fakeHostAddress(id: string): string | undefined {
 
 const ORDER_KEY = "tauminus.e2e.hostOrder";
 
-export function fakeHosts(storage?: Storage): HostsClient {
+export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly string[] } {
   let groups: GroupView[] = [];
   let hosts: Omit<HostView, "target" | "problem" | "guarded" | "forwardsAgent">[] = [];
   let order: string[] = readStoredOrder(storage);
@@ -183,6 +183,7 @@ export function fakeHosts(storage?: Storage): HostsClient {
   order = order.filter((item) => known.has(item));
 
   return {
+    ids: () => hosts.map((host) => host.id),
     list: async () => view(),
     saveHost: async (input) => {
       saveHost(input, true);

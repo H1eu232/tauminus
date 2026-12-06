@@ -43,8 +43,10 @@ test("Quick connect fills the form, and Enter connects, verifies and saves", asy
   const password = page.getByRole("dialog", { name: "Password for alice@prompt.test" });
   await password.getByLabel("Password", { exact: true }).fill("secret");
   await password.getByLabel("Password", { exact: true }).press("Enter");
+  await button(page, "Continue").click();
+  await button(page, "Open prompt").click();
   await expect(dialog(page)).toHaveCount(0);
-  await expect(page.getByText("Saved prompt. Connect to run preflight.")).toBeVisible();
+  await expect(frame(page).project("Home on prompt")).toBeVisible();
   await expect(frame(page).host("prompt")).toBeVisible();
 });
 
@@ -78,6 +80,8 @@ test("a changed key shows both keys, focuses Cancel and replaces only on request
   await expect(dialog(page).getByTestId("presented-host-key")).toContainText("SHA256:");
   await expect(button(page, "Cancel")).toBeFocused();
   await button(page, "Replace saved key and continue").click();
+  await button(page, "Continue").click();
+  await button(page, "Open changed").click();
   await expect(dialog(page)).toHaveCount(0);
   await expect(frame(page).host("changed")).toBeVisible();
 });

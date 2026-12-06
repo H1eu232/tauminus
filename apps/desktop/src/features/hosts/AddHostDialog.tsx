@@ -5,7 +5,8 @@
 // the form, and Verify identity, where the user compares the host's key
 // before anything signs in. A try opens one connection and closes it
 // (host_test); the host is saved only by Save host or after a try that
-// signed in. Preflight and the steps after it come with a later change.
+// signed in. A try that signed in goes on to steps 3 to 5, Preflight,
+// Choose environment and Ready (AddHostEnvironment.tsx).
 
 import { type FormEvent, type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 
@@ -64,6 +65,8 @@ import {
   withIdentity,
   withIdentityUser,
 } from "./add-host.ts";
+import { leftMessage } from "./add-host-environment.ts";
+import { type AddedHost, useEnvironmentSteps } from "./AddHostEnvironment.tsx";
 import { messageOf } from "./hosts-store.ts";
 
 const CANCEL: AnswerSpec = { kind: "cancel" };
@@ -167,6 +170,24 @@ export function AddHostDialog({
     setReplacing(now);
   };
   const [asking, setAsking] = useState<Asking>();
+  // The host a try signed in to and saved: steps 3 to 5 run for it, and a
+  // later try or save writes to it rather than adding the host again.
+  const [savedId, setSavedId] = useState<string>();
+  const [added, setAdded] = useState<AddedHost>();
+  const hostInput = useMemo(
+    () => (savedId === undefined ? draft : { ...draft, id: savedId }),
+    [draft, savedId],
+  );
+  const environment = useEnvironmentSteps({
+    shell,
+    host: added,
+    onBack: () => {
+      setAdded(undefined);
+      setFailure(undefined);
+      setStep("connection");
+    },
+    onDone: onClose,
+  });
   const [advanced, setAdvanced] = useState(
     () => form.jump !== "" || form.options !== "" || importedCommand(host) !== undefined,
   );
@@ -175,7 +196,7 @@ export function AddHostDialog({
   // The dialog focuses [data-autofocus] as it opens; each view after that
   // does the same as it shows, so Cancel takes a stray Enter on a changed key.
   const content = useRef<HTMLDivElement>(null);
-  const showing = verify?.kind ?? step;
+  const showing = environment?.step ?? verify?.kind ?? step;
   const lastShowing = useRef(showing);
   useEffect(() => {
     if (lastShowing.current === showing) return;
@@ -205,6 +226,10 @@ export function AddHostDialog({
     if (sent.current) return;
     attempt.current += 1;
     open.current?.(CANCEL);
+    // Saved already: the toast says so, and where its check goes on.
+    if (added) {
+      shell.toast(leftMessage(added.label, environment?.step === "ready" && !environment.failed));
+    }
     onClose();
   };
 
@@ -268,11 +293,19 @@ export function AddHostDialog({
       });
 
   /**
-   * Saves `input`, then the limits Advanced set for it, and closes. A save
-   * under way when the dialog closed still finishes, and says so.
+   * Saves `input`, then the limits Advanced set for it, and closes; with
+   * `checkAs`, the target a try signed in to, it goes on to Preflight
+   * instead. A save under way when the dialog closed still finishes, and
+   * says so.
    */
-  const save = async (input: HostInput, mine: number, connected: boolean): Promise<void> => {
+  const save = async (
+    input: HostInput,
+    mine: number,
+    connected: boolean,
+    checkAs?: string,
+  ): Promise<void> => {
     const id = await shell.hosts.saveHost(input);
+    const continuing = checkAs !== undefined && id !== undefined && mine === attempt.current;
     const name = input.label;
     const limits = limitsOf(form);
     const client = shell.settings.client;
@@ -284,22 +317,35 @@ export function AddHostDialog({
           if (value !== null) await client.override(id, LIMIT_SETTINGS[key], value);
         }
       }
-      shell.toast(savedMessage(name));
+      if (!continuing) shell.toast(savedMessage(name));
     } catch (error) {
       // The host is saved: saying so keeps Save host from adding it twice.
       shell.toast(
         `Saved ${name}, but its keepalive and timeout could not be set: ${messageOf(error)}`,
       );
     }
+    // A try connected with this host: a changed key the person accepted is
+    // in place, and the caller may reconnect the host's own link.
     if (connected) onVerified?.();
+    if (continuing && id !== undefined && mine === attempt.current) {
+      setSavedId(id);
+      setVerify(undefined);
+      setAdded({ id, label: name, target: checkAs });
+      return;
+    }
     if (mine === attempt.current) onClose();
   };
 
   /** {@link save}, or back on Connection saying why the save failed. */
-  const persist = async (input: HostInput, mine: number, connected: boolean): Promise<void> => {
+  const persist = async (
+    input: HostInput,
+    mine: number,
+    connected: boolean,
+    checkAs?: string,
+  ): Promise<void> => {
     setBusy(`Saving ${input.label}…`);
     try {
-      await save(input, mine, connected);
+      await save(input, mine, connected, checkAs);
     } catch (error) {
       if (mine !== attempt.current) return;
       setBusy(undefined);
@@ -318,7 +364,7 @@ export function AddHostDialog({
     sending(replace !== null);
     try {
       const result = await shell.hosts
-        .test(draft, limitsOf(form), replace, ask(mine))
+        .test(hostInput, limitsOf(form), replace, ask(mine))
         .finally(() => sending(false));
       if (mine !== attempt.current) return;
       if (result.kind === "hostKeyChanged") {
@@ -327,7 +373,8 @@ export function AddHostDialog({
         return;
       }
       // The form was read-only throughout, so what was tried is what it shows.
-      await persist(draft, mine, true);
+      // With preflight in this build, the host goes on to its environment.
+      await persist(hostInput, mine, true, shell.preflight ? targetOf(checked.login) : undefined);
     } catch (error) {
       if (mine !== attempt.current) return;
       // Offline, a refused credential or a cancel: back on Connection with
@@ -355,7 +402,7 @@ export function AddHostDialog({
     if (busy !== undefined) return;
     const mine = ++attempt.current;
     if (!(await ready()) || mine !== attempt.current) return;
-    await persist(draft, mine, false);
+    await persist(hostInput, mine, false);
   };
 
   const back = () => {
@@ -378,7 +425,10 @@ export function AddHostDialog({
 
   let body: ReactNode;
   let footer: ReactNode;
-  if (step === "verify" && verify?.kind === "new") {
+  if (environment) {
+    body = environment.body;
+    footer = environment.footer;
+  } else if (step === "verify" && verify?.kind === "new") {
     body = <FirstKey prompt={verify.prompt} />;
     footer = (
       <>
@@ -485,8 +535,14 @@ export function AddHostDialog({
     );
   }
 
+  // Once saved, closing loses nothing, so it asks nothing.
+  const [stepNow, stepFailed]: [Step, boolean] = environment
+    ? [environment.step, environment.failed]
+    : [step, failure !== undefined && step === "connection"];
+  const stepsShown = environment !== undefined || step !== "connection" || failure !== undefined;
   const dirty =
-    form.host !== initial.host || form.user !== initial.user || form.name !== initial.name;
+    !added &&
+    (form.host !== initial.host || form.user !== initial.user || form.name !== initial.name);
   return (
     <Dialog
       size="md"
@@ -501,9 +557,13 @@ export function AddHostDialog({
       footer={footer}
     >
       <div ref={content} className="relative">
-        {(step !== "connection" || failure) && (
-          <Steps now={step} failed={failure !== undefined && step === "connection"} />
-        )}
+        {/* Always there, so the first step change is read out too (4.4-R5). */}
+        <output className="sr-only">
+          {stepsShown
+            ? `Step ${STEPS.indexOf(stepNow) + 1} of ${STEPS.length}: ${STEP_LABEL[stepNow]}${stepFailed ? ", stopped at a failure" : ""}`
+            : ""}
+        </output>
+        {stepsShown && <Steps now={stepNow} failed={stepFailed} />}
         {body}
         {/* Outside the form: the prompt has a form of its own. */}
         {asking && <PromptDialog prompt={asking.prompt} onAnswer={asking.answer} />}

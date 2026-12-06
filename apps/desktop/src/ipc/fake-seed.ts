@@ -60,6 +60,13 @@ export function readSeed(): Seed | undefined {
   return globalThis.tauminusSeed;
 }
 
+let liveHosts: { seed: Seed | undefined; ids: () => readonly string[] } | undefined;
+
+/** The same inventory the running e2e app edits after loading its seed. */
+export function setFakeProjectHosts(ids: () => readonly string[]): void {
+  liveHosts = { seed: readSeed(), ids };
+}
+
 /**
  * Projects for the e2e build: This computer's home and, with a seed, its
  * projects. The home folder and each seeded folder are declared to exist;
@@ -81,8 +88,9 @@ async function seedProjects(seed: Seed | undefined): Promise<FakeProjects> {
   const { fakeProjects } = await import("./fake-projects.ts");
   const home = seed?.home ?? "/home/me";
   const homeFolder = { host: null, path: home };
-  if (!seed) return fakeProjects({ home, folders: [homeFolder] });
-  const hostIds = seed.hosts.map((h) => h.id);
+  const initialIds = seed?.hosts.map((host) => host.id) ?? [];
+  const hostIds = () => (liveHosts && liveHosts.seed === seed ? liveHosts.ids() : initialIds);
+  if (!seed) return fakeProjects({ home, folders: [homeFolder], hosts: hostIds });
   const client = fakeProjects({
     home,
     ...(seed.home === undefined ? {} : { localWindows: true }),
@@ -91,7 +99,7 @@ async function seedProjects(seed: Seed | undefined): Promise<FakeProjects> {
       ...(seed.folders ?? []),
       ...seed.projects.map((p) => ({ host: p.host, path: p.path })),
     ],
-    hosts: () => hostIds,
+    hosts: hostIds,
     ...(globalThis.sessionStorage ? { storage: globalThis.sessionStorage } : {}),
   });
   // Stable persisted IDs must win over a seed, including an intentionally empty list.

@@ -1347,10 +1347,14 @@ export class AppShell {
    * the host's default runtime is tmux, a detached session that is made and
    * attached.
    */
-  #terminalSpec(host: HostView, project?: ProjectView): SessionSpec | string {
+  #terminalSpec(
+    host: HostView,
+    project?: ProjectView,
+    runtime?: "plain" | "tmux",
+  ): SessionSpec | string {
     const plain = specFor(host);
     if (typeof plain === "string" || plain.kind !== "host") return plain;
-    if (this.#defaultRuntime(host.id) !== "tmux") return plain;
+    if ((runtime ?? this.#defaultRuntime(host.id)) !== "tmux") return plain;
     return this.#newSessionSpec(host, project);
   }
 
@@ -3131,13 +3135,13 @@ export class AppShell {
    * {@link localShells} listed, starts that shell instead of the default
    * on This computer, for this session only. Says why when it cannot.
    */
-  newTerminalIn(project: ProjectView, shell?: string): Opened {
+  newTerminalIn(project: ProjectView, shell?: string, runtime?: "plain" | "tmux"): Opened {
     const placement: Placement = { host: project.host, project: project.id, kind: "terminal" };
     if (project.host === null) {
       return this.#opened(this.workspace.newTab(placement, localSpec(project.id, shell)));
     }
     const host = this.hosts.getSnapshot().view.hosts.find((h) => h.id === project.host);
-    const spec = host ? this.#terminalSpec(host, project) : "the host was deleted";
+    const spec = host ? this.#terminalSpec(host, project, runtime) : "the host was deleted";
     if (typeof spec === "string") {
       const opened: Opened = { ok: false, reason: `${host?.label ?? project.name}: ${spec}` };
       return this.#say(opened);

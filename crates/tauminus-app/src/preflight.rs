@@ -277,12 +277,40 @@ impl Preflight {
                 Ok(Ok(output)) => parse_reason(group, &output.stdout),
             };
             let previous = inventory.probes.iter().position(|p| p.group == group);
-            let result = merge_probe(
+            let mut result = merge_probe(
                 group,
                 previous.map(|i| &inventory.probes[i]),
                 parsed,
                 checked_ms,
             );
+            if group == "runtimes"
+                && family == OsFamily::Posix
+                && matches!(host, HostRef::Saved(_))
+                && result.status == CheckStatus::Found
+                && result.data.iter().any(|d| d.name == "tmux")
+            {
+                let request = crate::host_access::server_version_request();
+                let server = tokio::time::timeout(request.timeout, exec.run(host, request))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .and_then(|out| crate::host_access::read_server_version(&out));
+                if let Some(server) = server {
+                    let running = server.running();
+                    if let Some(package) = &mut inventory.tmux_package {
+                        package.server_version = running.map(str::to_owned);
+                    }
+                    if running
+                        .and_then(tauminus_domain::TmuxVersion::parse)
+                        .is_some_and(|v| v < tauminus_domain::TmuxVersion::MIN)
+                    {
+                        result.reason =
+                            Some(tauminus_domain::preflight::TMUX_SERVER_TOO_OLD.into());
+                    }
+                } else {
+                    result.reason = Some(tauminus_domain::preflight::TMUX_SERVER_UNVERIFIED.into());
+                }
+            }
             if let Some(i) = previous {
                 inventory.probes[i] = result;
             } else {
