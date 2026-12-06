@@ -2100,15 +2100,14 @@ describe("a cached runtime pane on a host link", () => {
     }
   });
 
-  it("sets the cached screen aside for an attach that marks no first screen", async () => {
+  it("keeps an attach that marks no first screen locked until the person takes input over its own screen", async () => {
     const { links, sessions, controller, view } = await cachedPane("cached top\r\n");
     links.publish(FRESH);
     expect(sessions.opened).toHaveLength(2);
     // What comes before the attach answers is held: the cached screen
     // shows as it was, and nothing is drawn over it.
-    sessions.events.onOutput(bytesOf("Welcome to db\r\n"));
+    sessions.events.onOutput(bytesOf("\u001b[?25l"));
     await parsed();
-    expect(viewportText(controller)).not.toContain("Welcome to db");
     // tmux before 3.2 on a PTY: there is no end of its redraw to wait for.
     sessions.opened[1]?.events.runtime?.attached({
       key: VERIFIED.key,
@@ -2117,14 +2116,25 @@ describe("a cached runtime pane on a host link", () => {
       firstScreenMark: false,
     });
     sessions.resolveOpen();
-    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
     await parsed();
-    // The cached screen is in the scrollback, and the screen holds only
-    // what this attach sent.
+    // The cached screen went to the scrollback; a mode switch draws
+    // nothing, so the screen is empty and input stays locked.
     expect(scrollbackText(controller)).toContain("cached top");
-    expect(viewportText(controller)).not.toContain("cached top");
-    expect(viewportText(controller)).toContain("Welcome to db");
-    await expect.element(view.getByTestId("cached-terminal")).not.toBeInTheDocument();
+    expect(viewportText(controller).trim()).toBe("");
+    expect(controller.status.kind).toBe("cached");
+    expect(controller.canTakeInput).toBe(false);
+    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
+    // The client draws: the screen is the session's own, and the person
+    // may take input over it.
+    sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[H$ "));
+    await parsed();
+    expect(viewportText(controller)).toContain("$");
+    expect(controller.status.kind).toBe("cached");
+    await expect.element(view.getByText(/the screen above is the session.s own/u)).toBeVisible();
+    await view.getByRole("button", { name: "Take input" }).click();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
     await userEvent.keyboard("b");
     await expect.poll(() => sent(sessions)).toBe("b");
   });
@@ -2158,7 +2168,7 @@ describe("a cached runtime pane on a host link", () => {
     await expect.poll(() => sent(sessions)).toBe("b");
   });
 
-  it("attaches again to the live screen alone when the person sets the cached one aside", async () => {
+  it("attaches again with the cached screen aside, and opens on the new attach's mark", async () => {
     const { links, sessions, controller, view } = await cachedPane("cached top\r\n");
     links.publish(FRESH);
     sessions.opened[1]?.events.runtime?.attached({
@@ -2190,14 +2200,49 @@ describe("a cached runtime pane on a host link", () => {
       firstScreenMark: true,
     });
     sessions.resolveOpen();
-    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
-    sessions.events.onOutput(bytesOf("live$ "));
     await parsed();
+    // The cached screen is in the scrollback; the acknowledgement alone
+    // opens nothing.
     expect(scrollbackText(controller)).toContain("cached top");
     expect(viewportText(controller)).not.toContain("cached top");
+    expect(controller.status.kind).toBe("cached");
+    expect(controller.canTakeInput).toBe(false);
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
+    sessions.events.onOutput(bytesOf("live$ "));
+    sessions.events.onOutput(DRAWN);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
     expect(viewportText(controller)).toContain("live$");
     await userEvent.keyboard("b");
     await expect.poll(() => sent(sessions)).toBe("b");
+  });
+
+  it("offers Take input after Show live screen once the new attach drew, when its mark never comes", async () => {
+    const { links, sessions, controller, view } = await cachedPane("cached top\r\n");
+    links.publish(FRESH);
+    sessions.opened[1]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: true,
+    });
+    sessions.resolveOpen();
+    await view.getByRole("button", { name: "Show live screen" }).click();
+    await vi.waitFor(() => expect(sessions.opened).toHaveLength(3));
+    sessions.opened[2]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: true,
+    });
+    sessions.resolveOpen();
+    await parsed();
+    expect(controller.canTakeInput).toBe(false);
+    sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[Hlive$ "));
+    await parsed();
+    await view.getByRole("button", { name: "Take input" }).click();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(viewportText(controller)).not.toContain("cached top");
   });
 
   it("takes keys only after the attach resolves, when the screen came first", async () => {
@@ -2327,7 +2372,7 @@ describe("a Herdr session whose link comes back", () => {
     await parsed();
     expect(controller.terminal.options.disableStdin).toBe(true);
     // A Herdr client marks no first screen: the cached screen goes to the
-    // scrollback, and the pane opens on what the client draws.
+    // scrollback, and input stays locked through the acknowledgement.
     sessions.opened[1]?.events.runtime?.attached({
       key: { instance: "herdr:core", runtimeId: "t1" },
       witness: HERDR.witness,
@@ -2335,11 +2380,18 @@ describe("a Herdr session whose link comes back", () => {
       firstScreenMark: false,
     });
     sessions.resolveOpen();
-    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
-    expect(controller.terminal.options.disableStdin).toBe(false);
-    sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[Hherdr> "));
+    await vi.waitFor(() => expect(controller.status.kind).toBe("cached"));
     await parsed();
+    expect(controller.terminal.options.disableStdin).toBe(true);
+    expect(controller.canTakeInput).toBe(false);
+    // Only once the client drew may the person take input over it.
+    sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[Hherdr> "));
+    await vi.waitFor(() => expect(controller.canTakeInput).toBe(true));
     expect(viewportText(controller)).toContain("herdr>");
+    expect(controller.terminal.options.disableStdin).toBe(true);
+    controller.takeInput();
+    expect(controller.status.kind).toBe("running");
+    expect(controller.terminal.options.disableStdin).toBe(false);
     controller.dispose();
   });
 

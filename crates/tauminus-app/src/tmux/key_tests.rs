@@ -1777,9 +1777,10 @@ async fn a_synchronized_pair_in_the_logins_banner_is_not_the_redraws_end() {
     let drawn = sink.drawn();
     assert_eq!(drawn.len(), 1, "{drawn:?}");
     let bytes = sink.bytes();
-    // The mark follows tmux's whole redraw, not the banner's pair.
+    // The mark follows tmux's whole redraw, not the banner's pair, and the
+    // banner is not the session: it is not shown.
     let screen = &bytes[..drawn[0]];
-    assert!(screen.starts_with(b"\x1b[?2026hWelcome"));
+    assert!(!String::from_utf8_lossy(&bytes).contains("Welcome"));
     let redrawn: usize = screen.iter().map(|b| usize::from(*b == b'x')).sum();
     assert_eq!(redrawn, total);
     // Neither marker is shown.
@@ -1799,7 +1800,8 @@ async fn an_old_tmux_client_marks_no_first_screen() {
         .await
         .unwrap();
     assert!(!is_control(&attached));
-    // The view is told: a pane waiting for a fresh screen asks the person.
+    // The view is told: a pane waiting for a fresh screen has no mark to
+    // wait for.
     assert!(!attached.first_screen_mark);
     until_drawn(&rig, &attached, &sink).await;
     // tmux before 3.2 says nowhere where its redraw ends: nothing is taken
@@ -1914,13 +1916,22 @@ async fn a_greeting_is_never_the_acknowledgement_so_a_vanished_server_is_still_r
 }
 
 #[tokio::test]
-async fn a_real_attach_behind_a_greeting_still_attaches_and_shows_the_greeting() {
+async fn a_real_attach_behind_a_greeting_still_attaches_and_shows_only_tmux() {
     for greeting in GREETINGS {
         let (rig, key, witness) = pty_rig();
         rig.host.state().pty_greeting = Some(greeting.to_vec());
-        let attached = rig.attach(&key, Some(witness)).await.unwrap();
+        let sink = Sink::default();
+        let attached = rig
+            .attach_into(&rig.login, &key, Some(witness), sink.clone())
+            .await
+            .unwrap();
         assert!(!is_control(&attached), "{greeting:?}");
         assert!(rig.tmuxes.is_open(&key));
+        // What the login printed before tmux ran is not the session.
+        until_drawn(&rig, &attached, &sink).await;
+        let bytes = sink.bytes();
+        // What the view gets starts with tmux's own redraw.
+        assert!(bytes.starts_with(b"\x1b[?2026h"), "{greeting:?}: {bytes:?}");
     }
 }
 
@@ -2097,9 +2108,10 @@ async fn an_acknowledgement_cut_across_two_chunks_is_found() {
             events,
             terminator: Box::new(Ended),
         };
-        let (mut confirmed, scoped) = attach::confirm_client(stream, &marker, b"MISMATCH x", None)
-            .await
-            .unwrap();
+        let (mut confirmed, scoped) =
+            attach::confirm_client(stream, &marker, b"MISMATCH x", None, false)
+                .await
+                .unwrap();
         assert!(!scoped);
         let mut all = Vec::new();
         while let Ok(Some(TerminalEvent::Output(bytes))) =

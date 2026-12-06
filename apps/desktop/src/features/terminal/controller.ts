@@ -334,6 +334,14 @@ export class TerminalController {
   #held: Uint8Array[] | undefined;
   /** The next attach sets the cached screen aside, as the person asked. */
   #setAsideCache = false;
+  /**
+   * This attach moved the cached screen to the scrollback before its own
+   * output: the screen holds only what the attach drew (the backend drops
+   * what a login printed before the client ran).
+   */
+  #cacheAside = false;
+  /** The Cached bar was drawn again for Take input, for this attach. */
+  #askShown = false;
   /** When the screen was cached, for the Cached bar. */
   #cachedSince: number | undefined;
   /** Set while a pointer event is being handled, so its keys stay here. */
@@ -586,6 +594,7 @@ export class TerminalController {
         if (first?.epoch === this.#openEpoch) {
           this.#sessionParsed += bytes;
           this.#checkDrawn();
+          this.#checkAskable();
         }
         if (first) {
           first.bytes -= bytes;
@@ -902,9 +911,59 @@ export class TerminalController {
       !this.#disposed &&
       this.#staleScreen &&
       this.#ptyAttach &&
+      !this.#cacheAside &&
       this.#session !== undefined &&
       !this.#opening
     );
+  }
+
+  /**
+   * The cached screen is in the scrollback, and the screen shows what this
+   * attach drew, all of it applied: input opens when the person, who sees
+   * the session's own screen, takes it. Never on an acknowledgement or a
+   * mode alone, which draw nothing. A first screen's mark still opens input
+   * by itself when it comes.
+   */
+  get canTakeInput(): boolean {
+    return (
+      !this.#disposed &&
+      this.#staleScreen &&
+      this.#cacheAside &&
+      this.#session !== undefined &&
+      !this.#opening &&
+      this.#sessionWritten > 0 &&
+      this.#sessionParsed >= this.#sessionWritten &&
+      this.#screenShowsSomething()
+    );
+  }
+
+  /** The person saw the session's own screen, and takes input. */
+  takeInput(): void {
+    if (!this.canTakeInput) return;
+    this.#screenFresh();
+    this.focus();
+  }
+
+  /** Whether any cell on screen holds a character. O(rows × cols). */
+  #screenShowsSomething(): boolean {
+    const buffer = this.terminal.buffer.active;
+    for (let row = 0; row < this.terminal.rows; row += 1) {
+      if (
+        buffer
+          .getLine(buffer.baseY + row)
+          ?.translateToString(true)
+          .trim()
+      )
+        return true;
+    }
+    return false;
+  }
+
+  /** Draws the Cached bar again once Take input is there, the first time. */
+  #checkAskable(): void {
+    if (this.#askShown || !this.canTakeInput) return;
+    this.#askShown = true;
+    this.#showCached();
   }
 
   /**
@@ -919,6 +978,8 @@ export class TerminalController {
     this.#openGate = session?.close().catch(ignoreEndedSession);
     this.#setAsideCache = true;
     this.#open();
+    // The bar's button goes; keys wait here, locked, for the new attach.
+    this.focus();
   }
 
   /**
@@ -2362,6 +2423,8 @@ export class TerminalController {
     this.#screenDrawn = false;
     this.#ptyAttach = false;
     this.#unmarked = false;
+    this.#cacheAside = false;
+    this.#askShown = false;
     // Over a cached screen, this attach's output waits for its answer.
     this.#held = this.#staleScreen ? [] : undefined;
     // A pane that took the place of another waits for that one's session to
@@ -2454,13 +2517,15 @@ export class TerminalController {
         if (this.#staleScreen && this.#ptyAttach && (this.#unmarked || setAside)) {
           // Attached again by a client with no first screen to wait for, or
           // the person set the cached screen aside: it goes to the
-          // scrollback, and the pane shows the live screen alone.
+          // scrollback, and the screen shows the session's own output alone.
+          // Input stays locked until the mark, or until the person takes it
+          // over what the session drew.
           this.#setCacheAside();
+          this.#cacheAside = true;
           for (const data of held) this.#write(data);
-          this.#screenFresh();
-          if (this.#status.kind !== "running") this.#setStatus({ kind: "running" });
-          // The person asked from the Cached bar, which is gone now.
-          if (setAside) this.focus();
+          this.#showCached();
+          this.#maybeFresh();
+          this.#checkAskable();
         } else if (this.#staleScreen) {
           // Attached again: the Cached bar and the lock stay until the
           // session's own screen is in.

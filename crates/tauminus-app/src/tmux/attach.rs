@@ -91,9 +91,10 @@ pub struct Attached {
     /// may never come: tmux writes no synchronized-output marks to a client
     /// whose terminal-overrides take `Sync` away, and nothing on the stream
     /// tells that apart from a slow redraw. A pane waiting for a fresh screen
-    /// keeps its cached screen and its lock until the mark, and opens input
-    /// over the cached screen never: without a mark to wait for, the cached
-    /// screen goes to the scrollback before the attach's output.
+    /// keeps its cached screen and its lock until the mark. Without a mark to
+    /// wait for, the cached screen goes to the scrollback before the attach's
+    /// output, which holds only the client's own (the login's is dropped),
+    /// and input stays locked until the person takes it over that screen.
     pub first_screen_mark: bool,
 }
 
@@ -652,7 +653,8 @@ impl TmuxSessions {
             stream,
             &attach_acknowledgement(&nonce),
             &attach_refusal(&nonce),
-            sync.then(|| attach_start(&nonce)).as_deref(),
+            Some(&attach_start(&nonce)),
+            sync,
         )
         .await?;
         let session = self.sessions.attach(
@@ -731,15 +733,17 @@ impl Drop for Unconfirmed {
 /// is found. Confirmed, everything but the marker goes on to the view in
 /// order; refused, or failed, none of it is shown.
 ///
-/// With `start`, the marker the outer shell writes right before it runs a
-/// client that has the `sync` feature, the stream marks its first screen
-/// ([`TerminalEvent::Drawn`]) right where tmux ends its redraw
-/// ([`RedrawEnd`]), which may be before or after the acknowledgement. Only
-/// what follows the start is searched: a banner or a shell's startup output
-/// before tmux ran may hold a synchronized pair of its own. The start
-/// marker is not shown. Gives whether the stream marks its first screen:
-/// not without `start` (an older tmux says nowhere where its redraw ends),
-/// nor when no start came before the acknowledgement.
+/// `start` is the marker the outer shell writes right before it runs tmux.
+/// Once it came, only tmux's own output goes on to the view: what the login
+/// printed before it (a banner, a shell's startup output) is not the
+/// session, and is dropped, as a Herdr client's is. The start marker is not
+/// shown. With `sync`, a client that has the `sync` feature, the stream also
+/// marks its first screen ([`TerminalEvent::Drawn`]) right where tmux ends
+/// its redraw ([`RedrawEnd`]), which may be before or after the
+/// acknowledgement; only what follows the start is searched, so a banner's
+/// own synchronized pair is nothing. Gives whether the stream marks its
+/// first screen: not without `sync` (an older tmux says nowhere where its
+/// redraw ends), nor when no start came before the acknowledgement.
 ///
 /// # Errors
 /// [`Change::Mismatch`] for the refusal, [`TmuxError::AttachUnavailable`] for
@@ -749,6 +753,7 @@ pub(super) async fn confirm_client(
     acknowledgement: &[u8],
     refusal: &[u8],
     start: Option<&[u8]>,
+    sync: bool,
 ) -> Result<(TerminalStream, bool), TmuxError> {
     let TerminalStream {
         input,
@@ -811,24 +816,21 @@ pub(super) async fn confirm_client(
     }
     // Decided: what came before the acknowledgement and what followed it go
     // on to the view, the acknowledgement itself not. tmux's output begins
-    // at the start marker, which is not shown either: only from there on is
-    // a redraw's end looked for.
+    // at the start marker: what the login printed before it is not shown,
+    // nor the marker, and only from there on is a redraw's end looked for.
     let after = greeting_end + marker.len();
     let started =
-        start.and_then(|start| find(&held[..greeting_end], start).map(|at| (at, at + start.len())));
-    let (login, mut shown) = match started {
-        Some((at, end)) => (held[..at].to_vec(), held[end..greeting_end].to_vec()),
-        None => (Vec::new(), held[..greeting_end].to_vec()),
+        start.and_then(|start| find(&held[..greeting_end], start).map(|at| at + start.len()));
+    let mut shown = match started {
+        Some(end) => held[end..greeting_end].to_vec(),
+        None => held[..greeting_end].to_vec(),
     };
     shown.extend_from_slice(&held[after..]);
-    let scoped = started.is_some();
+    let scoped = sync && started.is_some();
     let mut guard = guard;
     let terminator = guard.0.take();
     let (forward, relayed) = mpsc::channel(64);
     tokio::spawn(async move {
-        if !login.is_empty() && forward.send(TerminalEvent::Output(login)).await.is_err() {
-            return;
-        }
         let mut redraw = scoped.then(RedrawEnd::default);
         if !shown.is_empty() && !relay(&forward, &mut redraw, shown).await {
             return;

@@ -325,8 +325,8 @@ pub(crate) enum RuntimeAttachedView {
         /// complete. Without it (tmux before 3.2, a Herdr client) nothing
         /// says so. With it the chunk may still never come (tmux set not to
         /// write synchronized output). A pane waiting for a fresh screen opens
-        /// input only on the chunk, or over the live screen alone, its cached
-        /// screen moved to the scrollback.
+        /// input only on the chunk, or when the person takes it over the
+        /// client's own screen, its cached screen moved to the scrollback.
         first_screen_mark: bool,
     },
 }
