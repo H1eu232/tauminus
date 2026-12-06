@@ -400,6 +400,14 @@ function names(list: string[], more: number): string {
 
 /** What the Cached bar says at each step of a live screen over a cached one. */
 const LIVE_TEXT: readonly (readonly [LiveSessionStep, string])[] = [
+  [
+    "drawing",
+    "The cached screen is gone. Waiting for the session to draw its screen; input stays locked.",
+  ],
+  [
+    "undrawn",
+    "The session has not drawn its screen, so input stays locked. Redraw asks it to draw again by changing its size for a moment.",
+  ],
   ["scrolled", "Scroll to the live screen to take input."],
   [
     "ready",
@@ -457,9 +465,14 @@ function CachedPane({
       </div>
     );
   }
-  if (liveSession === "scrolled" || liveSession === "ready") {
+  if (
+    liveSession === "drawing" ||
+    liveSession === "undrawn" ||
+    liveSession === "scrolled" ||
+    liveSession === "ready"
+  ) {
     // Every step's text and button take the same cell, the others hidden,
-    // so the bar keeps one height when the person scrolls: a taller or
+    // so the bar keeps one height from step to step: a taller or
     // shorter bar would resize the terminal and the session would redraw.
     const shown = (step: LiveSessionStep) =>
       `col-start-1 row-start-1 ${step === liveSession ? "" : "invisible"}`;
@@ -491,6 +504,14 @@ function CachedPane({
             onClick={() => controller.scrollToLive()}
           >
             Scroll to live screen
+          </button>
+          <button
+            type="button"
+            className={`btn btn-primary btn-xs ${shown("undrawn")}`}
+            disabled={liveSession !== "undrawn"}
+            onClick={() => controller.redrawLive()}
+          >
+            Redraw
           </button>
         </div>
         {controller.openFresh && (
