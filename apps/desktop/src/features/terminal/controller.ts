@@ -136,16 +136,11 @@ const ACK_RETRY_MS = 100;
 /**
  * How long a live screen shown over a marked attach waits for its first
  * screen's mark, in ms. tmux writes none to a client whose
- * terminal-overrides take `Sync` away; past this, the pane offers Take input
- * as for a client that marks nothing.
+ * terminal-overrides take `Sync` away; past this, the bar says the mark may
+ * never come, and the pane stays read only as for a client that marks
+ * nothing.
  */
 const MARK_WAIT_MS = 2000;
-
-/**
- * How long an emptied live screen waits for the session to draw on it, in
- * ms, before the bar says nothing came and offers Redraw.
- */
-const DRAW_WAIT_MS = 2000;
 
 /**
  * What happened in a pane while no one looked at it, most urgent last:
@@ -189,13 +184,11 @@ export type TerminalStatus =
 /**
  * A reattach over a cached screen, as the Cached bar shows it: `offered`
  * (a client that marks no first screen: Show live session), `marking` (the
- * live screen of a marked attach, waiting for its mark), `drawing` (the
- * screen was emptied and the session has drawn nothing on it yet),
- * `undrawn` (still nothing past `DRAW_WAIT_MS`: Redraw), `scrolled` (the
- * session drew, and the person reads the scrollback above it), `ready`
- * (Take input).
+ * live screen of a marked attach, waiting for its mark), `unmarked` (the
+ * live screen of a client that marks no first screen, or whose mark is
+ * overdue: read only, since nothing verifies that its screen is complete).
  */
-export type LiveSessionStep = "offered" | "marking" | "drawing" | "undrawn" | "scrolled" | "ready";
+export type LiveSessionStep = "offered" | "marking" | "unmarked";
 
 /** An inaccessible project folder prevents starting a restored pane in another directory. */
 export class RestoreFolderError extends Error {}
@@ -401,17 +394,6 @@ export class TerminalController {
   #markOverdue = false;
   #markTimer: ReturnType<typeof setTimeout> | undefined;
   readonly #markWaitMs: number;
-  /**
-   * The session drew on the live screen after the reset that emptied it
-   * (`#liveScreenDrawn`). Latched until the next attach: a blank screen left
-   * by the app's own reset never counts, and nothing after the first drawing
-   * takes it back.
-   */
-  #liveDrawn = false;
-  /** The emptied live screen waited `#drawWaitMs` for the session in vain. */
-  #drawOverdue = false;
-  #drawTimer: ReturnType<typeof setTimeout> | undefined;
-  readonly #drawWaitMs: number;
   /** When the screen was cached, for the Cached bar. */
   #cachedSince: number | undefined;
   /** Set while a pointer event is being handled, so its keys stay here. */
@@ -601,15 +583,12 @@ export class TerminalController {
       clipboardGate?: ClipboardGateClient;
       /** How long a marked live screen waits for its mark; `MARK_WAIT_MS` by default. */
       markWaitMs?: number;
-      /** How long an emptied live screen waits for a drawing; `DRAW_WAIT_MS` by default. */
-      drawWaitMs?: number;
       /** Called after a per-host clipboard allow persists updated host settings. */
       onClipboardHostAllowed?: (hostId: string, settings: readonly SettingView[]) => void;
     } = {},
   ) {
     this.#sessions = sessions;
     this.#markWaitMs = options.markWaitMs ?? MARK_WAIT_MS;
-    this.#drawWaitMs = options.drawWaitMs ?? DRAW_WAIT_MS;
     this.#zmodem = options.zmodem;
     this.#stopZmodem = options.zmodem?.subscribe(() => this.#notify());
     this.#spec = options.spec ?? LOCAL;
@@ -795,14 +774,6 @@ export class TerminalController {
         void this.#refreshGhost();
       });
     }
-    // An emptied live screen opens to the person only once the session drew
-    // on it.
-    this.terminal.onWriteParsed(() => this.#checkLiveDrawn());
-    // Take input is offered only while the live screen is in view.
-    this.terminal.onScroll(() => {
-      const step = this.getLiveSession();
-      if (step === "ready" || step === "scrolled") this.#notify();
-    });
     // iTerm2 shell integration identifies itself separately from its OSC 133
     // prompt marks. Remember only a bounded shell name for this session.
     this.terminal.parser.registerOscHandler(1337, (data) => {
@@ -1042,8 +1013,8 @@ export class TerminalController {
    * wrote. The reset waits for the streams before this attach to be parsed,
    * so none of their output lands after it. Input stays locked: the client
    * says nowhere when its screen is complete, and a redraw may still be on
-   * its way, so only the person opens input, once the screen shows what
-   * they expect (`takeInput`, spec 4.6-R7).
+   * its way, so nothing verifies a fresh screen to open it over (spec
+   * 4.6-R7, 4.6-R10).
    */
   showLiveSession(): void {
     if (!this.canShowLiveSession) return;
@@ -1055,7 +1026,6 @@ export class TerminalController {
       this.terminal.write("\u001bc\u001b[3J", () => {
         if (epoch !== this.#openEpoch) return;
         this.#discardShown = true;
-        this.#waitForDrawing();
         this.#notify();
       });
       const waiting = this.#held ?? [];
@@ -1068,92 +1038,11 @@ export class TerminalController {
     this.focus();
   }
 
-  /** The viewport shows the live screen, not the scrollback above it. */
-  #atLiveScreen(): boolean {
-    const buffer = this.terminal.buffer.active;
-    return buffer.viewportY === buffer.baseY;
-  }
-
-  /** Scrolls the viewport down to the live screen. Input stays as it is. */
-  scrollToLive(): void {
-    this.terminal.scrollToBottom();
-  }
-
-  /**
-   * The app's reset emptied the live screen: the session has `#drawWaitMs`
-   * to draw on it before the bar says nothing came and offers Redraw.
-   * Input stays locked either way.
-   */
-  #waitForDrawing(): void {
-    clearTimeout(this.#drawTimer);
-    this.#drawOverdue = false;
-    this.#checkLiveDrawn();
-    if (this.#liveDrawn) return;
-    this.#drawTimer = setTimeout(() => {
-      this.#drawTimer = undefined;
-      if (this.#disposed || !this.#staleScreen || this.#liveDrawn) return;
-      this.#drawOverdue = true;
-      this.#notify();
-    }, this.#drawWaitMs);
-  }
-
-  /**
-   * Latches `#liveDrawn` once the emptied live screen holds something. Only
-   * the attach writes after the reset, so whatever is there the session
-   * drew. O(rows x cols) per parsed write until it latches, O(1) after.
-   */
-  #checkLiveDrawn(): void {
-    if (this.#liveDrawn || !this.#staleScreen) return;
-    if (!(this.#discardShown || this.#asideShown)) return;
-    if (!this.#liveScreenDrawn()) return;
-    this.#liveDrawn = true;
-    clearTimeout(this.#drawTimer);
-    this.#drawTimer = undefined;
-    this.#notify();
-  }
-
-  /** A cell of the live screen holds a character or a colour of its own. */
-  #liveScreenDrawn(): boolean {
-    const buffer = this.terminal.buffer.active;
-    const cell = buffer.getNullCell();
-    for (let row = 0; row < this.terminal.rows; row += 1) {
-      const line = buffer.getLine(buffer.baseY + row);
-      if (!line) continue;
-      if (line.translateToString(true) !== "") return true;
-      for (let col = 0; col < line.length; col += 1) {
-        if (line.getCell(col, cell) && !cell.isBgDefault()) return true;
-      }
-    }
-    return false;
-  }
-
-  /**
-   * The person asks a session that drew nothing on its emptied screen to
-   * draw again. A PTY client redraws in full when its size changes, so the
-   * size steps one row away and back; the second step waits for the first,
-   * and resends whatever size the pane has by then. The wait starts again.
-   */
-  redrawLive(): void {
-    const session = this.#session;
-    if (!session || this.getLiveSession() !== "undrawn") return;
-    const { cols, rows } = this.terminal;
-    const nudged = { cols, rows: rows > 1 ? rows - 1 : rows + 1 };
-    this.#sentSize = nudged;
-    void session
-      .resize(nudged)
-      .catch(ignoreEndedSession)
-      .then(() => {
-        if (this.#session === session) this.#resizeSession();
-      });
-    this.#waitForDrawing();
-    this.#notify();
-  }
-
   /**
    * The live screen of a marked attach starts waiting for its mark. Past the
-   * bound the mark is taken as unavailable (a `Sync` that terminal-overrides
-   * took away): the pane is left to the person, as for a client that marks
-   * nothing (`canTakeInput`), and the mark still opens input if it comes.
+   * bound the bar says the mark may never come (a `Sync` that
+   * terminal-overrides took away). Input stays locked, and the mark still
+   * opens it if it comes.
    */
   #waitForMark(): void {
     clearTimeout(this.#markTimer);
@@ -1178,31 +1067,6 @@ export class TerminalController {
       this.#session !== undefined &&
       !this.#opening
     );
-  }
-
-  /**
-   * The person may take input over the live screen of a client that says
-   * nowhere when its screen is complete (`liveSessionReadOnly`, or a marked
-   * attach whose mark is overdue), once the session drew on that screen
-   * after the app's reset emptied it (`#liveDrawn`), and while the viewport
-   * shows that screen and not the scrollback. Nothing in the client's output
-   * tells a complete redraw from a paused one, so the app claims neither:
-   * the screen stays read only until the person, who reads it, takes input,
-   * and output after that never locks it again.
-   */
-  get canTakeInput(): boolean {
-    return this.getLiveSession() === "ready";
-  }
-
-  /**
-   * The person read the live screen and takes input over it. Checked again
-   * now, not only when the button showed: a scroll into the scrollback
-   * keeps input locked.
-   */
-  takeInput(): void {
-    if (!this.canTakeInput) return;
-    this.#screenFresh();
-    this.focus();
   }
 
   /** Every byte xterm still has to parse is the current attach's. */
@@ -1262,8 +1126,6 @@ export class TerminalController {
     this.#staleScreen = false;
     clearTimeout(this.#markTimer);
     this.#markTimer = undefined;
-    clearTimeout(this.#drawTimer);
-    this.#drawTimer = undefined;
     if (this.#status.kind === "cached") {
       this.#setStatus({ kind: "running" });
     } else {
@@ -2299,12 +2161,9 @@ export class TerminalController {
    */
   getLiveSession = (): LiveSessionStep | undefined => {
     if (this.canShowLiveSession) return "offered";
-    if (!this.liveSessionReadOnly) {
-      if (!this.liveReadOnly) return undefined;
-      if (!this.#markOverdue) return "marking";
-    }
-    if (!this.#liveDrawn) return this.#drawOverdue ? "undrawn" : "drawing";
-    return this.#atLiveScreen() ? "ready" : "scrolled";
+    if (this.liveSessionReadOnly) return "unmarked";
+    if (!this.liveReadOnly) return undefined;
+    return this.#markOverdue ? "unmarked" : "marking";
   };
 
   /** The question waiting for the user, if any. For `useSyncExternalStore`. */
@@ -2585,7 +2444,6 @@ export class TerminalController {
     }
     this.#disposed = true;
     clearTimeout(this.#markTimer);
-    clearTimeout(this.#drawTimer);
     this.#stopSuggestions?.();
     this.#clearGhost();
     this.#suggestCache = undefined;
@@ -2703,10 +2561,6 @@ export class TerminalController {
     this.#markOverdue = false;
     clearTimeout(this.#markTimer);
     this.#markTimer = undefined;
-    this.#liveDrawn = false;
-    this.#drawOverdue = false;
-    clearTimeout(this.#drawTimer);
-    this.#drawTimer = undefined;
     // Over a cached screen, this attach's output waits for its answer.
     this.#held = this.#staleScreen ? [] : undefined;
     // A pane that took the place of another waits for that one's session to
@@ -2800,8 +2654,7 @@ export class TerminalController {
           // Attached again by a client that marks no first screen: nothing
           // says when its screen is complete. The cached screen stays, input
           // stays locked and the output stays held until the person shows
-          // the live session (`showLiveSession`), and then until they take
-          // input over it (`takeInput`).
+          // the live session (`showLiveSession`), which stays read only.
           this.#held = held;
           this.#showCached();
         } else if (this.#staleScreen && this.#ptyAttach && setAside) {
@@ -2822,7 +2675,6 @@ export class TerminalController {
               if (!current()) return;
               this.#asideShown = true;
               this.#waitForMark();
-              this.#waitForDrawing();
               this.#showCached();
             });
             for (const data of waiting) this.#write(data);

@@ -398,23 +398,6 @@ function names(list: string[], more: number): string {
   return more > 0 ? `${list.join(", ")} and ${more} more` : list.join(", ");
 }
 
-/** What the Cached bar says at each step of a live screen over a cached one. */
-const LIVE_TEXT: readonly (readonly [LiveSessionStep, string])[] = [
-  [
-    "drawing",
-    "The cached screen is gone. Waiting for the session to draw its screen; input stays locked.",
-  ],
-  [
-    "undrawn",
-    "The session has not drawn its screen, so input stays locked. Redraw asks it to draw again by changing its size for a moment.",
-  ],
-  ["scrolled", "Scroll to the live screen to take input."],
-  [
-    "ready",
-    "The screen above is the session's live output, read only. Its client does not say when the screen is complete, so input stays locked until you take it. Take input once the screen shows what you expect.",
-  ],
-];
-
 /**
  * A cached screen and its supervised host state (spec 4.6-R6, 4.6-R7): the
  * time it was last known, and input locked until the host reconnects and
@@ -448,7 +431,7 @@ function CachedPane({
         <output className="min-w-0 flex-1">
           Attached again. This session&apos;s client never says when its screen is complete, so the
           cached screen stays and input is locked. Show the live session to discard the cached
-          screen and its scrollback; input stays locked until you take it.
+          screen and its scrollback and watch the session, read only.
         </output>
         <button
           type="button"
@@ -465,55 +448,17 @@ function CachedPane({
       </div>
     );
   }
-  if (
-    liveSession === "drawing" ||
-    liveSession === "undrawn" ||
-    liveSession === "scrolled" ||
-    liveSession === "ready"
-  ) {
-    // Every step's text and button take the same cell, the others hidden,
-    // so the bar keeps one height from step to step: a taller or
-    // shorter bar would resize the terminal and the session would redraw.
-    const shown = (step: LiveSessionStep) =>
-      `col-start-1 row-start-1 ${step === liveSession ? "" : "invisible"}`;
+  if (liveSession === "unmarked") {
     return (
       <div
         data-testid="cached-terminal"
         className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-1 px-3 py-1 text-xs"
       >
-        <div className="grid min-w-0 flex-1">
-          {LIVE_TEXT.map(([step, text]) => (
-            <output key={step} className={shown(step)} aria-hidden={step !== liveSession}>
-              {text}
-            </output>
-          ))}
-        </div>
-        <div className="grid">
-          <button
-            type="button"
-            className={`btn btn-primary btn-xs ${shown("ready")}`}
-            disabled={liveSession !== "ready"}
-            onClick={() => controller.takeInput()}
-          >
-            Take input
-          </button>
-          <button
-            type="button"
-            className={`btn btn-primary btn-xs ${shown("scrolled")}`}
-            disabled={liveSession !== "scrolled"}
-            onClick={() => controller.scrollToLive()}
-          >
-            Scroll to live screen
-          </button>
-          <button
-            type="button"
-            className={`btn btn-primary btn-xs ${shown("undrawn")}`}
-            disabled={liveSession !== "undrawn"}
-            onClick={() => controller.redrawLive()}
-          >
-            Redraw
-          </button>
-        </div>
+        <output className="min-w-0 flex-1">
+          The screen above is the session&apos;s live output, read only. Its client does not say
+          when its screen is complete, so this pane cannot verify a fresh screen and input stays
+          locked.{controller.openFresh && " Open a new terminal to type."}
+        </output>
         {controller.openFresh && (
           <button type="button" className="btn btn-ghost btn-xs" onClick={controller.openFresh}>
             New terminal

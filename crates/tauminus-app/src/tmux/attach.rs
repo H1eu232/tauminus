@@ -91,12 +91,10 @@ pub struct Attached {
     /// may never come: tmux writes no synchronized-output marks to a client
     /// whose terminal-overrides take `Sync` away, and nothing on the stream
     /// tells that apart from a slow redraw. A pane waiting for a fresh screen
-    /// keeps its cached screen and its lock until the mark; once the person
-    /// showed the live screen and the mark is overdue, only the person opens
-    /// input, by taking it over that screen. Without a
-    /// mark to wait for, the cached screen goes to the scrollback before the attach's
-    /// output, which holds only the client's own (the login's is dropped),
-    /// and input stays locked until the person takes it over that screen.
+    /// keeps its lock until the mark, the only signal that verifies its
+    /// first screen is complete. Without a mark, or while it does not come,
+    /// the person may show the live screen, read only, and input stays
+    /// locked in that pane.
     pub first_screen_mark: bool,
 }
 
