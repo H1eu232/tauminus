@@ -497,7 +497,7 @@ export class EditorStore {
     this.#replace(request);
   }
 
-  #replace(request: OpenRequest): void {
+  #replace(request: OpenRequest, savedAt?: number): void {
     const { projectId, path } = request;
     this.#drop(projectId);
     const generation = ++this.#generation;
@@ -509,6 +509,7 @@ export class EditorStore {
       path,
       language: languageOf(path),
       body: { kind: "loading" },
+      ...(savedAt !== undefined && { savedAt }),
       dirty: false,
       saving: false,
       generation,
@@ -1343,8 +1344,9 @@ export class EditorStore {
     }
     if (this.#snapshot.docs.get(projectId)?.generation !== generation) return undefined;
     if (result.kind !== "saved") return refused("That name already exists.");
+    const savedAt = Date.now();
     if (body.readOnly !== undefined) {
-      this.#replace({ ...source, path });
+      this.#replace({ ...source, path }, savedAt);
       return undefined;
     }
     const moved = { ...source, path };
@@ -1366,7 +1368,7 @@ export class EditorStore {
         saving: false,
         saveAsDraft: undefined,
         dirty: now ? !cm.sameText(now.doc, written) : false,
-        savedAt: Date.now(),
+        savedAt,
         error: undefined,
         conflict: undefined,
         gone: false,

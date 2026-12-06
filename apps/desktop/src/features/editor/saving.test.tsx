@@ -415,7 +415,11 @@ it("Save as validates the name and writes a sibling file, the only save a read-o
   expect(await f.text("locked.txt")).toBe("fixed\n");
   // The copy opens, editable.
   await expect.element(textbox("unlocked.txt")).toHaveAttribute("contenteditable", "true");
-  await expect.element(pill("Saved")).toBeVisible();
+  await expect.element(pill(/^Saved \d\d:\d\d$/u)).toBeVisible();
+  // A separate file opened afterwards has no confirmed save in this session.
+  f.store.open(f.request("notes.txt"));
+  await expect.element(textbox("notes.txt")).toBeVisible();
+  await expect.element(pill(/^Saved$/u)).toBeVisible();
 });
 
 it("keeps the submitted name and shows a delayed Save as failure after a dismissal attempt", async () => {

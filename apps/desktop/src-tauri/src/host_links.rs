@@ -55,8 +55,15 @@ impl SavedLinks {
 
     /// The status of `host`'s link, for what follows it. `None` without saved
     /// hosts.
-    pub(crate) fn status(&self, host: &HostId) -> Option<tokio::sync::watch::Receiver<LinkStatus>> {
-        self.links.as_ref().map(|links| links.status(host))
+    /// The incarnation is the number of the link entry the status is of: a host that is
+    /// removed and added again has a greater one.
+    pub(crate) fn status_with_incarnation(
+        &self,
+        host: &HostId,
+    ) -> Option<(tokio::sync::watch::Receiver<LinkStatus>, u64)> {
+        self.links
+            .as_ref()
+            .map(|links| links.status_with_incarnation(host))
     }
 
     pub(crate) fn wake(&self) {

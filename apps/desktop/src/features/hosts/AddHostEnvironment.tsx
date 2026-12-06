@@ -108,6 +108,8 @@ export function useEnvironmentSteps({
   const [installing, setInstalling] = useState<InstallIntent>();
   // Hiding the install dialog keeps the current choice. Choosing again supersedes it.
   const installIntent = useRef<InstallIntent>(undefined);
+  // A completed install can precede the first usable server check.
+  const completedInstall = useRef<{ host: AddedHost; runtime: InstallRuntime }>(undefined);
   const facts = inventory ? readPreflight(inventory) : undefined;
 
   const runs = useRef(0);
@@ -153,6 +155,17 @@ export function useEnvironmentSteps({
     }
     // A retry keeps what the user chose, while the check still finds it.
     setChosenShell((now) => firstShell(done.facts, now ?? done.view.defaultShell));
+    const completed = completedInstall.current;
+    if (completed && completed.host === host) {
+      const verified = installedNow(done.facts, completed.runtime);
+      setInstalled(verified);
+      if (
+        !done.facts.runtimesUnchecked &&
+        !done.facts.runtimes.some((fact) => installs(fact, completed.runtime))
+      ) {
+        completedInstall.current = undefined;
+      }
+    }
     setRuntime((now) => {
       if (now === "reuse") return firstRuntime(done.facts);
       // Installed already, so there is nothing to install: it is reused.
@@ -225,6 +238,7 @@ export function useEnvironmentSteps({
       setFailure(`The install of ${name} did not finish: ${status.outcome.message}`);
       return;
     }
+    completedInstall.current = { host, runtime: wanted };
     const done = await check();
     if (!done || !current()) return;
     if (done.facts.failed.length > 0) {
@@ -294,6 +308,7 @@ export function useEnvironmentSteps({
   /** Back to Connection: what the steps found goes, and a run under way changes nothing. */
   const leave = () => {
     installIntent.current = undefined;
+    completedInstall.current = undefined;
     runs.current += 1;
     setConfirmed(undefined);
     setStep("preflight");
@@ -403,6 +418,7 @@ export function useEnvironmentSteps({
               {...(option.unavailable !== undefined && { reason: option.unavailable })}
               onChange={() => {
                 installIntent.current = undefined;
+                if (option.value !== "reuse") completedInstall.current = undefined;
                 setInstalled(undefined);
                 setRuntime(option.value);
                 setFailure(undefined);
@@ -474,6 +490,7 @@ export function useEnvironmentSteps({
                 runtime,
                 operation: runtime === "tmux" && facts.tmuxUpdateReason ? "update" : "install",
               };
+              completedInstall.current = undefined;
               installIntent.current = intent;
               setInstalling(intent);
             }}

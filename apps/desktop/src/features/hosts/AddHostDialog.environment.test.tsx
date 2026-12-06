@@ -460,7 +460,8 @@ describe("Add host steps 3 to 5", () => {
         tmuxControl: { enabled: false, needsUpdate: false, reason },
       };
       const installs = new FakeInstalls();
-      const preflight = new ScriptedPreflight(BARE, unverified, WITH_TMUX);
+      const verified = host([fact("tmux", "3.5a")]);
+      const preflight = new ScriptedPreflight(BARE, unverified, verified);
       const dialog = await startInstall(installs, preflight);
       await dialog.getByRole("button", { name: "Install tmux" }).click();
       await button("Done").click();
@@ -479,9 +480,14 @@ describe("Add host steps 3 to 5", () => {
       await button("Continue").click();
       await expect
         .element(
-          page.getByText(path === "retry" ? "tmux 3.4" : "Plain SSH, no persistence", {
-            exact: true,
-          }),
+          page.getByText(
+            path === "retry"
+              ? "tmux 3.5a, installed now and its version re-checked"
+              : "Plain SSH, no persistence",
+            {
+              exact: true,
+            },
+          ),
         )
         .toBeVisible();
       expect(installs.calls.filter((c) => c.startsWith("run "))).toHaveLength(1);
@@ -682,5 +688,17 @@ describe("Add host steps 3 to 5", () => {
     await expect.element(page.getByRole("radio", { name: /Reuse installed/ })).toBeChecked();
     await expect.element(button("Continue")).toBeVisible();
     expect(button("Install tmux").elements()).toHaveLength(0);
+    await button("Continue").click();
+    await expect
+      .element(
+        page.getByText("tmux 3.4, installed now and its version re-checked", { exact: true }),
+      )
+      .toBeVisible();
+    await button("Back").click();
+    await button("Back").click();
+    await button("Back").click();
+    await button("Connect & check environment").click();
+    await button("Continue").click();
+    await expect.element(page.getByText("tmux 3.4", { exact: true })).toBeVisible();
   });
 });

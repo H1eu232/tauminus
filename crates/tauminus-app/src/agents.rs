@@ -2182,21 +2182,36 @@ impl AgentSessions {
     /// when the link's owner drops the host, the runtime forgets what it kept
     /// of unconfirmed starts there. The task holds the use case weakly and
     /// ends with the link's status channel.
+    ///
+    /// A watcher follows one link incarnation (one status channel). A caller
+    /// that finds a newer link than the one it registered for the host calls
+    /// this again: the new watcher is the current one at once, and the replaced
+    /// watcher changes nothing when it ends, whether its channel closed or it was
+    /// cancelled. The runtime is not told of the removal at the replacement: the
+    /// restored host's own starts may be recorded already (a start precedes the
+    /// registration), and the runtime has no incarnation to tell them from the
+    /// removed host's.
     pub fn watch_link(
         self: &Arc<Self>,
         host: HostId,
         mut status: watch::Receiver<LinkStatus>,
     ) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(self);
-        // This watcher is the current one of the host from now on; one that a
-        // removed and re-added host replaced (it is still waiting to see its channel
-        // close) changes nothing of what the new one set.
+        let at = HostRef::Saved(host);
         let mine = {
             let mut book = self.book();
             book.watcher_count += 1;
             let mine = book.watcher_count;
-            book.watchers.insert(HostRef::Saved(host.clone()), mine);
+            book.watchers.insert(at.clone(), mine);
             mine
+        };
+        // Moved into the task before it is first polled, so a task that is
+        // cancelled before it ran ends the same way.
+        let mut end = WatcherEnd {
+            sessions: weak,
+            host: at,
+            mine,
+            closed: false,
         };
         tokio::spawn(async move {
             // The first pass sets the host's state from the link as it is, whatever
@@ -2206,17 +2221,16 @@ impl AgentSessions {
             let mut was_lost = None;
             loop {
                 let lost = status.borrow_and_update().is_lost();
-                let Some(sessions) = weak.upgrade() else {
+                let Some(sessions) = end.sessions.upgrade() else {
                     return;
                 };
                 {
-                    let at = HostRef::Saved(host.clone());
                     let mut book = sessions.book();
-                    if book.watchers.get(&at) == Some(&mine) {
+                    if book.watchers.get(&end.host) == Some(&end.mine) {
                         match link_edge(was_lost, lost) {
-                            LinkEdge::Lost => sessions.lose(&mut book, &at),
+                            LinkEdge::Lost => sessions.lose(&mut book, &end.host),
                             LinkEdge::Regained => {
-                                book.lost.remove(&at);
+                                book.lost.remove(&end.host);
                             }
                             LinkEdge::None => {}
                         }
@@ -2225,17 +2239,8 @@ impl AgentSessions {
                 was_lost = Some(lost);
                 drop(sessions);
                 if status.changed().await.is_err() {
-                    if let Some(sessions) = weak.upgrade() {
-                        let host = HostRef::Saved(host.clone());
-                        {
-                            let mut book = sessions.book();
-                            if book.watchers.get(&host) == Some(&mine) {
-                                book.lost.remove(&host);
-                                book.watchers.remove(&host);
-                            }
-                        }
-                        sessions.runtime.host_removed(&host);
-                    }
+                    end.closed = true;
+                    drop(end);
                     return;
                 }
             }
@@ -2458,6 +2463,41 @@ impl<S: OutputSink> OutputSink for StreamSink<S> {
     fn send_lost(&self) {
         self.inner.send_lost();
         self.ended();
+    }
+}
+
+/// The end of a link watcher, run when its task ends or is dropped. Only the
+/// watcher that is still the current one of its host clears the registration; one
+/// that a newer watcher replaced leaves what the newer one set. A watcher whose
+/// channel closed (the host was removed) also ends the host's loss and tells the
+/// runtime; one that was cancelled leaves the loss as it is, for the next watcher's
+/// first pass to settle from the link.
+struct WatcherEnd {
+    sessions: std::sync::Weak<AgentSessions>,
+    host: HostRef,
+    mine: u64,
+    closed: bool,
+}
+
+impl Drop for WatcherEnd {
+    fn drop(&mut self) {
+        let Some(sessions) = self.sessions.upgrade() else {
+            return;
+        };
+        let current = {
+            let mut book = sessions.book();
+            let current = book.watchers.get(&self.host) == Some(&self.mine);
+            if current {
+                book.watchers.remove(&self.host);
+                if self.closed {
+                    book.lost.remove(&self.host);
+                }
+            }
+            current
+        };
+        if current && self.closed {
+            sessions.runtime.host_removed(&self.host);
+        }
     }
 }
 

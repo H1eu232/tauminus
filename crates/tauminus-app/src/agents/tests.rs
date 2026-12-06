@@ -3288,6 +3288,94 @@ mod follower_identity {
         new.abort();
     }
 
+    /// A watcher that replaced another does not tell the runtime the host was
+    /// removed, and the old watcher's end, which is not the current one's, does
+    /// not either: what the restored host's own starts recorded before the
+    /// replacement stays.
+    #[tokio::test]
+    async fn a_replaced_link_watcher_leaves_the_restored_hosts_starts_alone() {
+        use crate::host_links::LinkStatus;
+        let world = world();
+        let web = host("web");
+        let id = HostId::parse("web").unwrap();
+        let (old_link, old_status) = watch::channel(LinkStatus::Idle);
+        let old = world.agents.watch_link(id.clone(), old_status);
+        // The restored host starts an agent before its link is registered again.
+        world.agents.start(request(&web)).await.unwrap();
+        let (_link, status) = watch::channel(LinkStatus::Idle);
+        let new = world.agents.watch_link(id, status);
+        drop(old_link);
+        old.await.unwrap();
+        assert!(
+            world.runtime.removed.lock().unwrap().is_empty(),
+            "the runtime was told the restored host was removed"
+        );
+        assert_eq!(world.agents.book().watchers.len(), 1);
+        new.abort();
+    }
+
+    /// The channel of the current watcher closes (the host was removed and not
+    /// restored): the runtime is told once, the loss is ended and the registration
+    /// is gone.
+    #[tokio::test]
+    async fn the_end_of_the_current_link_watcher_tells_the_runtime_and_ends_the_loss() {
+        use crate::host_links::LinkStatus;
+        let world = world();
+        let web = host("web");
+        let id = HostId::parse("web").unwrap();
+        let (link, status) = watch::channel(LinkStatus::Reconnecting {
+            attempt: 1,
+            retry_at_ms: 0,
+            reason: "the link stopped answering".into(),
+            class: tauminus_domain::ConnectionErrorClass::Timeout,
+        });
+        let key = key_on(&web, 1);
+        world
+            .agents
+            .restored(key.clone(), token(1), launch_pane(10), None)
+            .unwrap();
+        let watcher = world.agents.watch_link(id, status);
+        until(&world.agents, &key, |row| row.state.is_stale()).await;
+        assert!(world.agents.book().lost.contains(&web));
+        drop(link);
+        watcher.await.unwrap();
+        assert_eq!(
+            *world.runtime.removed.lock().unwrap(),
+            std::slice::from_ref(&web)
+        );
+        assert!(!world.agents.book().lost.contains(&web));
+        assert!(world.agents.book().watchers.is_empty());
+    }
+
+    /// A watcher that is cancelled (before it ran, or later) takes its
+    /// registration with it when it is the current one, and one that a newer
+    /// watcher replaced takes nothing.
+    #[tokio::test]
+    async fn a_cancelled_link_watcher_ends_its_own_registration_only() {
+        use crate::host_links::LinkStatus;
+        let world = world();
+        let id = HostId::parse("web").unwrap();
+        let (_a, status_a) = watch::channel(LinkStatus::Idle);
+        let never = world.agents.watch_link(id.clone(), status_a);
+        never.abort();
+        let _ = never.await;
+        assert!(world.agents.book().watchers.is_empty());
+        let (_b, status_b) = watch::channel(LinkStatus::Idle);
+        let old = world.agents.watch_link(id.clone(), status_b);
+        let (_c, status_c) = watch::channel(LinkStatus::Idle);
+        let new = world.agents.watch_link(id, status_c);
+        old.abort();
+        let _ = old.await;
+        assert_eq!(
+            world.agents.book().watchers.len(),
+            1,
+            "the new one's is gone"
+        );
+        new.abort();
+        let _ = new.await;
+        assert!(world.agents.book().watchers.is_empty());
+    }
+
     /// The host is removed while its verified reader waits for data: the reader's
     /// task is aborted, and the follower's end runs all the same. The row stays
     /// listed, hooks are not tracked, and it is stale; a row made for the host

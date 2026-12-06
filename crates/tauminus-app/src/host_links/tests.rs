@@ -1194,6 +1194,22 @@ async fn a_control_prepared_before_removal_cannot_disable_the_recreated_host() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_link_entry_keeps_its_incarnation_and_a_recreated_one_has_a_greater() {
+    let rig = Rig::new(Snapshot::Fresh);
+    let (first, one) = rig.links.status_with_incarnation(&rig.host);
+    let (again, same) = rig.links.status_with_incarnation(&rig.host);
+    assert_eq!(one, same, "a second look at the entry numbered it again");
+    assert!(first.same_channel(&again));
+    rig.links.remove(&rig.host);
+    let (second, two) = rig.links.status_with_incarnation(&rig.host);
+    assert!(two > one);
+    assert!(!second.same_channel(&first));
+    // The numbers are the links', not the host's: another host's is another.
+    let other = HostId::parse("other").unwrap();
+    assert!(rig.links.status_with_incarnation(&other).1 > two);
+}
+
+#[tokio::test(start_paused = true)]
 async fn retiring_a_host_cancels_a_pending_dial_and_a_queued_control() {
     let mut rig = Rig::new(Snapshot::Fresh);
     *rig.connector.reply.lock().unwrap() = DialReply::Stall;
