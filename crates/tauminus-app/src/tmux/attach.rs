@@ -91,8 +91,9 @@ pub struct Attached {
     /// may never come: tmux writes no synchronized-output marks to a client
     /// whose terminal-overrides take `Sync` away, and nothing on the stream
     /// tells that apart from a slow redraw. A pane waiting for a fresh screen
-    /// therefore offers the person to take input once the attach's own
-    /// output is shown, and a mark that comes opens it by itself.
+    /// keeps its cached screen and its lock until the mark, and opens input
+    /// over the cached screen never: without a mark to wait for, the cached
+    /// screen goes to the scrollback before the attach's output.
     pub first_screen_mark: bool,
 }
 

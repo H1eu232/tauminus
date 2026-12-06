@@ -324,8 +324,9 @@ pub(crate) enum RuntimeAttachedView {
         /// The stream may send an empty chunk where its first screen is
         /// complete. Without it (tmux before 3.2, a Herdr client) nothing
         /// says so. With it the chunk may still never come (tmux set not to
-        /// write synchronized output), so a pane waiting for a fresh screen
-        /// also asks the person once this attach's output is shown.
+        /// write synchronized output). A pane waiting for a fresh screen opens
+        /// input only on the chunk, or over the live screen alone, its cached
+        /// screen moved to the scrollback.
         first_screen_mark: bool,
     },
 }

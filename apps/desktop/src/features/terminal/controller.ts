@@ -318,23 +318,22 @@ export class TerminalController {
   /** xterm has applied the current session's first screen. */
   #screenDrawn = false;
   /**
-   * The current attach is a client on a PTY (tmux's own, or Herdr's), whose
-   * first screen's mark may never come: tmux may be set not to write the
-   * synchronized-output marks, and an older tmux or a Herdr client writes
-   * none (`#unmarked`). Its stale screen keeps a way for the person to take
-   * input, once this attach's own output is on the screen.
+   * The current attach is a client on a PTY (tmux's own, or Herdr's). One
+   * that cannot mark its first screen (`#unmarked`: tmux before 3.2, a Herdr
+   * client) gives no boundary to wait for, so the cached screen is not kept
+   * on show for it: it goes to the scrollback before the attach's output,
+   * and the pane opens on the live screen alone.
    */
   #ptyAttach = false;
   #unmarked = false;
-  /** The Cached bar was drawn again for Take input, for this attach. */
-  #askShown = false;
   /**
-   * This attach's own output reset the screen: erased it whole, erased it
-   * from the top, or entered the alternate screen. A client's redraw starts
-   * so (tmux clears the terminal as it attaches); an acknowledgement, a mode
-   * it turns on or a login banner does not, and leaves the cached screen.
+   * The output of an attach that opens over a cached screen, held until the
+   * attach resolves and says whether it marks its first screen: only then is
+   * it known whether the cached screen stays on show or goes first.
    */
-  #redrawn = false;
+  #held: Uint8Array[] | undefined;
+  /** The next attach sets the cached screen aside, as the person asked. */
+  #setAsideCache = false;
   /** When the screen was cached, for the Cached bar. */
   #cachedSince: number | undefined;
   /** Set while a pointer event is being handled, so its keys stay here. */
@@ -587,7 +586,6 @@ export class TerminalController {
         if (first?.epoch === this.#openEpoch) {
           this.#sessionParsed += bytes;
           this.#checkDrawn();
-          this.#checkAskable();
         }
         if (first) {
           first.bytes -= bytes;
@@ -712,28 +710,6 @@ export class TerminalController {
         void this.#refreshGhost();
       });
     }
-    // A screen reset parsed from the current attach's output: the redraw
-    // has begun over the cached screen (see `#redrawn`).
-    const reset = () => {
-      if (
-        this.#outputEpochs[0]?.epoch === this.#openEpoch &&
-        this.#sessionParsed < this.#sessionWritten
-      )
-        this.#redrawn = true;
-      return false;
-    };
-    this.terminal.parser.registerCsiHandler({ final: "J" }, (params) => {
-      const mode = typeof params[0] === "number" ? params[0] : 0;
-      const cursor = this.terminal.buffer.active;
-      return mode === 2 ||
-        mode === 3 ||
-        (mode === 0 && cursor.cursorX === 0 && cursor.cursorY === 0)
-        ? reset()
-        : false;
-    });
-    this.terminal.parser.registerCsiHandler({ prefix: "?", final: "h" }, (params) =>
-      params.some((mode) => mode === 1049 || mode === 1047 || mode === 47) ? reset() : false,
-    );
     // iTerm2 shell integration identifies itself separately from its OSC 133
     // prompt marks. Remember only a bounded shell name for this session.
     this.terminal.parser.registerOscHandler(1337, (data) => {
@@ -917,51 +893,47 @@ export class TerminalController {
   }
 
   /**
-   * The attach is live on a PTY, its own output reset the screen, and xterm
-   * applied all of that output: input opens when the person, who sees the
-   * screen it drew, takes it. Never while the cached screen still shows,
-   * whatever came before the redraw. A first screen's mark still opens
-   * input by itself when it comes.
+   * The attach is live on a PTY and its first screen's mark has not come:
+   * the person may set the cached screen aside and attach again, to the live
+   * screen alone. Input never opens over the cached screen without the mark.
    */
-  get canTakeInput(): boolean {
+  get canShowLive(): boolean {
     return (
       !this.#disposed &&
       this.#staleScreen &&
       this.#ptyAttach &&
-      this.#redrawn &&
       this.#session !== undefined &&
-      !this.#opening &&
-      this.#sessionWritten > 0 &&
-      this.#sessionParsed >= this.#sessionWritten
+      !this.#opening
     );
   }
 
   /**
-   * Whether this attach will say when its first screen is complete: false
-   * for tmux before 3.2 on a PTY and for a Herdr client.
+   * Attaches the session again with the cached screen moved to the
+   * scrollback first, so all the pane shows is what the new attach draws.
    */
-  get marksFirstScreen(): boolean {
-    return !this.#unmarked;
+  showLive(): void {
+    if (!this.canShowLive) return;
+    const session = this.#session;
+    this.#session = undefined;
+    // The new attach waits for this one's close, as a replacement does.
+    this.#openGate = session?.close().catch(ignoreEndedSession);
+    this.#setAsideCache = true;
+    this.#open();
   }
 
-  /** The person saw the screen this attach drew, and takes input. */
-  takeInput(): void {
-    if (!this.canTakeInput) return;
-    this.#screenFresh();
-    this.focus();
-  }
-
-  /** Draws the Cached bar again once Take input is there, the first time. */
-  #checkAskable(): void {
-    if (this.#askShown || !this.canTakeInput) return;
-    this.#askShown = true;
-    this.#showCached();
+  /**
+   * Moves the cached screen into the scrollback, where it stays readable,
+   * and leaves an empty screen for the live one.
+   */
+  #setCacheAside(): void {
+    const rows = this.terminal.rows;
+    this.terminal.write(`\u001b[${rows};1H${"\n".repeat(rows)}\u001b[H`);
   }
 
   /** Shows the Cached bar again over the stale screen, or brings it up to date. */
   #showCached(): void {
     if (this.#status.kind === "cached") {
-      // A new status, so the view draws the bar again with Take input.
+      // A new status, so the view draws the bar again with Show live screen.
       this.#setStatus({ ...this.#status });
       return;
     }
@@ -2390,8 +2362,8 @@ export class TerminalController {
     this.#screenDrawn = false;
     this.#ptyAttach = false;
     this.#unmarked = false;
-    this.#askShown = false;
-    this.#redrawn = false;
+    // Over a cached screen, this attach's output waits for its answer.
+    this.#held = this.#staleScreen ? [] : undefined;
     // A pane that took the place of another waits for that one's session to
     // close first, so the two never hold the session limit at once.
     const gate = this.#openGate;
@@ -2451,6 +2423,10 @@ export class TerminalController {
           return opened.close().catch(ignoreEndedSession);
         }
         this.#opening = false;
+        const held = this.#held ?? [];
+        this.#held = undefined;
+        const setAside = this.#setAsideCache;
+        this.#setAsideCache = false;
         if (ended) {
           this.#startupClipboard = [];
           this.#startupClipboardBytes = 0;
@@ -2475,17 +2451,23 @@ export class TerminalController {
           this.terminal.write("\u001b[2m[connected again]\u001b[0m\r\n");
           this.#afterLoss = false;
         }
-        if (this.#staleScreen && this.#unmarked) {
-          // Attached again, by a client that marks no first screen: the
-          // Cached bar stays, and asks the person once this attach drew.
-          this.#showCached();
-          this.#checkAskable();
+        if (this.#staleScreen && this.#ptyAttach && (this.#unmarked || setAside)) {
+          // Attached again by a client with no first screen to wait for, or
+          // the person set the cached screen aside: it goes to the
+          // scrollback, and the pane shows the live screen alone.
+          this.#setCacheAside();
+          for (const data of held) this.#write(data);
+          this.#screenFresh();
+          if (this.#status.kind !== "running") this.#setStatus({ kind: "running" });
+          // The person asked from the Cached bar, which is gone now.
+          if (setAside) this.focus();
         } else if (this.#staleScreen) {
           // Attached again: the Cached bar and the lock stay until the
           // session's own screen is in.
+          for (const data of held) this.#write(data);
           if (this.#status.kind !== "cached") this.#setStatus({ kind: "running" });
+          else this.#showCached();
           this.#maybeFresh();
-          this.#checkAskable();
         } else {
           this.#setStatus({ kind: "running" });
         }
@@ -2498,6 +2480,8 @@ export class TerminalController {
         release();
         if (!current()) return undefined;
         this.#opening = false;
+        this.#held = undefined;
+        this.#setAsideCache = false;
         this.#startupClipboard = [];
         this.#startupClipboardBytes = 0;
         this.#coalescedClipboard = 0;
@@ -2602,6 +2586,10 @@ export class TerminalController {
 
   #write(data: Uint8Array): void {
     if (this.#disposed) {
+      return;
+    }
+    if (this.#held) {
+      this.#held.push(data);
       return;
     }
     // An empty chunk is the backend's mark that the session's first screen

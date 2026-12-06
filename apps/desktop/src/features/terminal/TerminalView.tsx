@@ -412,23 +412,22 @@ function CachedPane({
     (connection?.kind === "needsAttention" && connection.retryAtMs !== null);
   // The time this pane's own screen was last live, not the host's.
   const at = status.since;
-  if (controller.canTakeInput) {
+  if (controller.canShowLive) {
     return (
       <div
         data-testid="cached-terminal"
         className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-1 px-3 py-1 text-xs"
       >
         <output className="min-w-0 flex-1">
-          {controller.marksFirstScreen
-            ? "Attached again. Input opens once the session says its screen is complete. If the screen above is current and that does not come, take input."
-            : "Attached again. This session's client does not say when its screen is complete, so input stays locked: check that the screen above is current, then take input."}
+          Attached again. Input opens once the session says its screen is complete. If that does not
+          come, show the live screen: the cached one moves to the scrollback.
         </output>
         <button
           type="button"
           className="btn btn-primary btn-xs"
-          onClick={() => controller.takeInput()}
+          onClick={() => controller.showLive()}
         >
-          Take input
+          Show live screen
         </button>
         {controller.openFresh && (
           <button type="button" className="btn btn-ghost btn-xs" onClick={controller.openFresh}>
