@@ -13,6 +13,7 @@ export interface RecentsClient {
   projects(): Promise<string[]>;
   /** Puts a project first. Home is ignored. */
   noteProject(project: string): Promise<void>;
+  forgetProject(project: string): Promise<void>;
 }
 
 type Result<T> = Promise<
@@ -30,5 +31,8 @@ export const tauriRecents: RecentsClient = {
   projects: () => unwrap(commands.recentProjects()),
   noteProject: async (project) => {
     await unwrap(commands.recentProjectNote(project));
+  },
+  forgetProject: async (project) => {
+    await unwrap(commands.recentProjectForget(project));
   },
 };

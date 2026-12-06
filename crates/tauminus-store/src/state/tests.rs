@@ -2611,6 +2611,46 @@ fn recents_past_the_cap_or_their_bounds_still_read_and_a_note_trims_them() {
     assert_eq!(usize::try_from(rows).unwrap(), MAX_RECENTS_PER_KIND);
 }
 
+#[test]
+fn forgetting_a_recent_checks_both_bounds_and_only_removes_that_kind_and_item() {
+    use tauminus_app::state::{MAX_ID_BYTES, MAX_PATH_BYTES, RecentRecord};
+    let dir = Dir::new("recent-delete");
+    let store = open(&dir).store;
+    for (kind, item) in [("project", "alpha"), ("project", "beta"), ("host", "alpha")] {
+        futures_block(store.push_recent(RecentRecord {
+            kind: kind.into(),
+            item: item.into(),
+            used_ms: 1,
+        }))
+        .unwrap();
+    }
+    for (kind, item) in [
+        ("x".repeat(MAX_ID_BYTES + 1), "alpha".into()),
+        ("project".into(), "x".repeat(MAX_PATH_BYTES + 1)),
+    ] {
+        assert!(futures_block(store.forget_recent(kind, item)).is_err());
+    }
+    for _ in 0..2 {
+        futures_block(store.forget_recent("project".into(), "alpha".into())).unwrap();
+    }
+    drop(store);
+    let store = open(&dir).store;
+    assert_eq!(
+        futures_block(store.recents("project".into())).unwrap()[0].item,
+        "beta"
+    );
+    assert_eq!(
+        futures_block(store.recents("project".into()))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        futures_block(store.recents("host".into())).unwrap()[0].item,
+        "alpha"
+    );
+}
+
 fn run_row(id: &str, phase: &str) -> tauminus_app::state::InstallRunRecord {
     let ended = phase == "ended";
     tauminus_app::state::InstallRunRecord {

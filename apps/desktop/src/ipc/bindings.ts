@@ -18,7 +18,7 @@ export const commands = {
 	 *  `shell` is the path of a shell [`local_shells`] lists, for this session
 	 *  only; absent, the default shell. Any other path is refused.
 	 */
-	sessionOpen: (project: string, size: GridSize, shell: string | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("session_open", { project, size, shell, onOutput, onExit })),
+	sessionOpen: (project: string, size: GridSize, shell: string | null, folder: string | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("session_open", { project, size, shell, folder, onOutput, onExit })),
 	/**
 	 *  The shells a new terminal on This computer may start, the default
 	 *  first: the known shells found on `PATH` until the inventory lists them
@@ -28,9 +28,17 @@ export const commands = {
 	preflightRun: (hostId: string | null) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("preflight_run", { hostId })),
 	inventoryGet: (hostId: string | null) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("inventory_get", { hostId })),
 	inventoryScan: (hostId: string) => typedError<SessionInventoryView_Serialize, CommandError>(__TAURI_INVOKE("inventory_scan", { hostId })),
+	/**
+	 *  Space IDs from the Core layout of one restored project's host. No window,
+	 *  no usable connection or an unreadable listing leaves existence unconfirmed.
+	 */
+	inventoryHerdrSpaces: (hostId: string) => typedError<string[] | null, CommandError>(__TAURI_INVOKE("inventory_herdr_spaces", { hostId })),
 	inventorySessionsGet: (hostId: string) => typedError<SessionInventoryView_Serialize, CommandError>(__TAURI_INVOKE("inventory_sessions_get", { hostId })),
 	inventorySetMapping: (hostId: string, key: SessionKeyView, projectId: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("inventory_set_mapping", { hostId, key, projectId })),
 	hostDefaultShellSet: (hostId: string | null, path: string) => typedError<InventoryView, CommandError>(__TAURI_INVOKE("host_default_shell_set", { hostId, path })),
+	hostDependenciesGet: (hostId: string | null) => typedError<HostDependenciesView, CommandError>(__TAURI_INVOKE("host_dependencies_get", { hostId })),
+	hostDependenciesCheck: (hostId: string | null) => typedError<HostDependenciesView, CommandError>(__TAURI_INVOKE("host_dependencies_check", { hostId })),
+	runtimeUpdatePlan: (hostId: string | null, runtime: string) => typedError<PlanReply, CommandError>(__TAURI_INVOKE("runtime_update_plan", { hostId, runtime })),
 	/**  Reads the host and offers one plan. Nothing on the host changes. */
 	runtimeInstallPlan: (hostId: string | null, runtime: string) => typedError<PlanReply, CommandError>(__TAURI_INVOKE("runtime_install_plan", { hostId, runtime })),
 	/**
@@ -40,6 +48,8 @@ export const commands = {
 	runtimeInstall: (hostId: string | null, planId: string, typedName: string | null, onEvent: Channel<InstallEvent>) => typedError<RunReply, CommandError>(__TAURI_INVOKE("runtime_install", { hostId, planId, typedName, onEvent })),
 	/**  The slot of a host: what is on offer, what runs, how the last install ended. */
 	runtimeInstallStatus: (hostId: string | null) => typedError<InstallStatusView, CommandError>(__TAURI_INVOKE("runtime_install_status", { hostId })),
+	/**  Postpones the reviewed operation only while the same offer is still open. */
+	runtimeInstallPostpone: (hostId: string | null, planId: string) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_install_postpone", { hostId, planId })),
 	/**
 	 *  Withdraws an offer or stops a running install. A stopped install is never reported as
 	 *  installed or as undone.
@@ -130,6 +140,12 @@ export const commands = {
 	 *  `unconfirmed`: the call is not repeated, and a scan decides.
 	 */
 	runtimeEnd: (id: string, key: SessionKeyView, witness: number | null, onPrompt: Channel<PromptRequest>) => typedError<EndView, CommandError>(__TAURI_INVOKE("runtime_end", { id, key, witness, onPrompt })),
+	/**
+	 *  Start core: runs `hc server start` on saved host `id` (ADR 0044). A core
+	 *  that runs already stays as it is. Only the person's click sends it: Herdr
+	 *  tabs restored on launch, reconnect or wake run no Herdr command.
+	 */
+	runtimeHerdrStart: (id: string, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_herdr_start", { id, onPrompt })),
 	/**  Where transfer events go from now on. */
 	zmodemListen: (onEvent: Channel<ZmodemView>) => __TAURI_INVOKE<void>("zmodem_listen", { onEvent }),
 	/**
@@ -275,6 +291,14 @@ export const commands = {
 	agentCapabilities: (family: "posix" | "windows" | null) => __TAURI_INVOKE<AgentCapabilitiesView[]>("agent_capabilities", { family }),
 	/**  The current workspace; empty when none was saved. */
 	workspaceLoad: () => typedError<LoadedWorkspaceView, CommandError>(__TAURI_INVOKE("workspace_load")),
+	/**  Named snapshots, including previously imported workspaces, in saved order. */
+	workspaceNamedList: () => typedError<NamedWorkspaceView[], CommandError>(__TAURI_INVOKE("workspace_named_list")),
+	/**  Saves this layout as a new named snapshot. */
+	workspaceNamedSave: (name: string, workspace: WorkspaceSpec) => typedError<null, CommandError>(__TAURI_INVOKE("workspace_named_save", { name, workspace })),
+	/**  Reads a snapshot with fresh tab IDs for the active workspace. */
+	workspaceNamedLoad: (id: string) => typedError<LoadedWorkspaceView, CommandError>(__TAURI_INVOKE("workspace_named_load", { id })),
+	/**  Deletes a named snapshot by ID. */
+	workspaceNamedDelete: (id: string) => typedError<null, CommandError>(__TAURI_INVOKE("workspace_named_delete", { id })),
 	/**
 	 *  Keeps `workspace` as the current one. It is checked now and written
 	 *  within half a second; a newer save replaces one not written yet.
@@ -330,6 +354,8 @@ export const commands = {
 	recentProjects: () => typedError<string[], CommandError>(__TAURI_INVOKE("recent_projects")),
 	/**  Puts a project first among the recent ones. Home is not kept. */
 	recentProjectNote: (project: string) => typedError<null, CommandError>(__TAURI_INVOKE("recent_project_note", { project })),
+	/**  Removes a project from the device's recent list. */
+	recentProjectForget: (project: string) => typedError<null, CommandError>(__TAURI_INVOKE("recent_project_forget", { project })),
 	/**  The sets every session gets, in precedence order. */
 	triggerDefaultsSave: (ids: string[]) => typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_defaults_save", { ids })),
 	/**
@@ -483,7 +509,7 @@ export const commands = {
 	 */
 	updateRestart: () => typedError<null, CommandError>(__TAURI_INVOKE("update_restart")),
 	/**  Connects to a saved host, with its settings and its groups' applied. */
-	hostConnect: (id: string, attempt: number, plain: boolean | null, size: GridSize, project: string | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("host_connect", { id, attempt, plain, size, project, onOutput, onExit, onPrompt })),
+	hostConnect: (id: string, attempt: number, plain: boolean | null, size: GridSize, project: string | null, folder: { kind: "project" } | { kind: "path"; path: string } | null, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("host_connect", { id, attempt, plain, size, project, folder, onOutput, onExit, onPrompt })),
 	/**
 	 *  Starts a saved rule, reusing a live connection to its host or logging
 	 *  in, with any question on `on_prompt`. Returns the port listening. A
@@ -1053,6 +1079,10 @@ export type CrumbView = {
 	path: string,
 };
 
+export type DependencyActionView = "install" | "update";
+
+export type DependencyStatusView = "notInstalled" | "upToDate" | "updateAvailable" | "unsupported" | "unknown" | "checkFailed";
+
 /**  Which way an offer's files go. */
 export type Direction = 
 /**  The host sends (`sz`): the user receives. */
@@ -1229,7 +1259,7 @@ export type ErrorCode = "invalid_argument" | "not_found" |
  *  A request was sent and its result is not known. It is never repeated
  *  by itself.
  */
-"unconfirmed" | "internal" | "not_a_repository" | "git_file_absent";
+"unconfirmed" | "internal" | "not_a_repository" | "git_file_absent" | "folder_unavailable";
 
 export type ExitFilterSpec = "any" | "success" | "failure";
 
@@ -1621,6 +1651,12 @@ export type GuardVerdict = {
 	class: GuardClass,
 };
 
+/**  A Herdr terminal's name, and the space its label names. */
+export type HerdrOriginView = {
+	session: string,
+	space: string | null,
+};
+
 export type HistoryHitSpec = {
 	/**  Pass to `history_output` for the full output. */
 	id: number,
@@ -1669,6 +1705,24 @@ export type HitView = {
 	style: number,
 	start: number,
 	end: number,
+};
+
+export type HostDependenciesView = {
+	rows: HostDependencyView[],
+};
+
+export type HostDependencyView = {
+	id: string,
+	status: DependencyStatusView,
+	version: string | null,
+	availableVersion: string | null,
+	source: string | null,
+	permission: string | null,
+	compatibility: string | null,
+	reason: string | null,
+	instructions: string | null,
+	checkedMs: number | null,
+	action: DependencyActionView | null,
 };
 
 /**  The OS of the host an agent would run on. */
@@ -1829,6 +1883,9 @@ export type InspectorSpec = {
 export type InstallEvent = { kind: "step"; index: number; total: number; command: string } | { kind: "log"; line: string };
 
 export type InstallPlanView = {
+	operation: DependencyActionView,
+	sessions: string[],
+	sessionsAtRisk: boolean,
 	id: string,
 	hostLabel: string,
 	runtime: string,
@@ -2027,6 +2084,11 @@ export type LocalShellView = {
 
 export type MetadataReasonSpec = "tooLarge" | "binary" | "privateKey" | "notRegularFile";
 
+export type NamedWorkspaceView = {
+	id: string,
+	name: string,
+};
+
 /**
  *  Which notice a dismissal is for: the identity and generation of the reply
  *  whose words were on screen.
@@ -2089,7 +2151,7 @@ export type PaneDirectoryView = {
  *  What a pane opens when the workspace is restored. Never a command line,
  *  an endpoint, a jump host, or a proxy command.
  */
-export type PaneLaunchSpec = { kind: "diff"; path: string; root: string; scope?: string | null; opener?: string | null; editorPath?: string | null } | { kind: "local"; folder?: string | null } | { kind: "host"; hostId: string; transport: TransportSpec } | 
+export type PaneLaunchSpec = { kind: "diff"; path: string; root: string; scope?: string | null; opener?: string | null; editorPath?: string | null } | { kind: "local"; folder?: string | null } | { kind: "host"; hostId: string; transport: TransportSpec; folder?: string | null } | 
 /**
  *  A persistent session by its key (ADR 0044). The witness is the
  *  creation second, below 2^53.
@@ -2373,6 +2435,9 @@ export type ReportView = {
 	notices: string[],
 };
 
+/**  The working directory a restored pane must enter on its own shell channel. */
+export type RestoredSshFolder = { kind: "project" } | { kind: "path"; path: string };
+
 /**  What a resume of a paused or failed transfer would do. */
 export type ResumeSpec = 
 /**  Continue the part file from this byte. */
@@ -2422,7 +2487,9 @@ export type RuntimeAttachedView =
 /**  How many windows the session has: `windows` lists the first 256. */
 total: number } | 
 /**  tmux's own client on a PTY: one session streams to the channels given. */
-{ path: "pty"; key: SessionKeyView; witness: number | null; session: SessionHandle };
+{ path: "pty"; key: SessionKeyView; witness: number | null; session: SessionHandle; 
+/**  A Herdr terminal's name and space, from the record its check read. */
+herdr: HerdrOriginView | null };
 
 /**
  *  A failed create. When the host had made the session already, `created`

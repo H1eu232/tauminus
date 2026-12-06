@@ -9,7 +9,7 @@ use tauminus_app::preflight::InventoryStore;
 use tauminus_app::state::{InventoryCacheRecord, StateError, StateStore};
 use tauminus_domain::{
     HostRef,
-    preflight::{CheckStatus, Discovery, HostInventory, ProbeResult, SignIn},
+    preflight::{CheckStatus, Discovery, HostInventory, ProbeResult, SignIn, TmuxPackage},
 };
 
 pub struct StateInventory {
@@ -32,8 +32,33 @@ struct Document {
     default_shell: Option<String>,
     #[serde(default)]
     host_binding: Option<String>,
+    #[serde(default)]
+    tmux_package: Option<StoredPackage>,
+    #[serde(default)]
+    agent_sources: std::collections::BTreeMap<String, (String, String)>,
     probes: Vec<Probe>,
 }
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "TmuxPackage")]
+struct Package {
+    #[serde(default)]
+    server_version: Option<String>,
+    #[serde(default)]
+    last_version: Option<String>,
+    source: Option<String>,
+    permission: Option<String>,
+    candidate: Option<String>,
+    installed: Option<String>,
+    newer: Option<bool>,
+    reason: Option<String>,
+    instructions: Option<String>,
+    failed: bool,
+    checked_ms: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredPackage(#[serde(with = "Package")] TmuxPackage);
+
 #[derive(Serialize, Deserialize)]
 struct Probe {
     group: String,
@@ -62,6 +87,8 @@ fn invalid() -> StateError {
 fn encode(inventory: &HostInventory) -> Result<String, StateError> {
     let document = Document {
         version: 1,
+        tmux_package: inventory.tmux_package.clone().map(StoredPackage),
+        agent_sources: inventory.agent_sources.clone(),
         default_shell: inventory.default_shell.clone(),
         host_binding: inventory.host_binding.clone(),
         probes: inventory
@@ -152,6 +179,8 @@ fn decode(payload: &str) -> Result<HostInventory, StateError> {
         probes,
         default_shell: document.default_shell,
         host_binding: document.host_binding,
+        tmux_package: document.tmux_package.map(|p| p.0),
+        agent_sources: document.agent_sources,
     })
 }
 impl InventoryStore for StateInventory {
@@ -200,6 +229,21 @@ mod tests {
         let state = Arc::new(tauminus_app::state::MemoryStateStore::default());
         let store = StateInventory::new(state.clone());
         let inventory = HostInventory {
+            tmux_package: Some(TmuxPackage {
+                server_version: Some("3.1".into()),
+                last_version: Some("3.4".into()),
+                source: Some("apt-get".into()),
+                installed: Some("3.4-1".into()),
+                candidate: Some("3.4-2".into()),
+                newer: Some(true),
+                checked_ms: 42,
+                ..TmuxPackage::default()
+            }),
+            agent_sources: [(
+                "codex".into(),
+                ("/usr/bin/codex".into(), "Node package".into()),
+            )]
+            .into(),
             probes: vec![ProbeResult {
                 group: "shells".into(),
                 status: CheckStatus::Found,

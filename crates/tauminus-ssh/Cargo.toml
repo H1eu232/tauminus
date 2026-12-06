@@ -63,6 +63,8 @@ windows-sys = { version = "0.61", features = [
 testing = []
 
 [dev-dependencies]
+tauminus-runtime.workspace = true
+tauminus-store.workspace = true
 # The integration tests use the `testing` seams.
 tauminus-ssh = { path = ".", features = ["testing"] }
 tauminus-app = { workspace = true, features = ["testing"] }

@@ -50,6 +50,17 @@ pub struct Attached {
     pub key: SessionKey,
     pub witness: u64,
     pub how: AttachedHow,
+    /// For a Herdr terminal: its name and space, from the record the check
+    /// verified. None for a tmux session.
+    pub origin: Option<HerdrOrigin>,
+}
+
+/// A Herdr terminal's name and the space its label names, as its verified
+/// record says them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HerdrOrigin {
+    pub session: String,
+    pub space: Option<String>,
 }
 
 /// What a create got to, which outlives the call: a cancellation drops the
@@ -90,7 +101,7 @@ pub enum EndOutcome {
 
 /// A held claim on a key. Dropped before [`Claim::finish`], it frees the key:
 /// a failed or cancelled attach leaves nothing behind.
-struct Claim<'a> {
+pub(super) struct Claim<'a> {
     owner: &'a TmuxSessions,
     key: SessionKey,
     token: u64,
@@ -98,7 +109,7 @@ struct Claim<'a> {
 }
 
 impl Claim<'_> {
-    fn finish(mut self, slot: Slot) {
+    pub(super) fn finish(mut self, slot: Slot) {
         lock(&self.owner.open).insert(self.key.clone(), slot);
         self.settled = true;
     }
@@ -140,7 +151,7 @@ impl TmuxSessions {
 
     /// Takes `key` for one attach, or says it is held. A held slot whose
     /// client ended counts as free. O(1).
-    fn claim(&self, key: &SessionKey) -> Result<Claim<'_>, TmuxError> {
+    pub(super) fn claim(&self, key: &SessionKey) -> Result<Claim<'_>, TmuxError> {
         let mut open = lock(&self.open);
         if let Some(slot) = open.get(key).copied() {
             if self.is_live(slot) {
@@ -475,6 +486,7 @@ impl TmuxSessions {
             key: request.key.clone(),
             witness: probe.created,
             how,
+            origin: None,
         };
         if choose_path(probe.version, utf8, &probe.window_panes) == AttachPath::Control {
             let command = verified_tmux_attach(&identity, Attach::Control).ok_or_else(|| {
@@ -563,7 +575,7 @@ async fn interruptible<T>(
 }
 
 /// Ends a stream that was never handed on.
-struct Unconfirmed(Option<Box<dyn Terminator>>);
+pub(super) struct Unconfirmed(pub(super) Option<Box<dyn Terminator>>);
 
 impl Drop for Unconfirmed {
     fn drop(&mut self) {
@@ -800,7 +812,7 @@ fn attach_nonce() -> String {
     out
 }
 
-struct NoTerminator;
+pub(super) struct NoTerminator;
 
 impl Terminator for NoTerminator {
     fn terminate(&self) {}

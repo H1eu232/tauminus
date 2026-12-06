@@ -14,6 +14,7 @@ use tauminus_domain::HostId;
 use tokio::sync::Notify;
 
 mod alpine;
+mod dependencies_test;
 mod flow;
 mod homebrew;
 mod matrix;
@@ -58,6 +59,7 @@ enum Seen {
 type StepTable = Arc<dyn Fn(&[String]) -> Reply + Send + Sync>;
 
 struct Host {
+    server: Mutex<String>,
     facts: Mutex<String>,
     runtimes: Mutex<Result<String, ExecError>>,
     steps: Mutex<StepTable>,
@@ -172,6 +174,7 @@ fn cut(code: i32, text: &str, cap: usize, streamed: bool) -> ExecOutput {
 impl Host {
     fn new(facts: &str) -> Arc<Self> {
         Arc::new(Self {
+            server: Mutex::new("3.3a\n".into()),
             facts: Mutex::new(facts.to_owned()),
             runtimes: Mutex::new(Ok(String::new())),
             steps: Mutex::new(Arc::new(|_| Reply::Exit(0, "ok\n"))),
@@ -315,6 +318,9 @@ impl Host {
     }
 
     fn classify(request: &ExecRequest) -> Seen {
+        if request.argv == crate::host_access::server_version_request().argv {
+            return Seen::Probe("server-version".into());
+        }
         let script = request.argv.get(2).map_or("", String::as_str);
         if request.argv.iter().any(|w| *w == facts::script()) {
             return Seen::Facts;
@@ -457,6 +463,9 @@ impl Host {
                 ))
             }
             Seen::Probe(group) => {
+                if group == "server-version" {
+                    return Ok(done(0, &locked(&self.server)));
+                }
                 if group == "runtimes" {
                     let gate = locked(&self.probe_gate).clone();
                     if let Some(gate) = gate {
@@ -976,13 +985,16 @@ fn rig(facts: &str) -> Rig {
         Arc::clone(&bind) as Arc<dyn HostBindings>,
     ));
     let runs = Arc::new(Runs::default());
-    let installs = Arc::new(HostInstalls::new(
-        Arc::clone(&leases) as Arc<dyn InstallLeases>,
-        Arc::clone(&guard) as Arc<dyn InstallGuard>,
-        Arc::clone(&preflight),
-        Arc::clone(&clock) as Arc<dyn Clock>,
-        Arc::clone(&runs) as Arc<dyn InstallRuns>,
-    ));
+    let installs = Arc::new(
+        HostInstalls::new(
+            Arc::clone(&leases) as Arc<dyn InstallLeases>,
+            Arc::clone(&guard) as Arc<dyn InstallGuard>,
+            Arc::clone(&preflight),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::clone(&runs) as Arc<dyn InstallRuns>,
+        )
+        .with_session_scanner(Arc::new(dependencies_test::Scanner)),
+    );
     installs.observe_checks();
     Rig {
         installs,

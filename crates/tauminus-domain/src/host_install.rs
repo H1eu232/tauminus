@@ -473,6 +473,11 @@ pub enum Outcome {
     TooOld {
         version: String,
     },
+    /// The selected package is installed, but existing sessions still use the old server.
+    ServerTooOld {
+        version: String,
+        server: String,
+    },
     /// Exit 0 and the check could not say.
     CheckFailed,
     Failed {
@@ -490,10 +495,10 @@ impl Outcome {
         matches!(self, Self::Succeeded { .. })
     }
 
-    /// Whether Retry is offered. Everything but success offers it; a rejection builds a new plan.
+    /// A failed operation can be retried. A verified package with an older live server needs no reinstall.
     #[must_use]
     pub const fn offers_retry(&self) -> bool {
-        !self.is_success()
+        !matches!(self, Self::Succeeded { .. } | Self::ServerTooOld { .. })
     }
 }
 

@@ -3,6 +3,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { uniqueKeys } from "@/design/cx.ts";
 import { Button, Dialog, Field, TextInput } from "@/design/index.ts";
 import { LogTail } from "./logTail.ts";
 import type {
@@ -24,7 +25,13 @@ type View =
   | { step: "refused"; refusal: RefusalView }
   | { step: "review"; plan: InstallPlanView }
   | { step: "running"; plan: InstallPlanView | null; index: number; total: number; command: string }
-  | { step: "holding"; note: string; held: boolean; since: number | null }
+  | {
+      step: "holding";
+      plan: InstallPlanView | null;
+      note: string;
+      held: boolean;
+      since: number | null;
+    }
   | { step: "ended"; status: InstallStatusView }
   | { step: "failed"; message: string };
 
@@ -84,6 +91,7 @@ function viewOf(status: InstallStatusView): View {
   if (status.phase === "stopping" || status.phase === "held") {
     return {
       step: "holding",
+      plan: status.plan,
       note: status.note ?? "",
       held: status.phase === "held",
       since: status.sinceMs,
@@ -104,6 +112,10 @@ export function InstallDialog({
   host,
   label,
   runtime,
+  operation = "install",
+  recover = false,
+  blocked,
+  onReleased,
   onClose,
   onEnded,
 }: {
@@ -112,6 +124,11 @@ export function InstallDialog({
   host: string | null;
   label: string;
   runtime: InstallRuntime;
+  operation?: "install" | "update";
+  /** Reopen the host slot without requesting a new operation if it has gone away. */
+  recover?: boolean | undefined;
+  blocked?: string | undefined;
+  onReleased?: () => void;
   onClose: () => void;
   /** Called when an install ended, whatever the outcome, so the inventory is read again. */
   onEnded: () => void;
@@ -150,7 +167,9 @@ export function InstallDialog({
   const [quiet, setQuiet] = useState(false);
   const alive = useRef(true);
   const silence = useRef<ReturnType<typeof setTimeout>>(undefined);
-  const name = NAME[runtime];
+  const shownPlan = view.step === "ended" ? view.status.plan : "plan" in view ? view.plan : null;
+  const actual = shownPlan?.operation ?? operation;
+  const name = shownPlan?.runtime === "tmux" ? "tmux" : NAME[runtime];
 
   const hear = () => {
     setQuiet(false);
@@ -164,27 +183,46 @@ export function InstallDialog({
   }, [onEnded]);
 
   /** Asks the backend for a plan, with the view as it is. */
-  const ask = useCallback(() => {
-    client.plan(host, runtime).then(
-      (reply) => {
-        if (!alive.current) return;
-        setView(
-          reply.kind === "offered"
-            ? { step: "review", plan: reply.plan }
-            : { step: "refused", refusal: reply.refusal },
-        );
-      },
-      (e: unknown) => {
-        if (alive.current) setView({ step: "failed", message: message(e) });
-      },
-    );
-  }, [client, host, runtime]);
+  const ask = useCallback(
+    (requested = operation) => {
+      client.plan(host, runtime, requested).then(
+        (reply) => {
+          if (!alive.current) {
+            if (reply.kind === "offered")
+              void client.postpone(host, reply.plan.id).catch(() => undefined);
+            return;
+          }
+          setView(
+            reply.kind === "offered"
+              ? { step: "review", plan: reply.plan }
+              : { step: "refused", refusal: reply.refusal },
+          );
+        },
+        (e: unknown) => {
+          if (alive.current) setView({ step: "failed", message: message(e) });
+        },
+      );
+    },
+    [client, host, runtime, operation],
+  );
 
-  const plan = useCallback(() => {
-    setView({ step: "loading" });
-    setTyped("");
-    ask();
-  }, [ask]);
+  const gone = useCallback(
+    () =>
+      setView({
+        step: "failed",
+        message:
+          "This operation is no longer active. Close this dialog to see the current host inventory.",
+      }),
+    [],
+  );
+  const plan = useCallback(
+    (requested = operation) => {
+      setView({ step: "loading" });
+      setTyped("");
+      ask(requested);
+    },
+    [ask, operation],
+  );
 
   useEffect(() => {
     alive.current = true;
@@ -202,16 +240,20 @@ export function InstallDialog({
       (status) => {
         if (!alive.current) return;
         const shown = viewOf(status);
-        if (shown.step === "loading") plan();
-        else {
+        if (shown.step === "loading") {
+          if (recover) gone();
+          else plan();
+        } else {
           replaceLog(status);
           setView(shown);
           // A dialog reopened on a result tells the panel, which may have missed the end of it.
           if (status.phase === "ended") onEndedRef.current();
         }
       },
-      () => {
-        if (alive.current) plan();
+      (e: unknown) => {
+        if (!alive.current) return;
+        if (recover) setView({ step: "failed", message: message(e) });
+        else plan();
       },
     );
     return () => {
@@ -219,7 +261,7 @@ export function InstallDialog({
       clearTimeout(silence.current);
       if (frame.current !== undefined) cancelAnimationFrame(frame.current);
     };
-  }, [client, host, runtime, plan, ask, replaceLog]);
+  }, [client, host, runtime, plan, ask, replaceLog, recover, gone]);
 
   // A dialog reopened on a run it did not start has no event stream: it asks for the state.
   const running = view.step === "running" || view.step === "holding";
@@ -228,24 +270,37 @@ export function InstallDialog({
   const [owning, setOwning] = useState(false);
   useEffect(() => {
     if (!running || owning) return undefined;
+    let active = true;
+    let pending = false;
     const timer = setInterval(() => {
-      client.status(host).then(
-        (status) => {
-          if (!alive.current) return;
-          const next = polled(status);
-          if (next.kind === "replan") {
-            plan();
-          } else if (next.kind === "show") {
-            replaceLog(status);
-            setView(next.view);
-            if (next.ended) onEndedRef.current();
-          }
-        },
-        () => undefined,
-      );
+      if (pending) return;
+      pending = true;
+      void client
+        .status(host)
+        .then(
+          (status) => {
+            if (!active || !alive.current) return;
+            const next = polled(status);
+            if (next.kind === "replan") {
+              if (recover) gone();
+              else plan();
+            } else if (next.kind === "show") {
+              replaceLog(status);
+              setView(next.view);
+              if (next.ended) onEndedRef.current();
+            }
+          },
+          () => undefined,
+        )
+        .finally(() => {
+          pending = false;
+        });
     }, POLL_MS);
-    return () => clearInterval(timer);
-  }, [running, owning, client, host, replaceLog, plan]);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [running, owning, client, host, replaceLog, plan, recover, gone]);
 
   const onEvent = (event: InstallEvent) => {
     if (!alive.current) return;
@@ -312,7 +367,8 @@ export function InstallDialog({
   const show = (status: InstallStatusView, failed: string | null) => {
     const next = polled(status);
     if (next.kind === "replan") {
-      plan();
+      if (recover) gone();
+      else plan();
     } else if (next.kind === "show") {
       replaceLog(status);
       setView(next.view);
@@ -351,8 +407,16 @@ export function InstallDialog({
 
   const leave = () => {
     // A result is read once: closing it frees the slot for the next install.
-    if (view.step === "ended") void client.dismiss(host).catch(() => undefined);
-    if (view.step === "review") void client.cancel(host).catch(() => undefined);
+    if (view.step === "ended")
+      void client
+        .dismiss(host)
+        .catch(() => undefined)
+        .then(onReleased);
+    if (view.step === "review")
+      void client
+        .postpone(host, view.plan.id)
+        .catch(() => undefined)
+        .then(onReleased);
     onClose();
   };
 
@@ -361,11 +425,16 @@ export function InstallDialog({
       .dismiss(host)
       .catch(() => undefined)
       .then(() => {
-        if (alive.current) plan();
+        if (alive.current) plan(actual);
       });
   };
 
-  const title = `Install ${name} on ${label}`;
+  const unidentified =
+    !shownPlan &&
+    (recover || view.step === "holding" || view.step === "ended" || view.step === "running");
+  const title = unidentified
+    ? `Runtime operation on ${label}`
+    : `${actual === "update" ? "Update" : "Install"} ${name} on ${label}`;
   return (
     <Dialog
       title={title}
@@ -376,6 +445,9 @@ export function InstallDialog({
         <Footer
           view={view}
           typed={typed}
+          blocked={blocked}
+          unidentified={unidentified}
+          operation={actual}
           onRun={run}
           onCancel={() => void client.cancel(host)}
           onRecheck={recheck}
@@ -398,11 +470,14 @@ export function InstallDialog({
             {view.held ? <p role="alert">{view.note}</p> : <output>{view.note}</output>}
             {lookFailed !== null ? <p role="alert">{lookFailed}</p> : null}
             {view.since !== null ? (
-              <p>The install started at {new Date(view.since).toLocaleTimeString()}.</p>
+              <p>
+                The {unidentified ? "operation" : actual} started at{" "}
+                {new Date(view.since).toLocaleTimeString()}.
+              </p>
             ) : null}
           </>
         ) : null}
-        {view.step === "ended" ? <Ended status={view.status} /> : null}
+        {view.step === "ended" ? <Ended status={view.status} unidentified={unidentified} /> : null}
         {tail.size > 0 &&
         (view.step === "running" || view.step === "holding" || view.step === "ended") ? (
           <details className="mt-3" onToggle={(event) => setLogOpen(event.currentTarget.open)}>
@@ -415,7 +490,7 @@ export function InstallDialog({
             ) : null}
             {logOpen ? (
               <pre
-                aria-label="Install log"
+                aria-label={actual === "update" ? "Update log" : "Install log"}
                 className="max-h-48 overflow-auto rounded-lg border border-line bg-terminal p-2.5 font-mono text-xs break-all whitespace-pre-wrap"
               >
                 {tail.text()}
@@ -437,6 +512,7 @@ function Review({
   typed: string;
   onTyped: (value: string) => void;
 }) {
+  const sessionKeys = uniqueKeys(plan.sessions);
   return (
     <>
       <dl className="tm-install-facts">
@@ -449,6 +525,28 @@ function Review({
         <dt>What changes</dt>
         <dd>{plan.changes}</dd>
       </dl>
+      {plan.operation === "update" ? (
+        <div className="tm-set-impact">
+          <strong>Session impact</strong>
+          <p>
+            {plan.sessions.length === 0
+              ? "No running sessions were found."
+              : plan.sessionsAtRisk
+                ? "These sessions would be lost:"
+                : "These sessions will keep running:"}
+          </p>
+          {plan.sessions.length > 0 ? (
+            <ul>
+              {plan.sessions.map((session, index) => (
+                <li key={sessionKeys[index]}>{session}</li>
+              ))}
+            </ul>
+          ) : null}
+          {plan.runtime === "tmux" ? (
+            <p>The running tmux server stays on its current version.</p>
+          ) : null}
+        </div>
+      ) : null}
       <p className="mt-3">
         These commands run in this order. The first one that fails stops the rest.
       </p>
@@ -459,8 +557,9 @@ function Review({
         {plan.commands.join("\n")}
       </pre>
       <p className="mt-3">
-        Nothing is installed until you confirm. Tauminus does not undo an install; the package
-        manager's own history does.
+        {plan.operation === "update"
+          ? "The update runs only after you confirm. Use the package manager's history to inspect changes."
+          : "Nothing is installed until you confirm. Tauminus does not undo an install; the package manager's own history does."}
       </p>
       {plan.confirmName !== null ? (
         <Field label={`Type ${plan.confirmName} to confirm`}>
@@ -493,16 +592,17 @@ function Running({ view, quiet }: { view: Extract<View, { step: "running" }>; qu
   );
 }
 
-function Ended({ status }: { status: InstallStatusView }) {
+function Ended({ status, unidentified }: { status: InstallStatusView; unidentified: boolean }) {
   const outcome = status.outcome;
   if (!outcome) return null;
-  if (status.ready) return <output>{outcome.message}</output>;
+  if (status.ready || !outcome.retry) return <output>{outcome.message}</output>;
   return (
     <div role="alert">
       <p>{outcome.message}</p>
       <p>
-        You can retry, use another runtime, or keep a plain terminal. Plain terminals work without
-        tmux.
+        {unidentified
+          ? "Check dependencies again before choosing an operation."
+          : "You can retry, use another runtime, or keep a plain terminal. Plain terminals work without tmux."}
       </p>
     </div>
   );
@@ -527,6 +627,9 @@ function Refused({ refusal }: { refusal: RefusalView }) {
 
 function Footer({
   view,
+  blocked,
+  operation,
+  unidentified,
   typed,
   onRun,
   onCancel,
@@ -536,6 +639,9 @@ function Footer({
   onClose,
 }: {
   view: View;
+  blocked?: string | undefined;
+  operation: "install" | "update";
+  unidentified: boolean;
   typed: string;
   onRun: (plan: InstallPlanView) => void;
   onCancel: () => void;
@@ -549,14 +655,16 @@ function Footer({
     const matches = !needsName || typed.trim() === view.plan.confirmName;
     return (
       <>
-        <Button onClick={onClose}>Cancel</Button>
+        <Button onClick={onClose}>{operation === "update" ? "Postpone" : "Cancel"}</Button>
         <Button
           variant="primary"
-          disabled={!matches}
-          reason={`Type ${view.plan.confirmName ?? ""} to confirm`}
+          disabled={Boolean(blocked) || !matches}
+          reason={blocked ?? `Type ${view.plan.confirmName ?? ""} to confirm`}
           onClick={() => onRun(view.plan)}
         >
-          {`Install ${view.plan.runtime === "tmux" ? "tmux" : "Herdr Core"}`}
+          {operation === "update"
+            ? "Update now"
+            : `Install ${view.plan.runtime === "tmux" ? "tmux" : "Herdr Core"}`}
         </Button>
       </>
     );
@@ -583,16 +691,21 @@ function Footer({
       <>
         <Button onClick={onClose}>Hide</Button>
         <Button variant="danger" onClick={onCancel}>
-          Cancel install
+          {operation === "update" ? "Cancel update" : "Cancel install"}
         </Button>
       </>
     );
   }
-  if (view.step === "ended" && !view.status.ready) {
+  if (view.step === "ended" && view.status.outcome?.retry && !unidentified) {
     return (
       <>
         <Button onClick={onClose}>Close</Button>
-        <Button variant="primary" onClick={onRetry}>
+        <Button
+          variant="primary"
+          disabled={Boolean(blocked)}
+          {...(blocked ? { reason: blocked } : {})}
+          onClick={onRetry}
+        >
           Retry
         </Button>
       </>

@@ -96,7 +96,11 @@ pub enum PaneLaunch {
     /// A shell on This computer, in `folder` when one is set.
     Local { folder: Option<String> },
     /// A saved host, by id. Its endpoint is read from `hosts.json`.
-    Host { host: String, transport: Transport },
+    Host {
+        host: String,
+        transport: Transport,
+        folder: Option<String>,
+    },
     /// A persistent session on a saved host, by its key (ADR 0044): the
     /// runtime instance, the id the runtime gave it, and the witness. The
     /// session's name, windows and panes are not kept: a reconnect asks the
@@ -274,7 +278,12 @@ impl PaneLaunch {
             Self::Local { folder } => folder
                 .as_deref()
                 .map_or(Ok(()), |f| bytes("folder", f, MAX_FOLDER_BYTES)),
-            Self::Host { host, .. } => id("host id", host),
+            Self::Host { host, folder, .. } => {
+                id("host id", host)?;
+                folder
+                    .as_deref()
+                    .map_or(Ok(()), |f| bytes("folder", f, MAX_FOLDER_BYTES))
+            }
             Self::Session {
                 host,
                 instance,

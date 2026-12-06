@@ -26,10 +26,16 @@ export const NOT_SAVED_LABEL = "SSH connection typed in by hand";
 export function launchOf(spec: SessionSpec | undefined, detached = false): PaneLaunchSpec {
   switch (spec?.kind) {
     case undefined:
-    case "local":
       return { kind: "local" };
+    case "local":
+      return { kind: "local", ...(spec.folder !== undefined ? { folder: spec.folder } : {}) };
     case "host":
-      return { kind: "host", hostId: spec.hostId, transport: spec.plain ? "plainSsh" : "ssh" };
+      return {
+        kind: "host",
+        hostId: spec.hostId,
+        transport: spec.plain ? "plainSsh" : "ssh",
+        ...(spec.folder !== undefined ? { folder: spec.folder } : {}),
+      };
     case "telnet":
       return { kind: "host", hostId: spec.hostId, transport: "telnet" };
     case "mosh":
@@ -123,7 +129,7 @@ export function workspaceSpecOf(
         hostId: tab.host,
         projectId: tab.project,
         kind: tab.kind,
-        folder: null,
+        folder: tab.folder ?? null,
         tree: tab.diff
           ? {
               kind: "pane" as const,

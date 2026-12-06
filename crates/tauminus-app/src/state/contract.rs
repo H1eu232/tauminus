@@ -569,8 +569,8 @@ pub async fn import_workspaces_is_one_all_or_nothing_step(store: Arc<dyn StateSt
                 .collect(),
             vec![],
         )],
-        // More workspaces than the store holds.
-        (0..MAX_WORKSPACES - 2)
+        // Two named workspaces already exist alongside the current layout.
+        (0..=MAX_WORKSPACES - 2)
             .map(|i| set(&format!("x{i:02}"), vec![], vec![]))
             .collect(),
     ];

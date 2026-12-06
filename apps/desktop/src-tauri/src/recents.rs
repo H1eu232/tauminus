@@ -32,6 +32,21 @@ fn store_failed(error: impl std::fmt::Display) -> CommandError {
     CommandError::new(ErrorCode::StoreFailed, error.to_string())
 }
 
+/// Removes a project from the device's recent list.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn recent_project_forget(
+    state: State<'_, RecentsState>,
+    project: String,
+) -> Result<(), CommandError> {
+    let project = ProjectId::parse(&project).map_err(invalid)?;
+    state
+        .recents()?
+        .forget_project(&project)
+        .await
+        .map_err(store_failed)
+}
+
 /// The ids of the projects used last on this device, newest first, at
 /// most 50. Home is never listed.
 #[tauri::command]

@@ -66,6 +66,8 @@ impl PtyLauncher for NativePtyLauncher {
         size: TerminalSize,
     ) -> Result<TerminalStream, LaunchError> {
         let command = command_for(shell);
+        #[cfg(windows)]
+        check_cmd_working_directory(&command)?;
         let program = command.get_argv().first().map_or_else(
             || "default shell".to_owned(),
             |p| p.to_string_lossy().into_owned(),
@@ -78,10 +80,19 @@ impl PtyLauncher for NativePtyLauncher {
         let pair = native_pty_system()
             .openpty(pty_size(size))
             .map_err(|e| launch_error(std::io::Error::other(e)))?;
-        let child = pair
-            .slave
-            .spawn_command(command)
-            .map_err(|e| launch_error(std::io::Error::other(e)))?;
+        let child = pair.slave.spawn_command(command).map_err(|error| {
+            // The OS rejects a vanished cwd at spawn. Distinguish it from
+            // an unavailable executable so the pane can offer a new folder.
+            if let Some(path) = &shell.cwd
+                && let Err(source) = std::fs::read_dir(path)
+            {
+                return LaunchError::FolderUnavailable {
+                    path: path.clone(),
+                    source,
+                };
+            }
+            launch_error(std::io::Error::other(error))
+        })?;
         // The child holds its own copy of the slave side. Closing ours lets the
         // reader see EOF when the child exits.
         drop(pair.slave);
@@ -226,6 +237,39 @@ fn command_for(shell: &LocalShell) -> CommandBuilder {
         command.env(name, value);
     }
     command
+}
+
+/// Even when CreateProcessW accepts a UNC cwd, cmd.exe silently changes to
+/// the Windows directory. Other shells, including PowerShell, can retain it.
+#[cfg(windows)]
+fn check_cmd_working_directory(command: &CommandBuilder) -> Result<(), LaunchError> {
+    use std::ffi::OsStr;
+    use std::path::{Component, Path, Prefix};
+    let Some(path) = command.get_cwd().map(Path::new) else {
+        return Ok(());
+    };
+    if let Some(Component::Prefix(prefix)) = path.components().next()
+        && matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+    {
+        let program = command
+            .get_argv()
+            .first()
+            .map(AsRef::as_ref)
+            .or_else(|| command.get_env("ComSpec"))
+            .unwrap_or(OsStr::new("cmd.exe"));
+        if Path::new(program).file_name().is_some_and(|name| {
+            name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd")
+        }) {
+            return Err(LaunchError::FolderUnavailable {
+                path: path.to_owned(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "cmd.exe cannot start in a UNC folder",
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn remove_launcher_environment(command: &mut CommandBuilder) {

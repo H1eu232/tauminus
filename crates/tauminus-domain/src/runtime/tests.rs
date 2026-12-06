@@ -136,6 +136,76 @@ fn agent_ref_limits() {
 }
 
 #[test]
+fn herdr_addresses_count_as_herdr_core_counts_them() {
+    // herdr-core v0.1.22's own examples (`terminals.rs`).
+    for (address, number) in [
+        ("t1", 1),
+        ("t9", 9),
+        ("t10", 10),
+        ("t19", 19),
+        ("t1b", 20),
+        ("t1z", 39),
+        ("t20", 40),
+        ("t9z", 279),
+        ("t100", 280),
+        ("t65jk", 148_377),
+    ] {
+        assert_eq!(herdr_terminal_number(address), Some(number), "{address}");
+    }
+    for bad in [
+        "",
+        "t",
+        "t0",
+        "t01",
+        "tb",
+        "t1l",
+        "t1a",
+        "T1",
+        "t1B",
+        "x1",
+        "tmp",
+        "t3po",
+        "$1",
+        "t1 ",
+        "t9zzzzzzzzzz",
+    ] {
+        assert_eq!(herdr_terminal_number(bad), None, "{bad:?}");
+    }
+    // herdr-core's encoder, read back for every number around each length
+    // change and at the end of u32.
+    let address = |n: u64| {
+        let (mut rest, mut size, mut len) = (n - 1, 9u64, 0u32);
+        while rest >= size {
+            rest -= size;
+            size *= 30;
+            len += 1;
+        }
+        let tail_base = 30u64.pow(len);
+        let (lead, mut tail) = (rest / tail_base, rest % tail_base);
+        let mut digits = vec![b'0'; len as usize];
+        for slot in digits.iter_mut().rev() {
+            *slot = HERDR_SYMBOLS[usize::try_from(tail % 30).unwrap()];
+            tail /= 30;
+        }
+        format!("t{}{}", lead + 1, String::from_utf8(digits).unwrap())
+    };
+    for n in (1..=1_000)
+        .chain(8_000..8_200)
+        .chain([u64::from(u32::MAX) - 1, u64::from(u32::MAX)])
+    {
+        assert_eq!(
+            herdr_terminal_number(&address(n)).map(u64::from),
+            Some(n),
+            "{n}"
+        );
+    }
+    assert_eq!(
+        herdr_terminal_number(&address(u64::from(u32::MAX) + 1)),
+        None
+    );
+}
+
+#[test]
 fn a_key_names_its_runtime() {
     let k = key(HostRef::Local, RuntimeInstance::tmux(1, 2), "$0");
     assert_eq!(k.kind(), RuntimeKind::Tmux);

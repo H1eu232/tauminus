@@ -152,11 +152,45 @@ export function fakeWorkspace(options: FakeWorkspaceOptions = {}): FakeWorkspace
   } catch {
     saved = undefined;
   }
+  type Named = { id: string; name: string; workspace: WorkspaceSpec };
+  const namedKey = KEY + ".named";
+  let named: Named[] = JSON.parse(options.storage?.getItem(namedKey) ?? "[]");
+  const keepNamed = (next: Named[]) => {
+    options.storage?.setItem(namedKey, JSON.stringify(next));
+    named = next;
+  };
   let saves = 0;
   let kept: SavedTabSpec[] = [];
   let drain: (() => Promise<void>) | undefined;
   let held: Promise<void> | undefined;
   return {
+    async listNamed() {
+      return named.map(({ id, name }) => ({ id, name }));
+    },
+    async saveNamed(name, workspace) {
+      check(workspace);
+      if (!name.trim() || Array.from(name).length > 64) throw new Error("Use 1 to 64 characters.");
+      if (named.some((w) => w.name === name))
+        throw new Error("A workspace already uses this name.");
+      if (named.length >= 50) throw new Error("The limit is 50 named workspaces.");
+      keepNamed([
+        ...named,
+        { id: crypto.randomUUID(), name, workspace: structuredClone(workspace) },
+      ]);
+    },
+    async loadNamed(id) {
+      const found = named.find((w) => w.id === id);
+      if (!found) throw new Error("No such named workspace.");
+      const copy = fakeWorkspace(
+        options.missingHosts ? { missingHosts: options.missingHosts } : {},
+      );
+      await copy.save(found.workspace);
+      return copy.load();
+    },
+    async deleteNamed(id) {
+      if (!named.some((w) => w.id === id)) throw new Error("No such named workspace.");
+      keepNamed(named.filter((w) => w.id !== id));
+    },
     holdSaves() {
       const release: { done?: () => void } = {};
       const promise = new Promise<void>((done) => {
@@ -202,12 +236,12 @@ export function fakeWorkspace(options: FakeWorkspaceOptions = {}): FakeWorkspace
       });
       const failed = new Set(failedTabs.map((f) => f.id));
       workspace.selections = (workspace.selections ?? []).filter((s) => !failed.has(s.tabId));
-      const named = new Set<string>();
-      for (const tab of workspace.tabs) hosts(tab.tree, named);
+      const listedHosts = new Set<string>();
+      for (const tab of workspace.tabs) hosts(tab.tree, listedHosts);
       const gone = new Set(options.missingHosts?.() ?? []);
       return {
         workspace,
-        missingHosts: [...named].filter((h) => gone.has(h)),
+        missingHosts: [...listedHosts].filter((h) => gone.has(h)),
         unreadableTabs,
         failedTabs,
       };

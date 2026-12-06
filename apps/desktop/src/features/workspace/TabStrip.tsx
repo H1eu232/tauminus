@@ -303,12 +303,33 @@ function TabItem({
   );
   const prodId = `tab-prod-${tab.id}`;
   const originId = `tab-origin-${tab.id}`;
-  // A pane's session kind never changes, so the origin follows the layout
-  // and the host the tab is shown under.
-  const origin = tabOriginOf(
-    paneIds(tab.root).map((id) => workspace.terminal(id)?.spec),
-    shell.tabPlace(tab).host,
+  // A pane's session kind never changes, but an attach can name its session
+  // and space: the origin follows the panes' specs, the layout and the host
+  // the tab is shown under.
+  const subscribeSpecs = useCallback(
+    (listener: () => void) => {
+      const stops = paneIds(tab.root).map(
+        (id) => workspace.terminal(id)?.subscribeSpec(listener) ?? (() => {}),
+      );
+      return () => {
+        for (const stop of stops) stop();
+      };
+    },
+    [workspace, tab.root],
   );
+  const placeHost = shell.tabPlace(tab).host;
+  const originNow = () =>
+    tabOriginOf(
+      paneIds(tab.root).map((id) => workspace.terminal(id)?.spec),
+      placeHost,
+    );
+  // Read as plain values, so a render sees the change.
+  const originKind = useSyncExternalStore(subscribeSpecs, () => originNow()?.kind);
+  const originLabel = useSyncExternalStore(subscribeSpecs, () => originNow()?.label);
+  const origin =
+    originKind === undefined || originLabel === undefined
+      ? undefined
+      : { kind: originKind, label: originLabel };
   const lifecycle = tabLifecycleOf(paneIds(tab.root).map((id) => workspace.terminal(id)?.spec));
   // The tab's name overrides what it holds, so the marks describe it.
   const described = [

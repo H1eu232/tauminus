@@ -74,8 +74,28 @@ pub struct ProbeResult {
     pub data: Vec<Discovery>,
 }
 
+/// Last read of the tmux package database and the user's installation authority.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TmuxPackage {
+    /// Version reported by the running default server at the dependency check.
+    pub server_version: Option<String>,
+    pub last_version: Option<String>,
+    pub source: Option<String>,
+    pub permission: Option<String>,
+    pub candidate: Option<String>,
+    pub installed: Option<String>,
+    pub newer: Option<bool>,
+    pub reason: Option<String>,
+    pub instructions: Option<String>,
+    pub failed: bool,
+    pub checked_ms: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostInventory {
+    /// The discovered executable path and its package layout, keyed by CLI name.
+    pub agent_sources: std::collections::BTreeMap<String, (String, String)>,
+    pub tmux_package: Option<TmuxPackage>,
     pub probes: Vec<ProbeResult>,
     /// An executable selected from a successful shell discovery.
     pub default_shell: Option<String>,
@@ -143,6 +163,19 @@ impl HostInventory {
         };
         if version < crate::TmuxVersion::MIN {
             return Self::capability(true, false, "tmux control mode requires tmux 3.2 or later");
+        }
+        if self
+            .tmux_package
+            .as_ref()
+            .and_then(|p| p.server_version.as_deref())
+            .and_then(crate::TmuxVersion::parse)
+            .is_some_and(|v| v < crate::TmuxVersion::MIN)
+        {
+            return Self::capability(
+                true,
+                false,
+                "the running tmux server requires version 3.2 or later",
+            );
         }
         Self::capability(
             false,

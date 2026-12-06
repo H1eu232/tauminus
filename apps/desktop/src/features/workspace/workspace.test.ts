@@ -602,3 +602,41 @@ describe("Workspace templates", () => {
     }
   });
 });
+
+it("returns and reuses retained panes at the cap without opening a new terminal", () => {
+  const { workspace, terminals } = setup();
+  for (let i = 0; i < MAX_PANES; i++) workspace.newTab(HOME_TERMINAL);
+  workspace.leaveLayout(() => true);
+  const all = workspace.getRetainedTerminals();
+  expect(all).toHaveLength(MAX_PANES);
+  expect(workspace.getRetainedTerminals()).toBe(all);
+  expect(workspace.newTab(HOME_TERMINAL).ok).toBe(false);
+  const first = all[0]!;
+  const next = all[1]!;
+  expect(
+    workspace.openTemplate({ kind: "pane", spec: undefined }, HOME_TERMINAL, {}, () => first.paneId)
+      .ok,
+  ).toBe(true);
+  workspace.returnRetained(next.paneId);
+  expect(workspace.terminal(next.paneId)).toBe(next.terminal);
+  expect(workspace.paneCount).toBe(MAX_PANES);
+  expect(terminals.size).toBe(MAX_PANES);
+  all[2]!.terminal.exit(null);
+  expect(workspace.getRetainedTerminals()).toHaveLength(MAX_PANES - 3);
+  expect(workspace.paneCount).toBe(MAX_PANES - 1);
+});
+
+it("preserves a returned terminal's tab folder after a rename and workspace switch", () => {
+  const { workspace } = setup();
+  workspace.newTab(HOME_TERMINAL, undefined, { folder: "/work/analysis" });
+  const pane = workspace.activeTab!.focused;
+  workspace.renameTab(workspace.activeTab!.id, "Analysis");
+  workspace.leaveLayout(() => true);
+  expect(workspace.getRetainedTerminals()[0]?.tab.folder).toBe("/work/analysis");
+  workspace.returnRetained(pane);
+  expect(workspace.activeTab).toMatchObject({
+    name: "Analysis",
+    folder: "/work/analysis",
+    focused: pane,
+  });
+});

@@ -160,7 +160,7 @@ fn sort_lines(stdout: &[u8]) -> Result<Scan<'_>, Reason> {
         } else {
             let tag = line.as_bytes()[0];
             let fits = match section {
-                0 => matches!(tag, b'S' | b'D'),
+                0 => matches!(tag, b'S' | b'D' | b'E'),
                 1 => tag == b'W',
                 _ => matches!(tag, b'P' | b'Q'),
             };
@@ -173,6 +173,14 @@ fn sort_lines(stdout: &[u8]) -> Result<Scan<'_>, Reason> {
                 scan.skipped = scan.skipped.saturating_add(1);
             }
         }
+    }
+    // A nonempty successful inventory always reached both list separators.
+    // Even a complete session row is only a prefix without them.
+    if section != 2
+        && matches!(scan.trailer, Some(Trailer { kind: Kind::Ok, .. }))
+        && scan.records.iter().any(|r| r.tag == b'S')
+    {
+        return Err(Reason::BadOutput);
     }
     Ok(scan)
 }
@@ -284,6 +292,25 @@ fn listing(
     runtime: &dyn Fn(RuntimeState) -> RuntimeFact,
 ) -> Result<ScanFacts, Reason> {
     let mut skipped = scan.skipped;
+    // The server itself printed its session count and pid. An empty listing without this
+    // witness, or a witness mixed with listing records, cannot establish an empty server.
+    if let Some(empty) = scan.records.iter().find(|r| r.tag == b'E') {
+        if scan.records.len() != 1
+            || skipped != 0
+            || empty
+                .text
+                .strip_prefix("0 ")
+                .and_then(number::<u32>)
+                .is_none_or(|pid| pid == 0)
+        {
+            return Err(Reason::BadOutput);
+        }
+        return Ok(ScanFacts {
+            runtimes: vec![runtime(RuntimeState::Running)],
+            sessions: Vec::new(),
+            skipped,
+        });
+    }
     let (instance, mut sessions) = read_sessions(scan, &mut skipped);
     let Some(instance) = instance else {
         // No `S` line at all under exit 0: not an empty list.

@@ -16,6 +16,7 @@ use super::{
     check_setting,
 };
 use crate::ports::BoxFuture;
+use crate::workspaces::CURRENT_WORKSPACE;
 
 #[derive(Debug, Default)]
 #[expect(
@@ -158,6 +159,44 @@ impl MemoryStateStore {
     }
 }
 
+fn named_tab_room(s: &Inner, adding: usize) -> Result<(), StateError> {
+    let named_tabs = s
+        .tabs
+        .values()
+        .filter(|t| t.workspace_id != CURRENT_WORKSPACE)
+        .count();
+    if named_tabs + adding > super::MAX_NAMED_TABS {
+        return Err(StateError::Limit {
+            what: "stored tabs in named workspaces",
+            max: super::MAX_NAMED_TABS,
+        });
+    }
+    if s.tabs.len() + adding > MAX_TABS {
+        return Err(StateError::Limit {
+            what: "tabs",
+            max: MAX_TABS,
+        });
+    }
+    Ok(())
+}
+
+fn workspace_room(s: &Inner, id: &str) -> Result<(), StateError> {
+    if id != CURRENT_WORKSPACE
+        && !s.workspaces.contains_key(id)
+        && s.workspaces
+            .keys()
+            .filter(|key| key.as_str() != CURRENT_WORKSPACE)
+            .count()
+            >= MAX_WORKSPACES
+    {
+        return Err(StateError::Limit {
+            what: "workspaces",
+            max: MAX_WORKSPACES,
+        });
+    }
+    Ok(())
+}
+
 fn full<V>(
     map: &BTreeMap<String, V>,
     key: &str,
@@ -202,7 +241,7 @@ impl StateStore for MemoryStateStore {
     fn put_workspace(&self, workspace: WorkspaceRecord) -> BoxFuture<'_, Result<(), StateError>> {
         self.run(|s| {
             workspace.check()?;
-            full(&s.workspaces, &workspace.id, MAX_WORKSPACES, "workspaces")?;
+            workspace_room(s, &workspace.id)?;
             s.workspaces.insert(workspace.id.clone(), workspace);
             Ok(())
         })
@@ -287,12 +326,7 @@ impl StateStore for MemoryStateStore {
                 ));
             }
             check_set(&set)?;
-            full(
-                &s.workspaces,
-                &set.workspace.id,
-                MAX_WORKSPACES,
-                "workspaces",
-            )?;
+            workspace_room(s, &set.workspace.id)?;
             if set.tabs.iter().any(|t| {
                 s.tabs
                     .get(&t.id)
@@ -315,6 +349,48 @@ impl StateStore for MemoryStateStore {
                 });
             }
             s.workspace_saves += 1;
+            insert_set(s, set);
+            Ok(())
+        })
+    }
+
+    fn create_named_workspace(
+        &self,
+        mut set: WorkspaceSet,
+    ) -> BoxFuture<'_, Result<(), StateError>> {
+        self.run(|s| {
+            check_set(&set)?;
+            if set.workspace.id == CURRENT_WORKSPACE || s.workspaces.contains_key(&set.workspace.id)
+            {
+                return Err(StateError::Invalid {
+                    what: "workspace id",
+                    why: "it already exists or is reserved",
+                });
+            }
+            if s.workspaces
+                .values()
+                .any(|r| r.id != CURRENT_WORKSPACE && r.name == set.workspace.name)
+            {
+                return Err(StateError::Invalid {
+                    what: "workspace name",
+                    why: "a workspace already uses this name",
+                });
+            }
+            workspace_room(s, &set.workspace.id)?;
+            named_tab_room(s, set.tabs.len())?;
+            if set.tabs.iter().any(|t| s.tabs.contains_key(&t.id)) {
+                return Err(StateError::Invalid {
+                    what: "tab id",
+                    why: "another workspace uses it",
+                });
+            }
+            set.workspace.position = s
+                .workspaces
+                .values()
+                .map(|r| r.position)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
             insert_set(s, set);
             Ok(())
         })
@@ -369,19 +445,20 @@ impl StateStore for MemoryStateStore {
                     why: "another workspace uses it",
                 });
             }
-            if s.workspaces.len() + sets.len() > MAX_WORKSPACES {
+            if s.workspaces
+                .keys()
+                .filter(|id| id.as_str() != CURRENT_WORKSPACE)
+                .count()
+                + sets.len()
+                > MAX_WORKSPACES
+            {
                 return Err(StateError::Limit {
                     what: "workspaces",
                     max: MAX_WORKSPACES,
                 });
             }
             let adding: usize = sets.iter().map(|set| set.tabs.len()).sum();
-            if s.tabs.len() + adding > MAX_TABS {
-                return Err(StateError::Limit {
-                    what: "tabs",
-                    max: MAX_TABS,
-                });
-            }
+            named_tab_room(s, adding)?;
             full(&s.settings, &marker.0, MAX_SETTINGS, "settings")?;
             for set in sets {
                 insert_set(s, set);
@@ -737,6 +814,19 @@ impl StateStore for MemoryStateStore {
             list.push(recent);
             list.sort_by(|a, b| b.used_ms.cmp(&a.used_ms).then_with(|| a.item.cmp(&b.item)));
             list.truncate(MAX_RECENTS_PER_KIND);
+            Ok(())
+        })
+    }
+
+    fn forget_recent(&self, kind: String, item: String) -> BoxFuture<'_, Result<(), StateError>> {
+        self.run(move |s| {
+            super::check_recent_lookup(&kind, &item)?;
+            if let Some(list) = s.recents.get_mut(&kind) {
+                list.retain(|row| row.item != item);
+                if list.is_empty() {
+                    s.recents.remove(&kind);
+                }
+            }
             Ok(())
         })
     }

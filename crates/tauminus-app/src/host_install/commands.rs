@@ -136,14 +136,33 @@ impl Tools {
 /// is its own step and never a guess from the manager's text. Alpine's `apk` has no steps: the
 /// plan for it is refused, and the way is manual (ADR 0043, amended), and so is FreeBSD's `pkg`.
 pub(super) fn tmux_steps_with(manager: PackageManager, program: &str, tools: &Tools) -> Vec<Step> {
+    package_steps(manager, program, tools, None)
+}
+
+/// Updates name the exact, previously reviewed candidate of its existing package manager.
+pub(super) fn update_steps(
+    manager: PackageManager,
+    program: &str,
+    tools: &Tools,
+    candidate: &str,
+) -> Vec<Step> {
+    package_steps(manager, program, tools, Some(candidate))
+}
+
+fn package_steps(
+    manager: PackageManager,
+    program: &str,
+    tools: &Tools,
+    candidate: Option<&str>,
+) -> Vec<Step> {
     let env_words = |extra: &[&str]| -> Vec<String> {
         let mut words = tools.env.words();
         words.extend(["-i".to_owned(), format!("PATH={}", tools.path)]);
         words.extend(extra.iter().map(|w| (*w).to_owned()));
         words
     };
-    let commands: Vec<Vec<String>> = match manager {
-        PackageManager::Apt => vec![
+    let commands: Vec<Vec<String>> = match (manager, candidate) {
+        (PackageManager::Apt, Some(version)) => vec![
             env_words(&[
                 "DEBIAN_FRONTEND=noninteractive",
                 NEEDRESTART_LIST,
@@ -158,39 +177,82 @@ pub(super) fn tmux_steps_with(manager: PackageManager, program: &str, tools: &To
                 program,
                 "install",
                 "-y",
-                "tmux",
+                "--only-upgrade",
+                &format!("tmux={version}"),
             ]),
         ],
-        PackageManager::Dnf | PackageManager::Yum => {
-            vec![env_words(&[program, "install", "-y", "tmux"])]
-        }
-        PackageManager::Zypper => {
-            vec![env_words(&[
-                program,
-                "--non-interactive",
-                "install",
-                "tmux",
-            ])]
-        }
-        // Alpine's `apk` and FreeBSD's `pkg` have no steps: the plan for either is refused, and the
-        // way is manual.
-        PackageManager::Apk | PackageManager::Pkg => Vec::new(),
-        PackageManager::Pacman => {
-            vec![env_words(&[
-                program,
-                "-S",
-                "--noconfirm",
-                "--needed",
-                "tmux",
-            ])]
-        }
-        PackageManager::Port => vec![env_words(&[program, "install", "tmux"])],
+        (PackageManager::Dnf | PackageManager::Yum, Some(version)) => vec![env_words(&[
+            program,
+            "upgrade",
+            "-y",
+            &format!("tmux-{version}"),
+        ])],
+        (PackageManager::Zypper, Some(version)) => vec![env_words(&[
+            program,
+            "--non-interactive",
+            "update",
+            &format!("tmux={version}"),
+        ])],
+        (_, Some(_)) => return Vec::new(),
+        (manager, None) => match manager {
+            PackageManager::Apt => vec![
+                env_words(&[
+                    "DEBIAN_FRONTEND=noninteractive",
+                    NEEDRESTART_LIST,
+                    NEEDRESTART_SUSPEND,
+                    program,
+                    "update",
+                ]),
+                env_words(&[
+                    "DEBIAN_FRONTEND=noninteractive",
+                    NEEDRESTART_LIST,
+                    NEEDRESTART_SUSPEND,
+                    program,
+                    "install",
+                    "-y",
+                    "tmux",
+                ]),
+            ],
+            PackageManager::Dnf | PackageManager::Yum => {
+                vec![env_words(&[program, "install", "-y", "tmux"])]
+            }
+            PackageManager::Zypper => {
+                vec![env_words(&[
+                    program,
+                    "--non-interactive",
+                    "install",
+                    "tmux",
+                ])]
+            }
+            // Alpine's `apk` and FreeBSD's `pkg` have no steps: the plan for either is refused, and the
+            // way is manual.
+            PackageManager::Apk | PackageManager::Pkg => Vec::new(),
+            PackageManager::Pacman => {
+                vec![env_words(&[
+                    program,
+                    "-S",
+                    "--noconfirm",
+                    "--needed",
+                    "tmux",
+                ])]
+            }
+            PackageManager::Port => vec![env_words(&[program, "install", "tmux"])],
+        },
     };
+    wrap_steps(tools, commands)
+}
+
+fn wrap_steps(tools: &Tools, commands: Vec<Vec<String>>) -> Vec<Step> {
     let mut steps = Vec::new();
     if let (Some(sudo), Some(truth)) = (&tools.sudo, &tools.truth) {
         let mut check = sudo.words();
         check.push("-n".to_owned());
-        check.extend(env_words(&[&truth.path]));
+        check.extend(tools.env.words());
+        check.extend([
+            "-i".to_owned(),
+            format!("PATH={}", tools.path),
+            truth.path.clone(),
+        ]);
         steps.push(Step {
             words: check,
             role: StepRole::SudoCheck,

@@ -102,6 +102,7 @@ pub use recording::{
 };
 pub use runtime::{
     AgentRef, MAX_AGENT_REF, RuntimeError, RuntimeId, RuntimeInstance, RuntimeKind, SessionKey,
+    herdr_terminal_number,
 };
 pub use secret_ref::{SecretCommand, SecretRef, SecretRefError, SecretSlot};
 pub use serial::{

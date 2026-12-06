@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use specta::datatype::DataType;
 use tauminus_app::SessionError;
-use tauminus_app::ports::{OutputSink, SinkClosed};
+use tauminus_app::ports::{LaunchError, OutputSink, SinkClosed};
 use tauminus_domain::{SessionId, TerminalSize};
 use tauri::ipc::{Channel, InvokeResponseBody, IpcResponse};
 
@@ -170,6 +170,8 @@ pub(crate) enum ErrorCode {
     Internal,
     NotARepository,
     GitFileAbsent,
+    // The saved working directory could not be opened.
+    FolderUnavailable,
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
@@ -204,6 +206,9 @@ impl From<SessionError> for CommandError {
         let code = match &error {
             SessionError::NotFound(_) => ErrorCode::NotFound,
             SessionError::LimitReached { .. } => ErrorCode::LimitReached,
+            SessionError::Launch(LaunchError::FolderUnavailable { .. }) => {
+                ErrorCode::FolderUnavailable
+            }
             SessionError::Launch(_) => ErrorCode::LaunchFailed,
             SessionError::Transferring => ErrorCode::NotAllowed,
         };
@@ -264,7 +269,6 @@ impl OutputSink for ChannelSink {
 
 #[cfg(test)]
 mod tests {
-    use tauminus_app::ports::LaunchError;
 
     use super::*;
 
@@ -301,6 +305,13 @@ mod tests {
             (
                 SessionError::Launch(LaunchError::Io(std::io::Error::other("boom"))),
                 ErrorCode::LaunchFailed,
+            ),
+            (
+                SessionError::Launch(LaunchError::FolderUnavailable {
+                    path: "gone".into(),
+                    source: std::io::ErrorKind::NotFound.into(),
+                }),
+                ErrorCode::FolderUnavailable,
             ),
         ];
         for (error, code) in cases {

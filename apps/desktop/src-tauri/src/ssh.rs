@@ -523,6 +523,7 @@ pub(crate) fn connect_failed(error: &ConnectError) -> CommandError {
         | ConnectError::Timeout { .. }
         | ConnectError::Proxy(_)
         | ConnectError::Io(_) => ErrorCode::ConnectFailed,
+        ConnectError::FolderUnavailable(_) => ErrorCode::FolderUnavailable,
         ConnectError::Protocol(_) => ErrorCode::ProtocolError,
     };
     CommandError::new(code, error.to_string()).with_class(error_class(error))
@@ -555,6 +556,14 @@ pub(crate) async fn ssh_open(
     open_target(&ssh, &broker, &target, size, on_output, on_exit, on_prompt).await
 }
 
+/// The working directory a restored pane must enter on its own shell channel.
+#[derive(Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum RestoredSshFolder {
+    Project,
+    Path { path: String },
+}
+
 /// Connects to a saved host, with its settings and its groups' applied.
 #[tauri::command]
 #[specta::specta]
@@ -569,6 +578,7 @@ pub(crate) async fn host_connect<R: tauri::Runtime>(
     plain: Option<bool>,
     size: GridSize,
     project: Option<String>,
+    folder: Option<RestoredSshFolder>,
     on_output: Channel<OutputChunk>,
     on_exit: Channel<SessionExit>,
     on_prompt: Channel<PromptRequest>,
@@ -606,6 +616,15 @@ pub(crate) async fn host_connect<R: tauri::Runtime>(
                     .as_deref()
                     .map(|id| login_in_project(&app.state::<ProjectsState>(), &login, id))
                     .transpose()?;
+                if let Some(folder) = &folder {
+                    restore_folder(
+                        project_login.get_or_insert_with(|| login.clone()),
+                        match folder {
+                            RestoredSshFolder::Project => None,
+                            RestoredSshFolder::Path { path } => Some(path),
+                        },
+                    )?;
+                }
                 if let Some(shell) = app
                     .state::<crate::preflight::PreflightState>()
                     .saved_shell(&login)
@@ -645,6 +664,44 @@ pub(crate) async fn host_connect<R: tauri::Runtime>(
     SessionHandle::try_from(session)
 }
 
+/// Refuse an unverifiable directory before a saved command can run elsewhere.
+pub(crate) fn restore_folder(login: &mut Login, folder: Option<&str>) -> Result<(), CommandError> {
+    let session = &mut login.target.session;
+    if session.command.is_some() {
+        return Err(CommandError::new(
+            ErrorCode::FolderUnavailable,
+            "A saved startup command cannot restore the terminal's working directory.",
+        ));
+    }
+    if let Some(path) = folder {
+        session.folder = Some(
+            tauminus_domain::HostPath::parse(
+                session.folder.as_ref().map_or_else(
+                    || {
+                        if path.starts_with(r"\\") {
+                            OsFamily::Windows
+                        } else if path.starts_with('/') {
+                            OsFamily::Posix
+                        } else {
+                            tauminus_domain::family_of_login_dir(path)
+                        }
+                    },
+                    tauminus_domain::HostPath::family,
+                ),
+                path,
+            )
+            .map_err(|e| CommandError::new(ErrorCode::FolderUnavailable, e.to_string()))?,
+        );
+    }
+    if session.folder.is_none() {
+        return Err(CommandError::new(
+            ErrorCode::FolderUnavailable,
+            "SSH could not enter the saved project's working directory.",
+        ));
+    }
+    Ok(())
+}
+
 /// Applies the stored folder to one terminal. Forward restoration keeps the saved login.
 pub(crate) fn login_in_project(
     projects: &ProjectsState,
@@ -660,8 +717,7 @@ pub(crate) fn login_in_project(
         ));
     }
     let mut for_shell = login.clone();
-    for_shell.target.session.folder =
-        (project.path.family() == OsFamily::Posix).then_some(project.path);
+    for_shell.target.session.folder = Some(project.path);
     Ok(for_shell)
 }
 

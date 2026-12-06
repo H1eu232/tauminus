@@ -90,6 +90,7 @@ fn local() -> PaneTree {
 
 fn host(id: &str) -> PaneTree {
     PaneTree::Pane(PaneLaunch::Host {
+        folder: None,
         host: id.into(),
         transport: Transport::Ssh,
     })
@@ -971,17 +972,17 @@ async fn an_import_leaves_room_for_the_open_tabs() {
         workspaces: (0..n).map(|i| legacy(&format!("W{i}"), one())).collect(),
         skipped: vec![],
     };
-    // Fifty would fill the store before the open tabs are first written.
+    // Fifty-one named workspaces exceed the limit regardless of the current layout.
     let full = rig().await;
     let report = full
         .workspaces
-        .import_legacy("raw-50", Ok(payload(MAX_WORKSPACES)))
+        .import_legacy("raw-51", Ok(payload(MAX_WORKSPACES + 1)))
         .await
         .unwrap();
     assert!(!report.delete_key);
     assert!(report.kept.as_deref().unwrap().contains("do not fit"));
 
-    // Forty-nine fit, whether the open tabs were written first or after.
+    // Fifty fit, whether the open tabs were written first or after.
     for current_first in [true, false] {
         let rig = rig().await;
         let current = WorkspaceDoc {
@@ -996,13 +997,16 @@ async fn an_import_leaves_room_for_the_open_tabs() {
         }
         let report = rig
             .workspaces
-            .import_legacy("raw-49", Ok(payload(MAX_WORKSPACES - 1)))
+            .import_legacy("raw-50", Ok(payload(MAX_WORKSPACES)))
             .await
             .unwrap();
         assert!(report.delete_key, "{report:?}");
         rig.workspaces.save(current).unwrap();
         rig.workspaces.flush().await.unwrap();
-        assert_eq!(rig.state.workspaces().await.unwrap().len(), MAX_WORKSPACES);
+        assert_eq!(
+            rig.state.workspaces().await.unwrap().len(),
+            MAX_WORKSPACES + 1
+        );
     }
 }
 
@@ -1050,4 +1054,67 @@ async fn an_unreadable_legacy_key_stays() {
     assert!(!report.delete_key);
     assert!(report.kept.as_deref().unwrap().contains("expected a list"));
     assert_eq!(rig.state.setting(LEGACY_MARKER.into()).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn named_workspaces_remap_diff_openers_and_unreadable_tab_reports_on_every_open() {
+    let rig = rig().await;
+    let diff = PaneTree::Pane(PaneLaunch::Diff {
+        path: "a".into(),
+        root: "/repo".into(),
+        scope: None,
+        opener: Some("source".into()),
+        editor_path: None,
+    });
+    let doc = WorkspaceDoc {
+        tabs: vec![
+            tab("source", "alpha", local()),
+            tab("diff", "alpha", split(vec![diff, local()])),
+        ],
+        active_tab: Some("diff".into()),
+        selections: vec![select("alpha", "source")],
+    };
+    rig.workspaces.save_named("Layout", doc).await.unwrap();
+    let id = rig.workspaces.list_named().await.unwrap().pop().unwrap().id;
+    let rows = rig.state.tabs(id.clone()).await.unwrap();
+    rig.state
+        .put_pane_tree(rows[0].id.clone(), "unreadable".into())
+        .await
+        .unwrap();
+    let first = rig.workspaces.load_named(&id).await.unwrap();
+    let loaded = rig.workspaces.load_named(&id).await.unwrap();
+    let source = &loaded.doc.tabs[0].id;
+    assert_ne!(source, &first.doc.tabs[0].id);
+    assert_eq!(
+        loaded.unreadable_tabs.as_slice(),
+        std::slice::from_ref(source)
+    );
+    assert_eq!(loaded.doc.selections, [select("alpha", source)]);
+    assert_eq!(loaded.doc.active_tab.as_ref(), Some(&loaded.doc.tabs[1].id));
+    let PaneTree::Split { children, .. } = &loaded.doc.tabs[1].tree else {
+        panic!("expected split")
+    };
+    assert!(
+        matches!(&children[0], PaneTree::Pane(PaneLaunch::Diff { opener: Some(id), .. }) if id == source)
+    );
+}
+
+#[tokio::test]
+async fn named_workspaces_open_and_delete_imported_layouts() {
+    let rig = rig().await;
+    let report = rig
+        .workspaces
+        .import_legacy("raw", Ok(three_workspaces()))
+        .await
+        .unwrap();
+    let records = rig.workspaces.list_named().await.unwrap();
+    assert_eq!(records.len(), report.imported.len());
+    for record in records {
+        let layout = rig.workspaces.load_named(&record.id).await.unwrap();
+        assert_ne!(layout.doc.tabs.len(), 0);
+        rig.workspaces.save(layout.doc.clone()).unwrap();
+        assert_eq!(rig.workspaces.load().await.unwrap().doc, layout.doc);
+        rig.workspaces.delete_named(&record.id).await.unwrap();
+    }
+    assert_eq!(rig.workspaces.list_named().await.unwrap(), []);
 }

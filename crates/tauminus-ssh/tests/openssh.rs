@@ -7,6 +7,8 @@
 
 #![cfg(unix)]
 
+#[path = "openssh/demo_m4.rs"]
+mod demo_m4;
 mod support;
 
 use std::sync::Arc;
@@ -2068,11 +2070,19 @@ struct AttachRig {
     tmux: tauminus_app::TmuxSessions,
     scratch: std::path::PathBuf,
     _sshd: Sshd,
-    _client: Client,
+    client: Client,
 }
 
 impl AttachRig {
     fn new(sshd_bin: &std::path::Path, program: &std::path::Path) -> Self {
+        Self::with_sshd_config(sshd_bin, program, Vec::new())
+    }
+
+    fn with_sshd_config(
+        sshd_bin: &std::path::Path,
+        program: &std::path::Path,
+        mut extra: Vec<String>,
+    ) -> Self {
         let client = Client::new("");
         let scratch = client.scratch.path("hostile-folders");
         std::fs::create_dir(&scratch).unwrap();
@@ -2084,17 +2094,18 @@ impl AttachRig {
             marker: scratch.join("escape-marker"),
         };
         let key_file = client.user_key("id", "");
+        extra.push(format!(
+            "SetEnv PATH={}:/usr/bin:/bin TMUX_TMPDIR={} TAUMINUS_MARKER={}",
+            program.parent().unwrap().display(),
+            isolated.sockets.display(),
+            isolated.marker.display()
+        ));
         let sshd = Sshd::start(
             sshd_bin,
             &[&client.scratch.path("id.pub")],
             None,
             SshdOptions {
-                extra: vec![format!(
-                    "SetEnv PATH={}:/usr/bin:/bin TMUX_TMPDIR={} TAUMINUS_MARKER={}",
-                    program.parent().unwrap().display(),
-                    isolated.sockets.display(),
-                    isolated.marker.display()
-                )],
+                extra,
                 ..SshdOptions::default()
             },
         );
@@ -2121,7 +2132,7 @@ impl AttachRig {
             sessions,
             scratch,
             _sshd: sshd,
-            _client: client,
+            client,
         }
     }
 

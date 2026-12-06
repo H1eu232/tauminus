@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauminus_app::ports::SinkClosed;
 use tauminus_app::{
-    AttachRequest, AttachedHow, Change, ControlId, EndOutcome, SshOpenError, TabWindow, TmuxError,
-    TmuxSessions, TopologyEvent, TopologySink,
+    AttachRequest, AttachedHow, Change, ControlId, EndOutcome, HerdrChange, HerdrError,
+    SshOpenError, TabWindow, TmuxError, TmuxSessions, TopologyEvent, TopologySink,
 };
 use tauminus_domain::workspace::MAX_WITNESS;
 use tauminus_domain::{
@@ -86,6 +86,46 @@ impl From<TmuxError> for CommandError {
                 ErrorCode::NotFound
             }
             TmuxError::Created { .. } => ErrorCode::Internal,
+        };
+        Self::new(code, message)
+    }
+}
+
+impl From<HerdrError> for CommandError {
+    fn from(error: HerdrError) -> Self {
+        let message = error.to_string();
+        let changed = |text: &str| Self::new(ErrorCode::SessionChanged, text);
+        let code = match error {
+            HerdrError::Connect(error) => return crate::ssh::connect_failed(&error),
+            HerdrError::Session(error) => return error.into(),
+            HerdrError::WrongHost => ErrorCode::InvalidArgument,
+            HerdrError::AlreadyOpen => ErrorCode::AlreadyExists,
+            HerdrError::NotInstalled | HerdrError::NeedsUpdate(_) => ErrorCode::Unsupported,
+            // The check or the attach could not be completed: nothing is
+            // attached, and trying again is safe.
+            HerdrError::CheckFailed(_)
+            | HerdrError::Refused(_)
+            | HerdrError::AttachFailed { .. } => ErrorCode::CheckFailed,
+            HerdrError::Changed(HerdrChange::Reset) => {
+                return changed(
+                    "The Herdr core on this host was reset: it is another core now. This session is gone.",
+                );
+            }
+            HerdrError::Changed(HerdrChange::WitnessChanged) => {
+                return changed(
+                    "Another Herdr terminal now has this address. This session is gone.",
+                );
+            }
+            HerdrError::Changed(HerdrChange::Gone) => {
+                return Self::new(ErrorCode::SessionGone, "Session ended on host.");
+            }
+            HerdrError::Changed(HerdrChange::Finished) => {
+                return Self::new(
+                    ErrorCode::SessionGone,
+                    "The program in this Herdr terminal finished. Nothing was attached.",
+                );
+            }
+            HerdrError::Restarted | HerdrError::Reset => ErrorCode::SessionChanged,
         };
         Self::new(code, message)
     }
@@ -279,7 +319,17 @@ pub(crate) enum RuntimeAttachedView {
         key: SessionKeyView,
         witness: f64,
         session: SessionHandle,
+        /// A Herdr terminal's name and space, from the record its check read.
+        herdr: Option<HerdrOriginView>,
     },
+}
+
+/// A Herdr terminal's name, and the space its label names.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HerdrOriginView {
+    session: String,
+    space: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Type)]
@@ -306,6 +356,27 @@ fn key_of(host: &HostId, view: &SessionKeyView) -> Result<SessionKey, CommandErr
     }
     let runtime_id = tauminus_domain::tmux_session_id(&view.runtime_id)
         .ok_or_else(|| invalid("the session id is not a tmux one"))?;
+    Ok(SessionKey::new(
+        HostRef::Saved(host.clone()),
+        instance,
+        runtime_id,
+    ))
+}
+
+/// The key of a session to attach: a tmux session, or a Herdr terminal
+/// (`herdr:<core id>` and its address `t<n>`, ADR 0044).
+fn attach_key_of(host: &HostId, view: &SessionKeyView) -> Result<SessionKey, CommandError> {
+    let invalid = |why: &str| CommandError::new(ErrorCode::InvalidArgument, why.to_owned());
+    let instance = RuntimeInstance::parse(&view.instance)
+        .map_err(|_| invalid("the runtime instance is not one"))?;
+    if instance.kind() != tauminus_domain::RuntimeKind::Herdr {
+        return key_of(host, view);
+    }
+    let terminal = tauminus_domain::herdr_terminal_number(&view.runtime_id).is_some();
+    let runtime_id = terminal
+        .then(|| tauminus_domain::RuntimeId::parse(&view.runtime_id).ok())
+        .flatten()
+        .ok_or_else(|| invalid("the session id is not a Herdr terminal address"))?;
     Ok(SessionKey::new(
         HostRef::Saved(host.clone()),
         instance,
@@ -363,6 +434,10 @@ fn attached_view(attached: tauminus_app::Attached) -> Result<RuntimeAttachedView
             key,
             witness,
             session: SessionHandle::try_from(session)?,
+            herdr: attached.origin.map(|origin| HerdrOriginView {
+                session: origin.session,
+                space: origin.space,
+            }),
         },
     })
 }
@@ -406,7 +481,8 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
 ) -> Result<RuntimeAttachedView, CommandError> {
     use tauri::Manager as _;
     let host = parse_host(&id)?;
-    let key = key_of(&host, &key)?;
+    let key = attach_key_of(&host, &key)?;
+    let herdr = key.instance.kind() == tauminus_domain::RuntimeKind::Herdr;
     let witness = witness.map(witness_of).transpose()?;
     let opens = app.state::<PendingOpens>();
     let opening = opens.claim(attempt, &host, HostOpenKind::Runtime)?;
@@ -434,6 +510,20 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
                     output: on_output,
                     exit: on_exit,
                 };
+                // A Herdr terminal attaches with the Herdr client in a PTY,
+                // after a Rescan the person's click asked for.
+                if herdr {
+                    return Ok(tmux
+                        .attach_herdr(
+                            dial,
+                            &login,
+                            AttachRequest { key, witness, size },
+                            prompter(&broker, on_prompt),
+                            sink,
+                            &access,
+                        )
+                        .await?);
+                }
                 Ok(tmux
                     .attach(
                         dial,
@@ -794,6 +884,36 @@ pub(crate) async fn runtime_end<R: tauri::Runtime>(
         EndOutcome::Requested => EndView::Requested,
         EndOutcome::AlreadyGone => EndView::AlreadyGone,
     })
+}
+
+/// Start core: runs `hc server start` on saved host `id` (ADR 0044). A core
+/// that runs already stays as it is. Only the person's click sends it: Herdr
+/// tabs restored on launch, reconnect or wake run no Herdr command.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn runtime_herdr_start<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    id: String,
+    on_prompt: Channel<PromptRequest>,
+) -> Result<(), CommandError> {
+    use tauri::Manager as _;
+    let host = parse_host(&id)?;
+    check_saved_host(&app.state::<crate::hosts::Hosts>(), &host).await?;
+    let connections = app.state::<Arc<tauminus_app::Connections>>();
+    let tmux = app.state::<Arc<TmuxSessions>>();
+    let broker = app.state::<Arc<PromptBroker>>();
+    let hosts = app.state::<crate::hosts::Hosts>();
+    let vault = app.state::<Arc<tauminus_app::vault::Vault>>();
+    let gate = app.state::<crate::sync::Gate>();
+    let dial = connections
+        .reserve_dial(&host)
+        .await
+        .map_err(SshOpenError::from)?;
+    let login = login(&hosts, &vault, &gate, &id).await?;
+    let access = ssh_hosts(&app)?;
+    Ok(tmux
+        .start_herdr(dial, &login, prompter(&broker, on_prompt), &access)
+        .await?)
 }
 
 #[cfg(test)]

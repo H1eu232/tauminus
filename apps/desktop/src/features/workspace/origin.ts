@@ -21,7 +21,8 @@ export interface TabOrigin {
 
 /**
  * What a Herdr tab's origin mark says: the session and its space, and the
- * host it runs on (spec 5-R6). A session with no space says so.
+ * host it runs on (spec 5-R6). A session with no space says so; a tab whose
+ * session is not known yet says only its address.
  */
 export function herdrLabel(session: string, space: string | undefined, host: string): string {
   return space === undefined
@@ -43,7 +44,10 @@ export function originOf(
       return spec.key.instance.startsWith("herdr:")
         ? {
             kind: "herdr",
-            label: herdrLabel(spec.session ?? spec.key.runtimeId, spec.space, spec.label),
+            label:
+              spec.session === undefined
+                ? `Herdr session ${spec.key.runtimeId}, space not known, on ${spec.label}`
+                : herdrLabel(spec.session, spec.space, spec.label),
           }
         : { kind: "tmux", label: `tmux session on ${spec.label}` };
     case "runtime-new":

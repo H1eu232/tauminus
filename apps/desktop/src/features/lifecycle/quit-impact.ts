@@ -63,6 +63,8 @@ export interface QuitImpact {
 export interface QuitImpactInput {
   readonly tabs: readonly Tab[];
   readonly specOf: (paneId: string) => SessionSpec | undefined;
+  /** Live processes whose tabs were detached during a workspace switch. */
+  readonly retained?: readonly { tab: Tab; terminal: { readonly spec: SessionSpec } }[];
   readonly hosts: readonly HostView[];
   readonly links: ReadonlyMap<string, LinkView>;
   readonly inventory: ReadonlyMap<string, HostInventory>;
@@ -275,40 +277,36 @@ function confirmedNoRunningServer(
 /** Computes the Quit impact lists from current workspace, hosts, forwards, and transfers. */
 export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
   const hostById = new Map(input.hosts.map((h) => [h.id, h]));
-  let localTabs = 0;
+  // A reopened snapshot can reuse tab IDs. Retained split panes share their original tab object.
+  const localTabs = new Set<Tab>();
   const plainSshCounts = new Map<string, { hostName: string; count: number }>();
   const hostsWithPersistentPanes = new Set<string>();
 
-  for (const tab of input.tabs) {
-    if (tab.host === null && (tab.kind === "terminal" || tab.kind === "agent")) {
-      localTabs += 1;
+  function countSession(spec: SessionSpec, tab: Tab): void {
+    if (spec.kind === "runtime" || spec.kind === "runtime-new") {
+      hostsWithPersistentPanes.add(spec.hostId);
+      return;
     }
+    if (spec.kind !== "host" && spec.kind !== "ssh") return;
+    const id = spec.kind === "host" ? spec.hostId : tab.host;
+    const fallback = spec.kind === "host" ? spec.label : spec.target.destination.host;
+    const key = id ?? `adhoc:${fallback}`;
+    const entry = plainSshCounts.get(key);
+    if (entry) entry.count++;
+    else
+      plainSshCounts.set(key, { hostName: (id && hostById.get(id)?.label) || fallback, count: 1 });
+  }
+
+  for (const tab of input.tabs) {
+    if (tab.host === null && (tab.kind === "terminal" || tab.kind === "agent")) localTabs.add(tab);
     for (const paneId of paneIds(tab.root)) {
       const spec = input.specOf(paneId);
-      if (!spec) continue;
-      if (spec.kind === "host") {
-        const saved = hostById.get(spec.hostId);
-        const hostName = saved?.label ?? spec.label;
-        const prev = plainSshCounts.get(spec.hostId);
-        if (prev) {
-          prev.count += 1;
-        } else {
-          plainSshCounts.set(spec.hostId, { hostName, count: 1 });
-        }
-      } else if (spec.kind === "ssh") {
-        const host = spec.target.destination.host;
-        const savedId = tab.host ?? `adhoc:${host}`;
-        const hostName = (tab.host ? hostById.get(tab.host)?.label : undefined) ?? host;
-        const prev = plainSshCounts.get(savedId);
-        if (prev) {
-          prev.count += 1;
-        } else {
-          plainSshCounts.set(savedId, { hostName, count: 1 });
-        }
-      } else if (spec.kind === "runtime" || spec.kind === "runtime-new") {
-        hostsWithPersistentPanes.add(spec.hostId);
-      }
+      if (spec) countSession(spec, tab);
     }
+  }
+  for (const { tab, terminal } of input.retained ?? []) {
+    if (terminal.spec.kind === "local" || terminal.spec.kind === "serial") localTabs.add(tab);
+    countSession(terminal.spec, tab);
   }
 
   const plainSshByHost: PlainSshHostImpact[] = Array.from(plainSshCounts, ([hostId, entry]) => ({
@@ -367,7 +365,7 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
         : { kind: "ready" as const };
 
   return {
-    localTabs,
+    localTabs: localTabs.size,
     activeForwards: Math.max(0, input.activeForwards),
     activeTransfers,
     transfersStatus,

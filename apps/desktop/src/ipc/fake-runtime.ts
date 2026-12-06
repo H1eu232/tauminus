@@ -9,6 +9,8 @@
 // again draws what it showed before; and every command is recorded, so a test
 // can assert that nothing but an explicit create ever creates.
 
+import { readSeed, type FakeSession, type FakeWindow } from "./fake-seed.ts";
+export type { FakeSession, FakeWindow } from "./fake-seed.ts";
 import type { MigrationNoticeClient } from "./migration-notice.ts";
 import { fakeHostAddress } from "./fake-hosts.ts";
 import { FAKE_SESSIONS, OUTSIDE, registerFakeRuntimeInventory } from "./fake-inventory.ts";
@@ -27,26 +29,8 @@ import {
 } from "./sessions.ts";
 import type { CommandError, SessionInventoryView } from "./bindings.ts";
 
-export interface FakeWindow {
-  index: number;
-  name: string;
-  panes: number;
-  /** The pane the window shows, when another client replaced the first one. */
-  pane?: number;
-  startDir?: string | null;
-  currentDir?: string | null;
-}
-
 /** The pane a window shows now: its first, or the one that replaced it. */
 const paneOf = (w: FakeWindow): number => w.pane ?? w.index + 1;
-
-export interface FakeSession {
-  id: string;
-  name: string;
-  witness: number;
-  attached?: number;
-  windows: FakeWindow[];
-}
 
 interface HostState {
   instance: string;
@@ -100,6 +84,17 @@ function onLoss(hostId: string, lose: () => void): () => void {
   set.add(lose);
   return () => set.delete(lose);
 }
+/** A Herdr terminal of the fake host, by its address. */
+export interface FakeHerdrTerminal {
+  id: string;
+  name: string;
+  /** The Herdr space its label names. */
+  space?: string;
+  /** Its creation time, in milliseconds, as Herdr reports it. */
+  witness: number;
+}
+/** The Herdr core of each host that has one: its instance and terminals. */
+const herdrCores = new Map<string, { instance: string; terminals: FakeHerdrTerminal[] }>();
 const controls = new Map<number, Client>();
 let nextControl = 1;
 /** One entry per command the app sent, in order: `attach $0`, `create work`, and so on. */
@@ -149,12 +144,13 @@ function seeded(): FakeSession[] {
 function host(id: string): HostState {
   let state = hosts.get(id);
   if (!state) {
+    const seed = readSeed()?.runtimes?.[id];
     state = {
-      instance: "tmux:4242:1700000000",
+      instance: seed?.instance ?? "tmux:4242:1700000000",
       running: true,
       nextId: 10,
       clock: 1_700_000_200,
-      sessions: seeded(),
+      sessions: seed ? structuredClone(seed.sessions) : seeded(),
       transcripts: new Map(),
       tokens: new Map(),
     };
@@ -201,6 +197,7 @@ export const fakeRuntimeControls = {
   commands: () => [...log],
   reset() {
     hosts.clear();
+    herdrCores.clear();
     held.clear();
     for (const timer of graceTimers) clearTimeout(timer);
     graceTimers.clear();
@@ -227,6 +224,10 @@ export const fakeRuntimeControls = {
   holdMarks: () => fakeShellMarks.hold(),
   /** The marks held go out, in the order the panes drew. */
   releaseMarks: () => fakeShellMarks.release(),
+  /** The host runs a Herdr core with `terminals`; its instance is `herdr:core`. */
+  herdr(hostId: string, terminals: FakeHerdrTerminal[]) {
+    herdrCores.set(hostId, { instance: "herdr:core", terminals: terminals.map((t) => ({ ...t })) });
+  },
   /** The server restarts: another instance, no sessions, ids from `$0` again. */
   restart(hostId: string) {
     const state = host(hostId);
@@ -468,7 +469,7 @@ export const fakeRuntimeControls = {
           startDir: w.startDir === undefined ? "/home/me" : w.startDir,
           currentDir: w.currentDir === undefined ? "/home/me" : w.currentDir,
         })),
-        placement: OUTSIDE,
+        placement: s.placement ?? OUTSIDE,
         space: null,
         metadataUnavailable: false,
         paneDirectories: s.windows
@@ -625,6 +626,68 @@ async function showWindow(
   return inner;
 }
 
+/**
+ * As the backend's Herdr attach (ADR 0044): the core is checked against the
+ * key and the witness, then the Herdr client draws the terminal in a PTY.
+ */
+function herdrAttach(
+  spec: Extract<SessionSpec, { kind: "runtime" }>,
+  events: SessionEvents,
+  newShell: NewShell,
+): TerminalSession {
+  log.push(`herdr attach ${spec.key.runtimeId}`);
+  if (checkFailure !== null) {
+    const message = checkFailure;
+    checkFailure = null;
+    throw fail("check_failed", message);
+  }
+  const core = herdrCores.get(spec.hostId);
+  if (!core) throw fail("unsupported", "Herdr is not installed on this host.");
+  if (core.instance !== spec.key.instance) {
+    throw fail(
+      "session_changed",
+      "The Herdr core on this host was reset: it is another core now. This session is gone.",
+    );
+  }
+  const found = core.terminals.find((t) => t.id === spec.key.runtimeId);
+  if (!found) throw fail("session_gone", "Session ended on host.");
+  if (found.witness !== spec.witness) {
+    throw fail(
+      "session_changed",
+      "Another Herdr terminal now has this address. This session is gone.",
+    );
+  }
+  const key = keyOf(spec.hostId, core.instance, found.id);
+  if (held.has(key)) throw fail("already_exists", "this session is already open");
+  const shell = newShell(`[herdr ${found.name}]\r\n`, () => {});
+  let live = true;
+  const end = () => {
+    live = false;
+    held.delete(key);
+  };
+  held.set(key, end);
+  const forget = onLoss(spec.hostId, () => {
+    if (live) end();
+    events.onExit(null, true);
+  });
+  const close = shell.close.bind(shell);
+  shell.close = async () => {
+    forget();
+    if (live) end();
+    await close();
+  };
+  events.runtime?.attached({
+    path: "pty",
+    key: { instance: core.instance, runtimeId: found.id },
+    witness: found.witness,
+    herdr: {
+      session: found.name,
+      ...(found.space === undefined ? {} : { space: found.space }),
+    },
+  });
+  return shell;
+}
+
 export const fakeRuntime = {
   async open(
     spec: Extract<SessionSpec, { kind: "runtime" | "runtime-new" }>,
@@ -657,6 +720,9 @@ export const fakeRuntime = {
     const address = fakeHostAddress(spec.hostId);
     if (address !== undefined) {
       await fakeHostAuth({ user: "me", host: address, port: 22 }, events.onPrompt, true);
+    }
+    if (spec.kind === "runtime" && spec.key.instance.startsWith("herdr:")) {
+      return herdrAttach(spec, events, newShell);
     }
     let session: FakeSession;
     let instance = state.instance;
@@ -810,6 +876,10 @@ export const fakeRuntime = {
 };
 
 export const fakeRuntimeClient: RuntimeClient = {
+  async startHerdr(hostId) {
+    log.push(`herdr-start ${hostId}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  },
   async newWindow(control) {
     const client = controls.get(control);
     if (!client?.alive) throw fail("not_found", "the tmux session ended");

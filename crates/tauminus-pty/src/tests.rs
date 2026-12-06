@@ -62,6 +62,22 @@ async fn read_until(events: &mut mpsc::Receiver<TerminalEvent>, needle: &str) ->
 }
 
 #[test]
+fn a_directory_removed_after_selection_refuses_the_native_launch() {
+    let selected = std::env::temp_dir().join(format!("tauminus-pty-gone-{}", std::process::id()));
+    std::fs::create_dir(&selected).unwrap();
+    let spec = LocalShell {
+        cwd: Some(selected.clone()),
+        ..LocalShell::default()
+    };
+    std::fs::remove_dir(&selected).unwrap();
+    let result = NativePtyLauncher.launch(&spec, TerminalSize::default());
+    assert!(
+        matches!(result, Err(LaunchError::FolderUnavailable { ref path, .. }) if path == &selected),
+        "expected the missing folder, got {result:?}"
+    );
+}
+
+#[test]
 fn missing_program_fails_to_launch() {
     let result = NativePtyLauncher.launch(
         &shell("/nonexistent/tauminus-no-such-shell", &[]),
@@ -323,6 +339,29 @@ mod unix {
 mod windows {
     use super::*;
 
+    #[test]
+    fn cmd_refuses_a_unc_working_directory_for_explicit_and_default_shells() {
+        for folder in [r"\\server\share\project", r"\\?\UNC\server\share\project"] {
+            let mut explicit = CommandBuilder::new(r"C:\Windows\System32\CMD.EXE");
+            explicit.cwd(folder);
+            assert!(matches!(
+                check_cmd_working_directory(&explicit),
+                Err(LaunchError::FolderUnavailable { .. })
+            ));
+            let mut default = CommandBuilder::new_default_prog();
+            default.cwd(folder);
+            default.env("ComSpec", "cmd.exe");
+            assert!(matches!(
+                check_cmd_working_directory(&default),
+                Err(LaunchError::FolderUnavailable { .. })
+            ));
+            default.env("ComSpec", "pwsh.exe");
+            assert!(check_cmd_working_directory(&default).is_ok());
+            explicit.cwd(r"C:\local");
+            assert!(check_cmd_working_directory(&explicit).is_ok());
+        }
+    }
+
     /// `ConPTY` asks for the cursor position (`ESC[6n`) at startup and holds the
     /// client until the terminal answers. xterm.js answers in the app; here the
     /// test plays the terminal.
@@ -367,6 +406,21 @@ mod windows {
         let (output, code) = collect_answering_cursor_queries(&mut handle).await;
         assert!(String::from_utf8_lossy(&output).contains("hello"));
         assert_eq!(code, Some(7));
+    }
+
+    #[tokio::test]
+    async fn runs_in_requested_working_directory() {
+        let directory = std::env::temp_dir().join(format!("tauminus cwd {}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let mut spec = shell("cmd.exe", &["/D", "/C", "cd"]);
+        spec.cwd = Some(directory.clone());
+        let mut handle = NativePtyLauncher
+            .launch(&spec, TerminalSize::default())
+            .unwrap();
+        let (output, code) = collect_answering_cursor_queries(&mut handle).await;
+        std::fs::remove_dir(&directory).unwrap();
+        assert_eq!(code, Some(0));
+        assert!(String::from_utf8_lossy(&output).contains(directory.to_str().unwrap()));
     }
 
     /// An interactive cmd.exe prints its prompt only once the cursor query is

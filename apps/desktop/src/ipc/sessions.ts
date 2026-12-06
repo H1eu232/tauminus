@@ -54,7 +54,7 @@ export type SessionSpec =
    * path of a shell `localShells` listed, for this session only; absent, the
    * default shell. It is not kept: a restored pane starts the default.
    */
-  | { kind: "local"; project: string; shell?: string }
+  | { kind: "local"; project: string; shell?: string; folder?: string }
   | { kind: "ssh"; target: SshTargetSpec }
   | {
       kind: "host";
@@ -63,6 +63,9 @@ export type SessionSpec =
       target: SshTargetSpec;
       plain?: boolean;
       project?: string;
+      folder?: string;
+      /** A restored project shell must actually enter its saved directory. */
+      restoreProjectFolder?: boolean;
     }
   /** A saved Telnet host: clear text, no host key, no prompts. */
   | { kind: "telnet"; hostId: string; label: string }
@@ -97,6 +100,12 @@ export type SessionSpec =
       session?: string;
       /** The Herdr space of a Herdr session, for the tab's origin mark. */
       space?: string;
+      /**
+       * A Herdr session restored on launch, or whose link came back: it opens
+       * nothing and runs no Herdr command, which could start a stopped core,
+       * until the person chooses Rescan or Start core (ADR 0044).
+       */
+      waiting?: boolean;
     }
   /**
    * An explicit create: a detached session is made on the host and attached.
@@ -138,7 +147,11 @@ export type RuntimeAttached = {
   key: SessionKeyView;
   witness: number;
 } & (
-  | { path: "pty" }
+  | {
+      path: "pty";
+      /** A Herdr terminal's name and space, from the record its check read. */
+      herdr?: { session: string; space?: string };
+    }
   | {
       path: "control";
       control: number;
@@ -356,7 +369,13 @@ export const tauriSessions: SessionClient = {
     } else if (spec.kind === "runtime" || spec.kind === "runtime-new") {
       opening = openRuntime(spec, size, channels, events);
     } else if (spec.kind === "local") {
-      opening = commands.sessionOpen(spec.project, size, spec.shell ?? null, ...channels());
+      opening = commands.sessionOpen(
+        spec.project,
+        size,
+        spec.shell ?? null,
+        spec.folder ?? null,
+        ...channels(),
+      );
     } else if (spec.kind === "telnet") {
       opening = commands.telnetConnect(spec.hostId, size, ...channels());
     } else if (spec.kind === "serial") {
@@ -371,6 +390,11 @@ export const tauriSessions: SessionClient = {
           spec.plain ?? null,
           size,
           spec.project ?? null,
+          spec.folder !== undefined
+            ? { kind: "path", path: spec.folder }
+            : spec.restoreProjectFolder
+              ? { kind: "project" }
+              : null,
           ...channels(),
           prompts(),
         ),
@@ -474,7 +498,20 @@ async function openRuntime(
   if (view.path === "pty") {
     receive = publish;
     adopted = true;
-    runtime?.attached({ path: "pty", key: view.key, witness: view.witness ?? 0 });
+    const { herdr } = view;
+    runtime?.attached({
+      path: "pty",
+      key: view.key,
+      witness: view.witness ?? 0,
+      ...(herdr
+        ? {
+            herdr: {
+              session: herdr.session,
+              ...(herdr.space === null ? {} : { space: herdr.space }),
+            },
+          }
+        : {}),
+    });
     return { status: "ok", data: view.session };
   }
   const { control, windows, total } = view;
@@ -563,6 +600,11 @@ export interface RuntimeClient {
     witness: number,
     onPrompt?: PromptHandler,
   ): Promise<EndView>;
+  /**
+   * Start core: runs `hc server start` on `hostId` (ADR 0044). Only a
+   * person's click calls it. Absent where the backend has no Herdr client.
+   */
+  startHerdr?(hostId: string, onPrompt?: PromptHandler): Promise<void>;
 }
 
 export const tauriRuntime: RuntimeClient = {
@@ -573,4 +615,6 @@ export const tauriRuntime: RuntimeClient = {
   resolveWindow: (control, window) => unwrap(commands.runtimeWindowResolve(control, window)),
   end: (hostId, key, witness, onPrompt) =>
     unwrap(commands.runtimeEnd(hostId, key, witness, promptChannel(onPrompt))),
+  startHerdr: (hostId, onPrompt) =>
+    done(commands.runtimeHerdrStart(hostId, promptChannel(onPrompt))),
 };

@@ -283,7 +283,7 @@ describe("opening a saved host", () => {
   it("returns the session of a tmux client on a PTY and attaches no pane", async () => {
     commands.hostOpenBegin.mockResolvedValueOnce(ok(20));
     commands.runtimeAttach.mockResolvedValueOnce(
-      ok({ path: "pty", key: KEY, witness: 1700000005, session: 61 }),
+      ok({ path: "pty", key: KEY, witness: 1700000005, session: 61, herdr: null }),
     );
     const { opened, tmux } = savedOpen(TMUX);
     await expect(opened).resolves.toMatchObject({ id: 61 });
@@ -291,10 +291,31 @@ describe("opening a saved host", () => {
     expect(commands.runtimePaneAttach).not.toHaveBeenCalled();
   });
 
+  it("passes on the name and space a Herdr attach verified", async () => {
+    commands.hostOpenBegin.mockResolvedValueOnce(ok(23));
+    commands.runtimeAttach.mockResolvedValueOnce(
+      ok({
+        path: "pty",
+        key: KEY,
+        witness: 1700000005,
+        session: 64,
+        herdr: { session: "train", space: null },
+      }),
+    );
+    const { opened, tmux } = savedOpen(TMUX);
+    await opened;
+    expect(tmux.attached).toHaveBeenCalledWith({
+      path: "pty",
+      key: KEY,
+      witness: 1700000005,
+      herdr: { session: "train" },
+    });
+  });
+
   it("sends the key and witness to an attach and a ticket of the runtime kind", async () => {
     commands.hostOpenBegin.mockResolvedValueOnce(ok(21));
     commands.runtimeAttach.mockResolvedValueOnce(
-      ok({ path: "pty", key: KEY, witness: 1700000005, session: 62 }),
+      ok({ path: "pty", key: KEY, witness: 1700000005, session: 62, herdr: null }),
     );
     await savedOpen(TMUX).opened;
     expect(commands.hostOpenBegin).toHaveBeenCalledWith("db", "runtime");
@@ -312,7 +333,7 @@ describe("opening a saved host", () => {
     commands.hostOpenBegin.mockResolvedValueOnce(ok(22));
     commands.runtimeCreate.mockResolvedValueOnce({
       status: "ok",
-      data: { path: "pty", key: KEY, witness: 1700000006, session: 63 },
+      data: { path: "pty", key: KEY, witness: 1700000006, session: 63, herdr: null },
     });
     const { opened } = savedOpen({
       kind: "runtime-new",
@@ -540,7 +561,11 @@ describe("promptChannel", () => {
 describe("tauriSessions", () => {
   it("passes the saved host and project ids when opening an SSH shell", async () => {
     commands.hostConnect.mockClear();
-    commands.hostOpenBegin.mockResolvedValueOnce(ok(23)).mockResolvedValueOnce(ok(24));
+    commands.hostOpenBegin
+      .mockResolvedValueOnce(ok(23))
+      .mockResolvedValueOnce(ok(24))
+      .mockResolvedValueOnce(ok(25))
+      .mockResolvedValueOnce(ok(26));
     const events = { onOutput: () => {}, onExit: () => {} };
     const size = { cols: 80, rows: 24 };
     const host: SessionSpec = {
@@ -554,9 +579,13 @@ describe("tauriSessions", () => {
     };
     await tauriSessions.open({ ...host, project: "api" }, size, events);
     await tauriSessions.open(host, size, events);
-    expect(commands.hostConnect.mock.calls.map((args) => args.slice(0, 5))).toEqual([
-      ["web", 23, null, size, "api"],
-      ["web", 24, null, size, null],
+    await tauriSessions.open({ ...host, project: "api", restoreProjectFolder: true }, size, events);
+    await tauriSessions.open({ ...host, project: "api", folder: "/fixed" }, size, events);
+    expect(commands.hostConnect.mock.calls.map((args) => args.slice(0, 6))).toEqual([
+      ["web", 23, null, size, "api", null],
+      ["web", 24, null, size, null, null],
+      ["web", 25, null, size, "api", { kind: "project" }],
+      ["web", 26, null, size, "api", { kind: "path", path: "/fixed" }],
     ]);
   });
 

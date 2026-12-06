@@ -99,6 +99,17 @@ impl Recents {
         Ok(())
     }
 
+    /// Removes one project from this device's recent list.
+    ///
+    /// # Errors
+    /// The state store could not persist the change.
+    pub async fn forget_project(&self, project: &ProjectId) -> Result<(), StateError> {
+        let _guard = self.last.lock().await;
+        self.state
+            .forget_recent(PROJECT_KIND.to_owned(), project.as_str().to_owned())
+            .await
+    }
+
     /// The recent projects, newest first, at most [`MAX_RECENTS_PER_KIND`].
     /// A row that is not a project id (written by hand, or by a newer
     /// build) is skipped, never an error.

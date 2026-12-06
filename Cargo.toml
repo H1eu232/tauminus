@@ -14,6 +14,11 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/KKloudTarus/tauminus"
 publish = false
 
+[patch.crates-io]
+# 0.9.0 replaces an unavailable explicit cwd with Home before spawning.
+# Keep explicit working directories mandatory on Unix and Windows.
+portable-pty = { path = "vendor/portable-pty" }
+
 [workspace.dependencies]
 # Internal crates
 tauminus-agents = { path = "crates/tauminus-agents" }

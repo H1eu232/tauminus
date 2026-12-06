@@ -117,3 +117,25 @@ test("shows Offline and Failed as distinct states with Retry", async ({ page }) 
   await section.getByRole("button", { name: "Retry" }).click();
   await expect(section).toContainText("Up to date.");
 });
+
+test("updates the selected host through Settings and leaves the app update pending", async ({
+  page,
+}) => {
+  await page.addInitScript(() => window.localStorage.setItem("tauminus.e2e.update", "1"));
+  await page.goto("/");
+  await page.getByTestId("update-status-mark").click();
+  const settings = page.getByRole("dialog", { name: "Settings" });
+  const deps = settings.getByRole("region", { name: "Host dependencies" });
+  await deps.getByRole("button", { name: "Dependency host" }).click();
+  await page.getByRole("option", { name: "This computer", exact: true }).click();
+  const runtime = deps.getByRole("region", { name: "tmux", exact: true });
+  await expect(runtime.getByRole("status")).toHaveText("Unknown");
+  await deps.getByRole("button", { name: "Check dependencies" }).click();
+  await runtime.getByRole("button", { name: "Update", exact: true }).click();
+  const review = page.getByRole("dialog", { name: "Update tmux on This computer" });
+  await expect(review.getByText("No running sessions were found.")).toBeVisible();
+  await review.getByRole("button", { name: "Update now" }).click();
+  await review.getByRole("button", { name: "Done" }).click();
+  await expect(runtime.getByRole("status")).toHaveText("Up to date");
+  await expect(settings.getByRole("button", { name: "Download 9.9.9" })).toBeVisible();
+});

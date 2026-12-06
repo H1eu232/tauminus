@@ -41,6 +41,31 @@ pub(crate) fn spawn(
     encoding: Encoding,
     include_extended_data: bool,
 ) -> TerminalStream {
+    start_bridge(
+        channel,
+        connection,
+        encoding,
+        include_extended_data,
+        Vec::new(),
+    )
+}
+
+pub(crate) fn spawn_shell(
+    channel: Channel<Msg>,
+    connection: Arc<Connection>,
+    encoding: Encoding,
+    initial: Vec<u8>,
+) -> TerminalStream {
+    start_bridge(channel, connection, encoding, true, initial)
+}
+
+fn start_bridge(
+    channel: Channel<Msg>,
+    connection: Arc<Connection>,
+    encoding: Encoding,
+    include_extended_data: bool,
+    initial: Vec<u8>,
+) -> TerminalStream {
     let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
     let (input_tx, input_rx) = mpsc::channel(INPUT_QUEUE);
     let close = Arc::new(Notify::new());
@@ -51,7 +76,7 @@ pub(crate) fn spawn(
         events_tx,
         Arc::clone(&close),
         encoding,
-        include_extended_data,
+        (include_extended_data, initial),
     ));
     TerminalStream {
         input: input_tx,
@@ -259,13 +284,18 @@ async fn run(
     events: mpsc::Sender<TerminalEvent>,
     close: Arc<Notify>,
     encoding: Encoding,
-    include_extended_data: bool,
+    (include_extended_data, initial): (bool, Vec<u8>),
 ) {
     let (mut reader, writer) = channel.split();
     let writer = Arc::new(writer);
     // Each direction keeps its own: output's decoder holds a character
     // split across chunks.
     let mut output = Transcoder::new(encoding);
+    if !initial.is_empty() {
+        let _ = events
+            .send(TerminalEvent::Output(output.decode(&initial, false)))
+            .await;
+    }
     let writing = tokio::spawn(forward_input(
         Arc::clone(&writer),
         input,

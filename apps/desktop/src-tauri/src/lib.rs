@@ -76,12 +76,17 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         preflight::preflight_run,
         preflight::inventory_get,
         inventory::inventory_scan,
+        inventory::inventory_herdr_spaces,
         inventory::inventory_sessions_get,
         inventory::inventory_set_mapping,
         preflight::host_default_shell_set,
+        runtime_install::host_dependencies_get,
+        runtime_install::host_dependencies_check,
+        runtime_install::runtime_update_plan,
         runtime_install::runtime_install_plan,
         runtime_install::runtime_install,
         runtime_install::runtime_install_status,
+        runtime_install::runtime_install_postpone,
         runtime_install::runtime_install_cancel,
         runtime_install::runtime_install_dismiss,
         runtime_install::runtime_install_recheck,
@@ -99,6 +104,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         runtime_sessions::runtime_detach,
         runtime_sessions::runtime_rename::<tauri::Wry>,
         runtime_sessions::runtime_end::<tauri::Wry>,
+        runtime_sessions::runtime_herdr_start::<tauri::Wry>,
         zmodem::zmodem_listen,
         zmodem::zmodem_receive,
         zmodem::zmodem_choose::<tauri::Wry>,
@@ -149,6 +155,10 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         projects::project_connect,
         agents::agent_capabilities,
         workspaces::workspace_load,
+        workspaces::workspace_named_list,
+        workspaces::workspace_named_save,
+        workspaces::workspace_named_load,
+        workspaces::workspace_named_delete,
         workspaces::workspace_save,
         workspaces::workspace_import_legacy,
         workspaces::workspace_on_close,
@@ -163,6 +173,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         layout::layout_save_inspector,
         recents::recent_projects,
         recents::recent_project_note,
+        recents::recent_project_forget,
         triggers::trigger_defaults_save,
         triggers::trigger_pattern_check,
         triggers::trigger_prepare,
@@ -654,21 +665,24 @@ fn manage_host_discovery<R: tauri::Runtime>(
         .as_ref()
         .zip(state_store)
         .map(|((preflight, _), state)| {
-            let installs = Arc::new(tauminus_app::host_install::HostInstalls::new(
-                Arc::new(runtime_install::Leases {
-                    saved: Arc::clone(saved),
-                    local: Arc::clone(&access.local) as Arc<dyn tauminus_app::ports::HostExec>,
-                }),
-                Arc::new(runtime_install::Guard {
-                    book: Arc::clone(hosts),
-                }),
-                Arc::clone(preflight),
-                Arc::new(tauminus_app::ports::SystemClock),
-                // Each run is written to state.db before its first command (ADR 0043).
-                Arc::new(tauminus_store::install_runs::StateInstallRuns::new(
-                    Arc::clone(state),
-                )),
-            ));
+            let installs = Arc::new(
+                tauminus_app::host_install::HostInstalls::new(
+                    Arc::new(runtime_install::Leases {
+                        saved: Arc::clone(saved),
+                        local: Arc::clone(&access.local) as Arc<dyn tauminus_app::ports::HostExec>,
+                    }),
+                    Arc::new(runtime_install::Guard {
+                        book: Arc::clone(hosts),
+                    }),
+                    Arc::clone(preflight),
+                    Arc::new(tauminus_app::ports::SystemClock),
+                    // Each run is written to state.db before its first command (ADR 0043).
+                    Arc::new(tauminus_store::install_runs::StateInstallRuns::new(
+                        Arc::clone(state),
+                    )),
+                )
+                .with_session_scanner(Arc::new(tauminus_runtime::TmuxScanner)),
+            );
             // A successful check of a host's runtimes ends the unknown state of an interrupted run.
             installs.observe_checks();
             // A run a stop left open is read back before any plan: its host stays locked.

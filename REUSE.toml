@@ -3,6 +3,12 @@
 
 version = 1
 
+[[annotations]]
+path = ["vendor/portable-pty/**"]
+precedence = "override"
+SPDX-FileCopyrightText = ["2018 Wez Furlong", "2026 Tauminus contributors"]
+SPDX-License-Identifier = "MIT"
+
 # Files that cannot carry a comment header.
 [[annotations]]
 path = [

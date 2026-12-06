@@ -55,6 +55,29 @@ fn named(name: &str) -> String {
 }
 
 #[test]
+fn a_live_empty_server_requires_an_explicit_zero_count_and_pid() {
+    let empty = ok(&listing(&["E 0 321"]));
+    assert_eq!(empty.sessions.len(), 0);
+    assert_eq!(empty.runtimes[0].state, RuntimeState::Running);
+    for bad in [
+        vec!["E 1 321"],
+        vec!["E 0 0"],
+        vec!["E 0 321", "S 321 20 $0 30 1 0 one"],
+    ] {
+        assert_eq!(run(&listing(&bad), Some(0)), Err(Reason::BadOutput));
+    }
+}
+
+#[test]
+fn a_successful_client_status_cannot_complete_a_session_prefix() {
+    for sections in [vec![], vec!["=W="], vec!["=W=", "W $0 @0 0 1 sh"]] {
+        let mut rows = vec!["S 10 20 $0 30 1 0 build"];
+        rows.extend(sections);
+        assert_eq!(run(&listing(&rows), Some(0)), Err(Reason::BadOutput));
+    }
+}
+
+#[test]
 fn a_window_keeps_its_stable_id_apart_from_its_index() {
     let facts = ok(&listing(&[
         "S 10 20 $0 30 1 0 build",

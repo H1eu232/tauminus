@@ -109,7 +109,9 @@ pub trait InstallRuns: Send + Sync + 'static {
 /// What the store keeps of an outcome.
 pub(super) fn stored_outcome(outcome: &Outcome) -> StoredOutcome {
     match outcome {
-        Outcome::Succeeded { .. } | Outcome::TooOld { .. } => StoredOutcome::Succeeded,
+        Outcome::Succeeded { .. } | Outcome::TooOld { .. } | Outcome::ServerTooOld { .. } => {
+            StoredOutcome::Succeeded
+        }
         Outcome::Interrupted(_) => StoredOutcome::Interrupted,
         Outcome::CheckFailed | Outcome::Failed { .. } | Outcome::Rejected(_) => {
             StoredOutcome::Failed

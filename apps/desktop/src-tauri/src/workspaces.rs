@@ -135,6 +135,8 @@ pub(crate) enum PaneLaunchSpec {
     Host {
         host_id: String,
         transport: TransportSpec,
+        #[serde(default)]
+        folder: Option<String>,
     },
     /// A persistent session by its key (ADR 0044). The witness is the
     /// creation second, below 2^53.
@@ -272,6 +274,15 @@ impl From<WorkspacesError> for CommandError {
             WorkspacesError::Workspace(WorkspaceError::Invalid { .. }) => {
                 ErrorCode::InvalidArgument
             }
+            WorkspacesError::State(tauminus_app::state::StateError::Missing(_)) => {
+                ErrorCode::NotFound
+            }
+            WorkspacesError::State(tauminus_app::state::StateError::Limit { .. }) => {
+                ErrorCode::LimitReached
+            }
+            WorkspacesError::State(tauminus_app::state::StateError::Invalid { .. }) => {
+                ErrorCode::InvalidArgument
+            }
             WorkspacesError::State(_) => ErrorCode::StoreFailed,
         };
         Self::new(code, error.to_string())
@@ -294,7 +305,12 @@ fn launch_of(spec: PaneLaunchSpec) -> Result<PaneLaunch, CommandError> {
             editor_path,
         },
         PaneLaunchSpec::Local { folder } => PaneLaunch::Local { folder },
-        PaneLaunchSpec::Host { host_id, transport } => PaneLaunch::Host {
+        PaneLaunchSpec::Host {
+            host_id,
+            transport,
+            folder,
+        } => PaneLaunch::Host {
+            folder,
             host: host_id,
             transport: match transport {
                 TransportSpec::Ssh => Transport::Ssh,
@@ -404,7 +420,12 @@ fn launch_spec(launch: PaneLaunch) -> PaneLaunchSpec {
             editor_path,
         },
         PaneLaunch::Local { folder } => PaneLaunchSpec::Local { folder },
-        PaneLaunch::Host { host, transport } => PaneLaunchSpec::Host {
+        PaneLaunch::Host {
+            host,
+            transport,
+            folder,
+        } => PaneLaunchSpec::Host {
+            folder,
             host_id: host,
             transport: match transport {
                 Transport::Ssh => TransportSpec::Ssh,
@@ -573,6 +594,66 @@ pub(crate) async fn workspace_save(
 ) -> Result<(), CommandError> {
     let doc = doc_of(workspace)?;
     state.workspaces()?.save(doc)?;
+    Ok(())
+}
+
+#[derive(Debug, Serialize, Type)]
+pub(crate) struct NamedWorkspaceView {
+    pub(crate) id: String,
+    pub(crate) name: String,
+}
+
+/// Named snapshots, including previously imported workspaces, in saved order.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn workspace_named_list(
+    state: State<'_, WorkspacesState>,
+) -> Result<Vec<NamedWorkspaceView>, CommandError> {
+    Ok(state
+        .workspaces()?
+        .list_named()
+        .await?
+        .into_iter()
+        .map(|row| NamedWorkspaceView {
+            id: row.id,
+            name: row.name,
+        })
+        .collect())
+}
+
+/// Saves this layout as a new named snapshot.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn workspace_named_save(
+    state: State<'_, WorkspacesState>,
+    name: String,
+    workspace: WorkspaceSpec,
+) -> Result<(), CommandError> {
+    state
+        .workspaces()?
+        .save_named(&name, doc_of(workspace)?)
+        .await?;
+    Ok(())
+}
+
+/// Reads a snapshot with fresh tab IDs for the active workspace.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn workspace_named_load(
+    state: State<'_, WorkspacesState>,
+    id: String,
+) -> Result<LoadedWorkspaceView, CommandError> {
+    Ok(loaded_view(state.workspaces()?.load_named(&id).await?))
+}
+
+/// Deletes a named snapshot by ID.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn workspace_named_delete(
+    state: State<'_, WorkspacesState>,
+    id: String,
+) -> Result<(), CommandError> {
+    state.workspaces()?.delete_named(&id).await?;
     Ok(())
 }
 

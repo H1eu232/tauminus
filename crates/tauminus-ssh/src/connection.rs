@@ -9,7 +9,7 @@
 
 use std::fmt::Write as _;
 use std::future::Future;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use russh::client::{Handle, Msg};
@@ -38,6 +38,10 @@ pub(crate) struct ExecCapture {
 
 const MAX_EXEC_OPENS: usize = 4;
 const LATE_CLOSE_GRACE: Duration = Duration::from_secs(2);
+// Allow the server to reclaim a refused subsystem's session slot. A successful open never waits.
+const SFTP_CLOSE_GRACE: Duration = Duration::from_secs(2);
+const SFTP_RETRY_INITIAL: Duration = Duration::from_millis(25);
+const SFTP_RETRY_MAX: Duration = Duration::from_millis(250);
 const EXEC_TIMEOUT: &str = "remote command timed out";
 
 struct CloseOnDrop {
@@ -160,6 +164,8 @@ pub(crate) struct Connection {
     pub(crate) probe_opens: Arc<Semaphore>,
     // Bound the number of channel-open requests awaiting the remote server.
     exec_opens: Arc<Semaphore>,
+    /// Only session opens started in this window may retry a capacity refusal.
+    sftp_close_until: Mutex<Instant>,
     /// Whether the last hop serves agent channels for a shell that asks.
     forward_agent: bool,
     is_windows_server: bool,
@@ -198,6 +204,7 @@ impl Connection {
             preview_opens: Arc::new(Semaphore::new(crate::preview::MAX_PENDING_OPENS)),
             probe_opens: Arc::new(Semaphore::new(crate::preview::MAX_PROBES)),
             exec_opens: Arc::new(Semaphore::new(MAX_EXEC_OPENS)),
+            sftp_close_until: Mutex::new(Instant::now()),
             forward_agent,
             is_windows_server,
             runtime: tokio::runtime::Handle::current(),
@@ -224,6 +231,61 @@ impl Connection {
         self.link.closed.subscribe()
     }
 
+    /// russh 0.65 removes this channel when it sends CLOSE and ignores the peer's
+    /// later acknowledgment. A subsequent successful session open confirms capacity.
+    pub(crate) async fn close_unstarted_sftp(&self, channel: &Channel<Msg>) {
+        if channel.close().await.is_ok() {
+            *self
+                .sftp_close_until
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Instant::now() + SFTP_CLOSE_GRACE;
+        }
+    }
+
+    pub(crate) async fn open_session_channel(&self) -> Result<Channel<Msg>, russh::Error> {
+        self.open_session_channel_while(|| true).await
+    }
+
+    pub(crate) async fn open_session_channel_while(
+        &self,
+        retry_allowed: impl Fn() -> bool,
+    ) -> Result<Channel<Msg>, russh::Error> {
+        // Snapshot once: another caller closing SFTP cannot extend this open's retries.
+        let until = *self
+            .sftp_close_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut delay = SFTP_RETRY_INITIAL;
+        loop {
+            use russh::ChannelOpenFailure::{ConnectFailed, ResourceShortage};
+            // A peer can free the slot while its refusal is still in flight.
+            // Eligibility belongs to the attempt that sent OPEN, even if its
+            // reply comes after the grace period. The final attempt cannot renew it.
+            let opened_in_window = Instant::now() < until;
+            let error = match self.last().channel_open_session().await {
+                // OpenSSH uses CONNECT_FAILED when MaxSessions is full; other servers
+                // report RESOURCE_SHORTAGE. No command was sent on a refused open.
+                Err(error @ russh::Error::ChannelOpenFailure(ConnectFailed | ResourceShortage)) => {
+                    error
+                }
+                result => return result,
+            };
+            if !opened_in_window || !retry_allowed() {
+                return Err(error);
+            }
+            let retry_at = (Instant::now() + delay).min(until);
+            tokio::select! {
+                () = self.closed() => return Err(error),
+                () = sleep_until(retry_at) => {}
+            }
+            if !retry_allowed() {
+                return Err(error);
+            }
+            delay = (delay * 2).min(SFTP_RETRY_MAX);
+        }
+    }
+
     pub(crate) async fn exec_capture(
         &self,
         command: &str,
@@ -239,6 +301,9 @@ impl Connection {
             return Err(EXEC_TIMEOUT.to_owned());
         }
         let connection = self.lease();
+        // The open worker outlives an abandoned capture so it can close a late success.
+        // After cancellation or timeout it must not issue another session open.
+        let (interest, _caller) = oneshot::channel::<()>();
         capture_exec(
             &self.runtime,
             deadline,
@@ -246,7 +311,13 @@ impl Connection {
             self.closed_watch(),
             max_bytes,
             command,
-            async move { connection.last().channel_open_session().await },
+            async move {
+                connection
+                    .open_session_channel_while(|| {
+                        !interest.is_closed() && Instant::now() < deadline
+                    })
+                    .await
+            },
         )
         .await
     }
@@ -256,7 +327,7 @@ impl Connection {
         size: TerminalSize,
         options: &SessionOptions,
     ) -> Result<TerminalStream, ConnectError> {
-        let channel = self.last().channel_open_session().await.map_err(protocol)?;
+        let channel = self.open_session_channel().await.map_err(protocol)?;
         channel
             .request_pty(
                 true,
@@ -280,10 +351,18 @@ impl Connection {
         if self.forward_agent && options.forward_agent {
             channel.agent_forward(false).await.map_err(protocol)?;
         }
+        let windows_folder = options
+            .folder
+            .as_ref()
+            .is_some_and(|f| f.family() == tauminus_domain::OsFamily::Windows);
         match (&options.command, &options.folder) {
             // An attach the app verified: the session survives the connection.
             (Some(command), _) => channel
                 .exec(true, command.clone())
+                .await
+                .map_err(protocol)?,
+            (None, Some(folder)) if windows_folder => channel
+                .exec(true, windows_project_shell(folder, options.shell.as_ref()))
                 .await
                 .map_err(protocol)?,
             (None, _) if options.shell.is_some() => channel
@@ -296,20 +375,41 @@ impl Connection {
                 .map_err(protocol)?,
             (None, None) => channel.request_shell(true).await.map_err(protocol)?,
         }
+        if options.command.is_none() && options.folder.is_some() {
+            let mut opening = CloseOnDrop {
+                channel: Some(channel),
+                runtime: self.runtime.clone(),
+            };
+            let initial = tokio::time::timeout(
+                Duration::from_secs(15),
+                folder_reply(opening.channel(), windows_folder),
+            )
+            .await
+            .map_err(|_| protocol("timed out waiting for the working directory"))??;
+            return Ok(bridge::spawn_shell(
+                opening.channel.take().expect("open shell channel"),
+                self.lease(),
+                options.encoding,
+                initial,
+            ));
+        }
         Ok(bridge::spawn(channel, self.lease(), options.encoding, true))
     }
 
     /// No PTY, no environment, no agent: the command alone, its output
     /// passed through as bytes.
     async fn control(&self, command: &str) -> Result<TerminalStream, ConnectError> {
-        let session = self.session().await?;
+        let session = self.session(&|| true).await?;
         session.exec(command.to_owned()).await?;
         Ok(Box::new(session).stream())
     }
 
     /// A confirmed session channel with nothing sent on it.
-    async fn session(&self) -> Result<Session, ConnectError> {
-        let channel = self.last().channel_open_session().await.map_err(protocol)?;
+    async fn session(&self, waiting: &(dyn Fn() -> bool + Sync)) -> Result<Session, ConnectError> {
+        let channel = self
+            .open_session_channel_while(waiting)
+            .await
+            .map_err(protocol)?;
         Ok(Session {
             channel,
             connection: self.lease(),
@@ -362,8 +462,15 @@ impl SshConnection for Connection {
     }
 
     fn open_session(&self) -> BoxFuture<'_, Result<Box<dyn ControlChannel>, ConnectError>> {
+        self.open_session_while(&|| true)
+    }
+
+    fn open_session_while<'a>(
+        &'a self,
+        waiting: &'a (dyn Fn() -> bool + Sync),
+    ) -> BoxFuture<'a, Result<Box<dyn ControlChannel>, ConnectError>> {
         Box::pin(async move {
-            let session = self.session().await?;
+            let session = self.session(waiting).await?;
             Ok(Box::new(session) as Box<dyn ControlChannel>)
         })
     }
@@ -388,7 +495,7 @@ impl SshConnection for Connection {
         command: &'a str,
     ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>> {
         Box::pin(async move {
-            let session = self.session().await?;
+            let session = self.session(&|| true).await?;
             session.exec(command.to_owned()).await?;
             Ok(bridge::spawn(
                 session.channel,
@@ -421,15 +528,22 @@ impl SshConnection for Connection {
     }
 
     fn open_sftp(&self) -> BoxFuture<'_, Result<Arc<dyn SftpPort>, ConnectError>> {
+        self.open_sftp_while(&|| true)
+    }
+
+    fn open_sftp_while<'a>(
+        &'a self,
+        waiting: &'a (dyn Fn() -> bool + Sync),
+    ) -> BoxFuture<'a, Result<Arc<dyn SftpPort>, ConnectError>> {
         Box::pin(async move {
-            let sftp = crate::sftp::open(self.lease()).await?;
+            let sftp = crate::sftp::open(self.lease(), waiting).await?;
             Ok(Arc::new(sftp) as Arc<dyn SftpPort>)
         })
     }
 
     fn open_project_fs(&self) -> BoxFuture<'_, Result<Arc<dyn ProjectFs>, ConnectError>> {
         Box::pin(async move {
-            let sftp = crate::sftp::open(self.lease()).await?;
+            let sftp = crate::sftp::open(self.lease(), &|| true).await?;
             let fs =
                 crate::SftpProjectFs::open(sftp, self.is_windows_server, Some(self.lease())).await;
             Ok(Arc::new(fs) as Arc<dyn ProjectFs>)
@@ -504,11 +618,166 @@ pub(crate) fn encode_shell_path(path: &str) -> String {
     encoded
 }
 
+// Confirm the actual cd on the shell's PTY, before the interactive shell runs.
+const FOLDER_CD: &str = r#"dir=$(printf %b "$1"); if cd -- "$dir" 2>/dev/null; then printf "\000tmdir:0\000"; else if [ ! -e "$dir" ]; then e=1; elif [ ! -d "$dir" ]; then e=2; else e=3; fi; printf "\000tmdir:%s\000" "$e"; exit 1; fi"#;
+const FOLDER_MARKER: &[u8] = b"\0tmdir:";
+
+async fn folder_reply(channel: &mut Channel<Msg>, windows: bool) -> Result<Vec<u8>, ConnectError> {
+    // ConPTY may discard NUL bytes. Consume a printable frame on Windows.
+    let marker = if windows {
+        b"~tauminus:cwd:".as_slice()
+    } else {
+        FOLDER_MARKER
+    };
+    let end = if windows { b'~' } else { 0 };
+    let mut bytes = Vec::new();
+    while let Some(message) = channel.wait().await {
+        match message {
+            ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                let from = bytes.len().saturating_sub(marker.len() + 1);
+                bytes.extend_from_slice(&data);
+                if let Some(offset) = bytes[from..]
+                    .windows(marker.len())
+                    .position(|w| w == marker)
+                {
+                    let start = from + offset;
+                    let code = start + marker.len();
+                    if let Some(reply) = bytes.get(code..code + 2) {
+                        match reply {
+                            [b'0', n] if *n == end => {
+                                bytes.drain(start..code + 2);
+                                return Ok(bytes);
+                            }
+                            [b'1', n] if *n == end => {
+                                return Err(ConnectError::FolderUnavailable(
+                                    "is missing or inaccessible",
+                                ));
+                            }
+                            [b'2', n] if *n == end => {
+                                return Err(ConnectError::FolderUnavailable("is not a directory"));
+                            }
+                            [b'3', n] if *n == end => {
+                                return Err(ConnectError::FolderUnavailable(
+                                    "could not be entered",
+                                ));
+                            }
+                            _ => return Err(protocol("invalid working directory reply")),
+                        }
+                    }
+                }
+                if bytes.len() > 65536 {
+                    return Err(protocol("working directory reply exceeded its limit"));
+                }
+            }
+            ChannelMsg::Failure
+            | ChannelMsg::Close
+            | ChannelMsg::Eof
+            | ChannelMsg::ExitStatus { .. }
+            | ChannelMsg::ExitSignal { .. } => break,
+            _ => {}
+        }
+    }
+    Err(protocol(
+        "the shell closed before confirming its working directory",
+    ))
+}
+
+fn windows_project_shell(folder: &HostPath, selected: Option<&(String, Vec<String>)>) -> String {
+    use data_encoding::BASE64;
+    // Encode each literal independently so quote marks, spaces and PowerShell
+    // metacharacters in a path or a selected argument remain ordinary data.
+    let literal = |text: &str| format!("(Decode '{}')", BASE64.encode(text.as_bytes()));
+    let mut script = format!(
+        "function Decode($v) {{ [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($v)) }}\n$dir = {}\n",
+        literal(folder.as_str())
+    );
+    if let Some((shell, args)) = selected {
+        let _ = writeln!(script, "$selected = {}", literal(shell));
+        script.push_str("$shellArgs = @(\n");
+        for arg in args {
+            let _ = writeln!(script, "{}", literal(arg));
+        }
+        script.push_str(")\n");
+    } else {
+        script.push_str("$selected = $null\n$shellArgs = @()\n");
+    }
+    script.push_str(include_str!("connection/windows_folder.ps1"));
+    let utf16: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    format!(
+        "powershell.exe -NoLogo -NoProfile -EncodedCommand {}",
+        BASE64.encode(&utf16)
+    )
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_shell_enters_the_saved_folder_before_starting_the_selected_program() {
+    use tokio::process::Command;
+    let root = std::env::var("SystemRoot").unwrap();
+    let cmd = format!(r"{root}\System32\cmd.exe");
+    let selected = (cmd.clone(), vec!["/d".into(), "/c".into(), "cd".into()]);
+    for (dir, status) in [
+        (root.clone(), "0"),
+        (cmd, "2"),
+        (r"\\localhost\C$\Windows".into(), "3"),
+        (
+            format!(r"{root}\tauminus-missing-folder-{}", std::process::id()),
+            "1",
+        ),
+    ] {
+        let path = HostPath::parse(tauminus_domain::OsFamily::Windows, &dir).unwrap();
+        let command = windows_project_shell(&path, Some(&selected));
+        let output = Command::new("cmd.exe")
+            .args(["/d", "/c", &command])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.success(), status == "0");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let rest = stdout
+            .trim_end()
+            .strip_prefix(&format!("~tauminus:cwd:{status}~"))
+            .unwrap_or_else(|| panic!("unexpected output: {stdout}"));
+        assert_eq!(
+            rest.to_lowercase(),
+            if status == "0" {
+                dir.to_lowercase()
+            } else {
+                String::new()
+            }
+        );
+    }
+}
+
 fn project_shell(folder: &HostPath) -> String {
     let encoded = encode_shell_path(folder.as_str());
-    format!(
-        r#"sh -c 'if cd -- "$(printf %b "$1")"; then exec "${{SHELL:-/bin/sh}}" -l; fi; printf "%s\n" "Could not open the project folder." >&2; exit 1' sh '{encoded}'"#
-    )
+    format!(r#"sh -c '{FOLDER_CD}; exec "${{SHELL:-/bin/sh}}" -l' sh '{encoded}'"#)
+}
+
+#[cfg(all(unix, test))]
+#[tokio::test]
+async fn failed_cd_reports_the_cause_before_starting_either_shell() {
+    let current = std::env::current_exe().unwrap();
+    let missing = current.with_extension("missing-directory");
+    for (path, reply) in [(current, b"\0tmdir:2\0"), (missing, b"\0tmdir:1\0")] {
+        let path =
+            HostPath::parse(tauminus_domain::OsFamily::Posix, path.to_str().unwrap()).unwrap();
+        let options = SessionOptions {
+            shell: Some(("/bin/echo".into(), vec!["unexpected shell".into()])),
+            folder: Some(path.clone()),
+            ..Default::default()
+        };
+        for command in [project_shell(&path), selected_shell(&options)] {
+            let output = tokio::process::Command::new("/bin/sh")
+                .args(["-c", &command])
+                .env("SHELL", "/bin/echo")
+                .output()
+                .await
+                .unwrap();
+            assert!(!output.status.success());
+            assert_eq!(output.stdout.as_slice(), reply.as_slice());
+        }
+    }
 }
 
 #[cfg(all(unix, test))]
@@ -552,7 +821,13 @@ fn project_shell_keeps_the_folder_literal_across_login_shells() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(
-            String::from_utf8_lossy(&output.stdout).trim_end(),
+            String::from_utf8_lossy(
+                output
+                    .stdout
+                    .strip_prefix(b"\0tmdir:0\0")
+                    .expect("cd acknowledged")
+            )
+            .trim_end(),
             canonical.display().to_string(),
             "{outer}"
         );
@@ -580,7 +855,14 @@ fn selected_shell(options: &SessionOptions) -> String {
     // A selected shell, given by absolute path, that is no longer an executable file here (removed after the
     // inventory saved it) falls back to the account's login shell, as a connection without a
     // selection starts it, so the terminal still opens.
-    let script = r#"sh -c 'folder=$1; shift; n=$#; while [ "$n" -gt 0 ]; do word=$1; shift; set -- "$@" "$(printf %b "$word")"; n=$((n-1)); done; if [ -n "$folder" ]; then cd -- "$(printf %b "$folder")" || exit 1; fi; case "$1" in /*) [ -f "$1" ] && [ -x "$1" ] || set -- "${SHELL:-/bin/sh}" -l;; esac; exec "$@"' sh"#;
+    let cd = if options.folder.is_some() {
+        FOLDER_CD
+    } else {
+        ":"
+    };
+    let script = format!(
+        r#"sh -c '{cd}; shift; n=$#; while [ "$n" -gt 0 ]; do word=$1; shift; set -- "$@" "$(printf %b "$word")"; n=$((n-1)); done; case "$1" in /*) [ -f "$1" ] && [ -x "$1" ] || set -- "${{SHELL:-/bin/sh}}" -l;; esac; exec "$@"' sh"#
+    );
 
     let folder = options.folder.as_ref().map_or("", HostPath::as_str);
 

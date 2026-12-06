@@ -39,6 +39,8 @@ import { connectionOf } from "./host-status.ts";
 
 export interface HostInventory {
   readonly scanning: boolean;
+  /** Timestamp of a successful scan on this link. A cached read cannot establish absence. */
+  readonly confirmedScanMs?: number | undefined;
   /** The last answer of the backend; kept when a scan fails. */
   readonly view: SessionInventoryView | undefined;
   /** Why a scan call did not answer at all; a failed scan is in `view.failure`. */
@@ -207,6 +209,12 @@ export class InventoryStore {
   readonly #listeners = new Set<() => void>();
   #state: InventorySnapshot = new Map();
   readonly #flights = new Map<string, Promise<void>>();
+  readonly #flightGeneration = new Map<string, number | undefined>();
+  // A restore reads each host once, even if several projects refer to that desktop.
+  readonly #spaceChecks = new Map<string, { names?: Set<string> }>();
+  readonly #attempted = new Set<string>();
+  /** Each host's connection state (or `removed`), and how often it changed. */
+  readonly #linkStates = new Map<string, { kind: string; generation: number }>();
   /** Counts the starts and ends of scans per host: rule 4. */
   readonly #activity = new Map<string, number>();
   /** Counts the times a host left the tree: rule 5. */
@@ -294,6 +302,16 @@ export class InventoryStore {
     const up = linkIsUp(link);
     const was = watch.up;
     watch.up = up;
+
+    const before = this.#linkStates.get(host);
+    const kind = connectionOf(link)?.kind ?? link.kind;
+    if (before?.kind === kind) return;
+    this.#linkStates.set(host, { kind, generation: (before?.generation ?? 0) + 1 });
+    if (before) {
+      if (linkIsUp(link)) this.#attempted.delete(host);
+      this.#spaceChecks.delete(host);
+      this.#update(host, { confirmedScanMs: undefined });
+    }
     if (up && !was) void this.scan(host);
   }
 
@@ -301,6 +319,10 @@ export class InventoryStore {
     this.#epoch.set(host, (this.#epoch.get(host) ?? 0) + 1);
     this.#activity.set(host, (this.#activity.get(host) ?? 0) + 1);
     this.#flights.delete(host);
+    this.#spaceChecks.delete(host);
+    this.#attempted.delete(host);
+    this.#flightGeneration.delete(host);
+    this.#linkStates.delete(host);
     const next = new Map(this.#state);
     next.delete(host);
     this.#set(next);
@@ -358,18 +380,61 @@ export class InventoryStore {
     this.#update(host, { view: { ...view, new: 0 } });
   }
 
+  /** An idle restore may need the host's first inventory. A connect or an
+   * existing scan supplies it otherwise. The separate desktop read never scans sessions. */
+  async checkRestoredSpaces(host: string): Promise<void> {
+    if (!this.#client.herdrSpaceIds || this.#spaceChecks.has(host)) return;
+    const scanning = this.#attempted.has(host) ? this.#flights.get(host) : this.scan(host);
+    const check: { names?: Set<string> } = {};
+    this.#spaceChecks.set(host, check);
+    await scanning;
+    if (this.#spaceChecks.get(host) !== check || !this.#confirmed(host)) return;
+    const spaces = await this.#client.herdrSpaceIds(host).catch(() => null);
+    if (this.#spaceChecks.get(host) !== check || !spaces || !this.#confirmed(host)) return;
+    check.names = new Set(spaces);
+    this.#update(host, {});
+  }
+
+  #confirmed(host: string): boolean {
+    const state = this.state(host);
+    return (
+      !state.scanning &&
+      !state.error &&
+      !!state.view &&
+      !state.view.failure &&
+      state.confirmedScanMs !== undefined &&
+      state.confirmedScanMs === state.view.scannedMs
+    );
+  }
+
+  inventoryForMissingSpace(host: string, space: string): SessionInventoryView | undefined {
+    const names = this.#spaceChecks.get(host)?.names;
+    return names && !names.has(space) && this.#confirmed(host) ? this.state(host).view : undefined;
+  }
+
   /**
    * Asks the host for its sessions. A scan already running is joined. With
    * `announce` the result is noted in the notices under `label`.
    */
   scan(host: string, announce?: { readonly label: string }): Promise<void> {
+    const generation = this.#linkStates.get(host)?.generation;
     const running = this.#flights.get(host);
-    if (running) return running;
+    if (running) {
+      if (this.#flightGeneration.get(host) === generation) return running;
+      // A reconnect can race the tail of the previous connection's scan.
+      return running.then(() => {
+        if (this.#linkStates.get(host)?.generation === generation) return this.scan(host, announce);
+        return undefined;
+      });
+    }
+    this.#flightGeneration.set(host, generation);
+    this.#attempted.add(host);
+    this.#spaceChecks.delete(host);
     const epoch = this.#epoch.get(host) ?? 0;
     this.#bump(host);
-    this.#update(host, { scanning: true, error: undefined });
+    this.#update(host, { scanning: true, error: undefined, confirmedScanMs: undefined });
     const flight = this.#client.scan(host).then(
-      (view) => this.#finish(host, epoch, { view }, announce),
+      (view) => this.#finish(host, epoch, { view }, announce, generation),
       (error: unknown) => this.#fail(host, epoch, error),
     );
     this.#flights.set(host, flight);
@@ -381,11 +446,23 @@ export class InventoryStore {
     epoch: number,
     answer: { view: SessionInventoryView },
     announce: { readonly label: string } | undefined,
+    generation: number | undefined,
   ): void {
     if ((this.#epoch.get(host) ?? 0) !== epoch) return;
     this.#flights.delete(host);
     this.#bump(host);
-    this.#update(host, { scanning: false, view: answer.view, error: undefined });
+    const link = this.#linkStates.get(host);
+    const sameLink =
+      !this.#links ||
+      (link?.generation === generation &&
+        (link?.kind === "connected" || link?.kind === "connecting"));
+    this.#update(host, {
+      scanning: false,
+      view: answer.view,
+      error: undefined,
+      confirmedScanMs:
+        sameLink && !answer.view.failure ? (answer.view.scannedMs ?? undefined) : undefined,
+    });
     if (announce && !answer.view.failure) {
       this.#notify?.(scanSummary(announce.label, answer.view));
     }

@@ -13,6 +13,7 @@ import type { FakeRules, ForwardsClient } from "./forwards.ts";
 import type { PreviewClient } from "./preview.ts";
 import type { FakeRule } from "./fake-preview.ts";
 import type { SerialClient } from "./serial.ts";
+import type { HostDependenciesClient } from "./host-dependencies.ts";
 import type { PreflightClient } from "./preflight.ts";
 import type { InstallClient } from "./runtime-install.ts";
 import type { SessionInventoryClient } from "./inventory.ts";
@@ -623,6 +624,14 @@ export async function installClient(): Promise<InstallClient> {
   return (await import("./runtime-install.ts")).tauriInstalls();
 }
 
+export type { HostDependenciesClient, HostDependencyView } from "./host-dependencies.ts";
+
+export async function hostDependenciesClient(): Promise<HostDependenciesClient> {
+  if (import.meta.env.MODE === "e2e")
+    return (await import("./fake-host-dependencies.ts")).fakeHostDependencies;
+  return (await import("./host-dependencies.ts")).tauriHostDependencies;
+}
+
 export type { SessionInventoryClient, SessionInventoryView } from "./inventory.ts";
 
 /**
@@ -643,7 +652,9 @@ export async function sessionInventoryClient(): Promise<SessionInventoryClient> 
 export async function lifecycleClient(): Promise<LifecycleClient> {
   if (import.meta.env.MODE === "e2e") {
     const { FakeLifecycle } = await import("./fake-lifecycle.ts");
-    return new FakeLifecycle();
+    const lifecycle = new FakeLifecycle();
+    globalThis.tauminusFakeLifecycle = lifecycle;
+    return lifecycle;
   }
   return (await import("./lifecycle.ts")).tauriLifecycle;
 }

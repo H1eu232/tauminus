@@ -76,13 +76,14 @@ use rusqlite::{
 use tauminus_app::ports::BoxFuture;
 use tauminus_app::state::{
     DeviceClass, InstallRunRecord, InventoryCacheRecord, MAX_ID_BYTES, MAX_INSTALL_RUNS,
-    MAX_INVENTORY_HOSTS, MAX_LAYOUT_BYTES, MAX_MAPPINGS, MAX_NAME_BYTES, MAX_PANE_TREE_BYTES,
-    MAX_PATH_BYTES, MAX_RECENT_KINDS, MAX_RECENTS_PER_KIND, MAX_SEEN_MARKS, MAX_SESSION_ROW_BYTES,
-    MAX_SESSIONS, MAX_SETTING_BYTES, MAX_SETTINGS, MAX_TABS, MAX_WORKSPACES,
+    MAX_INVENTORY_HOSTS, MAX_LAYOUT_BYTES, MAX_MAPPINGS, MAX_NAME_BYTES, MAX_NAMED_TABS,
+    MAX_PANE_TREE_BYTES, MAX_PATH_BYTES, MAX_RECENT_KINDS, MAX_RECENTS_PER_KIND, MAX_SEEN_MARKS,
+    MAX_SESSION_ROW_BYTES, MAX_SESSIONS, MAX_SETTING_BYTES, MAX_SETTINGS, MAX_TABS, MAX_WORKSPACES,
     ProjectSelectionRecord, QuarantineNotice, RecentRecord, SessionRecord, StateError, StateStore,
     TabRecord, WorkspaceRecord, WorkspaceSet, check_import, check_inventory, check_key,
     check_layout, check_lookup, check_pane_tree, check_seen, check_set, check_setting,
 };
+use tauminus_app::workspaces::CURRENT_WORKSPACE;
 
 mod files;
 mod schema;
@@ -1054,6 +1055,40 @@ fn count(tx: &Transaction<'_>, table: &str) -> Result<usize, StateError> {
     Ok(usize::try_from(rows).unwrap_or(usize::MAX))
 }
 
+fn named_count(tx: &Transaction<'_>, sql: &str) -> Result<usize, StateError> {
+    let count: i64 = db(tx.query_row(sql, [CURRENT_WORKSPACE], |r| r.get(0)))?;
+    Ok(usize::try_from(count).unwrap_or(usize::MAX))
+}
+
+fn named_tab_room(tx: &Transaction<'_>, adding: usize) -> Result<(), StateError> {
+    let named_tabs = named_count(tx, "SELECT COUNT(*) FROM tabs WHERE workspace_id <> ?1")?;
+    if named_tabs + adding > MAX_NAMED_TABS {
+        return Err(StateError::Limit {
+            what: "stored tabs in named workspaces",
+            max: MAX_NAMED_TABS,
+        });
+    }
+    if count(tx, "tabs")? + adding > MAX_TABS {
+        return Err(StateError::Limit {
+            what: "tabs",
+            max: MAX_TABS,
+        });
+    }
+    Ok(())
+}
+
+fn workspace_room(tx: &Transaction<'_>, id: &str) -> Result<(), StateError> {
+    if id != CURRENT_WORKSPACE
+        && named_count(tx, "SELECT COUNT(*) FROM workspaces WHERE id <> ?1")? >= MAX_WORKSPACES
+    {
+        return Err(StateError::Limit {
+            what: "workspaces",
+            max: MAX_WORKSPACES,
+        });
+    }
+    Ok(())
+}
+
 /// Loads tab rows, at most `limit`; one more is [`StateError::Limit`]. The
 /// port calls it with `MAX_TABS`, ADR 0042's read-back bound; the 10 000-row
 /// timing test calls it with a larger `limit`. One workspace's tabs come in
@@ -1089,7 +1124,7 @@ impl StateStore for SqliteStateStore {
             move |conn| {
                 write(conn, |tx| {
                     if !exists(tx, "SELECT 1 FROM workspaces WHERE id = ?1", &w.id)? {
-                        room(tx, "workspaces", MAX_WORKSPACES, "workspaces")?;
+                        workspace_room(tx, &w.id)?;
                     }
                     upsert_workspace(tx, &w)
                 })
@@ -1107,7 +1142,7 @@ impl StateStore for SqliteStateStore {
                     ("name", MAX_NAME_BYTES),
                     ("active_tab", MAX_ID_BYTES)
                 ]),
-                MAX_WORKSPACES + 1
+                MAX_WORKSPACES + 2
             );
             let mut statement = db(conn.prepare_cached(&sql))?;
             let rows = db(statement.query_map([], |r| {
@@ -1119,7 +1154,14 @@ impl StateStore for SqliteStateStore {
                     active_tab: r.get(3)?,
                 })
             }))?;
-            capped(rows, MAX_WORKSPACES, "workspaces")
+            let all = capped(rows, MAX_WORKSPACES + 1, "workspaces")?;
+            if all.iter().filter(|r| r.id != CURRENT_WORKSPACE).count() > MAX_WORKSPACES {
+                return Err(StateError::Limit {
+                    what: "workspaces",
+                    max: MAX_WORKSPACES,
+                });
+            }
+            Ok(all)
         })
     }
 
@@ -1178,7 +1220,7 @@ impl StateStore for SqliteStateStore {
                     "SELECT 1 FROM workspaces WHERE id = ?1",
                     &set.workspace.id,
                 )? {
-                    room(tx, "workspaces", MAX_WORKSPACES, "workspaces")?;
+                    workspace_room(tx, &set.workspace.id)?;
                 }
                 // What remains after this workspace's tabs belongs to others.
                 let own: i64 = db(tx.query_row(
@@ -1194,6 +1236,49 @@ impl StateStore for SqliteStateStore {
                         max: MAX_TABS,
                     });
                 }
+                write_set(tx, &set)
+            })
+        })
+    }
+
+    fn create_named_workspace(
+        &self,
+        mut set: WorkspaceSet,
+    ) -> BoxFuture<'_, Result<(), StateError>> {
+        early!(check_set(&set));
+        self.run_sized(set_bytes(&set), move |conn| {
+            write(conn, |tx| {
+                if set.workspace.id == CURRENT_WORKSPACE
+                    || exists(
+                        tx,
+                        "SELECT 1 FROM workspaces WHERE id = ?1",
+                        &set.workspace.id,
+                    )?
+                {
+                    return Err(StateError::Invalid {
+                        what: "workspace id",
+                        why: "it already exists or is reserved",
+                    });
+                }
+                let duplicate: bool = db(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workspaces WHERE id <> ?1 AND name = ?2)",
+                    params![CURRENT_WORKSPACE, set.workspace.name],
+                    |r| r.get(0),
+                ))?;
+                if duplicate {
+                    return Err(StateError::Invalid {
+                        what: "workspace name",
+                        why: "a workspace already uses this name",
+                    });
+                }
+                workspace_room(tx, &set.workspace.id)?;
+                named_tab_room(tx, set.tabs.len())?;
+                let last: u32 = db(tx.query_row(
+                    "SELECT COALESCE(MAX(position), 0) FROM workspaces",
+                    [],
+                    |r| r.get(0),
+                ))?;
+                set.workspace.position = last.saturating_add(1);
                 write_set(tx, &set)
             })
         })
@@ -1251,19 +1336,16 @@ impl StateStore for SqliteStateStore {
                         });
                     }
                 }
-                if count(tx, "workspaces")? + sets.len() > MAX_WORKSPACES {
+                if named_count(tx, "SELECT COUNT(*) FROM workspaces WHERE id <> ?1")? + sets.len()
+                    > MAX_WORKSPACES
+                {
                     return Err(StateError::Limit {
                         what: "workspaces",
                         max: MAX_WORKSPACES,
                     });
                 }
                 let adding: usize = sets.iter().map(|set| set.tabs.len()).sum();
-                if count(tx, "tabs")? + adding > MAX_TABS {
-                    return Err(StateError::Limit {
-                        what: "tabs",
-                        max: MAX_TABS,
-                    });
-                }
+                named_tab_room(tx, adding)?;
                 room(tx, "device_settings", MAX_SETTINGS, "settings")?;
                 for set in &sets {
                     write_set(tx, set)?;
@@ -1797,6 +1879,17 @@ impl StateStore for SqliteStateStore {
                 ))?;
                 Ok(())
             })
+        })
+    }
+
+    fn forget_recent(&self, kind: String, item: String) -> BoxFuture<'_, Result<(), StateError>> {
+        early!(tauminus_app::state::check_recent_lookup(&kind, &item));
+        self.run_sized(len(&kind) + len(&item), move |conn| {
+            db(conn.execute(
+                "DELETE FROM recents WHERE kind = ?1 AND item = ?2",
+                params![kind, item],
+            ))?;
+            Ok(())
         })
     }
 

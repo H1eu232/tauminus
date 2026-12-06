@@ -105,6 +105,9 @@ impl InstallGuard for Guard {
 #[derive(Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InstallPlanView {
+    operation: DependencyActionView,
+    sessions: Vec<String>,
+    sessions_at_risk: bool,
     id: String,
     host_label: String,
     runtime: String,
@@ -222,6 +225,13 @@ fn count(value: usize) -> u32 {
 
 fn plan_view(plan: PlanView) -> InstallPlanView {
     InstallPlanView {
+        operation: if plan.update {
+            DependencyActionView::Update
+        } else {
+            DependencyActionView::Install
+        },
+        sessions: plan.sessions,
+        sessions_at_risk: false,
         id: plan.id,
         host_label: plan.host_label,
         runtime: plan.runtime.id().to_owned(),
@@ -245,6 +255,7 @@ fn refusal_view(refused: Refused) -> RefusalView {
 fn outcome_view(view: tauminus_app::host_install::OutcomeView) -> OutcomeView {
     let (kind, exit, version) = match &view.outcome {
         Outcome::Succeeded { version } => ("succeeded", None, Some(version.clone())),
+        Outcome::ServerTooOld { version, .. } => ("serverTooOld", None, Some(version.clone())),
         Outcome::TooOld { version } => ("tooOld", None, Some(version.clone())),
         Outcome::CheckFailed => ("checkFailed", None, None),
         Outcome::Failed { exit, .. } => ("failed", *exit, None),
@@ -371,6 +382,149 @@ pub(crate) async fn runtime_install_plan(
     })
 }
 
+#[derive(Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum DependencyActionView {
+    Install,
+    Update,
+}
+
+#[derive(Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum DependencyStatusView {
+    NotInstalled,
+    UpToDate,
+    UpdateAvailable,
+    Unsupported,
+    Unknown,
+    CheckFailed,
+}
+
+#[derive(Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostDependencyView {
+    id: String,
+    status: DependencyStatusView,
+    version: Option<String>,
+    available_version: Option<String>,
+    source: Option<String>,
+    permission: Option<String>,
+    compatibility: Option<String>,
+    reason: Option<String>,
+    instructions: Option<String>,
+    checked_ms: Option<f64>,
+    action: Option<DependencyActionView>,
+}
+#[derive(Serialize, Type)]
+pub(crate) struct HostDependenciesView {
+    rows: Vec<HostDependencyView>,
+}
+
+fn dependency_view(inventory: &tauminus_domain::preflight::HostInventory) -> HostDependenciesView {
+    use tauminus_app::host_install::dependencies::{
+        DependencyAction as A, DependencyStatus as S, dependencies,
+    };
+    HostDependenciesView {
+        rows: dependencies(inventory)
+            .into_iter()
+            .map(|row| HostDependencyView {
+                id: row.id.to_owned(),
+                status: match row.status {
+                    S::NotInstalled => DependencyStatusView::NotInstalled,
+                    S::UpToDate => DependencyStatusView::UpToDate,
+                    S::UpdateAvailable => DependencyStatusView::UpdateAvailable,
+                    S::Unsupported => DependencyStatusView::Unsupported,
+                    S::Unknown => DependencyStatusView::Unknown,
+                    S::CheckFailed => DependencyStatusView::CheckFailed,
+                },
+                version: row.version,
+                available_version: row.available_version,
+                source: row.source,
+                permission: row.permission,
+                compatibility: row.compatibility,
+                reason: row.reason,
+                instructions: row.instructions,
+                checked_ms: row
+                    .checked_ms
+                    .and_then(|t| u64::try_from(t).ok())
+                    .map(millis),
+                action: row.action.map(|a| match a {
+                    A::Install => DependencyActionView::Install,
+                    A::Update => DependencyActionView::Update,
+                }),
+            })
+            .collect(),
+    }
+}
+
+async fn dependency_result(
+    installs: &HostInstalls,
+    host: &HostRef,
+    inventory: &tauminus_domain::preflight::HostInventory,
+) -> HostDependenciesView {
+    let mut view = dependency_view(inventory);
+    let status = installs.status_now(host).await;
+    if status.unknown_since_ms.is_some()
+        && let Some(row) = view.rows.iter_mut().find(|row| row.id == "tmux")
+    {
+        row.status = DependencyStatusView::Unknown;
+        row.action = None;
+        row.reason = Some("An interrupted install left this host's tmux version unconfirmed. Check the host again.".into());
+    }
+    view
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn host_dependencies_get(
+    state: State<'_, InstallState>,
+    host_id: Option<String>,
+) -> Result<HostDependenciesView, CommandError> {
+    let host = host(host_id)?;
+    let installs = state.ready()?;
+    let inventory = installs
+        .dependency_inventory(&host)
+        .await
+        .map_err(|err| CommandError::new(ErrorCode::StoreFailed, err.to_string()))?;
+    Ok(dependency_result(installs, &host, &inventory).await)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn host_dependencies_check(
+    state: State<'_, InstallState>,
+    host_id: Option<String>,
+) -> Result<HostDependenciesView, CommandError> {
+    let host = host(host_id)?;
+    let installs = state.ready()?;
+    let inventory = installs
+        .check_dependencies(&host)
+        .await
+        .map_err(refused_error)?;
+    Ok(dependency_result(installs, &host, &inventory).await)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn runtime_update_plan(
+    state: State<'_, InstallState>,
+    host_id: Option<String>,
+    runtime: String,
+) -> Result<PlanReply, CommandError> {
+    let runtime = InstallRuntime::parse(&runtime)
+        .ok_or_else(|| CommandError::new(ErrorCode::InvalidArgument, "unknown runtime"))?;
+    Ok(
+        match state.ready()?.update_plan(&host(host_id)?, runtime).await {
+            Ok(plan) => PlanReply::Offered {
+                plan: plan_view(plan),
+            },
+            Err(refused) => PlanReply::Refused {
+                refusal: refusal_view(refused),
+            },
+        },
+    )
+}
+
 /// Runs the plan the user confirmed. `typed_name` is what the person typed on a guarded host;
 /// the backend compares it with the host's own name. The log streams on `on_event`.
 #[tauri::command]
@@ -409,6 +563,20 @@ pub(crate) async fn runtime_install_status(
     Ok(status_view(
         state.ready()?.status_now(&host(host_id)?).await,
     ))
+}
+
+/// Postpones the reviewed operation only while the same offer is still open.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn runtime_install_postpone(
+    state: State<'_, InstallState>,
+    host_id: Option<String>,
+    plan_id: String,
+) -> Result<(), CommandError> {
+    state
+        .ready()?
+        .postpone(&host(host_id)?, &plan_id)
+        .map_err(refused_error)
 }
 
 /// Withdraws an offer or stops a running install. A stopped install is never reported as

@@ -44,6 +44,10 @@ export type {
  * `SessionCommandError`.
  */
 export interface WorkspacesClient {
+  listNamed(): Promise<{ id: string; name: string }[]>;
+  saveNamed(name: string, workspace: WorkspaceSpec): Promise<void>;
+  loadNamed(id: string): Promise<LoadedWorkspaceView>;
+  deleteNamed(id: string): Promise<void>;
   /** The workspace saved last; no tabs when none was saved. */
   load(): Promise<LoadedWorkspaceView>;
   save(workspace: WorkspaceSpec): Promise<void>;
@@ -71,6 +75,14 @@ async function unwrap<T>(result: Result<T>): Promise<T> {
 }
 
 export const tauriWorkspaces: WorkspacesClient = {
+  listNamed: () => unwrap(commands.workspaceNamedList()),
+  saveNamed: async (name, workspace) => {
+    await unwrap(commands.workspaceNamedSave(name, workspace));
+  },
+  loadNamed: (id) => unwrap(commands.workspaceNamedLoad(id)),
+  deleteNamed: async (id) => {
+    await unwrap(commands.workspaceNamedDelete(id));
+  },
   load: () => unwrap(commands.workspaceLoad()),
   save: async (workspace) => {
     await unwrap(commands.workspaceSave(workspace));

@@ -958,6 +958,84 @@ describe("TabStrip", () => {
     expect(origin(serial)?.getAttribute("data-origin")).toBe("serial");
   });
 
+  it("holds a plain, a tmux and a Herdr tab in one project, each marked by where it runs", async () => {
+    const { app, api } = await setup();
+    const web = app.hosts.getSnapshot().view.hosts.find((h) => h.label === "web")!;
+    const place = { host: web.id, project: api.id, kind: "terminal" } as const;
+    const [plain] = open(app, api, 1);
+    app.attachRuntimeSession(
+      web.id,
+      { instance: fakeRuntimeControls.instance(web.id), runtimeId: "$1" },
+      1700000101,
+      place,
+    );
+    const tmux = app.workspace.activeTab!.id;
+    fakeRuntimeControls.herdr(web.id, [
+      { id: "t1", name: "train", space: "s1", witness: 1_700_000_000_123 },
+    ]);
+    app.attachRuntimeSession(
+      web.id,
+      { instance: "herdr:core", runtimeId: "t1" },
+      1_700_000_000_123,
+      place,
+      { session: "train", space: "s1" },
+    );
+    const herdr = app.workspace.activeTab!.id;
+    await show(app);
+    await running(app, herdr);
+    // All three are tabs of api, side by side in its strip.
+    for (const id of [plain!, tmux, herdr]) {
+      const tab = app.workspace.getSnapshot().tabs.find((t) => t.id === id)!;
+      expect(app.tabPlace(tab)).toMatchObject({ host: web.id, project: api.id });
+      expect(tabEl(id)).not.toBeNull();
+    }
+    expect(origin(plain!)).toBeNull();
+    expect(origin(tmux)?.getAttribute("data-origin")).toBe("tmux");
+    expect(origin(herdr)?.getAttribute("data-origin")).toBe("herdr");
+    await expect
+      .element(page.getByRole("img", { name: "Herdr session train in space s1 on web" }))
+      .toBeVisible();
+    app.workspace.activateTab(tmux);
+    await running(app, tmux);
+    await expect.element(page.getByRole("img", { name: "tmux session on web" })).toBeVisible();
+  });
+
+  it("names a restored Herdr tab's session and space as soon as its Rescan attaches", async () => {
+    const { app, api } = await setup();
+    const web = app.hosts.getSnapshot().view.hosts.find((h) => h.label === "web")!;
+    fakeRuntimeControls.herdr(web.id, [
+      { id: "t1", name: "train", space: "s1", witness: 1_700_000_000_123 },
+    ]);
+    // Restored, it knows only its key, and waits for the person.
+    app.workspace.newTab(
+      { host: web.id, project: api.id, kind: "terminal" },
+      {
+        kind: "runtime",
+        hostId: web.id,
+        label: web.label,
+        key: { instance: "herdr:core", runtimeId: "t1" },
+        witness: 1_700_000_000_123,
+        waiting: true,
+      },
+    );
+    const herdr = app.workspace.activeTab!.id;
+    // A name the person gave: the mark describes the tab, not its title.
+    app.workspace.renameTab(herdr, "build");
+    await show(app);
+    const terminal = focusedOf(app, herdr);
+    await vi.waitFor(() => expect(terminal.getStatus()).toMatchObject({ waiting: true }));
+    await expect
+      .element(page.getByRole("img", { name: "Herdr session t1, space not known, on web" }))
+      .toBeVisible();
+    // The Rescan alone, with no other change the strip would draw.
+    terminal.rescanHerdr();
+    await running(app, herdr);
+    await expect
+      .element(page.getByRole("img", { name: "Herdr session train in space s1 on web" }))
+      .toBeVisible();
+    expect(origin(herdr)?.getAttribute("data-origin")).toBe("herdr");
+  });
+
   it("marks a tab that spans two saved SSH hosts, which its place does not name", async () => {
     const { app } = await setup();
     const hostSpec = (label: string): SessionSpec => {

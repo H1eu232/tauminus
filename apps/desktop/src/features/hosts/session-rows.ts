@@ -258,9 +258,28 @@ export function spaceProjects(inventory: InventorySnapshot): ProjectView[] {
   return spaces;
 }
 
-/** Why a Herdr session does not attach from the tree yet (ADR 0044). */
-export const HERDR_ATTACH_LATER =
-  "Attaching a Herdr session from here comes with the Herdr client. Copy its attach command to attach it by hand";
+/**
+ * Why a session row cannot attach, or `undefined` when it can. An attach is
+ * checked against the creation time the scan read, so a session without one
+ * has nothing to be checked against: a Herdr terminal whose metadata could not
+ * be read is attached by hand with its attach command (ADR 0044).
+ */
+export function sessionAttachReason(session: SessionRef): string | undefined {
+  if (session.runtime === "herdr" && (session.metadataUnavailable || !session.witness)) {
+    return "Only this terminal's address could be read, so it cannot be checked before it attaches. Copy its attach command to attach it by hand";
+  }
+  if (session.witness === null) {
+    return "This session has no creation time to check before it attaches";
+  }
+  return undefined;
+}
+
+/**
+ * What a Herdr attach from the tree says before it runs the Herdr command on
+ * the host (ADR 0044): the command starts the Herdr core when it is stopped.
+ */
+export const HERDR_ATTACH_NOTICE =
+  "Tauminus runs the Herdr command on the host to check this terminal, then attaches it. The Herdr command starts the Herdr core when it is stopped.";
 
 /**
  * The two names the Herdr client is installed under (ADR 0044): the installer

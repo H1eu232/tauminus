@@ -10,13 +10,13 @@ import { sessionKey } from "./inventory-store.ts";
 import {
   FIRST_PAGE,
   PAGE_SIZE,
-  HERDR_ATTACH_LATER,
   HERDR_CLIENTS,
   PROJECT_GONE,
   herdrAttachCommand,
   hostSessions,
   indexSessions,
   isSpaceProject,
+  sessionAttachReason,
   sessionDetail,
   spaceProjects,
 } from "./session-rows.ts";
@@ -339,6 +339,28 @@ describe("Herdr spaces", () => {
       "herdr-core attach t7",
       "hc attach t7",
     ]);
-    expect(HERDR_ATTACH_LATER).toMatch(/attach command/u);
+    // A terminal the scan read whole attaches from the tree.
+    expect(sessionAttachReason(ref)).toBeUndefined();
+  });
+
+  it("attaches by hand only a terminal with nothing to check it against", () => {
+    const loose: Session["placement"] = { kind: "unassigned", reason: "No space" };
+    const rows = hostSessions(
+      "dev",
+      view([
+        { ...terminal("t1", loose, null), witness: 0, metadataUnavailable: true },
+        { ...terminal("t2", loose, null), witness: 0 },
+        { ...session("$1", "api", { kind: "unassigned", reason: "No project" }), witness: null },
+      ]),
+      PROJECTS,
+      NONE,
+    );
+    const [unread, noTime, tmux] = rows?.unassigned ?? [];
+    if (!unread || !noTime || !tmux) throw new Error("no rows");
+    expect(sessionAttachReason(unread)).toMatch(/attach command/u);
+    expect(sessionAttachReason(noTime)).toMatch(/attach command/u);
+    expect(sessionAttachReason(tmux)).toBe(
+      "This session has no creation time to check before it attaches",
+    );
   });
 });

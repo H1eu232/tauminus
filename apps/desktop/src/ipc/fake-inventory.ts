@@ -225,7 +225,8 @@ export class FakeSessionInventory implements SessionInventoryClient {
               before.scannedMs === null
                 ? sessions.length
                 : sessions.filter((s) => !beforeIds.has(s.id)).length,
-            unassigned: sessions.length,
+            unassigned: sessions.filter((session) => session.placement.kind === "unassigned")
+              .length,
             failure: null,
           };
         } else {

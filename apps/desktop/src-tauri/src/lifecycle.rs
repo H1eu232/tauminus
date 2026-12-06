@@ -1366,6 +1366,10 @@ pub(crate) fn handle_close_request<R: Runtime>(app: &AppHandle<R>, window: &Webv
 
 /// Flushes the workspace through `CloseGate` and destroys the main window to exit.
 pub(crate) fn flush_and_quit<R: Runtime>(app: AppHandle<R>) {
+    quit_with(app, |app| app.exit(0));
+}
+
+fn quit_with<R: Runtime>(app: AppHandle<R>, exit: impl FnOnce(AppHandle<R>) + Send + 'static) {
     let _ = app.state::<LifecycleState>().begin_quit();
     let Some(asked) = app.state::<workspaces::CloseGate>().begin() else {
         return;
@@ -1387,7 +1391,7 @@ pub(crate) fn flush_and_quit<R: Runtime>(app: AppHandle<R>) {
         {
             tracing::warn!(%error, "the window could not be closed");
         }
-        app.exit(0);
+        exit(app);
     });
 }
 
@@ -1515,6 +1519,64 @@ mod tests {
     use tauri::ipc::InvokeResponseBody;
 
     use super::*;
+
+    #[test]
+    fn demo_m4_confirmed_quit_persists_the_pending_session_before_exit() {
+        use tauminus_app::workspaces::Workspaces;
+        use tauminus_store::JsonPaneTrees;
+        use tauri::test::{mock_builder, mock_context, noop_assets};
+
+        let (owner, _scratch) = crate::ipc_tests::app("m4-quit");
+        let state = owner
+            .state::<crate::settings::StateDb>()
+            .store
+            .as_ref()
+            .unwrap()
+            .clone();
+        // Independent workspace readers share the SQLite handle; the store's
+        // single-instance lock prevents a second writer for the same directory.
+        let open = || {
+            Workspaces::with_delay(
+                state.clone(),
+                Arc::new(JsonPaneTrees),
+                None,
+                Duration::from_secs(60),
+            )
+        };
+        let app = mock_builder()
+            .invoke_handler(crate::specta_builder().invoke_handler())
+            .manage(LifecycleState::default())
+            .manage(workspaces::CloseGate::default())
+            .manage(workspaces::WorkspacesState::Ready(open()))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let doc = serde_json::json!({
+            "tabs":[{"id":"build","title":"build","hostId":"dev-box","projectId":"demo","kind":"terminal",
+                "tree":{"kind":"pane","launch":{"kind":"session","hostId":"dev-box","instance":"tmux:123:456","runtimeId":"$7","witness":789.0,"detached":false}}}],
+            "activeTab":"build","selections":[]
+        });
+        crate::ipc_tests::call(&app, "workspace_save", serde_json::json!({"workspace":doc}))
+            .unwrap();
+        assert!(
+            tauri::async_runtime::block_on(open().load())
+                .unwrap()
+                .doc
+                .tabs
+                .is_empty()
+        );
+        let (finished, exited) = std::sync::mpsc::channel();
+        // The mock runtime does not implement process exit. Read the disk at
+        // the exit boundary, after the real Quit gate and window shutdown.
+        quit_with(app.handle().clone(), move |_| finished.send(()).unwrap());
+        exited.recv_timeout(Duration::from_secs(8)).unwrap();
+        drop(app);
+        let saved = tauri::async_runtime::block_on(open().load()).unwrap().doc;
+        assert_eq!(saved.active_tab.as_deref(), Some("build"));
+        assert!(matches!(saved.tabs.as_slice(), [tab] if matches!(&tab.tree,
+            tauminus_domain::workspace::PaneTree::Pane(tauminus_domain::workspace::PaneLaunch::Session {
+                host, instance, runtime_id, witness:789, detached:false
+            }) if host == "dev-box" && instance == "tmux:123:456" && runtime_id == "$7")));
+    }
 
     fn capture_channel() -> (Channel<LifecycleEvent>, Arc<Mutex<Vec<LifecycleEvent>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));

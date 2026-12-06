@@ -19,6 +19,7 @@ import { fakeSync } from "@/ipc/fake-sync.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
 import type { RuntimeClient, SessionClient, WorkspacesClient } from "@/ipc/index.ts";
+import { SessionCommandError } from "@/ipc/index.ts";
 import "@/app/styles.css";
 
 import { AppShell } from "./shell.ts";
@@ -33,6 +34,7 @@ function shell(
   sessions: SessionClient = fakeSessions,
   runtime?: RuntimeClient,
   projects?: ReturnType<typeof fakeProjects>,
+  snippets = fakeSnippets(() => []),
 ): AppShell {
   const made = new AppShell({
     sessions,
@@ -40,7 +42,7 @@ function shell(
     ...(runtime ? { runtime } : {}),
     hosts,
     vault: fakeVault(),
-    snippets: fakeSnippets(() => []),
+    snippets,
     userAgent: "test",
     storage: localStorage,
     root: document.documentElement,
@@ -49,6 +51,9 @@ function shell(
   shells.push(made);
   return made;
 }
+
+/** The Herdr commands the fake host was sent, in order. */
+const herdr = () => fakeRuntimeControls.commands().filter((c) => c.startsWith("herdr"));
 
 async function settle(): Promise<void> {
   // Saves go out once per task.
@@ -107,7 +112,1077 @@ function row(id: string, kind: string | null) {
 
 const attaches = () => fakeRuntimeControls.commands().filter((c) => c.startsWith("attach"));
 
+describe("named workspaces", () => {
+  it("saves and deletes a named layout from the palette and reports an invalid name in its field", async () => {
+    const store = fakeWorkspace();
+    const app = shell();
+    await app.restoreWorkspace(store);
+    const screen = await render(<Root shell={app} />);
+    app.setPaletteOpen(true);
+    await screen.getByRole("option", { name: /Save workspace as/u }).click();
+    await screen.getByRole("button", { name: "Save", exact: true }).click();
+    await expect
+      .element(screen.getByText("Enter a workspace name of 1 to 64 characters.", { exact: true }))
+      .toBeVisible();
+    await screen.getByRole("textbox", { name: "Workspace name" }).fill("Development");
+    await screen.getByRole("button", { name: "Save", exact: true }).click();
+    await vi.waitFor(async () => expect(await store.listNamed()).toHaveLength(1));
+    app.setPaletteOpen(true);
+    await screen.getByRole("option", { name: /Delete workspace/u }).click();
+    await screen.getByRole("button", { name: "Delete", exact: true }).click();
+    await vi.waitFor(async () => expect(await store.listNamed()).toEqual([]));
+    expect(app.workspace.getSharedSnapshot().tabs).toHaveLength(1);
+  });
+
+  it("repairs a named workspace's missing folder while retaining the old shell and original snapshot", async () => {
+    sessionStorage.clear();
+    const store = fakeWorkspace({ storage: sessionStorage });
+    let confirm!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      confirm = resolve;
+    });
+    const made = shell(undefined, {
+      ...fakeSessions,
+      async open(spec, size, events) {
+        if (spec.kind === "local" && (spec.folder === "/gone" || spec.folder === "/wrong")) {
+          throw new SessionCommandError({
+            code: "folder_unavailable",
+            message: `Saved folder ${spec.folder} no longer exists.`,
+          });
+        }
+        if (spec.kind === "local" && spec.folder === "/fixed") await pending;
+        return fakeSessions.open(spec, size, events);
+      },
+    });
+    await made.restoreWorkspace(store);
+    const view = await render(<Root shell={made} />);
+    const old = made.activeController()!;
+    await vi.waitFor(() => expect(old.getStatus().kind).toBe("running"));
+    await store.saveNamed("Analysis", {
+      activeTab: "analysis",
+      tabs: [
+        {
+          id: "analysis",
+          hostId: null,
+          projectId: "home",
+          kind: "terminal",
+          title: "Analysis",
+          folder: "/gone",
+          tree: { kind: "pane", launch: { kind: "local" } },
+        },
+      ],
+    });
+    const id = (await store.listNamed())[0]!.id;
+    made.setWorkspaceAction("open");
+    await made.openNamedWorkspace(id);
+    made.setWorkspaceAction(undefined);
+    await expect.element(view.getByText("Saved folder /gone no longer exists.")).toBeVisible();
+    const field = view.getByRole("textbox", { name: "New folder" });
+    await field.fill("/wrong");
+    await view.getByRole("button", { name: "Open in this folder" }).click();
+    await expect.element(view.getByText("Saved folder /wrong no longer exists.")).toBeVisible();
+    await made.saveNamedWorkspace("After failure");
+    await field.fill("/fixed");
+    await view.getByRole("button", { name: "Open in this folder" }).click();
+    await vi.waitFor(() => expect(made.activeController()?.getStatus().kind).toBe("starting"));
+    await made.saveNamedWorkspace("Pending confirmation");
+    confirm();
+    await vi.waitFor(() => expect(made.activeController()?.getStatus().kind).toBe("running"));
+    await vi.waitFor(() => expect(store.saved?.tabs[0]?.folder).toBe("/fixed"));
+    expect((await store.loadNamed(id)).workspace.tabs[0]?.folder).toBe("/gone");
+    expect(old.getStatus().kind).toBe("running");
+    await made.saveNamedWorkspace("Confirmed");
+    await view.unmount();
+    made.dispose();
+
+    const reloaded = fakeWorkspace({ storage: sessionStorage });
+    const names = await reloaded.listNamed();
+    const copy = async (name: string) => {
+      const item = names.find((entry) => entry.name === name)!;
+      return (await reloaded.loadNamed(item.id)).workspace.tabs[0];
+    };
+    expect((await copy("Analysis"))?.folder).toBe("/gone");
+    const unconfirmed = await Promise.all([copy("After failure"), copy("Pending confirmation")]);
+    for (const snapshot of unconfirmed) {
+      expect(snapshot).toMatchObject({
+        folder: "/gone",
+        tree: { launch: { folder: "/gone" } },
+      });
+    }
+    expect(await copy("Confirmed")).toMatchObject({
+      folder: "/fixed",
+      tree: { launch: { folder: "/fixed" } },
+    });
+    expect((await reloaded.load()).workspace.tabs[0]?.folder).toBe("/fixed");
+    sessionStorage.clear();
+  });
+
+  it("recovers a deleted local project folder after opening its named snapshot from the palette", async () => {
+    const projects = fakeProjects({
+      home: "/home",
+      folders: [
+        { host: null, path: "/deleted" },
+        { host: null, path: "/replacement" },
+      ],
+    });
+    const { added: project } = await projects.add({
+      host: null,
+      name: "Reports",
+      path: "/deleted",
+    });
+    const store = fakeWorkspace();
+    await store.saveNamed("Report review", {
+      activeTab: "reports",
+      tabs: [
+        {
+          id: "reports",
+          title: "Report shell",
+          hostId: null,
+          projectId: project.id,
+          folder: "/deleted",
+          kind: "terminal",
+          tree: { kind: "pane", launch: { kind: "local" } },
+        },
+      ],
+    });
+    const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
+      if (spec.kind === "local" && spec.folder === "/deleted") {
+        throw new SessionCommandError({
+          code: "folder_unavailable",
+          message: "The saved project folder no longer exists.",
+        });
+      }
+      return fakeSessions.open(spec, size, events);
+    });
+    const app = shell(undefined, { ...fakeSessions, open }, undefined, projects);
+    await app.projects.load();
+    await app.restoreWorkspace(store);
+    const view = await render(<Root shell={app} />);
+    app.setPaletteOpen(true);
+    await view.getByRole("option", { name: /Open workspace/u }).click();
+    await view.getByRole("button", { name: "Open", exact: true }).click();
+    await expect
+      .element(view.getByText("The saved project folder no longer exists."))
+      .toBeVisible();
+    expect(open.mock.lastCall?.[0]).toMatchObject({
+      kind: "local",
+      project: project.id,
+      folder: "/deleted",
+    });
+    const recovery = view.getByRole("button", { name: "Choose another folder" });
+    await expect.element(recovery).toBeVisible();
+    await recovery.click();
+    await expect
+      .element(view.getByRole("dialog", { name: "Change path of Reports" }))
+      .toBeVisible();
+    await view.getByRole("textbox", { name: "Folder", exact: true }).fill("/replacement");
+    await view.getByRole("button", { name: "Save", exact: true }).click();
+    await vi.waitFor(() => expect(app.activeController()?.getStatus().kind).toBe("running"));
+    expect(open.mock.lastCall?.[0]).toMatchObject({
+      kind: "local",
+      project: project.id,
+      folder: "/replacement",
+    });
+    await vi.waitFor(() => expect(store.saved?.tabs[0]?.folder).toBe("/replacement"));
+    expect(
+      (await store.loadNamed((await store.listNamed())[0]!.id)).workspace.tabs[0]?.folder,
+    ).toBe("/deleted");
+  });
+
+  it.each(["SSH", "local"])(
+    "returns and splits a %s pane whose repair completed in the background",
+    async (kind) => {
+      const hosts = fakeHosts();
+      const hostId = (await hosts.saveHost({ label: "Build", address: "reconnect.test" })).hosts[0]!
+        .id;
+      const store = fakeWorkspace();
+      const launch =
+        kind === "SSH"
+          ? ({ kind: "host", hostId, transport: "plainSsh" } as const)
+          : ({ kind: "local" } as const);
+      await store.save({
+        tabs: [
+          {
+            id: "repair",
+            title: "Repair",
+            hostId: kind === "SSH" ? hostId : null,
+            projectId: kind === "SSH" ? "api" : "home",
+            kind: "terminal",
+            folder: "/gone",
+            tree: { kind: "pane", launch },
+          },
+        ],
+      });
+      await store.saveNamed("Empty", { tabs: [] });
+      let confirm!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        confirm = resolve;
+      });
+      const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
+        if (spec.kind === "local" || spec.kind === "host") {
+          if (spec.folder === "/gone")
+            throw new SessionCommandError({
+              code: "folder_unavailable",
+              message: "Folder disappeared",
+            });
+          if (spec.folder === "/fixed") await pending;
+        }
+        return fakeSessions.open(spec, size, events);
+      });
+      const app = shell(hosts, { ...fakeSessions, open });
+      await app.restoreWorkspace(store);
+      const view = await render(<Root shell={app} />);
+      const original = app.activeController()!;
+      await view.getByRole("textbox", { name: "New folder" }).fill("/fixed");
+      await view.getByRole("button", { name: "Open in this folder" }).click();
+      await vi.waitFor(() => expect(open.mock.lastCall?.[0]).toMatchObject({ folder: "/fixed" }));
+      app.setWorkspaceAction("open");
+      await app.openNamedWorkspace((await store.listNamed())[0]!.id);
+      app.setWorkspaceAction(undefined);
+      const retained = app.workspace
+        .getRetainedTerminals()
+        .find((entry) => entry.terminal === original)!;
+      expect(retained.terminal.getStatus().kind).toBe("starting");
+      confirm();
+      await vi.waitFor(() => expect(original.getStatus().kind).toBe("running"));
+      app.setPaletteOpen(true);
+      await view.getByRole("option", { name: /Return to running terminal/u }).click();
+      await view.getByRole("button", { name: new RegExp(retained.paneId, "u") }).click();
+      expect(app.activeController()).toBe(original);
+      expect(app.workspace.split("row").ok).toBe(true);
+      await vi.waitFor(() => expect(app.activeController()?.getStatus().kind).toBe("running"));
+      expect(open.mock.lastCall?.[0]).toMatchObject({ kind: launch.kind, folder: "/fixed" });
+      expect(app.workspace.activeTab?.folder).toBe(kind === "local" ? "/fixed" : "/gone");
+    },
+  );
+
+  it("returns a retained shell to a visible tab and closes that original process", async () => {
+    const app = shell();
+    const store = fakeWorkspace();
+    await app.restoreWorkspace(store);
+    const screen = await render(<Root shell={app} />);
+    const original = app.activeController()!;
+    await vi.waitFor(() => expect(original.getStatus().kind).toBe("running"));
+    await store.saveNamed("Empty", { tabs: [] });
+    app.setWorkspaceAction("open");
+    await app.openNamedWorkspace((await store.listNamed())[0]!.id);
+    app.setWorkspaceAction(undefined);
+    const [retained] = app.workspace.getRetainedTerminals();
+    expect(retained?.terminal).toBe(original);
+    app.setPaletteOpen(true);
+    await screen.getByRole("option", { name: /Return to running terminal/u }).click();
+    await screen.getByRole("button", { name: new RegExp(retained!.paneId, "u") }).click();
+    expect(app.activeController()).toBe(original);
+    expect(app.workspace.getRetainedTerminals()).toHaveLength(0);
+    const close = vi.spyOn(original, "dispose");
+    app.workspace.closeTab(app.workspace.activeTab!.id);
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("reuses a pending exclusive serial controller across repeated opens and rejects incompatible line settings", async () => {
+    const store = fakeWorkspace();
+    const port = {
+      path: "/dev/ttyUSB0",
+      baud: 9600,
+      dataBits: 8,
+      parity: "none",
+      stopBits: 1,
+      flow: "none",
+    } as const;
+    const serial = {
+      tabs: [
+        {
+          id: "serial",
+          projectId: "home",
+          hostId: null,
+          kind: "terminal" as const,
+          title: "Cable",
+          tree: { kind: "pane" as const, launch: { kind: "serial" as const, port } },
+        },
+      ],
+    };
+    await store.save(serial);
+    await store.saveNamed("Cable", serial);
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
+      if (spec.kind === "serial") await waiting;
+      return fakeSessions.open(spec, size, events);
+    });
+    const app = shell(undefined, { ...fakeSessions, open });
+    await app.restoreWorkspace(store);
+    await render(<Root shell={app} />);
+    const original = app.activeController()!;
+    await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(1));
+    const id = (await store.listNamed())[0]!.id;
+    app.setWorkspaceAction("open");
+    await app.openNamedWorkspace(id);
+    expect(app.activeController()).toBe(original);
+    release();
+    await vi.waitFor(() => expect(original.getStatus().kind).toBe("running"));
+    await app.openNamedWorkspace(id);
+    expect(app.activeController()).toBe(original);
+    expect(app.workspace.getRetainedTerminals()).toHaveLength(0);
+    expect(app.workspace.paneCount).toBe(1);
+    expect(open).toHaveBeenCalledTimes(1);
+    await store.saveNamed("Other settings", {
+      tabs: [
+        {
+          ...serial.tabs[0]!,
+          tree: { kind: "pane", launch: { kind: "serial", port: { ...port, baud: 115200 } } },
+        },
+      ],
+    });
+    const incompatible = (await store.listNamed()).find((item) => item.name === "Other settings")!;
+    await expect(app.openNamedWorkspace(incompatible.id)).rejects.toThrow("different settings");
+    expect(app.activeController()).toBe(original);
+  });
+
+  it("returns to an inactive tab when its SSH prompt arrives during Open workspace", async () => {
+    const hosts = fakeHosts();
+    const host = (await hosts.saveHost({ label: "work", address: "reconnect.test" })).hosts[0]!.id;
+    const store = fakeWorkspace();
+    let ask!: () => void;
+    const beforePrompt = new Promise<void>((resolve) => {
+      ask = resolve;
+    });
+    const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
+      if (spec.kind !== "runtime") return fakeSessions.open(spec, size, events);
+      await beforePrompt;
+      await events.onPrompt!({ kind: "password", endpoint: "me@work" });
+      return fakeSessions.open({ kind: "local", project: "home" }, size, events);
+    });
+    const app = shell(hosts, { ...fakeSessions, open });
+    await app.restoreWorkspace(store);
+    const view = await render(<Root shell={app} />);
+    const localTab = app.workspace.activeTab!.id;
+    await store.saveNamed("Local", {
+      activeTab: "local",
+      tabs: [
+        {
+          id: "local",
+          title: "Local",
+          kind: "terminal",
+          hostId: null,
+          projectId: "home",
+          tree: { kind: "pane", launch: { kind: "local" } },
+        },
+      ],
+    });
+    app.connect({
+      kind: "runtime",
+      label: "work",
+      hostId: host,
+      key: { instance: "tmux:1:2", runtimeId: "$0" },
+      witness: 11,
+    });
+    const tab = app.workspace.activeTab!;
+    const terminal = app.activeController()!;
+    await vi.waitFor(() =>
+      expect(open.mock.calls.some(([spec]) => spec.kind === "runtime")).toBe(true),
+    );
+    app.showTab(localTab);
+    const waiting = vi.spyOn(terminal, "waitForRuntimeOpen");
+    app.setWorkspaceAction("open");
+    await view.getByRole("button", { name: "Open", exact: true }).click();
+    await vi.waitFor(() => expect(waiting).toHaveBeenCalled());
+    ask();
+    await vi.waitFor(() => {
+      expect(app.getState().workspaceAction).toBeUndefined();
+      expect(app.workspace.activeTab?.id).toBe(tab.id);
+      expect(app.activeController()?.getPrompt()?.kind).toBe("password");
+    });
+    expect(app.workspace.getSnapshot().tabs).toHaveLength(2);
+    await expect.element(view.getByLabelText("Password", { exact: true })).toBeVisible();
+  });
+
+  it("waits for an opening runtime PTY, keeps the layout on close failure and waits for a successful retry", async () => {
+    const hosts = fakeHosts();
+    const host = (await hosts.saveHost({ label: "work", address: "reconnect.test" })).hosts[0]!.id;
+    const store = fakeWorkspace();
+    await store.save({
+      tabs: [
+        {
+          id: "old",
+          hostId: host,
+          projectId: "project",
+          kind: "terminal",
+          title: "Old",
+          tree: {
+            kind: "pane",
+            launch: {
+              kind: "session",
+              hostId: host,
+              instance: "tmux:1:2",
+              runtimeId: "$0",
+              witness: 11,
+            },
+          },
+        },
+      ],
+    });
+    await store.saveNamed("New", {
+      tabs: [
+        {
+          id: "new",
+          hostId: null,
+          projectId: "home",
+          kind: "terminal",
+          title: "New",
+          tree: { kind: "pane", launch: { kind: "local" } },
+        },
+      ],
+    });
+    let allowOpening!: () => void;
+    const opening = new Promise<void>((done) => {
+      allowOpening = done;
+    });
+    let allowClose!: () => void;
+    const closing = new Promise<void>((done) => {
+      allowClose = done;
+    });
+    const close = vi
+      .fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new Error("detach refused"))
+      .mockImplementation(async () => closing);
+    const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
+      if (spec.kind !== "runtime") return fakeSessions.open(spec, size, events);
+      await opening;
+      const session = await fakeSessions.open({ kind: "local", project: "home" }, size, events);
+      vi.spyOn(session, "close").mockImplementation(close);
+      return session;
+    });
+    const app = shell(hosts, { ...fakeSessions, open });
+    await app.restoreWorkspace(store);
+    await render(<Root shell={app} />);
+    await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(1));
+    const old = app.activeController()!;
+    const waiting = vi.spyOn(old, "waitForRuntimeOpen");
+    app.setWorkspaceAction("open");
+    const id = (await store.listNamed())[0]!.id;
+    const failed = app.openNamedWorkspace(id).catch((error: unknown) => error);
+    await vi.waitFor(() => expect(waiting).toHaveBeenCalled());
+    expect(close).not.toHaveBeenCalled();
+    allowOpening();
+    expect(await failed).toEqual(new Error("Could not detach the current session: detach refused"));
+    expect(app.activeController()).toBe(old);
+    expect(open).toHaveBeenCalledTimes(1);
+    const retry = app.openNamedWorkspace(id);
+    await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(2));
+    expect(app.activeController()).toBe(old);
+    allowClose();
+    await retry;
+    await vi.waitFor(() => expect(app.activeController()?.getStatus().kind).toBe("running"));
+    expect(app.activeController()).not.toBe(old);
+    expect(open).toHaveBeenCalledTimes(2);
+  });
+
+  it("waits for the old tmux client to end before the incoming snapshot attaches", async () => {
+    fakeRuntimeControls.reset();
+    const hosts = fakeHosts();
+    const host = (await hosts.saveHost({ label: "work", address: "reconnect.test" })).hosts[0]!.id;
+    const store = fakeWorkspace();
+    const layout = {
+      tabs: [
+        {
+          id: "build",
+          hostId: host,
+          projectId: "project",
+          kind: "terminal" as const,
+          title: "Build",
+          tree: {
+            kind: "pane" as const,
+            launch: {
+              kind: "session" as const,
+              hostId: host,
+              instance: fakeRuntimeControls.instance(host),
+              runtimeId: "$0",
+              witness: 1_700_000_100,
+            },
+          },
+        },
+      ],
+    };
+    await store.save(layout);
+    await store.saveNamed("Build", layout);
+    const app = shell(hosts, fakeSessions, fakeRuntimeClient);
+    await app.restoreWorkspace(store);
+    await render(<Root shell={app} />);
+    await vi.waitFor(() => expect(app.activeController()?.getStatus().kind).toBe("running"));
+    fakeRuntimeControls.holdEnds(true);
+    try {
+      app.setWorkspaceAction("open");
+      const switching = app.openNamedWorkspace((await store.listNamed())[0]!.id);
+      await vi.waitFor(() =>
+        expect(fakeRuntimeControls.commands().some((c) => c.startsWith("detach "))).toBe(true),
+      );
+      expect(attaches()).toEqual(["attach $0"]);
+      fakeRuntimeControls.releaseEnds();
+      await switching;
+      await vi.waitFor(() => expect(attaches()).toEqual(["attach $0", "attach $0"]));
+    } finally {
+      fakeRuntimeControls.holdEnds(false);
+      fakeRuntimeControls.releaseEnds();
+    }
+  });
+
+  it.each([
+    ["$0", "running"],
+    ["$99", "failed"],
+  ] as const)(
+    "opens the saved agent tab by the tmux key %s and leaves the previous shell running",
+    async (runtimeId, status) => {
+      fakeRuntimeControls.reset();
+      const hosts = fakeHosts();
+      await hosts.saveHost({ label: "work", address: "reconnect.test" });
+      const store = fakeWorkspace();
+      const closed = vi.fn<() => void>();
+      const app = shell(
+        hosts,
+        {
+          ...fakeSessions,
+          open: async (spec, size, events) => {
+            const session = await fakeSessions.open(spec, size, events);
+            if (spec.kind === "local")
+              vi.spyOn(session, "close").mockImplementation(async () => {
+                closed();
+              });
+            return session;
+          },
+        },
+        fakeRuntimeClient,
+      );
+      await app.restoreWorkspace(store);
+      const screen = await render(<Root shell={app} />);
+      const old = app.activeController()!;
+      await vi.waitFor(() => expect(old.getStatus().kind).toBe("running"));
+      const host = app.hosts.getSnapshot().view.hosts[0]!.id;
+      await store.saveNamed("Build", {
+        tabs: [
+          {
+            id: "build",
+            hostId: host,
+            projectId: "project",
+            title: "Build",
+            kind: "agent",
+            tree: {
+              kind: "pane",
+              launch: {
+                kind: "session",
+                hostId: host,
+                instance: fakeRuntimeControls.instance(host),
+                runtimeId,
+                witness: 1_700_000_100,
+              },
+            },
+          },
+        ],
+        activeTab: "build",
+      });
+      app.setPaletteOpen(true);
+      await screen.getByRole("option", { name: /Open workspace/u }).click();
+      await screen.getByRole("button", { name: "Open", exact: true }).click();
+      await vi.waitFor(() => expect(app.workspace.activeTab?.kind).toBe("agent"));
+      await vi.waitFor(() => expect(app.activeController()?.getStatus().kind).toBe(status));
+      expect(fakeRuntimeControls.commands()).toContain(`attach ${runtimeId}`);
+      expect(fakeRuntimeControls.commands().filter((c) => /create|start/u.test(c))).toEqual([]);
+      expect(old.getStatus().kind).toBe("running");
+      expect(closed).not.toHaveBeenCalled();
+      expect(app.workspace.getSharedSnapshot().tabs).toHaveLength(1);
+    },
+  );
+});
+
 describe("AppShell restore outcome", () => {
+  it.each(["pane", "tab"])(
+    "preserves an explicit saved %s folder through failure and lets the user repair it",
+    async (source) => {
+      const store = fakeWorkspace();
+      await store.save({
+        activeTab: "kept",
+        tabs: [
+          {
+            id: "kept",
+            title: "Analysis",
+            projectId: "home",
+            hostId: null,
+            kind: "terminal",
+            ...(source === "tab" ? { folder: "/gone" } : {}),
+            tree: {
+              kind: "pane",
+              launch: { kind: "local", ...(source === "pane" ? { folder: "/gone" } : {}) },
+            },
+          },
+        ],
+      });
+      const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
+        if (spec.kind === "local" && spec.folder === "/gone") {
+          throw new SessionCommandError({
+            code: "folder_unavailable",
+            message: "Saved folder /gone no longer exists.",
+          });
+        }
+        return fakeSessions.open(spec, size, events);
+      });
+      const made = shell(undefined, { ...fakeSessions, open });
+      await made.restoreWorkspace(store);
+      const view = await render(<Root shell={made} />);
+      await expect.element(view.getByText("Saved folder /gone no longer exists.")).toBeVisible();
+      expect(made.workspace.activeTab?.id).toBe("kept");
+      expect(open.mock.calls.map(([spec]) => spec)).toEqual([
+        { kind: "local", project: "home", folder: "/gone" },
+      ]);
+      await view.getByRole("textbox", { name: "New folder" }).fill("/fixed");
+      await view.getByRole("button", { name: "Open in this folder" }).click();
+      await vi.waitFor(() =>
+        expect(made.workspace.terminal(made.workspace.activeTab!.focused)?.getStatus().kind).toBe(
+          "running",
+        ),
+      );
+      await expect
+        .element(view.getByText("The previous local shell ended. A new shell is running."))
+        .toBeVisible();
+      expect(made.workspace.activeTab?.id).toBe("kept");
+      await vi.waitFor(() =>
+        expect(store.saved?.tabs[0]?.tree).toMatchObject({
+          launch: { kind: "local", folder: "/fixed" },
+        }),
+      );
+      await vi.waitFor(() => expect(store.saved?.tabs[0]?.folder).toBe("/fixed"));
+      made.dispose();
+      await view.unmount();
+      const again = shell(undefined, { ...fakeSessions, open });
+      await again.restoreWorkspace(store);
+      const reopened = await render(<Root shell={again} />);
+      await expect
+        .element(reopened.getByText("The previous local shell ended. A new shell is running."))
+        .toBeVisible();
+      expect(open.mock.lastCall?.[0]).toEqual({
+        kind: "local",
+        project: "home",
+        folder: "/fixed",
+      });
+    },
+  );
+
+  it.each(["/old", "/fixed"])(
+    "repairs an explicit folder when the current project path is %s",
+    async (projectPath) => {
+      const projects = fakeProjects({
+        home: "/home",
+        folders: [
+          { host: null, path: "/old" },
+          { host: null, path: "/fixed" },
+        ],
+      });
+      const { added: project } = await projects.add({
+        host: null,
+        path: projectPath,
+        name: "Work",
+      });
+      const store = fakeWorkspace();
+      await store.save({
+        activeTab: "work",
+        tabs: [
+          {
+            id: "work",
+            title: "Work",
+            projectId: project.id,
+            hostId: null,
+            kind: "terminal",
+            folder: "/old",
+            tree: { kind: "pane", launch: { kind: "local" } },
+          },
+        ],
+      });
+      const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
+        if (spec.kind === "local" && spec.folder === "/old")
+          throw new SessionCommandError({
+            code: "folder_unavailable",
+            message: "Saved project folder is gone",
+          });
+        return fakeSessions.open(spec, size, events);
+      });
+      const make = () => shell(undefined, { ...fakeSessions, open }, undefined, projects);
+      const first = make();
+      await first.projects.load();
+      await first.restoreWorkspace(store);
+      const view = await render(<Root shell={first} />);
+      await view.getByRole("button", { name: "Choose another folder" }).click();
+      await expect.element(view.getByRole("dialog", { name: "Change path of Work" })).toBeVisible();
+      // Cancelling must not apply the existing project path to the saved pane.
+      await view.getByRole("button", { name: "Cancel", exact: true }).click();
+      expect(open.mock.lastCall?.[0]).toMatchObject({ folder: "/old" });
+      await view.getByRole("button", { name: "Choose another folder" }).click();
+      const folder = view.getByRole("textbox", { name: "Folder", exact: true });
+      await folder.fill("/fixed");
+      await view.getByRole("button", { name: "Save", exact: true }).click();
+      await vi.waitFor(() =>
+        expect(open.mock.lastCall?.[0]).toMatchObject({ folder: "/fixed", project: project.id }),
+      );
+      await vi.waitFor(() =>
+        expect(store.saved?.tabs[0]).toMatchObject({
+          folder: "/fixed",
+          tree: { launch: { folder: "/fixed" } },
+        }),
+      );
+      first.dispose();
+      await view.unmount();
+      const second = make();
+      await second.projects.load();
+      await second.restoreWorkspace(store);
+      const next = await render(<Root shell={second} />);
+      await expect
+        .element(next.getByText("The previous local shell ended. A new shell is running."))
+        .toBeVisible();
+      expect(open.mock.lastCall?.[0]).toEqual({
+        kind: "local",
+        folder: "/fixed",
+        project: project.id,
+      });
+    },
+  );
+
+  it("persists an SSH repair only after native open, while other workspace changes keep saving", async () => {
+    const hosts = fakeHosts();
+    const hostId = (await hosts.saveHost({ label: "Build", address: "reconnect.test" })).hosts[0]!
+      .id;
+    const store = fakeWorkspace();
+    await store.save({
+      activeTab: "kept",
+      tabs: [
+        {
+          id: "kept",
+          title: "Build",
+          hostId,
+          projectId: "api",
+          kind: "terminal",
+          folder: "/legacy",
+          tree: {
+            kind: "pane",
+            launch: { kind: "host", hostId, transport: "plainSsh", folder: "/original" },
+          },
+        },
+      ],
+    });
+    let confirm!: () => void;
+    const pending = new Promise<void>((done) => {
+      confirm = done;
+    });
+    const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
+      if (spec.kind === "host") {
+        if (spec.folder !== "/correct")
+          throw new SessionCommandError({
+            code: "folder_unavailable",
+            message: `Could not enter ${spec.folder}`,
+          });
+        await pending;
+      }
+      return fakeSessions.open(spec, size, events);
+    });
+    const app = shell(hosts, { ...fakeSessions, open });
+    await app.restoreWorkspace(store);
+    const view = await render(<Root shell={app} />);
+    const field = view.getByRole("textbox", { name: "New folder" });
+    const submit = view.getByRole("button", { name: "Open in this folder" });
+    await expect.element(field).toBeVisible();
+    const overlong = "/" + "\u754c".repeat(1366);
+    await field.fill(overlong);
+    await submit.click();
+    const input = field.element();
+    expect(input instanceof HTMLInputElement && input.validationMessage).toContain(
+      "4096 UTF-8 bytes",
+    );
+    expect(open).toHaveBeenCalledTimes(1);
+
+    await field.fill("/still-gone");
+    await submit.click();
+    await expect.element(view.getByText("Could not enter /still-gone")).toBeVisible();
+    const saved = (title: string, folder: string) =>
+      expect(store.saved?.tabs[0]).toMatchObject({
+        title,
+        folder: "/legacy",
+        tree: { launch: { folder } },
+      });
+    app.workspace.renameTab("kept", "After failure");
+    await vi.waitFor(() => saved("After failure", "/original"));
+    await field.fill("/correct");
+    await submit.click();
+    await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(3));
+    app.workspace.renameTab("kept", "While opening");
+    await vi.waitFor(() => saved("While opening", "/original"));
+    confirm();
+    await vi.waitFor(() => saved("While opening", "/correct"));
+    await view.unmount();
+    app.dispose();
+    const next = shell(hosts, { ...fakeSessions, open });
+    await next.restoreWorkspace(store);
+    await render(<Root shell={next} />);
+    await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(4));
+    expect(open.mock.lastCall?.[0]).toMatchObject({ kind: "host", hostId, folder: "/correct" });
+  });
+
+  it.each([false, true])(
+    "uses the confirmed project folder after an inline SSH repair failed (explicit folder: %s)",
+    async (explicit) => {
+      const hosts = fakeHosts();
+      const hostId = (await hosts.saveHost({ label: "Build", address: "reconnect.test" })).hosts[0]!
+        .id;
+      const projects = fakeProjects({
+        hosts: () => [hostId],
+        folders: ["/old", "/fixed", "/moved"].map((path) => ({ host: hostId, path })),
+      });
+      const { added: project } = await projects.add({ host: hostId, path: "/old", name: "Work" });
+      const store = fakeWorkspace();
+      const launch = { kind: "host", hostId, transport: "plainSsh" } as const;
+      await store.save({
+        activeTab: "work",
+        tabs: [
+          {
+            id: "work",
+            title: "Work",
+            projectId: project.id,
+            hostId,
+            kind: "terminal",
+            tree: { kind: "pane", launch: { ...launch, ...(explicit ? { folder: "/old" } : {}) } },
+          },
+        ],
+      });
+      const attempts: string[] = [];
+      const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
+        if (spec.kind === "host") {
+          const folder =
+            spec.folder ?? (await projects.list()).find((p) => p.id === spec.project)!.path;
+          attempts.push(folder);
+          if (folder !== "/fixed" && folder !== "/moved") {
+            throw new SessionCommandError({
+              code: "folder_unavailable",
+              message: "Missing " + folder,
+            });
+          }
+        }
+        return fakeSessions.open(spec, size, events);
+      });
+      const make = () => shell(hosts, { ...fakeSessions, open }, undefined, projects);
+      const first = make();
+      await first.projects.load();
+      await first.restoreWorkspace(store);
+      const view = await render(<Root shell={first} />);
+      await view.getByRole("textbox", { name: "New folder" }).fill("/typo");
+      await view.getByRole("button", { name: "Open in this folder" }).click();
+      await expect.element(view.getByText("Missing /typo")).toBeVisible();
+      const choose = view.getByRole("button", { name: "Choose another folder" });
+      await choose.click();
+      await view.getByRole("button", { name: "Cancel", exact: true }).click();
+      await view.getByRole("button", { name: "Retry", exact: true }).click();
+      await vi.waitFor(() => expect(attempts).toEqual(["/old", "/typo", "/typo"]));
+      await choose.click();
+      await view.getByRole("textbox", { name: "Folder", exact: true }).fill("/fixed");
+      await view.getByRole("button", { name: "Save", exact: true }).click();
+      await vi.waitFor(() => expect(attempts).toEqual(["/old", "/typo", "/typo", "/fixed"]));
+      await vi.waitFor(() =>
+        expect(
+          first.workspace.terminal(first.workspace.activeTab!.focused)?.getStatus(),
+        ).toMatchObject({ kind: "running" }),
+      );
+      await vi.waitFor(() =>
+        expect(store.saved?.tabs[0]?.tree).toEqual({
+          kind: "pane",
+          launch: { ...launch, ...(explicit ? { folder: "/fixed" } : {}) },
+        }),
+      );
+      first.dispose();
+      await view.unmount();
+      await projects.setPath(project.id, "/moved");
+      const second = make();
+      await second.projects.load();
+      await second.restoreWorkspace(store);
+      await render(<Root shell={second} />);
+      await vi.waitFor(() => expect(attempts[4]).toBe(explicit ? "/fixed" : "/moved"));
+    },
+  );
+
+  it("opens two cold SSH panes on their own channels and skips startup on folder repair", async () => {
+    const hosts = fakeHosts();
+    const snippets = fakeSnippets(() => ["snippet-1"]);
+    await snippets.save({ name: "Agent", body: "start-agent" });
+    const startup = vi.spyOn(snippets, "startup");
+    const {
+      hosts: [host],
+    } = await hosts.saveHost({
+      label: "Build",
+      address: "reconnect.test",
+      startup: ["snippet-1"],
+    });
+    const hostId = host!.id;
+    const projects = fakeProjects({
+      hosts: () => [hostId],
+      folders: [{ host: hostId, path: "/fixed" }],
+    });
+    const { added: project } = await projects.add({
+      host: hostId,
+      path: "/fixed",
+      name: "Build files",
+    });
+    const check = vi.spyOn(projects, "check").mockRejectedValue(new Error("SFTP is disabled"));
+    const checkPath = vi
+      .spyOn(projects, "checkPath")
+      .mockRejectedValue(new Error("SFTP is disabled"));
+    const store = fakeWorkspace();
+    const pane = { kind: "pane", launch: { kind: "host", hostId, transport: "plainSsh" } } as const;
+    await store.save({
+      activeTab: "split",
+      tabs: [
+        {
+          id: "split",
+          title: "Remote",
+          kind: "terminal",
+          projectId: project.id,
+          hostId,
+          folder: "/gone",
+          tree: { kind: "split", direction: "row", sizes: [0.5, 0.5], children: [pane, pane] },
+        },
+      ],
+    });
+    const open = vi.fn<SessionClient["open"]>(async (spec, size, events) => {
+      if (spec.kind === "host" && spec.folder === "/gone") {
+        throw new SessionCommandError({
+          code: "folder_unavailable",
+          message: "Could not enter /gone",
+        });
+      }
+      return fakeSessions.open(spec, size, events);
+    });
+    const app = shell(hosts, { ...fakeSessions, open }, undefined, projects, snippets);
+    await app.projects.load();
+    await app.restoreWorkspace(store);
+    const view = await render(<Root shell={app} />);
+    await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(2));
+    const destination = { kind: "host", hostId, project: project.id };
+    expect(open.mock.calls.map(([spec]) => spec)).toMatchObject([
+      { ...destination, folder: "/gone" },
+      { ...destination, folder: "/gone" },
+    ]);
+    expect(check).not.toHaveBeenCalled();
+    expect(checkPath).not.toHaveBeenCalled();
+    const repair = async (path: string, remaining: number) => {
+      const fields = view.getByRole("textbox", { name: "New folder" });
+      await vi.waitFor(() => expect(fields.elements()).toHaveLength(remaining));
+      await fields.first().fill(path);
+      await expect.element(fields.first()).toHaveFocus();
+      await expect.element(fields.first()).toHaveValue(path);
+      await view.getByRole("button", { name: "Open in this folder" }).first().click();
+      await vi.waitFor(() =>
+        expect(
+          open.mock.calls.some(
+            ([spec]) => spec.kind === "host" && spec.folder === path && spec.hostId === hostId,
+          ),
+        ).toBe(true),
+      );
+    };
+    await repair("/one", 2);
+    await vi.waitFor(() => {
+      const statuses: string[] = [];
+      app.workspace.forEachTerminal((terminal) => statuses.push(terminal.getStatus().kind));
+      expect(statuses.toSorted()).toEqual(["failed", "running"]);
+    });
+    await repair("/two", 1);
+    await vi.waitFor(() =>
+      expect(store.saved?.tabs[0]?.tree).toMatchObject({
+        children: [{ launch: { folder: "/one" } }, { launch: { folder: "/two" } }],
+      }),
+    );
+    expect(check).not.toHaveBeenCalled();
+    expect(checkPath).not.toHaveBeenCalled();
+    app.dispose();
+    await view.unmount();
+    const next = shell(hosts, { ...fakeSessions, open }, undefined, projects, snippets);
+    await next.projects.load();
+    await next.restoreWorkspace(store);
+    await render(<Root shell={next} />);
+    await vi.waitFor(() =>
+      expect(open.mock.calls.slice(-2).map(([spec]) => spec)).toMatchObject([
+        { ...destination, folder: "/one" },
+        { ...destination, folder: "/two" },
+      ]),
+    );
+    expect(startup).not.toHaveBeenCalled();
+  });
+
+  it("starts a fresh local process and explains what happened to the previous shell", async () => {
+    const store = fakeWorkspace();
+    await store.save({
+      tabs: [
+        {
+          id: "local-tab",
+          title: "",
+          hostId: null,
+          projectId: "home",
+          kind: "terminal",
+          tree: { kind: "pane", launch: { kind: "local" } },
+        },
+      ],
+    });
+    const open = vi.fn<SessionClient["open"]>((...args) => fakeSessions.open(...args));
+    const first = shell(undefined, { ...fakeSessions, open });
+    await first.restoreWorkspace(store);
+    const initial = await render(<Root shell={first} />);
+    await expect
+      .element(initial.getByText("The previous local shell ended. A new shell is running."))
+      .toBeVisible();
+    const firstSession = await open.mock.results[0]!.value;
+    first.dispose();
+    await initial.unmount();
+    const second = shell(undefined, { ...fakeSessions, open });
+    await second.restoreWorkspace(store);
+    const reopened = await render(<Root shell={second} />);
+    await expect
+      .element(reopened.getByText("The previous local shell ended. A new shell is running."))
+      .toBeVisible();
+    expect((await open.mock.results[1]!.value).id).not.toBe(firstSession.id);
+  });
+
+  it("keeps an ended tmux session in its saved tab without sending a create or agent start", async () => {
+    fakeRuntimeControls.reset();
+    const hosts = fakeHosts();
+    const { id: host } = (await hosts.saveHost({ label: "Work", address: "work.test" })).hosts[0]!;
+    const store = fakeWorkspace();
+    await store.save({
+      activeTab: "ended",
+      tabs: [
+        {
+          id: "ended",
+          title: "Build",
+          hostId: host,
+          projectId: "project",
+          kind: "terminal",
+          tree: {
+            kind: "pane",
+            launch: {
+              kind: "session",
+              hostId: host,
+              instance: fakeRuntimeControls.instance(host),
+              runtimeId: "$99",
+              witness: 1700000100,
+            },
+          },
+        },
+      ],
+    });
+    const made = shell(hosts, fakeSessions, fakeRuntimeClient);
+    await made.restoreWorkspace(store);
+    const view = await render(<Root shell={made} />);
+    await expect
+      .element(view.getByRole("heading", { name: "This session has ended on Work" }))
+      .toBeVisible();
+    await expect.element(view.getByRole("button", { name: "New session" })).toBeVisible();
+    expect(made.workspace.activeTab?.id).toBe("ended");
+    expect(fakeRuntimeControls.commands().filter((c) => /create|start|agent/iu.test(c))).toEqual(
+      [],
+    );
+  });
   it("opens a Home terminal and keeps Restore available when the only saved tab is unreadable", async () => {
     const store = fakeWorkspace();
     const first = shell();
@@ -463,6 +1538,89 @@ describe("AppShell workspaces", () => {
         },
       ],
     });
+  });
+
+  it("restores a Herdr tab waiting for the person: no Herdr command runs until Rescan", async () => {
+    fakeRuntimeControls.reset();
+    const hosts = fakeHosts();
+    await hosts.saveHost({ label: "work", address: "reconnect.test" });
+    const store = fakeWorkspace();
+    const first = shell(hosts, fakeSessions, fakeRuntimeClient);
+    await first.restoreWorkspace(store);
+    await render(<Root shell={first} />);
+    const { id } = first.hosts.getSnapshot().view.hosts[0]!;
+    const witness = 1_700_000_000_123;
+    fakeRuntimeControls.herdr(id, [{ id: "t1", name: "train", witness }]);
+    const key = { instance: "herdr:core", runtimeId: "t1" };
+    first.attachRuntimeSession(id, key, witness, undefined, { session: "train", space: "s1" });
+    await vi.waitFor(() => expect(herdr()).toEqual(["herdr attach t1"]));
+    await settle();
+    expect(store.saved!.tabs.at(-1)!.tree).toMatchObject({
+      kind: "pane",
+      launch: { kind: "session", hostId: id, ...key, witness },
+    });
+    first.dispose();
+
+    // The app starts again: every Herdr command can start a stopped core, so
+    // the tab says so and waits.
+    const fresh = shell(hosts, fakeSessions, fakeRuntimeClient);
+    await fresh.restoreWorkspace(store);
+    const screen = await render(<Root shell={fresh} />);
+    await expect
+      .element(screen.getByText("Waiting for you. Rescan or start the Herdr core on work."))
+      .toBeVisible();
+    const pane = fresh.workspace.activeTab!.focused;
+    expect(fresh.workspace.terminal(pane)?.getStatus()).toMatchObject({
+      kind: "failed",
+      waiting: true,
+    });
+    expect(herdr()).toEqual(["herdr attach t1"]);
+
+    await screen.getByRole("button", { name: "Start core" }).click();
+    await expect
+      .element(screen.getByText("The Herdr core runs on work. Rescan to attach."))
+      .toBeVisible();
+    expect(herdr()).toEqual(["herdr attach t1", `herdr-start ${id}`]);
+
+    await screen.getByRole("button", { name: "Rescan" }).click();
+    await vi.waitFor(() =>
+      expect(fresh.workspace.terminal(pane)?.getStatus().kind).toBe("running"),
+    );
+    expect(herdr()).toEqual(["herdr attach t1", `herdr-start ${id}`, "herdr attach t1"]);
+  });
+
+  it("attaches a waiting Herdr tab again when its terminal is attached from the tree", async () => {
+    fakeRuntimeControls.reset();
+    const hosts = fakeHosts();
+    await hosts.saveHost({ label: "work", address: "reconnect.test" });
+    const store = fakeWorkspace();
+    const first = shell(hosts, fakeSessions, fakeRuntimeClient);
+    await first.restoreWorkspace(store);
+    await render(<Root shell={first} />);
+    const { id } = first.hosts.getSnapshot().view.hosts[0]!;
+    const witness = 1_700_000_000_123;
+    fakeRuntimeControls.herdr(id, [{ id: "t1", name: "train", witness }]);
+    const key = { instance: "herdr:core", runtimeId: "t1" };
+    first.attachRuntimeSession(id, key, witness);
+    await vi.waitFor(() => expect(fakeRuntimeControls.commands()).toContain("herdr attach t1"));
+    await settle();
+    first.dispose();
+
+    const fresh = shell(hosts, fakeSessions, fakeRuntimeClient);
+    await fresh.restoreWorkspace(store);
+    await render(<Root shell={fresh} />);
+    const pane = fresh.workspace.activeTab!.focused;
+    await vi.waitFor(() =>
+      expect(fresh.workspace.terminal(pane)?.getStatus()).toMatchObject({ waiting: true }),
+    );
+    const before = fresh.workspace.getSnapshot().tabs.length;
+    // The person chose this terminal: its waiting tab attaches, no second tab.
+    expect(fresh.attachRuntimeSession(id, key, witness).ok).toBe(true);
+    await vi.waitFor(() =>
+      expect(fresh.workspace.terminal(pane)?.getStatus().kind).toBe("running"),
+    );
+    expect(fresh.workspace.getSnapshot().tabs).toHaveLength(before);
+    expect(fakeRuntimeControls.commands().filter((c) => c === "herdr attach t1")).toHaveLength(2);
   });
 
   it("restores a session pane by attaching its key and never creates", async () => {
@@ -1116,6 +2274,7 @@ describe("AppShell workspaces", () => {
   it("opens a local tab when the backend is out of reach", async () => {
     const app = shell();
     await app.restoreWorkspace({
+      ...fakeWorkspace(),
       load: () => Promise.reject(new Error("state.db unavailable")),
       save: () => Promise.reject(new Error("state.db unavailable")),
       importLegacy: () => Promise.reject(new Error("state.db unavailable")),

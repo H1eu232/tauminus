@@ -55,9 +55,14 @@ fn host() -> HostRef {
 /// Runs the script with `path` as the only place programs are found and
 /// `tmpdir` as where tmux sockets live, as the host's shell would.
 async fn run_script(path: &str, tmpdir: &Path) -> ExecOutput {
+    run_shell(SCAN_SCRIPT, path, tmpdir).await
+}
+
+async fn run_shell(script: &str, path: &str, tmpdir: &Path) -> ExecOutput {
     let out = Command::new("/bin/sh")
         .arg("-c")
-        .arg(SCAN_SCRIPT)
+        .arg(script)
+        .kill_on_drop(true)
         .env_clear()
         .env("PATH", path)
         .env("TMUX_TMPDIR", tmpdir)
@@ -173,6 +178,83 @@ async fn the_stand_in_listing_reads_through_the_script_trailer() {
     assert_eq!(facts.runtimes[0].version.as_deref(), Some("3.4"));
 }
 
+#[tokio::test]
+async fn a_small_inventory_respects_lower_inherited_file_limits() {
+    for limits in ["ulimit -f 16", "ulimit -S -f 16"] {
+        let scratch = Scratch::new("file-limit");
+        let body = format!(
+            "[ \"$(ulimit -S -f)\" = 16 ] || exit 42\n{}",
+            listing_body()
+        );
+        let path = stand_in(&scratch, &body);
+        let script = format!("{limits} || exit 1\n{SCAN_SCRIPT}");
+        let output = run_shell(&script, &path, scratch.path()).await;
+        assert_eq!(output.code, Some(0), "{limits}");
+        assert_eq!(parse(&output).unwrap().sessions.len(), 2);
+    }
+}
+
+/// A regular file can accept exactly one session row, then reject every
+/// later write while the client still reports success. Pipes have no such limit.
+#[tokio::test]
+async fn a_full_spool_cannot_hide_sessions_after_a_complete_row() {
+    let scratch = Scratch::new("short-write");
+    let first = "S 42 100 $0 101 1 0 ";
+    let second = "S 42 100 $1 102 1 0 ";
+    let body = format!(
+        "trap '' XFSZ\nprintf '%s\\n' '{first}{}'\nprintf '%s\\n' '{second}{}' 'S 42 100 $2 103 1 0 later' '=W=' '=P='\nexit 0",
+        "a".repeat(511 - first.len()),
+        "b".repeat(511 - second.len())
+    );
+    let path = stand_in(&scratch, &body);
+    // Either a 512-byte or a 1024-byte block ends on a complete session row.
+    let script = format!("ulimit -f 1 || exit 1\n{SCAN_SCRIPT}");
+    let output = run_shell(&script, &path, scratch.path()).await;
+    let facts = parse(&output).unwrap();
+    assert_eq!(facts.skipped, 0);
+    assert_eq!(facts.sessions.len(), 3);
+    assert_eq!(facts.sessions[2].session.name, "later");
+}
+
+#[tokio::test]
+async fn a_marker_inside_a_name_cannot_hide_the_following_sessions() {
+    let scratch = Scratch::new("marker-name");
+    let body = listing_body().replace(" build\n", " build\n#client-exited\nrest of name\n");
+    let path = stand_in(&scratch, &body);
+    let output = run_script(&path, scratch.path()).await;
+    let facts = parse(&output).unwrap();
+    assert_eq!(facts.sessions.len(), 2);
+    assert!(
+        facts
+            .sessions
+            .iter()
+            .any(|record| record.session.name == "notes and logs")
+    );
+    assert!(facts.skipped > 0, "an incomplete name must be reported");
+}
+
+/// A 3.1c server can keep the stdout fd handed to it by a 3.2+ client after the
+/// client exits. The child retains just that descriptor until the test removes the flag.
+#[tokio::test]
+async fn a_retained_client_stdout_does_not_delay_the_scan() {
+    let scratch = Scratch::new("held");
+    let hold = scratch.path().join("hold");
+    std::fs::write(&hold, []).unwrap();
+    let body = format!(
+        "{}\n(while [ -f \"$TMUX_TMPDIR/hold\" ]; do sleep 0.1; done) </dev/null 2>/dev/null 3>&- 4>&- &",
+        listing_body()
+    );
+    let path = stand_in(&scratch, &body);
+    let checked = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        run_script(&path, scratch.path()),
+    )
+    .await;
+    std::fs::remove_file(hold).unwrap();
+    let output = checked.expect("scan waited for EOF after the tmux client exited");
+    assert_eq!(parse(&output).unwrap().sessions.len(), 2);
+}
+
 // ---- a real tmux, on a socket of its own ----
 
 /// A tmux server in a scratch directory under the socket name `default`, so
@@ -187,6 +269,11 @@ struct Isolated {
 #[expect(clippy::print_stderr, reason = "names the skipped test's reason")]
 fn skip(why: &str) {
     eprintln!("skipped: {why}");
+}
+
+/// The same tmux must create the fixture, run the scan and close its sessions.
+fn tmux_path() -> String {
+    std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())
 }
 
 fn tmux_installed() -> bool {
@@ -211,7 +298,7 @@ impl Isolated {
             .args(["-L", "default"])
             .args(args)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", tmux_path())
             .env("TMUX_TMPDIR", self.scratch.path())
             .stdin(Stdio::null())
             .output()
@@ -259,12 +346,91 @@ impl Drop for Isolated {
             let _ = std::process::Command::new("tmux")
                 .args(["-L", "default", "kill-session", "-t", id])
                 .env_clear()
-                .env("PATH", "/usr/bin:/bin")
+                .env("PATH", tmux_path())
                 .env("TMUX_TMPDIR", self.scratch.path())
                 .stderr(Stdio::null())
                 .status();
         }
     }
+}
+
+#[tokio::test]
+async fn the_real_scan_keeps_an_empty_running_server_distinct_from_no_server() {
+    if !tmux_installed() {
+        skip("tmux is not installed");
+        return;
+    }
+    let mut tmux = Isolated::new();
+    let work = tmux.dir("empty");
+    let id = tmux.session("last", &work).await;
+    let pid = tmux.tmux(&["display-message", "-p", "#{pid}"]).await;
+    let second = tmux.session("another", &work).await;
+    let path = std::env::var("TAUMINUS_TEST_TMUX_CLIENT_PATH").unwrap_or_else(|_| tmux_path());
+    let scan = async || {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            run_script(&path, tmux.scratch.path()),
+        )
+        .await
+    };
+    let both = parse(&scan().await.expect("two-session scan timed out")).unwrap();
+    assert_eq!(both.sessions.len(), 2);
+    tmux.tmux(&["kill-session", "-t", &second]).await;
+    let one = parse(&scan().await.expect("one-session scan timed out")).unwrap();
+    assert_eq!(one.sessions.len(), 1);
+    tmux.tmux(&["set-option", "-s", "exit-empty", "off"]).await;
+    tmux.tmux(&["kill-session", "-t", &id]).await;
+    let output = scan().await;
+    tmux.tmux(&["set-option", "-s", "exit-empty", "on"]).await;
+    let output = output.expect("live empty server scan waited for pipe EOF");
+    let witness = format!("E 0 {pid}");
+    assert!(
+        std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .lines()
+            .any(|line| line == witness)
+    );
+    let facts = parse(&output).unwrap();
+    assert_eq!(facts.runtimes[0].state, RuntimeState::Running);
+    assert_eq!(facts.sessions.len(), 0);
+    assert_eq!(facts.skipped, 0);
+}
+
+fn assert_window_directories(
+    record: &tauminus_app::inventory::SessionRecord,
+    api: &Path,
+    notes: &Path,
+    paths: &str,
+) {
+    let api_dir = api.to_str().unwrap();
+    let notes_dir = notes.to_str().unwrap();
+    // 3.1c has neither start path, 3.2a has the session path, and newer
+    // versions also report the pane's own path.
+    let (first, second) = match paths {
+        "00" => (None, None),
+        "01" => (Some(api_dir), Some(api_dir)),
+        "10" | "11" => (Some(api_dir), Some(notes_dir)),
+        other => panic!("unexpected path capability flags {other}"),
+    };
+    assert_eq!(record.session.windows[0].start_dir.as_deref(), first);
+    assert_eq!(record.session.windows[1].start_dir.as_deref(), second);
+    assert_eq!(
+        record.session.windows[1].current_dir.as_deref(),
+        Some(notes_dir)
+    );
+}
+
+async fn assert_tabbed_session_name(tmux: &Isolated, session_id: &str, scanned_name: &str) {
+    // tmux versions differ in how they store and print a control character.
+    let listing = tmux
+        .tmux(&["-u", "list-sessions", "-F", "#{session_id} #{session_name}"])
+        .await;
+    let prefix = format!("{session_id} ");
+    let reported = listing
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap();
+    assert_eq!(scanned_name, reported.replace('\t', ""));
 }
 
 #[tokio::test]
@@ -283,16 +449,21 @@ async fn a_real_tmux_with_odd_names_and_splits_reads_into_sessions_windows_and_p
     tmux.session("dự án", &api).await;
     tmux.session(&long, &api).await;
     tmux.session("bell\u{7}", &api).await;
-    tmux.tmux(&[
-        "new-window",
-        "-t",
-        &build,
-        "-c",
-        notes.to_str().unwrap(),
-        "sleep",
-        "600",
-    ])
-    .await;
+    let notes_pane = tmux
+        .tmux(&[
+            "new-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            &build,
+            "-c",
+            notes.to_str().unwrap(),
+            "sleep",
+            "600",
+        ])
+        .await;
     tmux.tmux(&[
         "split-window",
         "-t",
@@ -304,8 +475,7 @@ async fn a_real_tmux_with_odd_names_and_splits_reads_into_sessions_windows_and_p
     ])
     .await;
 
-    let path = "/usr/bin:/bin";
-    let output = run_script(path, tmux.scratch.path()).await;
+    let output = run_script(&tmux_path(), tmux.scratch.path()).await;
     assert_eq!(
         output.code,
         Some(0),
@@ -326,8 +496,6 @@ async fn a_real_tmux_with_odd_names_and_splits_reads_into_sessions_windows_and_p
         names.contains(&"build") && names.contains(&"dự án"),
         "{names:?}"
     );
-    // tmux writes the tab as an escape, which is plain text here.
-    assert!(names.contains(&r"tab\there"), "{names:?}");
     assert!(
         names
             .iter()
@@ -342,20 +510,17 @@ async fn a_real_tmux_with_odd_names_and_splits_reads_into_sessions_windows_and_p
     assert_eq!(record.session.key.runtime_id.as_str(), build);
     assert_eq!(record.session.windows.len(), 2, "two windows");
     assert_eq!(record.panes.len(), 3, "the first window has two panes");
-    let api_dir = api.to_str().unwrap();
+    let paths = tmux
+        .tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            &notes_pane,
+            "#{?pane_start_path,1,0}#{?session_path,1,0}",
+        ])
+        .await;
+    assert_window_directories(record, &api, &notes, &paths);
     let notes_dir = notes.to_str().unwrap();
-    assert_eq!(
-        record.session.windows[0].start_dir.as_deref(),
-        Some(api_dir)
-    );
-    assert_eq!(
-        record.session.windows[1].start_dir.as_deref(),
-        Some(notes_dir)
-    );
-    assert_eq!(
-        record.session.windows[1].current_dir.as_deref(),
-        Some(notes_dir)
-    );
     // The version of the script's own line is the one tmux reports.
     let reported = tmux.tmux(&["-V"]).await;
     assert_eq!(
@@ -367,9 +532,10 @@ async fn a_real_tmux_with_odd_names_and_splits_reads_into_sessions_windows_and_p
         .iter()
         .find(|s| s.session.key.runtime_id.as_str() == tabbed)
         .unwrap();
+    assert_tabbed_session_name(&tmux, &tabbed, &tabbed_record.session.name).await;
     assert_eq!(
         tabbed_record.session.windows[0].start_dir.as_deref(),
-        Some(notes_dir)
+        (paths != "00").then_some(notes_dir)
     );
 }
 
@@ -380,7 +546,7 @@ async fn a_scan_never_starts_a_server_and_a_missing_one_is_not_running() {
         return;
     }
     let scratch = Scratch::new("none");
-    let output = run_script("/usr/bin:/bin", scratch.path()).await;
+    let output = run_script(&tmux_path(), scratch.path()).await;
     let facts = parse(&output).unwrap();
     assert_eq!(facts.runtimes[0].state, RuntimeState::NotRunning);
     assert_eq!(facts.sessions.len(), 0);
@@ -410,7 +576,7 @@ async fn a_window_linked_into_another_session_and_at_a_second_index_is_listed_un
         .await;
     tmux.tmux(&["link-window", "-s", &source, "-t", &format!("{first}:7")])
         .await;
-    let output = run_script("/usr/bin:/bin", tmux.scratch.path()).await;
+    let output = run_script(&tmux_path(), tmux.scratch.path()).await;
     assert_eq!(output.code, Some(0));
     let facts = parse(&output).unwrap();
     assert_eq!(facts.skipped, 0, "tmux's own output skips nothing");
@@ -434,13 +600,26 @@ async fn a_window_linked_into_another_session_and_at_a_second_index_is_listed_un
         .collect();
     assert_eq!(shared.len(), 2);
     assert_eq!(shared[0].1, shared[1].1);
-    let dir_text = dir.to_str().unwrap();
+    let available = tmux
+        .tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            shared[0].1,
+            "#{?pane_start_path,1,0}#{?session_path,1,0}",
+        ])
+        .await;
+    let start = match available.as_str() {
+        "00" => None,
+        "01" | "10" | "11" => Some(dir.to_str().unwrap()),
+        other => panic!("unexpected path capability flags {other}"),
+    };
     for record in &facts.sessions {
         for pane in &record.panes {
-            assert_eq!(pane.start_dir.as_deref(), Some(dir_text));
+            assert_eq!(pane.start_dir.as_deref(), start);
         }
         for window in &record.session.windows {
-            assert_eq!(window.start_dir.as_deref(), Some(dir_text));
+            assert_eq!(window.start_dir.as_deref(), start);
         }
     }
     assert_eq!(find(&second).panes.len(), 2);

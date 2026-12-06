@@ -70,17 +70,18 @@ import {
   type PageState,
   type SessionList,
   type SessionRef,
-  HERDR_ATTACH_LATER,
   HERDR_CLIENTS,
   herdrAttachCommand,
   indexSessions,
   isSpaceProject,
+  sessionAttachReason,
   spaceProjects,
 } from "./session-rows.ts";
 import { projectKey } from "./tree-state.ts";
 import { messageOf } from "./hosts-store.ts";
 import { ImportMenu } from "./ImportMenu.tsx";
 import { AssignSessionDialog, DiscoveredSessionInfo } from "./AssignSessionDialog.tsx";
+import { HerdrAttachDialog } from "./HerdrAttachDialog.tsx";
 import { ProjectDialog, type ProjectDialogMode } from "./ProjectDialog.tsx";
 import { NEEDS_HOST_LINK, ProjectRowMenu, RemoveProjectDialog } from "./ProjectRowMenu.tsx";
 import { orderHosts } from "./reorder.ts";
@@ -162,6 +163,12 @@ export function HostsPanel({
     shell.runtimeTabs.subscribe,
     shell.runtimeTabs.getTabSessions,
   );
+  // A tab that waits for the person attached nothing: its row stays, and its
+  // Attach rescans that tab.
+  const waitingKeys = useSyncExternalStore(
+    shell.runtimeTabs.subscribe,
+    shell.runtimeTabs.getWaitingKeys,
+  );
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState<Editing | undefined>();
   const [cloud, setCloud] = useState(false);
@@ -201,6 +208,10 @@ export function HostsPanel({
       .catch((error: unknown) =>
         store.notify(`Could not reconnect ${host.label}: ${messageOf(error)}`),
       );
+  const [herdrAttach, setHerdrAttach] = useState<{
+    session: SessionRef;
+    project: ProjectView | undefined;
+  }>();
   // Until the list is in, a new project could not be told from one it holds.
   const projectsReady = projects.status === "ready";
   const NOT_READY =
@@ -226,15 +237,6 @@ export function HostsPanel({
 
   // Every saved SSH host is followed, also one the search hides: a scan runs
   // after each connect whatever the tree shows. The store keeps the list in step.
-  const sshHosts = useMemo(
-    () => saved.filter((host) => host.protocol === "ssh").map((host) => host.id),
-    [saved],
-  );
-  useEffect(() => {
-    shell.inventory?.sync(sshHosts);
-  }, [shell, sshHosts]);
-  useEffect(() => () => shell.inventory?.dispose(), [shell]);
-
   const hosts = useMemo<HostNode[]>(() => {
     const needle = deferredQuery.trim().toLowerCase();
     const nodes = hostNodes({
@@ -347,9 +349,14 @@ export function HostsPanel({
     () => (projectsReady ? [...projects.projects, ...spaceProjects(inventory)] : projects.projects),
     [projects.projects, projectsReady, inventory],
   );
+  const attachedKeys = useMemo(() => {
+    const open = openKeys ?? NO_KEYS;
+    if (!waitingKeys || waitingKeys.size === 0) return open;
+    return new Set([...open].filter((key) => !waitingKeys.has(key)));
+  }, [openKeys, waitingKeys]);
   const sessionRows = useMemo(
-    () => indexSessions(inventory, treeProjects, openKeys ?? NO_KEYS, projectsReady, pages),
-    [inventory, treeProjects, openKeys, projectsReady, pages],
+    () => indexSessions(inventory, treeProjects, attachedKeys, projectsReady, pages),
+    [inventory, treeProjects, attachedKeys, projectsReady, pages],
   );
   const lostTabs = useMemo(() => {
     const lost = new Set<string>();
@@ -375,17 +382,34 @@ export function HostsPanel({
    * tabs, a waiting one in the host's own; no mapping is stored for either.
    */
   const attachSession = (session: SessionRef, project: ProjectView | undefined) => {
-    // A Herdr session attaches with the Herdr client, which comes later.
-    if (session.runtime === "herdr") {
-      store.notify(HERDR_ATTACH_LATER);
+    if (session.witness === null || sessionAttachReason(session) !== undefined) return;
+    const key = { instance: session.instance, runtimeId: session.id };
+    // A Herdr attach runs the Herdr command, which starts a stopped core: it
+    // asks first (ADR 0044). A tab that holds the terminal is only selected.
+    if (session.runtime === "herdr" && !shell.runtimeTabs.openTab(session.host, key)) {
+      setHerdrAttach({ session, project });
       return;
     }
+    attachNow(session, project);
+  };
+
+  const attachNow = (session: SessionRef, project: ProjectView | undefined) => {
     if (session.witness === null) return;
+    // A Herdr space that is not kept holds no tabs (`SPACE_NOT_KEPT`): its
+    // terminal opens where a session no project takes does, and its origin
+    // mark names the space.
+    const place = project && !isSpaceProject(project.id) ? project : undefined;
     const result = shell.attachRuntimeSession(
       session.host,
       { instance: session.instance, runtimeId: session.id },
       session.witness,
-      project && { host: project.host, project: project.id, kind: "terminal" },
+      place && { host: place.host, project: place.id, kind: "terminal" },
+      session.runtime === "herdr"
+        ? {
+            session: session.name,
+            ...(session.space === undefined ? {} : { space: session.space }),
+          }
+        : undefined,
     );
     if (result.ok) onDone();
   };
@@ -406,18 +430,23 @@ export function HostsPanel({
   ];
 
   const sessionEntries = (session: SessionRef, project: ProjectView | undefined): MenuEntry[] =>
-    session.runtime === "herdr" ? herdrEntries(session) : tmuxEntries(session, project);
+    session.runtime === "herdr" ? herdrEntries(session, project) : tmuxEntries(session, project);
 
-  const herdrEntries = (session: SessionRef): MenuEntry[] => [
-    { label: "Attach", icon: <TerminalMark />, reason: HERDR_ATTACH_LATER },
-    // Which name the host has is not known here: both are offered.
-    ...HERDR_CLIENTS.map((client): MenuEntry => ({
-      label: `Copy ${client} attach command`,
-      icon: <Copy />,
-      run: () => shell.copyText(herdrAttachCommand(session, client)),
-    })),
-    ...sessionActions(session),
-  ];
+  const herdrEntries = (session: SessionRef, project: ProjectView | undefined): MenuEntry[] => {
+    const reason = sessionAttachReason(session);
+    return [
+      reason === undefined
+        ? { label: "Attach…", icon: <TerminalMark />, run: () => attachSession(session, project) }
+        : { label: "Attach…", icon: <TerminalMark />, reason },
+      // Which name the host has is not known here: both are offered.
+      ...HERDR_CLIENTS.map((client): MenuEntry => ({
+        label: `Copy ${client} attach command`,
+        icon: <Copy />,
+        run: () => shell.copyText(herdrAttachCommand(session, client)),
+      })),
+      ...sessionActions(session),
+    ];
+  };
 
   /** Keeps a Herdr space the tree shows as a stored project with origin Herdr. */
   const keepSpace = (project: ProjectView) => {
@@ -923,6 +952,19 @@ export function HostsPanel({
             onClose={closeSessionDialog}
           />
         ))}
+      {herdrAttach && (
+        <HerdrAttachDialog
+          session={herdrAttach.session}
+          host={
+            saved.find((h) => h.id === herdrAttach.session.host)?.label ?? herdrAttach.session.host
+          }
+          onClose={() => setHerdrAttach(undefined)}
+          onAttach={() => {
+            setHerdrAttach(undefined);
+            attachNow(herdrAttach.session, herdrAttach.project);
+          }}
+        />
+      )}
       {projectDialog && (
         <ProjectDialog
           shell={shell}

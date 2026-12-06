@@ -8,7 +8,7 @@ import type { MenuAnchor } from "@/design/Menu.tsx";
 import { loadKeymap } from "@/features/keymap/editing.ts";
 import { ringBell } from "@/features/terminal/bell.ts";
 import { connectionOf, linkReason, liveState } from "@/features/hosts/host-status.ts";
-import { TerminalController } from "@/features/terminal/controller.ts";
+import { RestoreFolderError, TerminalController } from "@/features/terminal/controller.ts";
 import type { RecordedCommand } from "@/features/terminal/recorder.ts";
 import { ZmodemHub } from "@/features/terminal/zmodem.ts";
 import type { ZmodemClient } from "@/ipc/zmodem.ts";
@@ -94,6 +94,7 @@ import type {
   PromptKind,
   RecentsClient,
   InstallClient,
+  HostDependenciesClient,
   PreflightClient,
   SessionClient,
   SessionSpec,
@@ -103,6 +104,7 @@ import type {
   SnippetsClient,
   SyncClient,
   MigrationNoticeClient,
+  PromptHandler,
   RuntimeClient,
   SessionKeyView,
   TriggersClient,
@@ -179,7 +181,11 @@ export interface ClosePrompt {
   readonly answer: (answer: AnswerSpec) => void;
 }
 
+export type WorkspaceAction = "save" | "open" | "delete" | "retained";
+
 interface ShellState {
+  workspaceAction?: WorkspaceAction | undefined;
+  restorePath?: { project: ProjectView; pane: PaneId } | undefined;
   paletteOpen: boolean;
   paletteScope: PaletteScope;
   tabLauncher: TabLauncher | undefined;
@@ -343,6 +349,8 @@ export class AppShell {
   /** The panes that type together. */
   readonly broadcast = new Broadcast();
   /** Stops saving the open tabs, once restoring started it. */
+  #workspaceClient: WorkspacesClient | undefined;
+  #drainWorkspace: (() => Promise<void>) | undefined;
   #stopSaving: (() => void) | undefined;
   /** Tells the saver that what is kept of a pane changed by itself. */
   #specChanged: (() => void) | undefined;
@@ -408,6 +416,7 @@ export class AppShell {
   readonly #sessions: SessionClient;
   readonly #recents: RecentsClient | undefined;
   readonly preflight: PreflightClient | undefined;
+  readonly dependencies: HostDependenciesClient | undefined;
   readonly installs: InstallClient | undefined;
   readonly platform: Platform;
   readonly #listeners = new Set<() => void>();
@@ -415,6 +424,7 @@ export class AppShell {
 
   constructor(options: {
     preflight?: PreflightClient | undefined;
+    dependencies?: HostDependenciesClient | undefined;
     installs?: InstallClient | undefined;
     sessions: SessionClient;
     hosts: HostsClient;
@@ -466,6 +476,7 @@ export class AppShell {
     this.#sessions = options.sessions;
     this.#recents = options.recents;
     this.preflight = options.preflight;
+    this.dependencies = options.dependencies;
     this.installs = options.installs;
     this.hosts = new HostsStore(options.hosts);
     this.hostLinks = options.hostLinks;
@@ -624,7 +635,42 @@ export class AppShell {
             : undefined;
         // Set once the controller exists: triggers fire only after output.
         let created: TerminalController | undefined;
+        const restoredProject =
+          (spec?.kind === "host" || spec?.kind === "local") &&
+          (this.#openingSaved || spec.folder !== undefined)
+            ? spec.project
+            : undefined;
+        const chooseProjectFolder =
+          restoredProject && restoredProject !== HOME_PROJECT && options.projects
+            ? () => {
+                const project = this.projects
+                  .getSnapshot()
+                  .projects.find((p) => p.id === restoredProject);
+                if (project) this.#set({ ...this.#state, restorePath: { project, pane: paneId } });
+                else this.hosts.notify("The saved project is unavailable.");
+              }
+            : undefined;
         const controller = new TerminalController(options.sessions, {
+          restoredLocal: this.#openingSaved && spec?.kind === "local",
+          ...(chooseProjectFolder ? { chooseFolder: chooseProjectFolder } : {}),
+          ...((spec?.kind === "host" && (spec.folder !== undefined || spec.restoreProjectFolder)) ||
+          (spec?.kind === "local" && spec.folder !== undefined && !chooseProjectFolder)
+            ? {
+                changeSavedFolder: (folder: string) => this.#repairFolder(paneId, folder),
+              }
+            : {}),
+          ...(spec?.kind === "local" &&
+          spec.folder === undefined &&
+          restoredProject &&
+          restoredProject !== HOME_PROJECT &&
+          options.projects
+            ? {
+                checkRestoreFolder: async () => {
+                  const checked = await options.projects!.check(restoredProject);
+                  checkRestoredProblem(checked.problem);
+                },
+              }
+            : {}),
           suggestions: this.#suggestionsFor(paneId, spec),
           onCommandEnded: () => {
             const owner = this.workspace
@@ -705,6 +751,14 @@ export class AppShell {
                 rescan: () => void this.inventory?.scan(spec.hostId),
               }
             : {}),
+          ...(spec?.kind === "runtime" &&
+          spec.key.instance.startsWith("herdr:") &&
+          this.runtime?.startHerdr
+            ? {
+                startHerdr: (ask: PromptHandler) =>
+                  this.runtime?.startHerdr?.(spec.hostId, ask) ?? Promise.resolve(),
+              }
+            : {}),
           ...(links
             ? {
                 openLink: (url: string) => {
@@ -738,7 +792,8 @@ export class AppShell {
         });
         // Not over Telnet: it reports running once TCP connects, and the text
         // would go to the device's login prompt.
-        if (spec?.kind === "host" || spec?.kind === "mosh")
+        // Restoring the layout must not replay a startup snippet that launches an agent.
+        if (!this.#openingSaved && (spec?.kind === "host" || spec?.kind === "mosh"))
           this.#startupOn(controller, spec.hostId);
         return controller;
       },
@@ -916,6 +971,95 @@ export class AppShell {
 
   /** Notes on their way to state.db; a read of the recents waits for them. */
   readonly #recentWrites = new Set<Promise<void>>();
+
+  /** Only tabs in the saved workspace can supply session identities for recovery. */
+  readonly #restoredProjects = new Map<
+    string,
+    { host: string | null; tmux: Map<string, { key: SessionKeyView; witness: number }> }
+  >();
+  readonly #dismissedSpaces = new Set<string>();
+
+  canCheckRestoredSpace(project: ProjectView): boolean {
+    if (
+      !this.inventory ||
+      !project.host ||
+      project.origin.kind !== "herdr" ||
+      this.#dismissedSpaces.has(project.id) ||
+      this.#restoredProjects.get(project.id)?.host !== project.host
+    )
+      return false;
+    const link = this.#state.hostLinks.get(project.host);
+    // A cold link reads as connecting: the check opens it.
+    const connection = connectionOf(link)?.kind;
+    return !this.hostLinks || connection === "connected" || connection === "connecting";
+  }
+
+  checkRestoredSpace(project: ProjectView): void {
+    if (project.host && this.canCheckRestoredSpace(project))
+      void this.inventory?.checkRestoredSpaces(project.host);
+  }
+
+  missingSpaceSessions(
+    project: ProjectView,
+  ): readonly { key: SessionKeyView; witness: number }[] | undefined {
+    if (!this.canCheckRestoredSpace(project) || !project.host || project.origin.kind !== "herdr")
+      return undefined;
+    const saved = this.#restoredProjects.get(project.id);
+    const space = project.origin.space;
+    const view = this.inventory?.inventoryForMissingSpace(project.host, space);
+    if (
+      !saved ||
+      !view ||
+      view.skipped !== 0 ||
+      view.sessions.some((s) => s.runtime === "herdr" && s.space === space)
+    )
+      return undefined;
+    if (!view.runtimes.some((r) => r.kind === "tmux" && r.state === "running")) return [];
+    return view.sessions.flatMap((session) => {
+      if (session.runtime !== "tmux" || session.witness === null) return [];
+      const kept = saved.tmux.get(JSON.stringify([session.instance, session.id]));
+      return kept?.witness === session.witness ? [kept] : [];
+    });
+  }
+
+  dismissMissingSpace(project: ProjectView): void {
+    this.#dismissedSpaces.add(project.id);
+    this.#set({ ...this.#state });
+  }
+
+  get canForgetRecent(): boolean {
+    return this.#recents !== undefined;
+  }
+
+  freshTerminalForMissingSpace(project: ProjectView): void {
+    if (this.missingSpaceSessions(project) && this.newTerminalIn(project).ok)
+      this.dismissMissingSpace(project);
+  }
+
+  reopenMissingSpaceTmux(project: ProjectView): void {
+    const sessions = this.missingSpaceSessions(project);
+    if (!project.host || !sessions?.length) return;
+    const placement: Placement = { host: project.host, project: project.id, kind: "terminal" };
+    let allOpened = true;
+    for (const { key, witness } of sessions) {
+      if (!this.attachRuntimeSession(project.host, key, witness, placement).ok) allOpened = false;
+    }
+    if (allOpened) this.dismissMissingSpace(project);
+  }
+
+  async forgetMissingSpace(project: ProjectView): Promise<void> {
+    if (!this.#recents || !this.missingSpaceSessions(project)) return;
+    try {
+      await Promise.allSettled(this.#recentWrites);
+      await this.#recents.forgetProject(project.id);
+      this.dismissMissingSpace(project);
+      await this.#readRecents();
+    } catch (error) {
+      this.hosts.notify(
+        `Could not remove ${project.name} from recent projects: ${messageOf(error)}`,
+      );
+    }
+  }
 
   readonly #layout: LayoutClient | undefined;
   /** The user changed the sidebar, so a load that finishes later keeps the change. */
@@ -1141,13 +1285,15 @@ export class AppShell {
    * Attaches the session `key` names on a saved host, in a tab. A key that is
    * open selects its tab and sends nothing to the backend. Never creates.
    * `placement` is where the tab belongs: the host's tabs by default. Says why
-   * when it cannot open one.
+   * when it cannot open one. `origin` names the Herdr session and space the
+   * tab came from, for its origin mark.
    */
   attachRuntimeSession(
     hostId: string,
     key: SessionKeyView,
     witness: number,
     placement?: Placement,
+    origin?: { readonly session?: string; readonly space?: string },
   ): Opened {
     const host = this.hosts.getSnapshot().view.hosts.find((h) => h.id === hostId);
     if (!host) return this.#say({ ok: false, reason: "The saved host is gone" });
@@ -1160,6 +1306,7 @@ export class AppShell {
       key,
       witness,
       placement ?? HOME_TERMINAL,
+      origin,
     );
     if (opened.selected) this.focusActivePane();
     return opened.selected ? opened : this.#opened(opened);
@@ -1886,6 +2033,7 @@ export class AppShell {
    * Home; see `#openSaved` for how the kept tabs open.
    */
   async restoreWorkspace(client: WorkspacesClient, restore = true): Promise<void> {
+    this.#workspaceClient = client;
     // An empty list while it loads would read every saved host as deleted.
     if (this.hosts.getSnapshot().status === "loading") await this.hosts.load();
     let loaded: LoadedWorkspaceView | undefined;
@@ -2079,6 +2227,30 @@ export class AppShell {
   /** Start stays open while Restore session opens tabs and decides its outcome. */
   #keepStart = false;
 
+  #repairFolder(pane: PaneId, folder: string): string | undefined {
+    const terminal = this.workspace.terminal(pane);
+    return terminal?.retryInFolder(folder, () => {
+      this.workspace.confirmPaneFolder(
+        pane,
+        terminal.spec,
+        terminal.spec.kind === "local" ? folder : undefined,
+      );
+    });
+  }
+
+  finishRestorePath(confirmed = false): void {
+    const repair = this.#state.restorePath;
+    this.#set({ ...this.#state, restorePath: undefined });
+    if (!repair || !confirmed) return;
+    const saved = this.projects.getSnapshot().projects.find((p) => p.id === repair.project.id);
+    if (!saved?.path || saved.host !== repair.project.host) return;
+    const terminal = this.workspace.terminal(repair.pane);
+    const spec = terminal?.spec;
+    if ((spec?.kind === "local" || spec?.kind === "host") && spec.folder !== undefined) {
+      this.#repairFolder(repair.pane, saved.path);
+    } else terminal?.retryInProjectFolder();
+  }
+
   /**
    * Why the held workspace cannot open now, or undefined when it can. The
    * panes it needs are those of every tab that can fit a tab at all, and
@@ -2133,20 +2305,33 @@ export class AppShell {
    * did not come back (the load failed, a tab did not read, or tabs did not
    * fit), `saving` is false, so the store keeps them.
    */
-  #openSaved(loaded: LoadedWorkspaceView | undefined, failed: string | undefined): OpenedSaved {
+  #openSaved(
+    loaded: LoadedWorkspaceView | undefined,
+    failed: string | undefined,
+    serialPanes?: ReadonlyMap<string, PaneId>,
+  ): OpenedSaved {
     const ready = this.hosts.getSnapshot().status === "ready";
     const hosts = this.hosts.getSnapshot().view.hosts;
     const missing = new Set(loaded?.missingHosts ?? []);
     const gone = new Set<string>();
-    const open = (launch: PaneLaunchSpec, placement: Placement): SessionSpec => {
+    this.#restoredProjects.clear();
+    this.#dismissedSpaces.clear();
+    const open = (
+      launch: PaneLaunchSpec,
+      placement: Placement,
+      tabFolder: string | null | undefined,
+    ): SessionSpec => {
       switch (launch.kind) {
         case "diff":
           return unavailablePane("Diff", "A diff opens in its own tab.", launch);
-        case "local":
+        case "local": {
+          const folder = launch.folder ?? (placement.host === null ? tabFolder : undefined);
           return {
             kind: "local",
+            ...(folder != null ? { folder } : {}),
             project: placement.host === null ? (placement.project ?? HOME_PROJECT) : HOME_PROJECT,
           };
+        }
         case "serial":
           return { kind: "serial", port: launch.port };
         case "unavailable":
@@ -2184,6 +2369,18 @@ export class AppShell {
             if (!readable) {
               return unavailablePane(host.label, "This session's key could not be read.", launch);
             }
+            if (
+              placement.host === launch.hostId &&
+              launch.witness !== null &&
+              launch.instance.startsWith("tmux:")
+            ) {
+              this.#restoredProjects
+                .get(placement.project)
+                ?.tmux.set(JSON.stringify([launch.instance, launch.runtimeId]), {
+                  key: { instance: launch.instance, runtimeId: launch.runtimeId },
+                  witness: launch.witness,
+                });
+            }
             return {
               kind: "runtime",
               hostId: host.id,
@@ -2191,11 +2388,18 @@ export class AppShell {
               key: { instance: launch.instance, runtimeId: launch.runtimeId },
               witness: launch.witness ?? 0,
               ...(launch.detached === true ? { detached: true } : {}),
+              // A Herdr tab waits for the person's Rescan or Start core: a
+              // restore runs no Herdr command, which could start a stopped core.
+              ...(launch.detached !== true && launch.instance.startsWith("herdr:")
+                ? { waiting: true }
+                : {}),
               ...(placement.host === host.id && placement.project !== null
                 ? { project: placement.project }
                 : {}),
             };
           }
+          const folder =
+            launch.folder ?? (placement.host === launch.hostId ? tabFolder : undefined);
           const spec =
             launch.transport === "plainSsh"
               ? (plainSshSpec(host) ?? "This host has no SSH target.")
@@ -2206,7 +2410,23 @@ export class AppShell {
             placement.host === spec.hostId &&
             placement.project !== null
           ) {
-            return { ...spec, project: placement.project };
+            return {
+              ...spec,
+              project: placement.project,
+              ...(folder == null && placement.project !== HOME_PROJECT
+                ? { restoreProjectFolder: true }
+                : {}),
+              ...(folder != null ? { folder } : {}),
+            };
+          }
+          if (folder != null) {
+            return spec.kind === "host"
+              ? { ...spec, folder }
+              : unavailablePane(
+                  host.label,
+                  "This transport cannot restore the saved working directory.",
+                  launch,
+                );
           }
           return spec;
         }
@@ -2223,6 +2443,9 @@ export class AppShell {
     this.#openingSaved = true;
     for (const tab of loaded?.workspace.tabs ?? []) {
       const placement: Placement = { host: tab.hostId, project: tab.projectId, kind: tab.kind };
+      if (!this.#restoredProjects.has(tab.projectId)) {
+        this.#restoredProjects.set(tab.projectId, { host: tab.hostId, tmux: new Map() });
+      }
       if (tab.kind === "diff") {
         if (tab.tree.kind !== "pane" || tab.tree.launch.kind !== "diff") {
           skipped++;
@@ -2260,13 +2483,22 @@ export class AppShell {
         if (tab.id === loaded?.workspace.activeTab) active = id;
         continue;
       }
-      const template = templateOf(tab.tree, (launch) => open(launch, placement));
+      const template = templateOf(tab.tree, (launch) => open(launch, placement, tab.folder));
       if (
-        this.workspace.openTemplate(template, placement, {
-          name: tab.title,
-          restored: true,
-          savedId: tab.id,
-        }).ok
+        this.workspace.openTemplate(
+          template,
+          placement,
+          {
+            name: tab.title,
+            restored: true,
+            savedId: tab.id,
+            ...(tab.folder != null ? { folder: tab.folder } : {}),
+          },
+          serialPanes
+            ? (spec) =>
+                spec?.kind === "serial" ? serialPanes.get(serialDevice(spec.port.path)) : undefined
+            : undefined,
+        ).ok
       ) {
         const id = this.workspace.activeTab?.id;
         if (id !== undefined) {
@@ -2359,12 +2591,14 @@ export class AppShell {
         (pane) => this.runtimeTabs.isDetached(pane),
       ),
     );
+    this.#drainWorkspace = () => saver.drain();
     const stop = this.workspace.subscribe(() => saver.changed());
     this.#specChanged = () => saver.changed();
     this.runtimeTabs.onKeptChange = this.#specChanged;
     this.#stopSaving = () => {
       stop();
       this.#specChanged = undefined;
+      this.#drainWorkspace = undefined;
       this.runtimeTabs.onKeptChange = undefined;
     };
     saver.changed();
@@ -2377,6 +2611,149 @@ export class AppShell {
       .catch((error: unknown) => {
         console.warn("could not watch for the window closing", error);
       });
+  }
+
+  get namedWorkspaces(): WorkspacesClient | undefined {
+    return this.#workspaceClient;
+  }
+
+  setWorkspaceAction(action: WorkspaceAction | undefined): void {
+    this.#set({ ...this.#state, workspaceAction: action });
+  }
+
+  async saveNamedWorkspace(name: string): Promise<void> {
+    if (!this.#workspaceClient) throw new Error("Workspace storage is unavailable.");
+    await this.#workspaceClient.saveNamed(
+      name,
+      workspaceSpecOf(
+        this.workspace.getSharedSnapshot(),
+        (pane) => this.workspace.terminal(pane)?.spec,
+        (pane) => this.runtimeTabs.isDetached(pane),
+      ),
+    );
+  }
+
+  #switchingNamed = false;
+
+  async openNamedWorkspace(id: string): Promise<void> {
+    if (this.#switchingNamed) throw new Error("Another workspace is opening.");
+    this.#switchingNamed = true;
+    try {
+      const client = this.#workspaceClient;
+      if (!client) throw new Error("Workspace storage is unavailable.");
+      const loaded = await client.loadNamed(id);
+      if (loaded.failedTabs.length) throw new Error(loaded.failedTabs[0]!.why);
+      await this.#drainWorkspace?.();
+      if (this.#workspaceClient !== client || this.#state.workspaceAction !== "open") return;
+      this.#planNamedSwitch(loaded);
+      const opening: Promise<void>[] = [];
+      this.workspace.forEachTerminal((terminal) => opening.push(terminal.waitForRuntimeOpen()));
+      try {
+        await Promise.all(opening);
+      } catch (error) {
+        // A prompt can arrive after the user hid the tab that owns it. Reveal it
+        // before detaching anything so its original connection can finish.
+        for (const tab of this.workspace.getSnapshot().tabs) {
+          const pending = paneIds(tab.root).find((paneId) => {
+            const pane = this.workspace.terminal(paneId);
+            return (
+              (pane?.spec.kind === "runtime" || pane?.spec.kind === "runtime-new") &&
+              pane.getPrompt()
+            );
+          });
+          if (pending) {
+            this.setWorkspaceAction(undefined);
+            this.showTab(tab.id);
+            this.workspace.focusPane(pending);
+            this.#toast("Answer the SSH prompt, then open the workspace again.");
+            return;
+          }
+        }
+        throw error;
+      }
+      await this.runtimeTabs.detachForWorkspaceSwitch();
+      const releasing: Promise<void>[] = [];
+      this.workspace.forEachTerminal((terminal) =>
+        releasing.push(terminal.releaseRuntimeForSwitch()),
+      );
+      const outcomes = await Promise.allSettled(releasing);
+      const failure = outcomes.find((outcome) => outcome.status === "rejected");
+      if (failure)
+        throw new Error(`Could not detach the current session: ${messageOf(failure.reason)}`);
+      if (this.#workspaceClient !== client || this.#state.workspaceAction !== "open") return;
+      // A process can exit or a tab can change while the backend detaches its client.
+      const reuse = this.#planNamedSwitch(loaded);
+      this.#stopSaving?.();
+      this.#heldWorkspace = undefined;
+      this.workspace.leaveLayout(keepTerminalOnSwitch);
+      const result = this.#openSaved(loaded, undefined, reuse);
+      if (result.saving) this.#startSaving(client);
+      this.start.setRestore({ kind: "open" });
+      this.closeStart();
+    } finally {
+      this.#switchingNamed = false;
+    }
+  }
+
+  #planNamedSwitch(loaded: LoadedWorkspaceView): ReadonlyMap<string, PaneId> {
+    const ports = new Map<
+      string,
+      { id: PaneId; port: Extract<SessionSpec, { kind: "serial" }>["port"] }
+    >();
+    const remember = (id: PaneId, controller: TerminalController) => {
+      const spec = controller.spec;
+      if (spec.kind === "serial" && keepTerminalOnSwitch(controller)) {
+        ports.set(serialDevice(spec.port.path), { id, port: spec.port });
+      }
+    };
+    for (const { paneId, terminal } of this.workspace.getRetainedTerminals())
+      remember(paneId, terminal);
+    for (const tab of this.workspace.getSharedSnapshot().tabs) {
+      for (const id of paneIds(tab.root)) {
+        const terminal = this.workspace.terminal(id);
+        if (terminal) remember(id, terminal);
+      }
+    }
+    // An empty snapshot opens a fresh Home terminal.
+    let need = loaded.workspace.tabs.length === 0 ? 1 : 0;
+    const requested = new Set<string>();
+    const reuse = new Map<string, PaneId>();
+    const visit = (tree: PaneTreeSpec) => {
+      if (tree.kind === "split") {
+        tree.children.forEach(visit);
+        return;
+      }
+      need++;
+      if (tree.launch.kind !== "serial") return;
+      const port = tree.launch.port;
+      const device = serialDevice(port.path);
+      if (requested.has(device))
+        throw new Error(`The saved workspace opens ${port.path} more than once.`);
+      requested.add(device);
+      const existing = ports.get(device);
+      if (!existing) return;
+      const current = existing.port;
+      if (
+        current.baud !== port.baud ||
+        current.dataBits !== port.dataBits ||
+        current.parity !== port.parity ||
+        current.stopBits !== port.stopBits ||
+        current.flow !== port.flow ||
+        (current.encoding ?? null) !== (port.encoding ?? null)
+      ) {
+        throw new Error(
+          `The running terminal on ${port.path} uses different settings. Return to that terminal and close it before opening this workspace.`,
+        );
+      }
+      reuse.set(device, existing.id);
+    };
+    for (const tab of loaded.workspace.tabs) if (tab.kind !== "diff") visit(tab.tree);
+    if (need - reuse.size + this.workspace.retainedCount(keepTerminalOnSwitch) > MAX_PANES) {
+      throw new Error(
+        "The saved workspace and the running terminals exceed the pane limit. Close a terminal before opening this workspace.",
+      );
+    }
+    return reuse;
   }
 
   /** The history client, when this window keeps one. */
@@ -3325,6 +3702,7 @@ export class AppShell {
   }
 
   dispose(): void {
+    this.#workspaceClient = undefined;
     // Closing the tabs below is not a change to keep.
     this.#cancelClosePrompt?.();
     this.#stopSaving?.();
@@ -3382,9 +3760,10 @@ export class AppShell {
   }
 
   #syncHostLinks(): void {
-    if (!this.hostLinks) return;
     const hosts = this.hosts.getSnapshot().view.hosts;
     const activeIds = new Set(hosts.filter((h) => h.protocol === "ssh").map((h) => h.id));
+    this.inventory?.sync([...activeIds]);
+    if (!this.hostLinks) return;
     for (const [id, unsub] of this.#linkUnsubs) {
       if (!activeIds.has(id)) {
         unsub();
@@ -3606,6 +3985,7 @@ export class AppShell {
     }
     return computeQuitImpact({
       tabs: this.workspace.getSnapshot().tabs,
+      retained: this.workspace.getRetainedTerminals(),
       specOf: (paneId) => this.workspace.terminal(paneId)?.spec,
       hosts: this.hosts.getSnapshot().view.hosts,
       links: this.#state.hostLinks,
@@ -3788,6 +4168,14 @@ function localOsOf(userAgent: string): LocalOs {
 }
 
 /** What opens a saved host, by its protocol, or why it cannot open. */
+function serialDevice(path: string): string {
+  return /^com[0-9]+$/iu.test(path) ? path.toUpperCase() : path;
+}
+
+function keepTerminalOnSwitch(terminal: TerminalController): boolean {
+  return terminal.keepsProcessOnSwitch;
+}
+
 /** "1 tab", "2 tabs". */
 function tabCount(count: number): string {
   return `${count} tab${count === 1 ? "" : "s"}`;
@@ -3960,4 +4348,11 @@ function asksUser(terminal: TerminalController | undefined): boolean {
     terminal.getGuardRequest() !== undefined ||
     terminal.getStatus().kind === "failed"
   );
+}
+
+function checkRestoredProblem(problem: { kind: string; message: string } | null | undefined): void {
+  if (!problem) return;
+  if (["missing", "notADirectory", "unreadable"].includes(problem.kind))
+    throw new RestoreFolderError(problem.message);
+  throw new Error(problem.message);
 }

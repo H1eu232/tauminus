@@ -30,6 +30,11 @@ interface PaneFailureProps {
    * client leaves there, and does not create one.
    */
   sessionOnHost?: boolean;
+  /**
+   * The session is a Herdr one: its check ran the Herdr command, which starts
+   * a stopped core, and a new session in its place is a tmux one.
+   */
+  herdr?: boolean;
 }
 
 /**
@@ -49,6 +54,7 @@ export function PaneFailure({
   onRescan,
   onFixRuntime,
   sessionOnHost = false,
+  herdr = false,
 }: PaneFailureProps) {
   const klass = errorClass ?? errorClassOf(code);
   const danger = klass === "hostKey";
@@ -74,7 +80,9 @@ export function PaneFailure({
       >
         <h2 className="mb-2 font-semibold">{heading(code, klass, target, sessionOnHost)}</h2>
         {klass && <p className="mb-2">{ERROR_CLASSES[klass].message}</p>}
-        <p className="mb-2 opacity-80">{advice(code, klass, sessionOnHost)}</p>
+        <p className="mb-2 opacity-80">
+          {(herdr && herdrAdvice(code)) || advice(code, klass, sessionOnHost)}
+        </p>
         <p className="mb-4 font-mono text-xs break-words opacity-70">{message}</p>
         {code === "vault_locked" && onUnlockVault && (
           <button
@@ -112,7 +120,7 @@ export function PaneFailure({
         )}
         {gone && onNewSession && (
           <button type="button" onClick={onNewSession} className="btn btn-primary">
-            New session
+            {herdr ? "New tmux session" : "New session"}
           </button>
         )}
       </div>
@@ -167,6 +175,25 @@ function heading(
       return `${target} cannot open this session here`;
     default:
       return `Could not connect to ${target}`;
+  }
+}
+
+/**
+ * What a failed Herdr attach says in place of `advice`: its check ran the
+ * Herdr command, which may have started a stopped core (ADR 0044), and a new
+ * session is a tmux one. None for the failures of the connection itself.
+ */
+function herdrAdvice(code: ErrorCode | undefined): string | undefined {
+  const started =
+    "The Herdr command starts a stopped Herdr core, so the check may have started one.";
+  switch (code) {
+    case "check_failed":
+      return `The tab stays here with what it showed. Nothing was attached. ${started} Retry runs it again.`;
+    case "session_changed":
+    case "session_gone":
+      return `The tab stays here. Nothing was attached. ${started} A new tmux session is yours to start.`;
+    default:
+      return undefined;
   }
 }
 

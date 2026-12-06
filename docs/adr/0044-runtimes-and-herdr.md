@@ -96,7 +96,9 @@ and a Herdr session named otherwise are not listed, and the Rescan result says
 so once per host. Each tmux and Herdr call clears `TMUX`, `TMUX_PANE`,
 `HC_SESSION`, `HC_SOCKET` and `HC_TERMINAL_ID` in its environment, because a set
 `TMUX` or `HC_SOCKET` redirects the command to another server, which matters
-when the app was started from inside a tmux pane (This computer).
+when the app was started from inside a tmux pane (This computer). The Herdr
+calls of an attach then set `HC_SOCKET` to the default socket the app
+resolved and verified itself ("As built" below).
 
 `RuntimeInstance` is opaque outside `tauminus-runtime`. The UI compares two
 instances for equality and prints them only in Session info.
@@ -487,6 +489,51 @@ shows no kind when no source gives one.
     The start that the call itself caused cannot be undone, and the message says
     one may have happened. The only way to remove it is an upstream read-only
     attach or the protocol client above.
+  - **As built (issue #140).** The waiting pane carries the dialog's text, and
+    its **Rescan** button is the confirmation. An attach from the host tree asks
+    in a dialog first. Each tab runs its own Rescan: one Rescan reads
+    `hc server status --json` and `hc get tN --json` in a single SSH command and
+    verifies only that tab's key. It reads `get` because `hc ls` short rows
+    carry no `created_ms`. The core id is judged before the terminal, so a
+    reset core that lacks the address is named as reset. Addresses follow
+    herdr-core's allocator (`t`, a digit 1-9, then digits and consonants but
+    `l`: `t1b` is the 20th), checked by one validator for discovery and
+    attach. Step 2 counts as attached only once `hc attach` wrote focus
+    reporting on (`ESC[?1004h`), which herdr-core writes after the core
+    accepted `terminal.attach`. A client that exits before then fails step 2
+    with its `error:` line, or with a generic cause when it wrote none. The PTY
+    gets none of the host's saved environment variables. Before the Rescan
+    the app reads where herdr-core would listen for the login, as discovery
+    does: `paths.rs` (the config's `socket`, read as TOML, else
+    `default.sock` in the runtime or state folder). It reads over SFTP, or,
+    on a host whose SFTP subsystem is off, with the same checks over exec:
+    the first line of POSIX `ls -ldn` for each path (which never follows a
+    symlink operand) and the config's bytes between two listings of it. The
+    SSH adapter waits for the server's answer to the `sftp` subsystem
+    request before it treats the channel as SFTP, so a server without the
+    subsystem refuses at once and the fallback runs in time. The socket's parents
+    must be ones only the account or root can change, and the socket itself
+    the account's own, never a symlink, or nothing yet. Every step is pinned
+    to it with `HC_SOCKET`, which comes before the config, so a shell's
+    exports or a config that changes meanwhile cannot move any of them, and
+    nothing else can be put behind the path. After the Rescan the socket is
+    verified again: none there means the Rescan's core stopped (Restarted).
+    The PTY then runs a gate before the client: it refuses at once, starting
+    no core, unless a socket that is not a symlink is at the pinned path,
+    runs `hc server status --json` there, prints the answer framed on a
+    fresh line, then waits for one line. The app sends `attach` only when
+    that answer names the Rescan's core id and process, with an uptime that
+    grew with the time between. Another core id there is a reset
+    (`session_changed`, as at step 3) and runs no client. Step 3, on the same socket,
+    finds a restart by the core's process id, and by an uptime that grew less
+    than the time surely passed between the Rescan's answer and step 3's
+    question. An answer slow to arrive is not taken for a restart. A client
+    exit already queued when that answer arrives fails the attach. The tab
+    takes its session name and space from the `get` record the check
+    verified, and its origin mark follows the pane's spec as it changes. The
+    restart message gives no HH:MM, like the tmux messages. The parser follows
+    the schema and `cli.rs` (open question 3): its fixtures are not recorded
+    output.
   - Tests, with a Herdr fake behind `HostExec` that counts core starts and keeps
     a stale socket file:
     - **Stale socket.** A restore with the socket file present and no core

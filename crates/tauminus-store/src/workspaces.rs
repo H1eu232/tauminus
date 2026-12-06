@@ -93,6 +93,8 @@ enum Launch {
     Host {
         host: String,
         transport: TransportRecord,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     Session {
@@ -180,7 +182,12 @@ fn launch_of(launch: &PaneLaunch) -> Launch {
         PaneLaunch::Local { folder } => Launch::Local {
             folder: folder.clone(),
         },
-        PaneLaunch::Host { host, transport } => Launch::Host {
+        PaneLaunch::Host {
+            host,
+            transport,
+            folder,
+        } => Launch::Host {
+            folder: folder.clone(),
             host: host.clone(),
             transport: match transport {
                 Transport::Ssh => TransportRecord::Ssh,
@@ -261,7 +268,12 @@ fn launch_from(launch: Launch) -> Result<PaneLaunch, String> {
             editor_path,
         },
         Launch::Local { folder } => PaneLaunch::Local { folder },
-        Launch::Host { host, transport } => PaneLaunch::Host {
+        Launch::Host {
+            host,
+            transport,
+            folder,
+        } => PaneLaunch::Host {
+            folder,
             host,
             transport: match transport {
                 TransportRecord::Ssh => Transport::Ssh,

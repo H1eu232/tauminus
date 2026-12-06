@@ -35,7 +35,11 @@ export type InstallRuntime = "tmux" | "herdr-core";
  */
 export interface InstallClient {
   /** Reads the host and offers one plan. Changes nothing on the host. */
-  plan(hostId: string | null, runtime: InstallRuntime): Promise<PlanReply>;
+  plan(
+    hostId: string | null,
+    runtime: InstallRuntime,
+    operation?: "install" | "update",
+  ): Promise<PlanReply>;
   /** Runs the confirmed plan. `onEvent` streams the steps and the sanitized log. */
   run(
     hostId: string | null,
@@ -44,6 +48,8 @@ export interface InstallClient {
     onEvent: (event: InstallEvent) => void,
   ): Promise<RunReply>;
   status(hostId: string | null): Promise<InstallStatusView>;
+  /** Withdraws only the displayed, unclaimed approval. */
+  postpone(hostId: string | null, planId: string): Promise<void>;
   cancel(hostId: string | null): Promise<void>;
   /** Looks again at a held install now: a host whose installer is gone is released. */
   recheck(hostId: string | null): Promise<InstallStatusView>;
@@ -60,13 +66,20 @@ async function unwrap<T>(
 
 export function tauriInstalls(): InstallClient {
   return {
-    plan: (hostId, runtime) => unwrap(commands.runtimeInstallPlan(hostId, runtime)),
+    plan: (hostId, runtime, operation) =>
+      unwrap(
+        operation === "update"
+          ? commands.runtimeUpdatePlan(hostId, runtime)
+          : commands.runtimeInstallPlan(hostId, runtime),
+      ),
     run(hostId, planId, typedName, onEvent) {
       const channel = new Channel<InstallEvent>();
       channel.onmessage = onEvent;
       return unwrap(commands.runtimeInstall(hostId, planId, typedName, channel));
     },
     status: (hostId) => unwrap(commands.runtimeInstallStatus(hostId)),
+    postpone: (hostId, planId) =>
+      unwrap(commands.runtimeInstallPostpone(hostId, planId)).then(() => undefined),
     cancel: (hostId) => unwrap(commands.runtimeInstallCancel(hostId)).then(() => undefined),
     recheck: (hostId) => unwrap(commands.runtimeInstallRecheck(hostId)),
     dismiss: (hostId) => unwrap(commands.runtimeInstallDismiss(hostId)).then(() => undefined),

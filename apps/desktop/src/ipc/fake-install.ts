@@ -42,6 +42,8 @@ export interface FakeInstallScript {
   /** The host name to type, when the guard is on. */
   confirmName?: string | null;
   commands?: readonly string[];
+  sessions?: readonly string[];
+  sessionsAtRisk?: boolean;
   /** Log lines sent while the run goes on. */
   log?: readonly string[];
   end?: FakeEnd;
@@ -71,6 +73,10 @@ const IDLE: InstallStatusView = {
 };
 
 export class FakeInstalls implements InstallClient {
+  readonly #verified: ((host: string | null, version: string) => void) | undefined;
+  constructor(verified?: (host: string | null, version: string) => void) {
+    this.#verified = verified;
+  }
   script: FakeInstallScript = {};
   /** Every call, in order, as `name host`. */
   readonly calls: string[] = [];
@@ -85,8 +91,14 @@ export class FakeInstalls implements InstallClient {
     return this.#slots.get(host) ?? IDLE;
   }
 
-  plan(host: string | null, runtime: InstallRuntime): Promise<PlanReply> {
-    this.calls.push(`plan ${host ?? "local"} ${runtime}`);
+  plan(
+    host: string | null,
+    runtime: InstallRuntime,
+    operation: "install" | "update" = "install",
+  ): Promise<PlanReply> {
+    this.calls.push(
+      `${operation === "update" ? "updatePlan" : "plan"} ${host ?? "local"} ${runtime}`,
+    );
     const refusal =
       this.script.refusal ??
       (runtime === "herdr-core"
@@ -109,17 +121,24 @@ export class FakeInstalls implements InstallClient {
     }
     this.#counter += 1;
     const plan: InstallPlanView = {
+      operation,
+      sessions: [...(this.script.sessions ?? [])],
+      sessionsAtRisk: this.script.sessionsAtRisk ?? false,
       id: `plan-${this.#counter}`,
       hostLabel: host ?? "This computer",
       runtime,
       account: "deploy (uid 1000)",
       permission: "Runs through sudo -n, which needs no password for this account.",
       changes:
-        "Refreshes the package index, then installs tmux and the dependencies apt-get resolves for it.",
+        operation === "update"
+          ? "Updates the existing tmux package with apt-get. The running server stays online."
+          : "Refreshes the package index, then installs tmux and the dependencies apt-get resolves for it.",
       commands: [
         ...(this.script.commands ?? [
           "'sudo' '-n' 'true'",
-          "'sudo' '-n' '/usr/bin/apt-get' 'install' '-y' 'tmux'",
+          operation === "update"
+            ? "'sudo' '-n' '/usr/bin/apt-get' 'install' '-y' '--only-upgrade' 'tmux=3.4'"
+            : "'sudo' '-n' '/usr/bin/apt-get' 'install' '-y' 'tmux'",
         ]),
       ],
       confirmName: this.script.confirmName ?? null,
@@ -198,12 +217,27 @@ export class FakeInstalls implements InstallClient {
       unknownSinceMs: null,
       interrupted: [],
     };
+    if (end.kind === "succeeded") {
+      this.#verified?.(host, end.version);
+      if (plan.operation === "update") {
+        const line = `Verified tmux ${end.version}.`;
+        onEvent({ kind: "log", line });
+        ended.log = [ended.log, line].filter(Boolean).join("\n");
+      }
+    }
     this.#slots.set(host, ended);
     return { kind: "ended", status: ended };
   }
 
   status(host: string | null): Promise<InstallStatusView> {
     return Promise.resolve(this.#slot(host));
+  }
+
+  postpone(host: string | null, planId: string): Promise<void> {
+    this.calls.push(`postpone ${host ?? "local"} ${planId}`);
+    const slot = this.#slot(host);
+    if (slot.phase === "offered" && slot.plan?.id === planId) this.#slots.delete(host);
+    return Promise.resolve();
   }
 
   cancel(host: string | null): Promise<void> {
@@ -256,4 +290,7 @@ export class FakeInstalls implements InstallClient {
   }
 }
 
-export const fakeInstalls = (): InstallClient => new FakeInstalls();
+export const fakeInstalls = async (): Promise<InstallClient> => {
+  const { fakeHostDependencies } = await import("./fake-host-dependencies.ts");
+  return new FakeInstalls((host, version) => fakeHostDependencies.verified(host, version));
+};

@@ -588,12 +588,90 @@ impl LoginSource for FixedLogins {
     }
 }
 
+impl SshHosts {
+    fn slots(&self, host: &HostId, connection: &Arc<dyn SshConnection>) -> Arc<Semaphore> {
+        self.exec_channels(host, connection).opens.permits
+    }
+}
+
 struct Rig {
     logins: Arc<FixedLogins>,
     conn: Arc<FakeConn>,
     connector: Arc<FakeSsh>,
     hosts: SshHosts,
     web: HostRef,
+}
+
+#[tokio::test]
+async fn acknowledged_disable_revokes_a_pending_open_before_its_receiver_is_polled() {
+    use crate::host_links::{CheckedSnapshot, HostLinks, LinkFailure, LinkSource};
+
+    struct IdleSource(watch::Sender<u64>);
+    impl LinkSource for IdleSource {
+        fn revisions(&self, _: &HostId) -> watch::Receiver<u64> {
+            self.0.subscribe()
+        }
+
+        fn login<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<Login, LinkFailure>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn refresh<'a>(
+            &'a self,
+            _: &'a HostId,
+            _: &'a Arc<dyn SshConnection>,
+        ) -> BoxFuture<'a, Result<CheckedSnapshot, String>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    for success in [false, true] {
+        let r = rig();
+        let host = HostId::parse("web").unwrap();
+        let conn = r.dyn_conn();
+        let slots = r.hosts.exec_channels(&host, &conn).opens;
+        let links = HostLinks::new(
+            Arc::clone(&r.hosts.connections),
+            Arc::new(IdleSource(watch::Sender::new(0))),
+        );
+        let (opening, started) = oneshot::channel();
+        let (release, reply) = oneshot::channel();
+        let (observed, eligibility) = oneshot::channel();
+        let (closed, cleanup) = oneshot::channel();
+        let mut caller = Box::pin(open_owned(
+            &slots,
+            OpenClass::Regular,
+            conn,
+            move |_, waiting| {
+                Box::pin(async move {
+                    opening.send(waiting()).unwrap();
+                    reply.await.unwrap();
+                    observed.send(waiting()).unwrap();
+                    if success {
+                        Ok(())
+                    } else {
+                        Err(ConnectError::Cancelled)
+                    }
+                })
+            },
+            std::convert::identity,
+            move |()| async move { closed.send(()).unwrap() },
+        ));
+        tokio::select! {
+            _ = &mut caller => panic!("the open has no reply yet"),
+            admitted = started => assert!(admitted.unwrap()),
+        }
+        assert!(links.disable(&host, true).await);
+        release.send(()).unwrap();
+        assert!(
+            !eligibility.await.unwrap(),
+            "retry permission after Disable"
+        );
+        if success {
+            cleanup.await.unwrap();
+        }
+        assert!(caller.await.is_err());
+    }
 }
 
 fn rig_with(missing: bool) -> Rig {
@@ -1081,7 +1159,7 @@ async fn pinned_ssh_exec_preserves_exit_and_rechecks_with_other_exec_slots_occup
         let conn = Arc::new(FakeConn::default());
         conn.reply_with(r"\0163\0164\0141\0147\0145", Reply::Out("written", 0));
         conn.reply_with(r"\0164\0162\0165\0145", reply);
-        let channels = ExecChannels::new();
+        let channels = ExecChannels::new(watch::channel(0).1);
         let _other_first = channels.admit(OpenClass::Regular).unwrap();
         let _other_second = channels.admit(OpenClass::Regular).unwrap();
         let remote = SshBoundExec {
@@ -1892,7 +1970,7 @@ async fn a_channel_confirmed_after_the_ceiling_is_closed_without_a_command() {
     let channels = r
         .hosts
         .exec_channels(&HostId::parse("web").unwrap(), &r.dyn_conn());
-    let slots = &channels.opens;
+    let slots = &channels.opens.permits;
     // The caller is gone and the open is outstanding, holding its slot.
     assert_eq!(slots.available_permits(), OPENS_PER_HOST - 1);
     assert_eq!(channels.active.available_permits(), 2);
@@ -6145,7 +6223,7 @@ async fn remote_exec_keeps_permits_until_a_delayed_peer_close() {
     let r = connected().await;
     r.reply("hold-write", Reply::WithholdClose(Duration::from_secs(5)));
     let connection: Arc<dyn SshConnection> = r.conn.clone();
-    let channels = ExecChannels::new();
+    let channels = ExecChannels::new(watch::channel(0).1);
     let pending = Mutex::default();
     let request = ExecRequest::new(vec!["hold-write".into()])
         .with_stderr(128)
@@ -6174,7 +6252,7 @@ async fn stalled_open_releases_permits_only_when_the_connection_ends() {
     let r = connected().await;
     r.conn.set_mode(OpenMode::Stall);
     let connection: Arc<dyn SshConnection> = r.conn.clone();
-    let channels = ExecChannels::new();
+    let channels = ExecChannels::new(watch::channel(0).1);
     let request =
         ExecRequest::new(vec!["hold-open".into()]).limited(128, Duration::from_millis(50));
     assert_eq!(
@@ -6190,12 +6268,15 @@ async fn stalled_open_releases_permits_only_when_the_connection_ends() {
         .await,
         Err(ExecError::TimedOut)
     );
-    assert_eq!(channels.opens.available_permits(), OPENS_PER_HOST - 1);
+    assert_eq!(
+        channels.opens.permits.available_permits(),
+        OPENS_PER_HOST - 1
+    );
     assert_eq!(channels.active.available_permits(), 2);
     r.conn.ended.store(true, Ordering::SeqCst);
     r.conn.transport_closed.notify_waiters();
     tokio::task::yield_now().await;
-    assert_eq!(channels.opens.available_permits(), OPENS_PER_HOST);
+    assert_eq!(channels.opens.permits.available_permits(), OPENS_PER_HOST);
     assert_eq!(channels.active.available_permits(), 3);
 }
 
@@ -6278,7 +6359,7 @@ async fn remote_write_dispatch_timeout_retains_its_slot_until_transport_ends() {
     let r = connected().await;
     r.conn.dispatch_pending.store(true, Ordering::SeqCst);
     let connection: Arc<dyn SshConnection> = r.conn.clone();
-    let channels = ExecChannels::new();
+    let channels = ExecChannels::new(watch::channel(0).1);
     let pending = Mutex::default();
     let request = ExecRequest::new(vec!["write".into()])
         .drain_stdout()

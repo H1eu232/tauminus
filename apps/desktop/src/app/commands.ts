@@ -115,7 +115,17 @@ const missing = (have: unknown, what: string) =>
 export function registerCommands(shell: AppShell): void {
   const { commands: registry, workspace: w, legacy } = shell;
   const add = (
-    id: Action | "app.startScreen" | "app.quit" | "hosts.add" | "palette.projects" | "layout.reset",
+    id:
+      | Action
+      | "app.startScreen"
+      | "app.quit"
+      | "hosts.add"
+      | "palette.projects"
+      | "layout.reset"
+      | "workspace.saveAs"
+      | "workspace.open"
+      | "workspace.delete"
+      | "workspace.retained",
     label: string,
     group: CommandGroup,
     keywords: readonly string[],
@@ -141,6 +151,45 @@ export function registerCommands(shell: AppShell): void {
       act();
       shell.focusActivePane();
     };
+
+  const needWorkspaces = () =>
+    shell.namedWorkspaces ? undefined : "Workspace storage is unavailable";
+  add(
+    "workspace.saveAs",
+    "Save workspace as",
+    "Project & sessions",
+    ["layout"],
+    () => shell.setWorkspaceAction("save"),
+    needWorkspaces,
+  );
+  add(
+    "workspace.open",
+    "Open workspace",
+    "Project & sessions",
+    ["layout", "restore"],
+    () => shell.setWorkspaceAction("open"),
+    needWorkspaces,
+  );
+  add(
+    "workspace.delete",
+    "Delete workspace",
+    "Project & sessions",
+    ["layout", "remove"],
+    () => shell.setWorkspaceAction("delete"),
+    needWorkspaces,
+  );
+
+  add(
+    "workspace.retained",
+    "Return to running terminal",
+    "Project & sessions",
+    ["workspace", "background", "previous", "close"],
+    () => shell.setWorkspaceAction("retained"),
+    () =>
+      w.getRetainedTerminals().length
+        ? undefined
+        : "No terminals from previous workspaces are running",
+  );
 
   add("palette.open", "Show all commands", "Navigate", ["search", "find"], () =>
     shell.setPaletteOpen(true),

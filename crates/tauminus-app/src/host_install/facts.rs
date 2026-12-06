@@ -397,14 +397,31 @@ const GUARD_SH: &str = r#"approved_ok() {
 /// remote action, so a binary that appeared since the plan was built (during an index refresh)
 /// is seen at the last moment. Fixed text: the words of the step come as `"$@"`.
 pub(super) fn guarded_step_script() -> String {
-    let each = format!(
-        r#"[ "$v" = owned ] || {{ echo tauminus-managed-outside; exit {MANAGED_OUTSIDE_EXIT}; }}"#
-    );
     let refused = format!("echo tauminus-managed-outside; exit {MANAGED_OUTSIDE_EXIT}");
+    let each = format!(
+        r#"[ "$v" = owned ] || {{ {refused}; }}
+if [ -n "$updating" ]; then
+  [ "$p" -ef "$T/usr/bin/tmux" ] || {{ {refused}; }}
+  saw_target=yes
+fi"#
+    );
+    // The candidate argument is present only in an update. Repeat its ownership check in the
+    // writing step, after any index refresh: a different package can own a pristine binary too.
+    let update_guard = format!(
+        r#"case "$updating" in
+dpkg) [ "$saw_target" = yes ] && [ "$(tl dpkgq -S /usr/bin/tmux 2>/dev/null)" = 'tmux: /usr/bin/tmux' ] || {{ {refused}; }};;
+rpm) [ "$saw_target" = yes ] && [ "$(tl rpm -qf --qf '%{{NAME}}' "$T/usr/bin/tmux" 2>/dev/null)" = tmux ] || {{ {refused}; }};;
+esac
+"#
+    );
     format!(
-        "{head}\n{BOOTSTRAP_SH}if ! bootstrap_ok; then {refused}; fi\n{GUARD_SH}if ! approved_ok \"$@\"; then echo tauminus-path-changed; exit {PATH_CHANGED_EXIT}; fi\n{CLASSIFY_SH}\n{}{tail}",
+        "{head}\n{BOOTSTRAP_SH}if ! bootstrap_ok; then {refused}; fi\n{GUARD_SH}if ! approved_ok \"$@\"; then echo tauminus-path-changed; exit {PATH_CHANGED_EXIT}; fi\n{CLASSIFY_SH}\n{operation}\n{}{update_guard}{tail}",
         tmux_loop(&each, &refused),
         head = super::commands::STEP_HEAD,
+        operation = r#"updating=''; saw_target=''
+for word in "$@"; do
+  case "$word" in --only-upgrade) updating=dpkg;; tmux=[0-9]*|tmux-[0-9]*) updating=${updating:-rpm};; esac
+done"#,
         tail = super::commands::STEP_TAIL,
     )
 }
@@ -434,6 +451,114 @@ pub(super) fn probe_request(token: &str) -> crate::ports::ExecRequest {
     request.forward_path = true;
     request
 }
+
+/// Reads only the apt policy cache. Reading the binary package version matters for a
+/// distro security rebuild whose upstream "tmux -V" stays the same. No index refresh.
+const PACKAGE_SH: &str = r#"
+# The login's PATH is only data. Resolve the executable into a known layout without starting it.
+for agent in claude codex opencode gemini; do
+  rest=$OLDPATH
+  while :; do
+    dir=${rest%%:*}
+    case "$rest" in *:*) rest=${rest#*:}; more=yes;; *) more='';; esac
+    case "$dir" in /*)
+      p=$dir/$agent
+      if [ -f "$p" ] && [ -x "$p" ]; then
+        case "$p" in *[[:space:][:cntrl:]]*) break;; esac
+        if resolve "$p"; then
+          case "$RES" in
+            /nix/store/*/bin/"$agent") rec "$agent" "$p" 'Nix store';;
+            /opt/homebrew/Cellar/"$agent"/*/bin/"$agent"|/usr/local/Cellar/"$agent"/*/bin/"$agent") rec "$agent" "$p" 'Homebrew Cellar';;
+            */node_modules/@openai/codex/bin/codex.js|*/node_modules/@anthropic-ai/claude-code/cli.js|*/node_modules/@google/gemini-cli/dist/index.js|*/node_modules/opencode-ai/bin/opencode) rec "$agent" "$p" 'Node package';;
+          esac
+        fi
+        break
+      fi;;
+    esac
+    [ -n "$more" ] || break
+  done
+done
+if [ -n "${first_apt:-}" ] && canon /usr/bin/apt-cache && [ -n "$P_dpkgq" ] && [ -n "$P_dpkg" ]; then
+  policy=$("$T$c" -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= policy tmux 2>/dev/null) || policy=''
+  # With empty repositories apt can select the installed version from dpkg status alone.
+  # Require a Packages index in the selected version's own policy-table stanza.
+  candidate=$(printf '%s\n' "$policy" | tl awk '
+    $1 == "Candidate:" && NF == 2 { candidate=$2; candidates++; next }
+    $1 == "Version" && $2 == "table:" { table=1; next }
+    table && $1 == "***" { ver=$2; next }
+    table && $2 ~ /^-?[0-9]+$/ { ver=$1; next }
+    table && $1 ~ /^[0-9]+$/ && $1+0 > 0 && NF >= 3 && $NF == "Packages" &&
+      ("v:" ver) == ("v:" candidate) { backed=1 }
+    END { if (candidates == 1 && backed) print candidate }
+  ')
+  case "$candidate" in ''|*[!A-Za-z0-9.+:~_-]*) candidate='';; *) rec candidate "$candidate" '';; esac
+  owner=$(tl dpkgq -S /usr/bin/tmux 2>/dev/null) || owner=''
+  package=$(tl dpkgq -W '-f=${db:Status-Status} ${Version}' tmux 2>/dev/null) || package=''
+  case "$owner" in 'tmux: /usr/bin/tmux') case "$package" in
+    'installed '*) installed=${package#installed }
+      case "$installed" in ''|*[!A-Za-z0-9.+:~_-]*) ;; *)
+        relation=unknown
+        if [ -n "$candidate" ]; then
+          if tl dpkg --compare-versions "$candidate" gt "$installed"; then relation=newer
+          elif tl dpkg --compare-versions "$candidate" eq "$installed"; then relation=equal; fi
+        fi
+        rec package "$installed" "$relation";;
+      esac;;
+  esac;; esac
+elif [ -n "${P_rpm:-}" ] && [ -n "${first_dnf:-}${first_yum:-}${first_zypper:-}" ]; then
+  # An rpm of the right name must own the file. The copy check above also verifies its digest.
+  # Keep epoch:version-release through review, execution and the installed-package check.
+  # DNF is asked for the epoch explicitly. Zypper omits the prefix for epoch zero.
+  full_evr() {
+    case "$1" in *:*) e=${1%%:*}; vr=${1#*:};; *) return 1;; esac
+    case "$e" in ''|*[!0-9]*) return 1;; esac
+    case "$vr" in ''|*[!A-Za-z0-9.+~_-]*|-*|*-|*-*-*) return 1;; ?*-?*) return 0;; *) return 1;; esac
+  }
+  read_rpm_candidate() {
+    installed=$(tl rpm -qf --qf '%{NAME} %{VERSION}-%{RELEASE} %{ARCH} %{EPOCHNUM}' "$T/usr/bin/tmux" 2>/dev/null) || return 0
+    set -f
+    set -- $installed
+    [ "$#" = 4 ] && [ "$1" = tmux ] || return 0
+    ver="$4:$2" arch=$3 candidate='' relation=unknown
+    full_evr "$ver" || return 0
+    case "$arch" in ''|*[!A-Za-z0-9_]*) return 0;; esac
+    if [ -n "${first_dnf:-}${first_yum:-}" ]; then
+      rpm_manager="$T${first_dnf:-${first_yum:-}}"
+      rpm_query() { "$rpm_manager" -q --cacheonly --noplugins repoquery "$@" --arch "$arch" --qf '%{epoch}:%{version}-%{release}' tmux 2>/dev/null; }
+      candidate=$(rpm_query --available --latest-limit=1) || candidate=''
+      if full_evr "$candidate"; then
+        newer=$(rpm_query --upgrades --latest-limit=1) || newer='?'
+        if [ "$newer" = "$candidate" ] && [ "$candidate" != "$ver" ]; then relation=newer
+        elif [ -z "$newer" ] && [ "$candidate" = "$ver" ]; then relation=equal; fi
+      fi
+    elif [ -n "${first_zypper:-}" ]; then
+      # Zypper omits a zero epoch in both the update listing and the repository search.
+      # Compare its normalized installed edition to rpm and pin the normalized candidate.
+      zypper_editions() {
+        tl awk -F ' *[|] *' -v mode="$1" -v v="$ver" -v a="$arch" '
+          function evr(s) { return index(s, ":") ? s : "0:" s }
+          mode == "updates" && $3 == "tmux" && $6 == a {
+            if (NF == 6 && $2 != "" && evr($4) == v) print evr($5); else print "unknown";
+          }
+          mode == "current" && NF == 6 && $2 == "tmux" && $3 == "package" &&
+            $5 == a && $6 != "" && $6 !~ /^[(]?System|^@System/ && evr($4) == v { print v; exit }
+        '
+      }
+      updates=$("$T$first_zypper" --non-interactive --no-refresh --terse list-updates --type package 2>/dev/null) || updates=''
+      candidate=$(printf '%s\n' "$updates" | zypper_editions updates)
+      if full_evr "$candidate" && [ "${candidate%%:*}" -ge "$4" ] && [ "$candidate" != "$ver" ]; then relation=newer
+      elif [ -z "$candidate" ] && [ -n "$updates" ]; then
+        available=$("$T$first_zypper" --non-interactive --no-refresh --terse search --details --match-exact --type package tmux 2>/dev/null) || available=''
+        same=$(printf '%s\n' "$available" | zypper_editions current)
+        if [ "$same" = "$ver" ]; then candidate=$ver; relation=equal; fi
+      fi
+    fi
+    if [ "$relation" != unknown ]; then rec candidate "$candidate" ''; fi
+    rec package "$ver" "$relation"
+  }
+  read_rpm_candidate
+fi
+"#;
 
 /// The read-only script. The only variable text is the shell's own: `$HOME`, `$1`, the
 /// outputs of `id`, `uname` and `command -v`, each printed as a field of one record.
@@ -565,8 +690,10 @@ else rec sudo none ''; fi
 if [ -z "${{HOME:-}}" ]; then
   HOME=$(tl awk -F: -v u="$(tl id -un)" '$1 == u {{ print $6; exit }}' "$T/etc/passwd" 2>/dev/null) || HOME=''
 fi
-{tmux_loop}printf 'tauminus-end %s\n' "${{1:-}}"
+{tmux_loop}{package}
+printf 'tauminus-end %s\n' "${{1:-}}"
 "#,
+        package = PACKAGE_SH,
         bootstrap = BOOTSTRAP_SH,
         classify = CLASSIFY_SH,
         tmux_loop = tmux_loop(r#"rec tmux "$p" "$v""#, "rec bad '' ''"),
@@ -603,6 +730,10 @@ pub(super) struct TmuxCopy {
     reason = "one record of independent facts about the host, each read as a flag"
 )]
 pub(super) struct HostFacts {
+    pub(super) agent_sources: BTreeMap<String, (String, String)>,
+    pub(super) candidate: Option<String>,
+    pub(super) installed: Option<String>,
+    pub(super) newer: Option<bool>,
     pub(super) uid: u32,
     pub(super) user: String,
     pub(super) os: Os,
@@ -900,6 +1031,10 @@ fn found_path(text: &str) -> Option<String> {
     reason = "the draft of one record of independent facts"
 )]
 struct Draft {
+    agent_sources: BTreeMap<String, (String, String)>,
+    candidate: Option<String>,
+    installed: Option<String>,
+    newer: Option<bool>,
     uid: Option<u32>,
     user: Option<String>,
     os: Option<Os>,
@@ -920,8 +1055,49 @@ struct Draft {
 }
 
 impl Draft {
+    fn dependency_record(&mut self, kind: &str, a: &str, b: &str) -> Option<()> {
+        let version = |s: &str| {
+            (s.len() <= 128
+                && s.starts_with(|c: char| c.is_ascii_digit())
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b".+:~-_".contains(&c)))
+            .then(|| s.to_owned())
+        };
+        match kind {
+            "codex" | "claude" | "opencode" | "gemini" => {
+                if !matches!(b, "Node package" | "Nix store" | "Homebrew Cellar") {
+                    return None;
+                }
+                if self
+                    .agent_sources
+                    .insert(kind.to_owned(), (found_path(a)?, b.to_owned()))
+                    .is_some()
+                {
+                    return None;
+                }
+            }
+            "candidate" if self.candidate.is_none() && b.is_empty() => {
+                self.candidate = Some(version(a)?);
+            }
+            "package" if self.installed.is_none() => {
+                self.installed = Some(version(a)?);
+                self.newer = match b {
+                    "newer" => Some(true),
+                    "equal" => Some(false),
+                    "unknown" => None,
+                    _ => return None,
+                };
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
     fn take(&mut self, kind: &str, a: &str, b: &str) -> Option<()> {
         match kind {
+            "codex" | "claude" | "opencode" | "gemini" | "candidate" | "package" => {
+                return self.dependency_record(kind, a, b);
+            }
             "uid" if self.uid.is_none() && b.is_empty() => self.uid = Some(a.parse().ok()?),
             "user" if self.user.is_none() && b.is_empty() => self.user = Some(label(a)?),
             "os" if self.os.is_none() && b.is_empty() => {
@@ -1057,6 +1233,10 @@ pub(super) fn parse(bytes: &[u8], token: &str) -> Option<HostFacts> {
         draft.take(kind, a, b)?;
     }
     Some(HostFacts {
+        agent_sources: draft.agent_sources,
+        candidate: draft.candidate,
+        installed: draft.installed,
+        newer: draft.newer,
         uid: draft.uid?,
         user: draft.user?,
         os: draft.os?,
@@ -1152,7 +1332,7 @@ pub(super) fn decide(
     Ok((manager, path, privilege))
 }
 
-fn pick_manager(facts: &HostFacts) -> Result<(PackageManager, String), Refusal> {
+pub(super) fn pick_manager(facts: &HostFacts) -> Result<(PackageManager, String), Refusal> {
     let find = |manager: PackageManager| {
         facts
             .managers
@@ -1539,6 +1719,10 @@ mod tests {
 
     fn facts(os: Os, uid: u32, sudo: Sudo, managers: &[(PackageManager, &str)]) -> HostFacts {
         HostFacts {
+            agent_sources: BTreeMap::new(),
+            candidate: None,
+            installed: None,
+            newer: None,
             uid,
             user: "deploy".into(),
             os,
@@ -2930,6 +3114,199 @@ mod tests {
     fn read_of(box_: &Sandbox) -> HostFacts {
         let output = box_.run(&sandboxed(&script()));
         parse(output.as_bytes()).unwrap_or_else(|| panic!("unreadable: {output:?}"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apt_policy_is_read_in_the_validated_environment_with_no_writing_command() {
+        let box_ = Sandbox::fixed("apt-policy");
+        box_.stub("apt-get", "echo unexpected-write >&2; exit 99");
+        box_.stub("apt-cache", r#"[ "$*" = "-o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= policy tmux" ] || exit 95
+printf 'tmux:\n  Installed: 3.4-1\n  Candidate: 3.4-2\n  Version table:\n     3.4-2 500\n        500 http://deb.debian.org/debian bookworm/main amd64 Packages\n *** 3.4-1 100\n        100 /var/lib/dpkg/status\n'"#);
+        box_.stub("dpkg-query", r#"case "$1" in -S) [ "$2" = /usr/bin/tmux ] && echo 'tmux: /usr/bin/tmux';; -W) echo 'installed 3.4-1';; *) exit 1;; esac"#);
+        box_.stub("dpkg", r#"[ "$*" = "--compare-versions 3.4-2 gt 3.4-1" ]"#);
+        let facts = read_of(&box_);
+        assert!(facts.bootstrap_ok);
+        assert_eq!(facts.candidate.as_deref(), Some("3.4-2"));
+        assert_eq!(facts.installed.as_deref(), Some("3.4-1"));
+        assert_eq!(facts.newer, Some(true));
+        box_.stub(
+            "dpkg-query",
+            r#"case "$1" in -S) echo 'other: /usr/bin/tmux';; -W) echo 'installed 3.4-1';; esac"#,
+        );
+        assert!(
+            read_of(&box_).installed.is_none(),
+            "a different owning package has no upgrade method"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apt_policy_requires_repository_evidence_for_the_exact_candidate() {
+        use crate::host_install::dependencies::{DependencyStatus, dependencies, record_package};
+        use tauminus_domain::preflight::{
+            CheckStatus, Discovery, HostInventory, ProbeResult, SignIn,
+        };
+        let box_ = Sandbox::fixed("apt-local-status");
+        box_.stub("apt-get", "exit 99");
+        box_.stub("dpkg-query", r#"case "$1" in -S) echo 'tmux: /usr/bin/tmux';; -W) echo 'installed 3.4-2';; *) exit 1;; esac"#);
+        box_.stub("dpkg", r#"[ "$*" = "--compare-versions 3.4-2 eq 3.4-2" ]"#);
+        let binary = Discovery {
+            name: "tmux".into(),
+            version: Some("3.4".into()),
+            path: "/usr/bin/tmux".into(),
+            signed_in: SignIn::Unknown,
+            login: false,
+            args: Vec::new(),
+            observed_ms: Some(8),
+        };
+        let mut inventory = HostInventory {
+            probes: vec![ProbeResult {
+                group: "runtimes".into(),
+                status: CheckStatus::Found,
+                checked_ms: 8,
+                observed_ms: Some(8),
+                reason: None,
+                data: vec![binary],
+            }],
+            ..HostInventory::default()
+        };
+        for (sources, expected) in [
+            (
+                "        500 http://deb.debian.org/debian bookworm/main amd64 Packages\n        100 /var/lib/dpkg/status",
+                Some("3.4-2"),
+            ),
+            ("        100 /var/lib/dpkg/status", None),
+            (
+                "        100 /var/lib/dpkg/status\n     3.4-1 500\n        500 http://deb.debian.org/debian bookworm/main amd64 Packages",
+                None,
+            ),
+        ] {
+            box_.stub("apt-cache", &format!("printf '%s\\n' 'tmux:\n  Installed: 3.4-2\n  Candidate: 3.4-2\n  Version table:\n *** 3.4-2 100\n{sources}'"));
+            let mut facts = read_of(&box_);
+            assert_eq!(facts.installed.as_deref(), Some("3.4-2"));
+            assert_eq!(facts.candidate.as_deref(), expected);
+            assert_eq!(facts.newer, expected.map(|_| false));
+            facts.tmux = vec![TmuxCopy {
+                path: "/usr/bin/tmux".into(),
+                owned: true,
+            }];
+            record_package(&mut inventory, &Ok(facts), 8);
+            let row = &dependencies(&inventory)[0];
+            assert_eq!(
+                row.status,
+                if expected.is_some() {
+                    DependencyStatus::UpToDate
+                } else {
+                    DependencyStatus::CheckFailed
+                }
+            );
+            assert_eq!(row.available_version.as_deref(), Some("3.4-2"));
+            assert_eq!(row.version.as_deref(), Some("3.4"));
+            assert_eq!(row.action, None);
+        }
+    }
+
+    #[cfg(unix)]
+    fn rpm_record(box_: &Sandbox, epoch: u32) {
+        box_.stub(
+            "rpm",
+            &format!(
+                r#"[ "$1" = -qf ] && [ "$2" = --qf ] &&
+[ "$3" = '%{{NAME}} %{{VERSION}}-%{{RELEASE}} %{{ARCH}} %{{EPOCHNUM}}' ] || exit 1
+echo 'tmux 3.4-1 x86_64 {epoch}'"#
+            ),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dnf_and_yum_pin_and_verify_an_epoch_only_update() {
+        use super::super::commands::{Tools, update_steps};
+        for manager in [PackageManager::Dnf, PackageManager::Yum] {
+            let box_ = Sandbox::fixed(manager.program());
+            let program = format!("/usr/bin/{}", manager.program());
+            for (epoch, available, upgrades, newer) in [
+                (0, "1:3.4-1", "1:3.4-1", Some(true)),
+                (1, "1:3.4-1", "", Some(false)),
+                (0, "3.4-1", "3.4-1", None),
+                (0, "1:3.4-1", "2:3.4-1", None),
+            ] {
+                rpm_record(&box_, epoch);
+                box_.stub(manager.program(), &format!(r#"
+[ "$1 $2 $3 $4" = '-q --cacheonly --noplugins repoquery' ] || exit 3
+[ "$6 $7 $8 $9" = '--latest-limit=1 --arch x86_64 --qf' ] || exit 4
+query=$5; shift 9
+[ "$1" = '%{{epoch}}:%{{version}}-%{{release}}' ] && [ "$2" = tmux ] || exit 5
+case "$query" in --available) echo '{available}';; --upgrades) echo '{upgrades}';; *) exit 6;; esac"#));
+                let facts = read_of(&box_);
+                assert_eq!(facts.installed, Some(format!("{epoch}:3.4-1")));
+                assert_eq!(facts.newer, newer, "{manager:?} {available} {upgrades}");
+                assert_eq!(facts.candidate.as_deref(), newer.map(|_| available));
+                if let Some(candidate) = facts.candidate {
+                    let steps =
+                        update_steps(manager, &program, &Tools::usual(manager, false), &candidate);
+                    assert_eq!(steps.last().unwrap().words.last().unwrap(), "tmux-1:3.4-1");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zypper_normalizes_omitted_epochs_and_pins_the_verified_edition() {
+        use super::super::commands::{Tools, update_steps};
+        let box_ = Sandbox::fixed("zypper-epochs");
+        for (epoch, installed_column, available, update, expected) in [
+            (0, "3.4-1", "3.5-2", true, Some(("0:3.5-2", true))),
+            (0, "0:3.4-1", "0:3.5-2", true, Some(("0:3.5-2", true))),
+            (0, "3.4-1", "3.4-1", false, Some(("0:3.4-1", false))),
+            (0, "3.4-1", "0:3.4-1", false, Some(("0:3.4-1", false))),
+            (0, "3.4-1", "1:3.4-1", true, Some(("1:3.4-1", true))),
+            (1, "1:3.4-1", "2:3.4-1", true, Some(("2:3.4-1", true))),
+            (1, "1:3.4-1", "1:3.4-1", false, Some(("1:3.4-1", false))),
+            (1, "3.4-1", "2:3.4-1", true, None),
+            (1, "1:3.4-1", "3.5-2", true, None),
+            (1, "1:3.4-1", "3.4-1", false, None),
+            (0, "3.4-1", "1:3.4-1", false, None),
+            (0, "3.4-1", "bad:3.5-2", true, None),
+            (0, "3.4-1", "3.5", true, None),
+            (0, "3.4-1", "3.5--2", true, None),
+            (0, "3.4-1", ":3.4-1", false, None),
+        ] {
+            rpm_record(&box_, epoch);
+            let listing = if update {
+                format!("v | repo-oss | tmux | {installed_column} | {available} | x86_64")
+            } else {
+                String::new()
+            };
+            box_.stub("zypper", &format!(r#"case "$*" in
+'--non-interactive --no-refresh --terse list-updates --type package') printf '%s\n' 'S | Repository | Name | Current Version | Available Version | Arch' '{listing}';;
+'--non-interactive --no-refresh --terse search --details --match-exact --type package tmux') printf '%s\n' 'S | Name | Type | Version | Arch | Repository' 'i+ | tmux | package | {available} | x86_64 | repo-oss';;
+*) exit 1;; esac"#));
+            let facts = read_of(&box_);
+            assert_eq!(facts.installed, Some(format!("{epoch}:3.4-1")));
+            let context = format!("{epoch} {installed_column} {available} {update}");
+            assert_eq!(facts.newer, expected.map(|(_, newer)| newer), "{context}");
+            assert_eq!(
+                facts.candidate.as_deref(),
+                expected.map(|(evr, _)| evr),
+                "{context}"
+            );
+            if let Some(candidate) = facts.candidate {
+                let manager = PackageManager::Zypper;
+                let steps = update_steps(
+                    manager,
+                    "/usr/bin/zypper",
+                    &Tools::usual(manager, false),
+                    &candidate,
+                );
+                assert_eq!(
+                    steps.last().unwrap().words.last().unwrap(),
+                    &format!("tmux={candidate}")
+                );
+            }
+        }
     }
 
     #[cfg(unix)]

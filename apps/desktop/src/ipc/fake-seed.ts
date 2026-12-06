@@ -7,7 +7,27 @@
 // empty start every spec had before.
 
 import type { HostInput, GroupInput } from "./hosts.ts";
+import type { SessionInventoryView } from "./bindings.ts";
 import type { FakeProjects } from "./fake-projects.ts";
+
+export interface FakeWindow {
+  index: number;
+  name: string;
+  panes: number;
+  /** The pane the window shows, when another client replaced the first one. */
+  pane?: number;
+  startDir?: string | null;
+  currentDir?: string | null;
+}
+
+export interface FakeSession {
+  id: string;
+  name: string;
+  witness: number;
+  attached?: number;
+  windows: FakeWindow[];
+  placement?: SessionInventoryView["sessions"][number]["placement"];
+}
 
 export interface SeedProject {
   /** A seeded host's id, or `null` for This computer. */
@@ -17,6 +37,8 @@ export interface SeedProject {
 }
 
 export interface Seed {
+  /** External tmux servers present before the workspace opens. */
+  runtimes?: Record<string, { instance: string; sessions: FakeSession[] }>;
   groups: readonly (GroupInput & { id: string })[];
   hosts: readonly (HostInput & { id: string })[];
   projects: readonly SeedProject[];

@@ -206,7 +206,10 @@ pub fn error_class(error: &ConnectError) -> ConnectionErrorClass {
         | ConnectError::Protocol(_)
         | ConnectError::Cancelled
         | ConnectError::Secret(_) => ConnectionErrorClass::Authentication,
-        ConnectError::HostDisabled => ConnectionErrorClass::MissingPermission,
+        // The host answered; the saved folder is not one the login can use.
+        ConnectError::HostDisabled | ConnectError::FolderUnavailable(_) => {
+            ConnectionErrorClass::MissingPermission
+        }
         ConnectError::Io(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
             ConnectionErrorClass::MissingPermission
         }

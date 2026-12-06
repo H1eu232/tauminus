@@ -2121,6 +2121,101 @@ describe("a cached runtime pane on a host link", () => {
   });
 });
 
+describe("a Herdr session whose link comes back", () => {
+  const HERDR: SessionSpec = {
+    kind: "runtime",
+    hostId: "db",
+    label: "Database",
+    key: { instance: "herdr:core", runtimeId: "t1" },
+    witness: 1_700_000_000_123,
+  };
+
+  it("waits for the person's Rescan, since a Herdr command can start a stopped core", async () => {
+    let publish: ((value: LinkView) => void) | undefined;
+    const hostLinks: HostLinkClient = {
+      subscribe(_id, status) {
+        publish = status;
+        return () => {};
+      },
+      reconnect: async () => {},
+      cancel: async () => {},
+      async disable() {},
+    };
+    const startHerdr = vi.fn<(ask: unknown) => Promise<void>>(async () => {});
+    const { sessions, controller } = setup({ spec: HERDR, hostLinks, startHerdr });
+    await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      sessions.events.onExit(null, true);
+      await vi.advanceTimersByTimeAsync(120_000);
+    } finally {
+      vi.useRealTimers();
+    }
+    publish?.(
+      linkStatus(
+        {
+          kind: "reconnecting",
+          attempt: 1,
+          retryAtMs: Date.now() + 1000,
+          reason: "The SSH link stopped answering",
+          class: "timeout",
+        },
+        { kind: "unchecked" },
+        { kind: "neverRead" },
+      ),
+    );
+    await vi.waitFor(() => expect(controller.status.kind).toBe("cached"));
+    publish?.(linkStatus({ kind: "connected" }, { kind: "unchecked" }, { kind: "live", atMs: 1 }));
+    await vi.waitFor(() =>
+      expect(controller.status).toMatchObject({
+        kind: "failed",
+        waiting: true,
+        afterLoss: true,
+        message: "Waiting for you. Rescan or start the Herdr core on Database.",
+      }),
+    );
+    // Nothing was opened again.
+    expect(sessions.opened).toHaveLength(1);
+    await controller.startHerdr?.();
+    expect(startHerdr).toHaveBeenCalledOnce();
+    expect(sessions.opened).toHaveLength(1);
+    controller.rescanHerdr();
+    await vi.waitFor(() => expect(sessions.opened).toHaveLength(2));
+    expect(sessions.opened[1]?.spec).toMatchObject({ key: { runtimeId: "t1" }, waiting: false });
+    // A Herdr client marks no first screen: the Rescan opens its keys.
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(controller.terminal.options.disableStdin).toBe(false);
+    controller.dispose();
+  });
+
+  it("takes its session and space from the record its attach verified", async () => {
+    const specChanged = vi.fn<() => void>();
+    const { sessions, controller } = setup({ spec: HERDR, specChanged });
+    await mount(controller);
+    expect(controller.spec).not.toHaveProperty("session");
+    const attached = (herdr: { session: string; space?: string }) =>
+      sessions.opened[0]?.events.runtime?.attached({
+        key: { instance: "herdr:core", runtimeId: "t1" },
+        witness: HERDR.witness,
+        path: "pty",
+        herdr,
+      });
+    attached({ session: "train", space: "s1" });
+    expect(controller.spec).toMatchObject({ session: "train", space: "s1" });
+    expect(specChanged).toHaveBeenCalledOnce();
+    // The same names change nothing; a terminal out of its space loses it.
+    attached({ session: "train", space: "s1" });
+    expect(specChanged).toHaveBeenCalledOnce();
+    attached({ session: "train" });
+    expect(controller.spec).toMatchObject({ session: "train" });
+    expect(controller.spec).not.toHaveProperty("space");
+    controller.dispose();
+  });
+});
+
 describe("TerminalController showing a tmux pane", () => {
   it("drops what xterm.js answers, but not a key that looks like an answer", async () => {
     const { sessions, controller } = setup({

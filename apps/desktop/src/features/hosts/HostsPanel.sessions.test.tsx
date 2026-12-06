@@ -196,6 +196,9 @@ const entry = (name: string) => page.getByRole("menuitem", { name });
 const item = (name: string | RegExp) => page.getByRole("treeitem", { name });
 const attach = (name: string) => page.getByRole("button", { name: `Attach tmux session ${name}` });
 const tabs = (app: AppShell) => app.workspace.getSnapshot().tabs;
+const herdrCommands = () => fakeRuntimeControls.commands().filter((c) => c.startsWith("herdr"));
+const herdrAttach = (name: string) =>
+  page.getByRole("button", { name: `Attach herdr session ${name}` });
 const labels = () =>
   page
     .getByRole("treeitem")
@@ -747,21 +750,114 @@ describe("a Herdr space", () => {
       .toMatchObject({ path: "/srv/train", name: "train", origin: { kind: "herdr", space: "s1" } });
   });
 
-  it("has a session row that does not attach yet and copies its attach command", async () => {
-    const { app } = await withSpace();
+  it("asks before a terminal attaches, since the Herdr command starts a stopped core", async () => {
+    const { app, host } = await withSpace();
+    fakeRuntimeControls.herdr(host.id, [
+      { id: "t1", name: "t1", space: "s1", witness: 1_700_000_000 },
+      { id: "t2", name: "t2", space: "s1", witness: 1_700_000_000 },
+    ]);
+    await page.getByRole("button", { name: "Show tabs in train" }).click();
+    const before = tabs(app).length;
+    await herdrAttach("t1").click();
+    const dialog = page.getByRole("dialog", { name: "Attach Herdr terminal t1?" });
+    await expect
+      .element(dialog.getByText(/The Herdr command starts the Herdr core when it is stopped/u))
+      .toBeVisible();
+    // Nothing ran on the host and nothing opened while it asks.
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect.element(dialog).not.toBeInTheDocument();
+    expect(tabs(app)).toHaveLength(before);
+    expect(herdrCommands()).toEqual([]);
+
+    await herdrAttach("t1").click();
+    await dialog.getByRole("button", { name: "Attach" }).click();
+    await expect.poll(() => tabs(app).length).toBe(before + 1);
+    await expect.poll(herdrCommands).toEqual(["herdr attach t1"]);
+    // In Home, as a session no project takes (a space that is not kept holds
+    // no tabs), marked with the terminal and space it came from.
+    const tab = app.workspace.activeTab;
+    expect(tab).toMatchObject({ host: null, project: "home" });
+    const pane = tab?.root.kind === "pane" ? tab.root.id : undefined;
+    const spec = pane === undefined ? undefined : app.workspace.terminal(pane)?.spec;
+    expect(spec).toMatchObject({
+      kind: "runtime",
+      key: { instance: "herdr:core", runtimeId: "t1" },
+      session: "t1",
+      space: "s1",
+    });
+  });
+
+  it("offers Attach from the row menu, and copies its attach command for either client", async () => {
+    const { host } = await withSpace();
+    fakeRuntimeControls.herdr(host.id, [{ id: "t1", name: "t1", witness: 1_700_000_000 }]);
     await page.getByRole("button", { name: "Show tabs in train" }).click();
     const row = item("herdr session t1, space s1, proposed for train");
-    await expect
-      .element(page.getByRole("button", { name: "Attach herdr session t1" }))
-      .toHaveAttribute("aria-disabled", "true");
     await row.click({ button: "right" });
-    await expect.element(entry("Attach")).toHaveAttribute("aria-disabled", "true");
     // Which name the host has the Herdr client under is not known: both are offered.
     await expect.element(entry("Copy herdr-core attach command")).toBeEnabled();
     await expect.element(entry("Copy hc attach command")).toBeEnabled();
+    await entry("Attach…").click();
+    await expect
+      .element(page.getByRole("dialog", { name: "Attach Herdr terminal t1?" }))
+      .toBeVisible();
+    expect(herdrCommands()).toEqual([]);
+  });
+
+  it("keeps the row of a terminal whose tab waits, and its Attach rescans that tab", async () => {
+    const { app, host } = await withSpace();
+    fakeRuntimeControls.herdr(host.id, [{ id: "t1", name: "t1", witness: 1_700_000_000 }]);
+    // A restored tab of t1 waits for the person: nothing is attached.
+    app.workspace.newTab(
+      { host: null, project: "home", kind: "terminal" },
+      {
+        kind: "runtime",
+        hostId: host.id,
+        label: host.label,
+        key: { instance: "herdr:core", runtimeId: "t1" },
+        witness: 1_700_000_000,
+        waiting: true,
+      },
+    );
+    const pane = app.workspace.activeTab!.focused;
+    await expect
+      .poll(() => app.workspace.terminal(pane)?.getStatus())
+      .toMatchObject({ kind: "failed", waiting: true });
     const before = tabs(app).length;
+    await page.getByRole("button", { name: "Show tabs in train" }).click();
+    const button = herdrAttach("t1");
+    await expect.element(button).toBeInTheDocument();
+    await button.click();
+    await page
+      .getByRole("dialog", { name: "Attach Herdr terminal t1?" })
+      .getByRole("button", { name: "Attach" })
+      .click();
+    // The waiting tab attaches: no second tab, and the row leaves with it.
+    await expect.poll(() => app.workspace.terminal(pane)?.getStatus().kind).toBe("running");
+    expect(tabs(app)).toHaveLength(before);
+    expect(herdrCommands()).toEqual(["herdr attach t1"]);
+    await expect.element(button).not.toBeInTheDocument();
+  });
+
+  it("attaches by hand only a terminal whose metadata could not be read", async () => {
+    const made = await setup();
+    made.inventory.spaces = [{ id: SPACE_ID, space: "s1", folder: "/srv/train", name: "train" }];
+    made.inventory.sessions = [
+      { ...terminal("t1", "s1", inSpace), witness: 0, metadataUnavailable: true },
+    ];
+    await show(made.app, made.host);
+    await page.getByRole("button", { name: "Show tabs in train" }).click();
+    const button = herdrAttach("t1");
+    await expect.element(button).toHaveAttribute("aria-disabled", "true");
+    const row = item("herdr session t1, metadata unavailable, proposed for train");
+    const before = tabs(made.app).length;
     focus(row);
     await userEvent.keyboard("{Enter}");
-    expect(tabs(app)).toHaveLength(before);
+    await expect
+      .element(page.getByRole("dialog", { name: "Attach Herdr terminal t1?" }))
+      .not.toBeInTheDocument();
+    expect(tabs(made.app)).toHaveLength(before);
+    await row.click({ button: "right" });
+    await expect.element(entry("Attach…")).toHaveAttribute("aria-disabled", "true");
+    await expect.element(entry("Copy hc attach command")).toBeEnabled();
   });
 });

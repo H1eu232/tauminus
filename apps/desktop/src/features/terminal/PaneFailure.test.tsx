@@ -185,6 +185,45 @@ describe("a tmux that did not start or attach the session", () => {
   });
 });
 
+describe("what a failed Herdr attach says", () => {
+  it.each(["session_gone", "session_changed", "check_failed"] as const)(
+    "says the check may have started the core, for %s",
+    async (code) => {
+      const view = await render(
+        <PaneFailure
+          target="web"
+          code={code}
+          message="the host said no"
+          onRetry={() => undefined}
+          onNewSession={() => undefined}
+          herdr
+        />,
+      );
+      await expect
+        .element(view.getByText(/The Herdr command starts a stopped Herdr core/u))
+        .toBeVisible();
+      expect(view.getByText(/Nothing was attached or created/u).query()).toBeNull();
+    },
+  );
+
+  it("names the session New session starts as a tmux one", async () => {
+    const onNewSession = vi.fn<() => void>();
+    const view = await render(
+      <PaneFailure
+        target="web"
+        code="session_changed"
+        message="gone"
+        onRetry={() => undefined}
+        onNewSession={onNewSession}
+        herdr
+      />,
+    );
+    await view.getByRole("button", { name: "New tmux session" }).click();
+    expect(onNewSession).toHaveBeenCalledOnce();
+    expect(view.getByRole("button", { name: "New session" }).query()).toBeNull();
+  });
+});
+
 describe("what a failed session attach offers", () => {
   it.each(["session_gone", "session_changed"] as const)(
     "offers New session, and no retry, for %s",

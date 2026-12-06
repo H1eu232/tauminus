@@ -38,26 +38,36 @@ export function fakeRecents(options: { storage?: Storage; projects?: string[] } 
       throw new SessionCommandError({ code: "store_failed", message: "state.db is unavailable" });
     }
   };
+  const checkProject = (project: string) => {
+    check();
+    if (!ID.test(project)) {
+      throw new SessionCommandError({
+        code: "invalid_argument",
+        message: `id ${JSON.stringify(project)} must be 1 to 64 letters, digits, '-' or '_'`,
+      });
+    }
+  };
+  const save = (projects: string[]) => {
+    list = projects;
+    try {
+      storage?.setItem(KEY, JSON.stringify(list));
+    } catch {
+      // The in-memory copy still serves this window.
+    }
+  };
   return {
     projects: async () => {
       check();
       return list.filter((id) => id !== "home").slice(0, MAX);
     },
     noteProject: async (project) => {
-      check();
-      if (!ID.test(project)) {
-        throw new SessionCommandError({
-          code: "invalid_argument",
-          message: `id ${JSON.stringify(project)} must be 1 to 64 letters, digits, '-' or '_'`,
-        });
-      }
+      checkProject(project);
       if (project === "home") return;
-      list = [project, ...list.filter((id) => id !== project)].slice(0, MAX);
-      try {
-        storage?.setItem(KEY, JSON.stringify(list));
-      } catch {
-        // Not persisting is acceptable in a test fake.
-      }
+      save([project, ...list.filter((id) => id !== project)].slice(0, MAX));
+    },
+    forgetProject: async (project) => {
+      checkProject(project);
+      save(list.filter((id) => id !== project));
     },
     fail(next) {
       failing = next;

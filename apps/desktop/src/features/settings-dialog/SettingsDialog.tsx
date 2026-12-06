@@ -21,7 +21,9 @@ import {
   readAppearance,
 } from "./appearance.ts";
 import { changedCount } from "@/features/keymap/editing.ts";
+import type { HostDependenciesClient } from "@/ipc/index.ts";
 import type { QuitImpact } from "@/features/lifecycle/quit-impact.ts";
+import { HostDependenciesSection } from "@/features/updates/HostDependenciesSection.tsx";
 import { AppUpdateSection } from "@/features/updates/AppUpdateSection.tsx";
 import type { UpdatesStore } from "@/features/updates/updates-store.ts";
 import { ConnectionActions } from "./ConnectionActions.tsx";
@@ -39,6 +41,8 @@ export interface HostChoice {
   name: string;
   /** Whether a shell check applies: SSH hosts only. */
   ssh?: boolean;
+  online?: boolean;
+  endpoint?: string;
 }
 
 export interface SettingsDialogProps {
@@ -61,7 +65,8 @@ export interface SettingsDialogProps {
   shortcuts?: ShortcutsSetup | undefined;
   /** Reads and changes the per-host inventory; without it the Terminal group has no shell choice. */
   preflight?: PreflightClient | undefined;
-  /** Installs a runtime on the host shown in the Terminal group. */
+  /** Inventory and explicit checks for the selected host. */
+  dependencies?: HostDependenciesClient | undefined;
   installs?: InstallClient | undefined;
   /** Open in Host tools, for the host in Host scope; without it the button says why it waits. */
   onOpenHostTools?: ((host: string) => void) | undefined;
@@ -152,6 +157,7 @@ export function SettingsDialog({
   shortcuts,
   preflight,
   installs,
+  dependencies,
   onOpenHostTools,
   notify,
   trayAvailable = true,
@@ -731,9 +737,18 @@ export function SettingsDialog({
             notify={notify}
           />
         ) : null}
+        {group === "updates" && dependencies ? (
+          <HostDependenciesSection
+            key={hostId ?? ""}
+            client={dependencies}
+            installs={installs}
+            hosts={hosts}
+            scope={hostId}
+          />
+        ) : null}
         {all.length === 0 &&
         !(group === "terminal" && preflight) &&
-        !(group === "updates" && updates) ? (
+        !(group === "updates" && (updates || dependencies)) ? (
           <p className="tm-set-note">
             {meta?.fills
               ? `${groupLabel(group)} settings arrive with milestone ${meta.fills}.`

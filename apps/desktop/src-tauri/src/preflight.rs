@@ -602,6 +602,8 @@ mod tests {
         default: Option<&str>,
     ) -> HostInventory {
         HostInventory {
+            tmux_package: None,
+            agent_sources: std::collections::BTreeMap::new(),
             probes: vec![ProbeResult {
                 group: "shells".into(),
                 status,

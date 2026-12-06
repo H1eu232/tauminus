@@ -163,6 +163,37 @@ impl fmt::Display for RuntimeId {
     }
 }
 
+/// The symbols of a Herdr terminal address after its first digit: digits,
+/// then consonants but `l` (herdr-core v0.1.22 `terminals.rs`, `SYMBOLS`).
+const HERDR_SYMBOLS: &[u8; 30] = b"0123456789bcdfghjkmnpqrstvwxyz";
+
+/// The number of the Herdr terminal at `address`, as herdr-core v0.1.22
+/// counts them (`terminals.rs`, `address` and `parse_id`): `t`, a digit 1-9,
+/// then symbols of [`HERDR_SYMBOLS`], so `t1`..`t19`, then `t1b`. None for
+/// any other text, or a number past `u32`. O(n).
+#[must_use]
+pub fn herdr_terminal_number(address: &str) -> Option<u32> {
+    let rest = address.strip_prefix('t')?.as_bytes();
+    let (&first, tail) = rest.split_first()?;
+    if !(b'1'..=b'9').contains(&first) {
+        return None;
+    }
+    // Shorter addresses come first: 9 of one digit, 9·30 of two, and so on.
+    let mut offset: u64 = 0;
+    let mut size: u64 = 9;
+    let mut value = u64::from(first - b'1');
+    for &byte in tail {
+        let digit = HERDR_SYMBOLS.iter().position(|&s| s == byte)?;
+        offset = offset.checked_add(size)?;
+        size = size.checked_mul(30)?;
+        value = value
+            .checked_mul(30)?
+            .checked_add(u64::try_from(digit).ok()?)?;
+    }
+    let number = offset.checked_add(value)?.checked_add(1)?;
+    u32::try_from(number).ok()
+}
+
 /// The identity of a persistent session: host, runtime instance and the id
 /// the runtime gave it (1-R13). Equality is equality of the three. The
 /// session's name, its windows and its [`AgentRef`] are not in it.

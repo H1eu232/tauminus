@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { MAX_PATH_BYTES } from "@/ipc/projects.ts";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
@@ -165,7 +166,16 @@ export type TerminalStatus =
       errorClass?: ErrorClassView;
       /** The screen holds the lost session's work. */
       afterLoss?: boolean;
+      /**
+       * A Herdr session waiting for the person: nothing was attached and no
+       * Herdr command ran. Rescan or Start core is theirs to choose.
+       */
+      waiting?: true;
+      projectFolder?: true;
     };
+
+/** An inaccessible project folder prevents starting a restored pane in another directory. */
+export class RestoreFolderError extends Error {}
 
 const CANCEL: AnswerSpec = { kind: "cancel" };
 /** A shell of This computer in Home. */
@@ -187,7 +197,28 @@ function creationToken(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** A link whose SSH connection is up, with or without the host state. */
+/** A session of a Herdr core, which attaches only after the person's Rescan. */
+function isHerdr(spec: SessionSpec): boolean {
+  return spec.kind === "runtime" && spec.key.instance.startsWith("herdr:");
+}
+
+/** The session name and space of a Herdr terminal, as a scan read them. */
+export interface HerdrOrigin {
+  readonly session: string;
+  readonly space?: string;
+}
+
+/** `spec` marked with `origin`: its session and its space, or none. */
+function withOrigin<T extends { session?: string; space?: string }>(
+  spec: T,
+  origin: HerdrOrigin,
+): T {
+  const next = { ...spec, session: origin.session };
+  delete next.space;
+  return origin.space === undefined ? next : { ...next, space: origin.space };
+}
+
+/** A link on which a session can attach: SSH is up, with or without the host state. */
 function linkIsUp(link: LinkView | undefined): boolean {
   return connectionOf(link)?.kind === "connected";
 }
@@ -211,14 +242,21 @@ export class TerminalController {
   readonly #hostLinks: HostLinkClient | undefined;
   readonly #savedLinkHost: string | undefined;
   readonly openFresh: (() => void) | undefined;
+  readonly restoredLocal: boolean;
+  readonly chooseFolder: (() => void) | undefined;
+  readonly changeSavedFolder: ((path: string) => string | undefined) | undefined;
+  readonly #checkRestoreFolder: (() => Promise<void>) | undefined;
   /** Starts a new session after the key this pane held stopped answering. */
   readonly newSession: (() => void) | undefined;
   /** Reads the host's sessions again: what an unconfirmed request did. */
   readonly rescan: (() => void) | undefined;
+  /** Start core on the host of a waiting Herdr session (ADR 0044). */
+  readonly startHerdr: (() => Promise<void>) | undefined;
   readonly #reattach: (() => void) | undefined;
   readonly #retryByKey: (() => boolean) | undefined;
   readonly #mayReattach: (() => boolean) | undefined;
   readonly #specChanged: (() => void) | undefined;
+  readonly #specListeners = new Set<Listener>();
   /** Settles once this terminal's session is closed; at once when it had none. */
   closed: Promise<void> = Promise.resolve();
   #openGate: Promise<unknown> | undefined;
@@ -405,6 +443,10 @@ export class TerminalController {
       renderer?: RendererPreference;
       hostLinks?: HostLinkClient;
       openFresh?: () => void;
+      restoredLocal?: boolean;
+      chooseFolder?: () => void;
+      changeSavedFolder?: (path: string) => string | undefined;
+      checkRestoreFolder?: () => Promise<void>;
       spec?: SessionSpec;
       /** Opens a link the user Ctrl+clicked (Cmd+clicked on macOS). */
       openLink?: (url: string) => void;
@@ -424,6 +466,10 @@ export class TerminalController {
       /** Starts a new session in this pane's place, offered once its session is gone. */
       newSession?: () => void;
       rescan?: () => void;
+      /** Runs Start core on the host of this pane's Herdr session, asking SSH questions through `ask`. */
+      startHerdr?: (
+        ask: (prompt: PromptKind, withdrawn?: AbortSignal) => Promise<AnswerSpec>,
+      ) => Promise<void>;
       /**
        * For a pane of a session that is attached by its key: the app
        * reattaches the tab when the link returns. Used by panes that
@@ -473,9 +519,17 @@ export class TerminalController {
         : undefined;
     this.#hostLinks = options.hostLinks;
     this.openFresh = options.openFresh;
+    this.restoredLocal = options.restoredLocal === true;
+    this.chooseFolder = options.chooseFolder;
+    this.changeSavedFolder = options.changeSavedFolder;
+    this.#checkRestoreFolder = options.checkRestoreFolder;
     this.#runtime = options.runtime;
     this.newSession = options.newSession;
     this.rescan = options.rescan;
+    const startHerdr = options.startHerdr;
+    this.startHerdr = startHerdr
+      ? () => startHerdr((prompt, withdrawn) => this.#ask(prompt, withdrawn))
+      : undefined;
     this.#reattach = options.reattach;
     this.#retryByKey = options.retryByKey;
     this.#mayReattach = options.mayReattach;
@@ -779,6 +833,8 @@ export class TerminalController {
     // The screen is the user's work: it stays, as after any lost connection,
     // and so do the Cached bar and the lock until the fresh screen is in.
     this.#afterLoss = true;
+    // A Herdr session runs no Herdr command by itself: it waits.
+    if (isHerdr(spec)) this.#setSpec({ ...spec, waiting: true });
     this.#open();
   }
 
@@ -829,6 +885,23 @@ export class TerminalController {
     }
   }
 
+  /**
+   * The person's Rescan of a waiting Herdr session: the backend reads the
+   * core with the Herdr command, checks this key against it, and attaches.
+   * The pane said beforehand that the command starts a stopped core.
+   * `origin` is what the tree row the person attached from says of it.
+   */
+  rescanHerdr(origin?: HerdrOrigin): void {
+    const spec = this.#spec;
+    if (this.#status.kind !== "failed" || this.#status.waiting !== true) return;
+    if (spec.kind !== "runtime") return;
+    this.#setSpec({ ...(origin ? withOrigin(spec, origin) : spec), waiting: false });
+    // A Herdr client marks no end to its first screen: the person's Rescan,
+    // after the pane said what it does, is what opens its keys.
+    this.#staleScreen = false;
+    this.retry();
+  }
+
   #linkFailed(error: unknown): void {
     this.#linkError = errorMessage(error);
     this.#refreshCached();
@@ -851,6 +924,20 @@ export class TerminalController {
   /** What this terminal opens: the spec it was made with, or the key of the session it made. */
   get spec(): SessionSpec {
     return this.#spec;
+  }
+
+  /** For `useSyncExternalStore`: changes when {@link spec} does, as when an attach names its session. */
+  subscribeSpec = (listener: Listener): (() => void) => {
+    this.#specListeners.add(listener);
+    return () => {
+      this.#specListeners.delete(listener);
+    };
+  };
+
+  /** Replaces what this terminal opens, and tells the views that show it. */
+  #setSpec(spec: SessionSpec): void {
+    this.#spec = spec;
+    for (const listener of this.#specListeners) listener();
   }
 
   /** Waits for the open reply, or yields so the pane can show its SSH prompt. */
@@ -878,15 +965,22 @@ export class TerminalController {
     this.#controlPane = info.path === "control";
     const spec = this.#spec;
     if (spec.kind === "runtime-new") {
-      this.#spec = {
+      this.#setSpec({
         kind: "runtime",
         hostId: spec.hostId,
         label: spec.label,
         key: info.key,
         witness: info.witness,
         ...(spec.project === undefined ? {} : { project: spec.project }),
-      };
+      });
       this.#specChanged?.();
+    } else if (spec.kind === "runtime" && isHerdr(spec) && info.path === "pty" && info.herdr) {
+      // The names come from the record the attach's check verified.
+      const { session, space } = info.herdr;
+      if (spec.session !== session || spec.space !== space) {
+        this.#setSpec(withOrigin(spec, info.herdr));
+        this.#specChanged?.();
+      }
     }
     this.#runtime?.attached(info);
   }
@@ -899,14 +993,14 @@ export class TerminalController {
     if (this.#disposed) return;
     const spec = this.#spec;
     if (spec.kind !== "runtime-new") return;
-    this.#spec = {
+    this.#setSpec({
       kind: "runtime",
       hostId: spec.hostId,
       label: spec.label,
       key: info.key,
       witness: info.witness,
       ...(spec.project === undefined ? {} : { project: spec.project }),
-    };
+    });
     this.#specChanged?.();
   }
 
@@ -1844,6 +1938,36 @@ export class TerminalController {
     if (this.#prompts.length === 0) this.focus();
   }
 
+  #folderTrial:
+    | {
+        spec: Extract<SessionSpec, { kind: "local" | "host" }> & { folder: string };
+        confirmed: () => void;
+      }
+    | undefined;
+
+  get repairFolder(): string {
+    const spec = this.#folderTrial?.spec ?? this.spec;
+    return spec.kind === "host" || spec.kind === "local" ? (spec.folder ?? "") : "";
+  }
+
+  /** A candidate is sent only to the opener. Workspace saves still see the last
+   * persisted specification until that native open succeeds. */
+  retryInFolder(folder: string, confirmed: () => void): string | undefined {
+    if (new TextEncoder().encode(folder).length > MAX_PATH_BYTES) {
+      return `Enter a folder of at most ${MAX_PATH_BYTES} UTF-8 bytes.`;
+    }
+    if (
+      (this.#spec.kind !== "host" && this.#spec.kind !== "local") ||
+      this.#status.kind !== "failed" ||
+      this.#opening ||
+      this.#disposed
+    )
+      return undefined;
+    this.#folderTrial = { spec: { ...this.#spec, folder }, confirmed };
+    this.retry();
+    return undefined;
+  }
+
   /** Opens the session again after it failed to start. */
   retry(): void {
     if (this.#disposed || this.#status.kind !== "failed" || this.#opening) return;
@@ -1858,6 +1982,12 @@ export class TerminalController {
     this.#setStatus({ kind: "starting" });
     this.#open();
     this.focus();
+  }
+
+  /** The project picker confirmed a new path. Let the opener resolve it from the project. */
+  retryInProjectFolder(): void {
+    this.#folderTrial = undefined;
+    this.retry();
   }
 
   /** What to call this terminal before a program sets a title. */
@@ -1996,6 +2126,42 @@ export class TerminalController {
     }
   }
 
+  /** An ordinary shell, serial connection or agent process stays alive after its tab leaves the view.
+   * Runtime clients attach to persistent sessions and may release that attachment. */
+  get keepsProcessOnSwitch(): boolean {
+    return (
+      this.#started &&
+      this.#spec.kind !== "runtime" &&
+      this.#spec.kind !== "runtime-new" &&
+      ["starting", "running", "cached"].includes(this.getStatus().kind)
+    );
+  }
+
+  /** A pending attach can acquire a control client. Wait until its callbacks have registered it. */
+  async waitForRuntimeOpen(): Promise<void> {
+    if (this.#spec.kind !== "runtime" && this.#spec.kind !== "runtime-new") return;
+    await this.waitForOpenOrPrompt();
+    if (this.getPrompt()) throw new Error("Answer the SSH prompt before opening a workspace.");
+  }
+
+  /** Releases this runtime client's permit and attachment claim before the next layout starts.
+   * A failed detach leaves the live handle available for another attempt. */
+  async releaseRuntimeForSwitch(): Promise<void> {
+    if (this.#spec.kind !== "runtime" && this.#spec.kind !== "runtime-new") return;
+    await this.waitForRuntimeOpen();
+    const session = this.#session;
+    if (!session) return;
+    try {
+      await session.close();
+    } catch (error) {
+      if (!isEndedSession(error)) throw error;
+    }
+    if (this.#session === session) {
+      this.#session = undefined;
+      this.#setStatus({ kind: "exited", code: null });
+    }
+  }
+
   /** Removes the terminal from its host. The session keeps running. */
   detach(): void {
     this.#observer?.disconnect();
@@ -2081,9 +2247,21 @@ export class TerminalController {
       this.#setStatus({ kind: "exited", code: null });
       return;
     }
+    // A Herdr session waits for the person: any Herdr command may start a
+    // stopped core, so none runs until they choose (ADR 0044).
+    if (this.#spec.kind === "runtime" && this.#spec.waiting === true) {
+      this.#setStatus({
+        kind: "failed",
+        code: undefined,
+        message: `Waiting for you. Rescan or start the Herdr core on ${this.#spec.label}.`,
+        waiting: true,
+        ...(this.#afterLoss ? { afterLoss: true } : {}),
+      });
+      return;
+    }
     // A create keeps one token for all its tries.
     if (this.#spec.kind === "runtime-new" && this.#spec.token === undefined) {
-      this.#spec = { ...this.#spec, token: creationToken() };
+      this.#setSpec({ ...this.#spec, token: creationToken() });
     }
     const abort = new AbortController();
     this.#openingAbort = abort;
@@ -2116,19 +2294,27 @@ export class TerminalController {
     // close first, so the two never hold the session limit at once.
     const gate = this.#openGate;
     this.#openGate = undefined;
-    const sessions: Pick<SessionClient, "open"> = gate
-      ? {
-          open: async (...args) => {
-            await gate;
-            // Gone while it waited: nothing is opened, so nothing is left
-            // to close for the pane that took this one's place.
-            if (this.#disposed) throw new Error("the pane was replaced before it opened");
-            return this.#sessions.open(...args);
-          },
-        }
-      : this.#sessions;
+    const trial = this.#folderTrial;
+    const checkFolder =
+      trial || (this.#spec.kind === "local" && this.#spec.folder !== undefined)
+        ? undefined
+        : this.#checkRestoreFolder;
+    const sessions: Pick<SessionClient, "open"> =
+      gate || checkFolder
+        ? {
+            open: async (...args) => {
+              await gate;
+              // Gone while it waited: nothing is opened, so nothing is left
+              // to close for the pane that took this one's place.
+              if (!current()) throw new Error("the pane was replaced before it opened");
+              await checkFolder?.();
+              if (!current()) throw new Error("the pane was replaced before it opened");
+              return this.#sessions.open(...args);
+            },
+          }
+        : this.#sessions;
     this.#inflight = sessions
-      .open(this.spec, this.#sentSize, {
+      .open(trial?.spec ?? this.spec, this.#sentSize, {
         runtime: {
           attached: (info) => this.#attached(info),
           created: (info) => this.#created(info),
@@ -2174,6 +2360,12 @@ export class TerminalController {
           this.#settleOpened?.(undefined);
           return undefined;
         }
+        if (trial) {
+          this.#folderTrial = undefined;
+          this.#setSpec(trial.spec);
+          trial.confirmed();
+          this.#specChanged?.();
+        }
         this.#session = opened;
         void this.#drainClipboard(opened.id);
         this.#settleOpened?.(opened);
@@ -2215,6 +2407,9 @@ export class TerminalController {
           message,
           code,
           ...(errorClass ? { errorClass } : {}),
+          ...(error instanceof RestoreFolderError || code === "folder_unavailable"
+            ? { projectFolder: true }
+            : {}),
           ...(this.#afterLoss ? { afterLoss: true } : {}),
         });
         return undefined;

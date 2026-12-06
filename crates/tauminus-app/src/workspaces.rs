@@ -28,7 +28,7 @@
 //! again deletes the key and adds nothing; different text was written after
 //! the import and stays where it is, reported.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -44,7 +44,7 @@ use tokio::sync::Mutex;
 
 use crate::HostBook;
 use crate::state::{
-    MAX_TABS, MAX_WORKSPACES, ProjectSelectionRecord, StateError, StateStore, TabRecord,
+    MAX_NAMED_TABS, MAX_WORKSPACES, ProjectSelectionRecord, StateError, StateStore, TabRecord,
     WorkspaceRecord, WorkspaceSet,
 };
 
@@ -255,7 +255,7 @@ impl Workspaces {
     /// A workspace over a bound or with a field that is not valid; nothing
     /// is kept then.
     pub fn save(&self, doc: WorkspaceDoc) -> Result<(), WorkspacesError> {
-        let mut set = self.set_of(doc.check(MAX_PANES)?);
+        let mut set = self.set_of(doc.check(MAX_PANES)?, CURRENT_WORKSPACE);
         self.add_kept(&mut set);
         crate::state::check_set(&set)?;
         let start = {
@@ -289,17 +289,102 @@ impl Workspaces {
     /// it is; the view must not save over it).
     pub async fn load(&self) -> Result<LoadedWorkspace, WorkspacesError> {
         self.flush().await?;
-        let state = &self.inner.state;
-        let Some(record) = state
+        let record = self
+            .inner
+            .state
             .workspaces()
             .await?
             .into_iter()
-            .find(|w| w.id == CURRENT_WORKSPACE)
-        else {
+            .find(|w| w.id == CURRENT_WORKSPACE);
+        let Some(record) = record else {
             self.inner.kept().clear();
             return Ok(LoadedWorkspace::default());
         };
-        let tabs = state.tabs(CURRENT_WORKSPACE.to_owned()).await?;
+        self.read_record(record).await
+    }
+
+    /// Lists named snapshots, including workspaces imported from older versions.
+    ///
+    /// # Errors
+    /// Returns any storage read error.
+    pub async fn list_named(&self) -> Result<Vec<WorkspaceRecord>, WorkspacesError> {
+        Ok(self
+            .inner
+            .state
+            .workspaces()
+            .await?
+            .into_iter()
+            .filter(|r| r.id != CURRENT_WORKSPACE)
+            .collect())
+    }
+
+    /// Saves a new snapshot. Its tab rows cannot collide with those of the live layout.
+    ///
+    /// # Errors
+    /// Rejects invalid or duplicate names, invalid layouts and storage limits.
+    pub async fn save_named(&self, name: &str, doc: WorkspaceDoc) -> Result<(), WorkspacesError> {
+        if name.trim().is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control)
+        {
+            return Err(WorkspaceError::Invalid {
+                what: "workspace name",
+                why: "use 1 to 64 visible characters",
+            }
+            .into());
+        }
+        let mut doc = doc.check(MAX_PANES)?;
+        let _guard = self.inner.writer.lock().await;
+        let id = format!("named-{:032x}", rand::random::<u128>());
+        remap_tabs(&mut doc, &id);
+        let mut set = self.set_of(doc, &id);
+        set.workspace.name = name.to_owned();
+        self.inner.state.create_named_workspace(set).await?;
+        Ok(())
+    }
+
+    /// Reads a named layout without changing the current layout or its recovery rows.
+    ///
+    /// # Errors
+    /// Returns a missing workspace error or a read error.
+    pub async fn load_named(&self, id: &str) -> Result<LoadedWorkspace, WorkspacesError> {
+        crate::state::check_key("workspace id", id)?;
+        let _guard = self.inner.writer.lock().await;
+        let record = self
+            .list_named()
+            .await?
+            .into_iter()
+            .find(|r| r.id == id)
+            .ok_or(StateError::Missing("named workspace"))?;
+        let mut loaded = self.read_record(record).await?;
+        // The live layout can be saved immediately, while this snapshot still owns its rows.
+        let ids = remap_tabs(
+            &mut loaded.doc,
+            &format!("open-{:032x}", rand::random::<u128>()),
+        );
+        for old in &mut loaded.unreadable_tabs {
+            *old = ids[old].clone();
+        }
+        Ok(loaded)
+    }
+
+    /// Removes only the selected snapshot.
+    ///
+    /// # Errors
+    /// Refuses the current layout, missing IDs and storage errors.
+    pub async fn delete_named(&self, id: &str) -> Result<(), WorkspacesError> {
+        crate::state::check_key("workspace id", id)?;
+        let _guard = self.inner.writer.lock().await;
+        if id == CURRENT_WORKSPACE || !self.inner.state.delete_workspace(id.to_owned()).await? {
+            return Err(StateError::Missing("named workspace").into());
+        }
+        Ok(())
+    }
+
+    async fn read_record(
+        &self,
+        record: WorkspaceRecord,
+    ) -> Result<LoadedWorkspace, WorkspacesError> {
+        let state = &self.inner.state;
+        let tabs = state.tabs(record.id.clone()).await?;
         let mut unreadable_tabs = Vec::new();
         let mut failed_tabs = Vec::new();
         let mut kept = Vec::new();
@@ -365,7 +450,7 @@ impl Workspaces {
         // A selection goes with its tab when the tab did not load. O(s + f).
         let failed: HashSet<&str> = failed_tabs.iter().map(|f| f.id.as_str()).collect();
         let selections = state
-            .project_selections(CURRENT_WORKSPACE.to_owned())
+            .project_selections(record.id.clone())
             .await?
             .into_iter()
             .filter(|s| !failed.contains(s.tab_id.as_str()))
@@ -381,7 +466,9 @@ impl Workspaces {
         }
         .check(MAX_PANES)?;
         let missing_hosts = self.missing_hosts(&doc).await;
-        *self.inner.kept() = kept;
+        if record.id == CURRENT_WORKSPACE {
+            *self.inner.kept() = kept;
+        }
         Ok(LoadedWorkspace {
             doc,
             missing_hosts,
@@ -424,14 +511,14 @@ impl Workspaces {
     /// The rows of the view's tabs in the current workspace. O(t) for t
     /// tabs. It reads nothing the last load kept, so an import may build
     /// its workspaces with it.
-    fn set_of(&self, doc: WorkspaceDoc) -> WorkspaceSet {
+    fn set_of(&self, doc: WorkspaceDoc, workspace_id: &str) -> WorkspaceSet {
         let mut tabs = Vec::with_capacity(doc.tabs.len());
         let mut pane_trees = Vec::with_capacity(doc.tabs.len());
         for (position, tab) in doc.tabs.into_iter().enumerate() {
             pane_trees.push((tab.id.clone(), self.inner.codec.encode(&tab.tree)));
             tabs.push(TabRecord {
                 id: tab.id,
-                workspace_id: CURRENT_WORKSPACE.to_owned(),
+                workspace_id: workspace_id.to_owned(),
                 position: u32::try_from(position).unwrap_or(u32::MAX),
                 host_id: match tab.host {
                     HostRef::Local => None,
@@ -446,7 +533,7 @@ impl Workspaces {
         }
         WorkspaceSet {
             workspace: WorkspaceRecord {
-                id: CURRENT_WORKSPACE.to_owned(),
+                id: workspace_id.to_owned(),
                 name: "Current".to_owned(),
                 position: 0,
                 active_tab: doc.active_tab,
@@ -534,25 +621,21 @@ impl Workspaces {
             .iter()
             .map(|w| w.position)
             .max()
-            .map_or(0, |p| p + 1);
+            .map_or(0, |p| p.saturating_add(1));
         let id = &digest[..16];
         let mut sets = Vec::new();
         for (index, legacy) in payload.workspaces.into_iter().enumerate() {
             let workspace_id = format!("imported-{id}-{index}");
             match convert(&workspace_id, &legacy) {
                 Ok((doc, endpoints)) => {
-                    let mut set = self.set_of(doc);
-                    for (tab, record) in set.tabs.iter_mut().enumerate() {
-                        record.workspace_id.clone_from(&workspace_id);
-                        record.position = u32::try_from(tab).unwrap_or(u32::MAX);
-                    }
+                    let mut set = self.set_of(doc, &workspace_id);
                     set.workspace = WorkspaceRecord {
                         id: workspace_id,
                         name: legacy.name.clone(),
                         position: next_position,
                         active_tab: None,
                     };
-                    next_position += 1;
+                    next_position = next_position.saturating_add(1);
                     report
                         .converted
                         .extend(endpoints.into_iter().map(|endpoint| LegacyConversion {
@@ -702,17 +785,15 @@ fn repeat_report(marker: &str, digest: &str) -> LegacyReport {
 }
 
 /// Why `sets` do not fit next to the named workspaces the store holds and
-/// the room the current workspace keeps (one workspace, `MAX_PANES` tabs,
-/// since each tab holds a pane), if they do not.
+/// the tab rows reserved for the current workspace.
 fn over_bounds(named: usize, tabs_named: usize, sets: &[WorkspaceSet]) -> Option<String> {
     let tabs_adding: usize = sets.iter().map(|s| s.tabs.len()).sum();
-    let workspaces_left = MAX_WORKSPACES - 1;
-    let tabs_left = MAX_TABS - MAX_PANES;
-    let over = named + sets.len() > workspaces_left || tabs_named + tabs_adding > tabs_left;
+    let tabs_left = MAX_NAMED_TABS;
+    let over = named + sets.len() > MAX_WORKSPACES || tabs_named + tabs_adding > tabs_left;
     over.then(|| {
         format!(
             "the saved workspaces do not fit: {} workspaces with {tabs_adding} tabs would \
-             join {named} with {tabs_named} tabs, over the {workspaces_left} workspaces and \
+             join {named} with {tabs_named} tabs, over the {MAX_WORKSPACES} workspaces and \
              {tabs_left} tabs left beside the open tabs; they stay where they are",
             sets.len(),
         )
@@ -765,6 +846,7 @@ fn tree_of(
     Ok(match tree {
         LegacyTree::Pane(LegacyPane::Local) => PaneTree::Pane(PaneLaunch::Local { folder: None }),
         LegacyTree::Pane(LegacyPane::Host(host)) => PaneTree::Pane(PaneLaunch::Host {
+            folder: None,
             host: host.clone(),
             transport: Transport::Ssh,
         }),
@@ -795,6 +877,38 @@ fn tree_of(
                 .collect::<Result<_, _>>()?,
         },
     })
+}
+
+/// Tab row IDs are global in state.db. Carry every reference into the destination namespace.
+fn remap_tabs(doc: &mut WorkspaceDoc, prefix: &str) -> HashMap<String, String> {
+    fn opener(tree: &mut PaneTree, ids: &HashMap<String, String>) {
+        match tree {
+            PaneTree::Pane(PaneLaunch::Diff { opener, .. }) => {
+                *opener = opener.as_ref().and_then(|id| ids.get(id).cloned());
+            }
+            PaneTree::Split { children, .. } => {
+                for child in children {
+                    opener(child, ids);
+                }
+            }
+            PaneTree::Pane(_) => {}
+        }
+    }
+    let ids: HashMap<_, _> = doc
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.id.clone(), format!("{prefix}-{i}")))
+        .collect();
+    for tab in &mut doc.tabs {
+        tab.id = ids[&tab.id].clone();
+        opener(&mut tab.tree, &ids);
+    }
+    doc.active_tab = doc.active_tab.as_ref().and_then(|t| ids.get(t).cloned());
+    for selection in &mut doc.selections {
+        selection.tab = ids[&selection.tab].clone();
+    }
+    ids
 }
 
 fn digest(raw: &str) -> String {

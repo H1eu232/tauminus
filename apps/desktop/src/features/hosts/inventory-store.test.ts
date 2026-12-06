@@ -621,3 +621,62 @@ describe("sessions that left the host", () => {
     expect(store.state("web").seen.size).toBe(0);
   });
 });
+
+it("shares the connection's session scan and Core layout across restored projects and revisits", async () => {
+  const links = new Links();
+  let scans = 0;
+  let listings = 0;
+  const client = {
+    get: async () => listing(0),
+    scan: async () => listing(++scans),
+    herdrSpaceIds: async () => {
+      listings++;
+      return ["mod-only"];
+    },
+  };
+  const store = new InventoryStore(client, links);
+  store.sync(["h"]);
+  links.emit("h", CONNECTED);
+  await Promise.all([store.checkRestoredSpaces("h"), store.checkRestoredSpaces("h")]);
+  expect(store.inventoryForMissingSpace("h", "mod-only")).toBeUndefined();
+  expect(store.inventoryForMissingSpace("h", "first")?.scannedMs).toBe(1);
+  await store.checkRestoredSpaces("h");
+  expect(store.inventoryForMissingSpace("h", "second")?.scannedMs).toBe(1);
+  expect([scans, listings]).toEqual([1, 1]);
+});
+
+it("drops a late desktop reply after disconnect and invalidates the last confirmed absence on a failed scan", async () => {
+  const links = new Links();
+  let finish!: (spaces: string[]) => void;
+  let failed = false;
+  const client = {
+    get: async () => listing(0),
+    scan: async () => {
+      if (failed) throw new Error("offline");
+      return listing(1);
+    },
+    herdrSpaceIds: async () =>
+      new Promise<string[]>((resolve) => {
+        finish = resolve;
+      }),
+  };
+  const store = new InventoryStore(client, links);
+  store.sync(["h"]);
+  links.emit("h", CONNECTED);
+  const first = store.checkRestoredSpaces("h");
+  await settle();
+  links.emit("h", linkStatus({ kind: "disabled" }));
+  finish([]);
+  await first;
+  expect(store.inventoryForMissingSpace("h", "s1")).toBeUndefined();
+  links.emit("h", CONNECTED);
+  const next = store.checkRestoredSpaces("h");
+  await settle();
+  finish([]);
+  await next;
+  expect(store.inventoryForMissingSpace("h", "s1")?.scannedMs).toBe(1);
+  failed = true;
+  await store.scan("h");
+  await store.checkRestoredSpaces("h");
+  expect(store.inventoryForMissingSpace("h", "s1")).toBeUndefined();
+});

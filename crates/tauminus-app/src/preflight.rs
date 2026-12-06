@@ -207,7 +207,7 @@ impl Preflight {
         checked_ms: i64,
         binding: Option<String>,
         exec: &dyn HostExec,
-        publish: &(dyn Fn(&HostInventory) -> bool + Sync),
+        publish: &(dyn Fn(&mut HostInventory) -> bool + Sync),
     ) -> Result<(HostInventory, bool), StateError> {
         let _guard = self.writer.lock().await;
         // The check begins to sample the host here: nothing it reads came before this number.
@@ -302,7 +302,7 @@ impl Preflight {
         }
         self.still_current(host, inventory.host_binding.as_deref())
             .await?;
-        if !publish(&inventory) {
+        if !publish(&mut inventory) {
             return Ok((inventory, false));
         }
         self.store.put(host, &inventory, checked_ms).await?;

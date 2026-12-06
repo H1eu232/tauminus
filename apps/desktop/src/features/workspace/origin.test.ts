@@ -139,5 +139,17 @@ describe("a Herdr tab's origin", () => {
       label: "Herdr session train, in no space, on gpu",
     });
     expect(lifecycleOf(herdr("s1"))).toBe("persistent");
+    // Restored with its key only: whether it has a space is not known.
+    const keyOnly: SessionSpec = {
+      kind: "runtime",
+      hostId: "h",
+      label: "gpu",
+      key: { instance: "herdr:core", runtimeId: "t3" },
+      witness: 3,
+    };
+    expect(originOf(keyOnly, null)).toEqual({
+      kind: "herdr",
+      label: "Herdr session t3, space not known, on gpu",
+    });
   });
 });

@@ -65,6 +65,7 @@ fn kind(outcome: &Outcome) -> &'static str {
     match outcome {
         Outcome::Succeeded { .. } => "succeeded",
         Outcome::TooOld { .. } => "tooOld",
+        Outcome::ServerTooOld { .. } => "serverTooOld",
         Outcome::CheckFailed => "checkFailed",
         Outcome::Failed { .. } => "failed",
         Outcome::Interrupted(_) => "interrupted",

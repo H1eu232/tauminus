@@ -21,6 +21,7 @@ fn every_kind() -> PaneTree {
                 sizes: vec![1.0, 1.0, 1.0, 1.0],
                 children: vec![
                     PaneTree::Pane(PaneLaunch::Host {
+                        folder: None,
                         host: "web".into(),
                         transport: Transport::Mosh,
                     }),
@@ -46,6 +47,7 @@ fn every_kind_of_pane_round_trips() {
 #[test]
 fn the_text_is_versioned_and_tagged() {
     let text = JsonPaneTrees.encode(&PaneTree::Pane(PaneLaunch::Host {
+        folder: None,
         host: "web".into(),
         transport: Transport::Ssh,
     }));
@@ -58,6 +60,7 @@ fn the_text_is_versioned_and_tagged() {
 #[test]
 fn an_explicit_plain_ssh_pane_round_trips_without_a_tmux_join() {
     let plain = PaneTree::Pane(PaneLaunch::Host {
+        folder: Some("/work/project".into()),
         host: "web".into(),
         transport: Transport::PlainSsh,
     });
@@ -269,6 +272,7 @@ fn a_split_saved_with_the_removed_tmux_transport_keeps_its_siblings_and_ratios()
                     sizes: vec![1.0, 3.0],
                     children: vec![
                         PaneTree::Pane(PaneLaunch::Host {
+                            folder: None,
                             host: "db".into(),
                             transport: Transport::Ssh
                         }),

@@ -15,6 +15,7 @@ import { layerOpen } from "@/design/focus.ts";
 import { ToastProvider, useToast } from "@/design/Toast.tsx";
 import { TooltipLayer } from "@/design/Tooltip.tsx";
 import { HostsPanel } from "@/features/hosts/HostsPanel.tsx";
+import { connectionOf } from "@/features/hosts/host-status.ts";
 import { isProd, messageOf } from "@/features/hosts/hosts-store.ts";
 import { type Action, displayChord } from "@/features/keymap/keymap.ts";
 import { SettingsMount } from "@/features/settings-dialog/controller.tsx";
@@ -24,13 +25,15 @@ import { StartScreen as Start } from "@/features/start/StartScreen.tsx";
 import { Rail } from "@/features/sidebar/Rail.tsx";
 import type { PaneId } from "@/features/workspace/layout.ts";
 import { PaneTree } from "@/features/workspace/PaneTree.tsx";
+import { ProjectDialog } from "@/features/hosts/ProjectDialog.tsx";
 import { SplitBanner, WindowBar } from "@/features/workspace/WindowBar.tsx";
+import { NamedWorkspaceDialog } from "@/features/workspace/NamedWorkspaceDialog.tsx";
 import { TabDialogs } from "@/features/workspace/TabDialogs.tsx";
 import { TabStrip } from "@/features/workspace/TabStrip.tsx";
 import { QuitDialog } from "@/features/lifecycle/QuitDialog.tsx";
 import { computeQuitImpact } from "@/features/lifecycle/quit-impact.ts";
 import { UpdateStatusMark } from "@/features/updates/UpdateStatusMark.tsx";
-import type { HostView } from "@/ipc/index.ts";
+import type { HostView, ProjectView } from "@/ipc/index.ts";
 
 import { Palette } from "./Palette.tsx";
 import { WindowControls } from "./WindowControls.tsx";
@@ -74,12 +77,14 @@ export function Root({
   const focusedSpec = useSyncExternalStore(workspace.subscribe, () => workspace.focusedSpec());
   const {
     sidebar,
+    restorePath,
     inspectorWidth,
     addingHost,
     navSheet,
     maximized,
     pickedProject,
     pickedHost,
+    workspaceAction,
     quitDialogOpen,
     quitTransfers,
     hostLinks,
@@ -160,6 +165,20 @@ export function Root({
   // hold panes of other projects. O(P) per pane that renders.
   const projectOf = (pane: PaneId) =>
     active ? paneProjectPath(workspace.terminal(pane)?.spec, active, projects.projects) : undefined;
+  const retained = useSyncExternalStore(workspace.subscribe, workspace.getRetainedTerminals);
+  const shutdownImpact = computeQuitImpact({
+    tabs,
+    retained,
+    specOf: (paneId) => workspace.terminal(paneId)?.spec,
+    hosts: hostSnapshot.view.hosts,
+    links: hostLinks,
+    inventory: inventorySnapshot ?? new Map(),
+    lastConfirmed: lastConfirmedRuntimes,
+    activeForwards: forwardsSnapshot
+      ? Array.from(forwardsSnapshot.running.values()).filter((f) => f.port !== null).length
+      : 0,
+    transfers: quitTransfers,
+  });
   const watchRestartImpact = useCallback(() => shell.watchQuitImpact(), [shell]);
 
   const sshHosts = useMemo(
@@ -171,8 +190,14 @@ export function Root({
   );
   const settingsHosts = useMemo(
     () =>
-      hostSnapshot.view.hosts.map((h) => ({ id: h.id, name: h.label, ssh: h.protocol === "ssh" })),
-    [hostSnapshot.view.hosts],
+      hostSnapshot.view.hosts.map((h) => ({
+        id: h.id,
+        name: h.label,
+        ssh: h.protocol === "ssh",
+        online: connectionOf(hostLinks.get(h.id))?.kind === "connected",
+        endpoint: JSON.stringify([h.protocol, h.target, h.guarded]),
+      })),
+    [hostSnapshot.view.hosts, hostLinks],
   );
 
   const keymap = useKeymap(shell);
@@ -313,6 +338,7 @@ export function Root({
           )}
           <TabStrip shell={shell} />
           <FirstLaunchHint shell={shell} />
+          {project && <MissingSpaceBanner shell={shell} project={project} />}
           <div data-work-area className="relative min-h-0 min-w-0 flex-1 overflow-hidden p-2">
             {/* Under an open file the sessions keep running, out of reach of focus. */}
             <div className="contents" inert={editing && !suspended}>
@@ -451,22 +477,12 @@ export function Root({
           hosts={settingsHosts}
           preflight={shell.preflight}
           installs={shell.installs}
+          dependencies={shell.dependencies}
           onOpenHostTools={(id) => shell.openHostTools(id)}
           notify={(text) => shell.toast(text)}
           trayAvailable={lifecycleStatus.trayAvailable}
           updates={shell.updates}
-          restartImpact={computeQuitImpact({
-            tabs,
-            specOf: (paneId) => workspace.terminal(paneId)?.spec,
-            hosts: hostSnapshot.view.hosts,
-            links: hostLinks,
-            inventory: inventorySnapshot ?? new Map(),
-            lastConfirmed: lastConfirmedRuntimes,
-            activeForwards: forwardsSnapshot
-              ? Array.from(forwardsSnapshot.running.values()).filter((f) => f.port !== null).length
-              : 0,
-            transfers: quitTransfers,
-          })}
+          restartImpact={shutdownImpact}
           onWatchRestartImpact={watchRestartImpact}
           onChange={(views, host) => shell.settings.take(views, host)}
           shortcuts={{
@@ -477,23 +493,26 @@ export function Root({
       ) : null}
       {quitDialogOpen && (
         <QuitDialog
-          impact={computeQuitImpact({
-            tabs,
-            specOf: (paneId) => workspace.terminal(paneId)?.spec,
-            hosts: hostSnapshot.view.hosts,
-            links: hostLinks,
-            inventory: inventorySnapshot ?? new Map(),
-            lastConfirmed: lastConfirmedRuntimes,
-            activeForwards: forwardsSnapshot
-              ? Array.from(forwardsSnapshot.running.values()).filter((f) => f.port !== null).length
-              : 0,
-            transfers: quitTransfers,
-          })}
+          impact={shutdownImpact}
           onKeepRunning={() => shell.closeQuitDialog()}
           onConfirmQuit={() => shell.confirmQuit()}
         />
       )}
+      {workspaceAction && (
+        <NamedWorkspaceDialog key={workspaceAction} action={workspaceAction} shell={shell} />
+      )}
       <TabDialogs shell={shell} />
+      {restorePath && (
+        <ProjectDialog
+          shell={shell}
+          mode={{
+            kind: "path",
+            project: restorePath.project,
+            onPathConfirmed: () => shell.finishRestorePath(true),
+          }}
+          onClose={() => shell.finishRestorePath()}
+        />
+      )}
       <Palette shell={shell} />
       <LegacyDialogs shell={shell} />
       <TooltipLayer />
@@ -674,4 +693,67 @@ function ShellToasts({ shell }: { shell: AppShell }) {
   const toast = useToast();
   useEffect(() => shell.onToast((message) => toast(message)), [shell, toast]);
   return null;
+}
+
+/** Restore choices stay in the affected project's work area. */
+function MissingSpaceBanner({ shell, project }: { shell: AppShell; project: ProjectView }) {
+  const subscribe = useCallback(
+    (notify: () => void) => {
+      const stops = [
+        shell.subscribe(notify),
+        shell.workspace.subscribe(notify),
+        shell.inventory?.subscribe(notify),
+      ];
+      return () => {
+        for (const stop of stops) stop?.();
+      };
+    },
+    [shell],
+  );
+  const eligible = useSyncExternalStore(subscribe, () => shell.canCheckRestoredSpace(project));
+  const link = useSyncExternalStore(subscribe, () =>
+    project.host ? shell.getState().hostLinks.get(project.host) : undefined,
+  );
+  const inventory = useSyncExternalStore(subscribe, () =>
+    project.host ? shell.inventory?.state(project.host) : undefined,
+  );
+  useEffect(() => {
+    if (eligible && !inventory?.scanning) shell.checkRestoredSpace(project);
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- a new connection or inventory invalidates the previous desktop observation.
+  }, [shell, project, eligible, link, inventory?.view, inventory?.scanning]);
+  const count = useSyncExternalStore(subscribe, () => shell.missingSpaceSessions(project)?.length);
+  if (count === undefined || project.origin.kind !== "herdr") return null;
+  return (
+    <section
+      aria-label={`Restore ${project.name}`}
+      className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-2 text-sm"
+    >
+      <p className="mr-auto">
+        <strong>
+          Herdr space {project.origin.space} for {project.name} no longer exists.
+        </strong>
+      </p>
+      <Button size="sm" onClick={() => shell.freshTerminalForMissingSpace(project)}>
+        Open with fresh terminals
+      </Button>
+      {count > 0 && (
+        <Button size="sm" onClick={() => shell.reopenMissingSpaceTmux(project)}>
+          Reopen tmux tabs ({count})
+        </Button>
+      )}
+      <Button
+        size="sm"
+        disabled={!shell.canForgetRecent}
+        {...(!shell.canForgetRecent
+          ? { reason: "Recent projects are unavailable in this window" }
+          : {})}
+        onClick={() => void shell.forgetMissingSpace(project)}
+      >
+        Remove from recent
+      </Button>
+      <Button size="sm" variant="ghost" onClick={() => shell.dismissMissingSpace(project)}>
+        Dismiss
+      </Button>
+    </section>
+  );
 }

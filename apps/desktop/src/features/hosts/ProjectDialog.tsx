@@ -73,7 +73,7 @@ import { hostKey } from "./tree-state.ts";
 export type ProjectDialogMode =
   | { readonly kind: "add"; readonly host: string | null }
   | { readonly kind: "rename"; readonly project: ProjectView }
-  | { readonly kind: "path"; readonly project: ProjectView };
+  | { readonly kind: "path"; readonly project: ProjectView; readonly onPathConfirmed?: () => void };
 
 /** Why a Telnet host has no folders to pick. */
 export const TELNET_NO_FOLDERS = "Telnet has no file access, so its folders cannot be listed";
@@ -314,7 +314,10 @@ function FolderDialog({
         ? "Checking the folder"
         : current.words.kind !== "ok"
           ? current.words.error
-          : changing && okPath !== undefined && pathKey(okPath) === pathKey(changing.path)
+          : mode.kind === "path" &&
+              !mode.onPathConfirmed &&
+              okPath !== undefined &&
+              pathKey(okPath) === pathKey(mode.project.path)
             ? "Choose another folder"
             : undefined;
 
@@ -378,7 +381,11 @@ function FolderDialog({
     setPending(true);
     try {
       if (changing) {
-        await store.setPath(changing.id, okPath);
+        if (pathKey(okPath) !== pathKey(changing.path)) await store.setPath(changing.id, okPath);
+        if (mode.kind === "path" && mode.onPathConfirmed) {
+          mode.onPathConfirmed();
+          return;
+        }
       } else {
         const trimmed = name.trim();
         const { added } = await store.add({ host, path: okPath, name: trimmed || null });

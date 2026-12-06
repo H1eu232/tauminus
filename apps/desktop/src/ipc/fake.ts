@@ -516,7 +516,17 @@ export const fakeSessions: SessionClient = {
 export function fakeSessionsOver(projects: FakeProjects): SessionClient {
   return {
     async open(spec, size, events) {
-      if (spec.kind === "local") projects.shellFolder(spec.project);
+      if (spec.kind === "local" && spec.folder !== undefined) {
+        const checked = await projects.checkPath({ kind: "host", host: null }, spec.folder);
+        if (checked.kind === "invalid") throw fail("folder_unavailable", checked.message);
+        const problem =
+          checked.kind === "taken"
+            ? (await projects.check(checked.project.id)).problem
+            : checked.kind === "problem"
+              ? checked.problem
+              : null;
+        if (problem) throw fail("folder_unavailable", problem.message);
+      } else if (spec.kind === "local") projects.shellFolder(spec.project);
       return fakeSessions.open(spec, size, events);
     },
     localShells: () => fakeSessions.localShells?.() ?? Promise.resolve([]),

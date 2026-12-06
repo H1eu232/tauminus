@@ -81,6 +81,86 @@ pub(super) fn publication(
     }
 }
 
+pub(super) async fn checked_server(
+    host: &HostRef,
+    lease: &InstallLease,
+) -> Option<crate::host_access::ServerVersion> {
+    let request = crate::host_access::server_version_request();
+    tokio::time::timeout(request.timeout, lease.exec.run(host, request))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|out| crate::host_access::read_server_version(&out))
+}
+
+/// Confirms the exact package as well as the live binary and server after an update.
+fn verified_runtime(
+    inventory: &HostInventory,
+    plan: &InstallPlan,
+    facts: Option<&HostFacts>,
+    server_checked: bool,
+) -> Verified {
+    if let Some(update) = &plan.update {
+        let exact = facts.is_some_and(|facts| {
+            facts::pick_manager(facts).is_ok_and(|(manager, _)| manager == plan.manager)
+                && facts.tmux.len() == 1
+                && matches!(facts.tmux[0].path.as_str(), "/usr/bin/tmux" | "/bin/tmux")
+                && facts.tmux[0].owned
+                && facts.installed.as_ref() == Some(&update.candidate)
+        });
+        if !exact || !server_checked {
+            return Verified::Unknown;
+        }
+    }
+    verdict(inventory)
+}
+
+fn server_publication(
+    failure: Option<(FailCause, Option<i32>)>,
+    binary: &Verified,
+    server: Option<&crate::host_access::ServerVersion>,
+) -> Publication {
+    let mut result = publication(failure, binary);
+    if let Outcome::Succeeded { version } = &result.outcome
+        && let Some(crate::host_access::ServerVersion::Running(server)) = server
+        && TmuxVersion::parse(server).is_some_and(|v| v < TmuxVersion::MIN)
+    {
+        result.outcome = Outcome::ServerTooOld {
+            version: version.clone(),
+            server: server.clone(),
+        };
+    }
+    result
+}
+
+fn log_verification(
+    outcome: &Outcome,
+    claimed: &Claimed,
+    server: Option<&crate::host_access::ServerVersion>,
+    events: &dyn InstallEvents,
+) {
+    if let Outcome::Succeeded { version }
+    | Outcome::TooOld { version }
+    | Outcome::ServerTooOld { version, .. } = outcome
+    {
+        if let Some(update) = &claimed.plan.update {
+            let server_note = match server {
+                Some(crate::host_access::ServerVersion::Running(version)) => {
+                    format!("The running tmux server reports {version}.")
+                }
+                _ => "No default tmux server is running.".to_owned(),
+            };
+            let line = locked(&claimed.log).note(&format!(
+                "Verified package tmux {}. {server_note}",
+                update.candidate
+            ));
+            events.log(&line);
+        }
+        let line = locked(&claimed.log).note(&format!("Verified tmux {version}"));
+        events.log(&line);
+    }
+}
+
 /// What the check right before a command decides.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Gate {
@@ -219,7 +299,9 @@ impl HostInstalls {
         if lease.binding != plan.binding {
             return Ok(Some(Ending::Done(Outcome::Rejected(Difference::Binding))));
         }
-        let now = self.assess(host, plan.runtime, &lease).await?;
+        let now = self
+            .assess(host, plan.runtime, &lease, plan.update.is_some())
+            .await?;
         Ok(differs(plan, &now).map(|d| Ending::Done(Outcome::Rejected(d))))
     }
 
@@ -417,8 +499,36 @@ impl HostInstalls {
         events: &dyn InstallEvents,
     ) -> Outcome {
         let plan = &claimed.plan;
-        let decide = |inventory: &HostInventory| {
-            let decided = publication(failure, &verdict(inventory));
+        let at = i64::try_from(self.clock.unix_ms()).unwrap_or(i64::MAX);
+        // For an update the package manager must confirm the exact selected version as
+        // well as the new process confirming the binary. A no-op cannot claim success.
+        let package = if plan.update.is_some()
+            || self
+                .preflight
+                .inventory_get(host)
+                .await
+                .is_ok_and(|i| i.tmux_package.is_some())
+        {
+            Some(self.read_facts(host, lease).await)
+        } else {
+            None
+        };
+        let server = if plan.update.is_some() && failure.is_none() {
+            checked_server(host, lease).await
+        } else {
+            Some(crate::host_access::ServerVersion::Stopped)
+        };
+        let result = |inventory: &HostInventory| {
+            let verified = verified_runtime(
+                inventory,
+                plan,
+                package.as_ref().and_then(|p| p.as_ref().ok()),
+                server.is_some(),
+            );
+            server_publication(failure, &verified, server.as_ref())
+        };
+        let decide = |inventory: &mut HostInventory| {
+            let decided = result(inventory);
             if !decided.publish {
                 return false;
             }
@@ -427,6 +537,17 @@ impl HostInstalls {
                 Some(slot) if matches!(&slot.phase, Phase::Running { plan: p, .. } if *p == plan.id) =>
                 {
                     slot.committing = true;
+                    if let Some(package) = &package {
+                        dependencies::record_package(inventory, package, at);
+                        if plan.update.is_some()
+                            && let Some(package) = inventory.tmux_package.as_mut()
+                        {
+                            package.server_version = server
+                                .as_ref()
+                                .and_then(crate::host_access::ServerVersion::running)
+                                .map(str::to_owned);
+                        }
+                    }
                     true
                 }
                 _ => false,
@@ -437,7 +558,7 @@ impl HostInstalls {
             .run_gated(
                 host,
                 lease.family,
-                i64::try_from(self.clock.unix_ms()).unwrap_or(i64::MAX),
+                at,
                 plan.binding.clone(),
                 &*lease.exec,
                 &decide,
@@ -460,12 +581,13 @@ impl HostInstalls {
                 });
             }
         };
-        let decided = publication(failure, &verdict(&inventory));
+        let decided = result(&inventory);
         if !decided.publish {
             // Diagnosis only: what the fresh probe saw is in the log, and nothing is stored.
             let line = locked(&claimed.log).note(diagnosis(&verdict(&inventory)));
             events.log(&line);
         }
+        log_verification(&decided.outcome, claimed, server.as_ref(), events);
         decided.outcome
     }
 

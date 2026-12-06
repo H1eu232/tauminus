@@ -5,6 +5,11 @@ import type { LifecycleClient, LifecycleEvent, LifecycleStatus } from "./lifecyc
 
 export type FakeWindowState = "open" | "minimized" | "tray" | "quit";
 
+declare global {
+  /** Lets the browser fixture exercise native tray events between window actions. */
+  var tauminusFakeLifecycle: Pick<FakeLifecycle, "windowState" | "triggerTrayQuit"> | undefined;
+}
+
 export interface FakeLifecycleOptions {
   trayAvailable?: boolean;
   linuxTrayFallback?: boolean;

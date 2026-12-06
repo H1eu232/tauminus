@@ -40,12 +40,16 @@ pub(crate) async fn session_open(
     project: String,
     size: GridSize,
     shell: Option<String>,
+    folder: Option<String>,
     on_output: Channel<OutputChunk>,
     on_exit: Channel<SessionExit>,
 ) -> Result<SessionHandle, CommandError> {
     let size = TerminalSize::try_from(size)?;
     let project = ProjectId::parse(&project).map_err(invalid)?;
-    let mut base = local_shell(&projects, &project).await?;
+    let mut base = match folder {
+        Some(folder) => restored_local_shell(&folder).await?,
+        None => local_shell(&projects, &project).await?,
+    };
     let mut shell = shell;
     if let Some(inventory) = preflight.local_for_launch().await {
         match crate::preflight::local_choice(&inventory, shell.as_deref()) {
@@ -144,6 +148,61 @@ pub(crate) async fn local_shells(
 impl From<UnknownShell> for CommandError {
     fn from(error: UnknownShell) -> Self {
         Self::new(ErrorCode::InvalidArgument, error.to_string())
+    }
+}
+
+/// Restores an explicitly saved local directory, including for a Home tab.
+/// The PTY also receives that directory, so a removal after this check fails the spawn.
+async fn restored_local_shell(folder: &str) -> Result<LocalShell, CommandError> {
+    use tauminus_domain::{HostPath, OsFamily};
+    let family = if cfg!(windows) {
+        OsFamily::Windows
+    } else {
+        OsFamily::Posix
+    };
+    let path = HostPath::parse(family, folder)
+        .map_err(|e| CommandError::new(ErrorCode::FolderUnavailable, e.to_string()))?;
+    if path.is_network() {
+        return Err(CommandError::new(
+            ErrorCode::FolderUnavailable,
+            "Choose a folder on This computer.",
+        ));
+    }
+    let cwd = PathBuf::from(path.as_str());
+    let _directory = tokio::fs::read_dir(&cwd).await.map_err(|e| {
+        CommandError::new(
+            ErrorCode::FolderUnavailable,
+            format!("Could not open the saved folder {}: {e}", cwd.display()),
+        )
+    })?;
+    Ok(LocalShell {
+        cwd: Some(cwd),
+        ..LocalShell::default()
+    })
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn restoring_an_explicit_local_directory_never_falls_back_to_home() {
+        let directory = std::env::temp_dir();
+        let chosen = restored_local_shell(directory.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(chosen.cwd.as_deref(), Some(directory.as_path()));
+        let missing = directory.join(format!(
+            "tauminus-missing-restore-dir-{}",
+            std::process::id()
+        ));
+        assert!(!missing.exists());
+        for path in [missing.to_str().unwrap(), "relative"] {
+            assert_eq!(
+                restored_local_shell(path).await.unwrap_err().code,
+                ErrorCode::FolderUnavailable
+            );
+        }
     }
 }
 

@@ -25,6 +25,7 @@
 //!    checked here against the name the host book gives, never against the caller's claim.
 
 mod commands;
+pub mod dependencies;
 mod facts;
 mod log;
 mod machine;
@@ -121,6 +122,8 @@ pub trait InstallEvents: Send + Sync {
 /// A plan the dialog shows, and nothing else of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanView {
+    pub update: bool,
+    pub sessions: Vec<String>,
     pub id: String,
     pub host_label: String,
     pub runtime: InstallRuntime,
@@ -225,6 +228,7 @@ pub struct InterruptedView {
 
 #[derive(Debug, Clone)]
 struct InstallPlan {
+    update: Option<dependencies::Update>,
     id: PlanId,
     repair: bool,
     label: String,
@@ -248,6 +252,7 @@ struct InstallPlan {
 
 /// What a read of the host and its settings gives, before an id and a time are added.
 struct Assessment {
+    update: Option<dependencies::Update>,
     /// A packaged tmux is on the host that the inventory does not list.
     repair: bool,
     manager: PackageManager,
@@ -265,6 +270,7 @@ struct Assessment {
 }
 
 struct Slot {
+    checking: bool,
     phase: Phase,
     plan: Option<Arc<InstallPlan>>,
     log: Arc<Mutex<log::LogRing>>,
@@ -340,6 +346,7 @@ impl Pending {
 impl Slot {
     fn new() -> Self {
         Self {
+            checking: false,
             phase: Phase::Idle,
             plan: None,
             log: Arc::default(),
@@ -356,6 +363,7 @@ impl Slot {
 }
 
 pub struct HostInstalls {
+    scanner: Option<Arc<dyn crate::inventory::SessionScanner>>,
     leases: Arc<dyn InstallLeases>,
     guard: Arc<dyn InstallGuard>,
     preflight: Arc<Preflight>,
@@ -447,6 +455,9 @@ fn verdict(inventory: &HostInventory) -> Verified {
 fn outcome_message(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Succeeded { version } => format!("tmux {version} is installed and checked."),
+        Outcome::ServerTooOld { version, server } => format!(
+            "tmux {version} was installed. Existing sessions are still running on server {server}. Control mode requires server 3.2 or later."
+        ),
         Outcome::TooOld { version } => format!(
             "tmux {version} was installed, which is older than 3.2. Tabs that use control mode stay off."
         ),
@@ -475,6 +486,7 @@ impl HostInstalls {
         runs: Arc<dyn InstallRuns>,
     ) -> Self {
         Self {
+            scanner: None,
             leases,
             guard,
             preflight,
@@ -486,6 +498,15 @@ impl HostInstalls {
             alternative: Mutex::new(None),
             recovery_failed: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    #[must_use]
+    pub fn with_session_scanner(
+        mut self,
+        scanner: Arc<dyn crate::inventory::SessionScanner>,
+    ) -> Self {
+        self.scanner = Some(scanner);
+        self
     }
 
     /// A fresh, unguessable id: two `SipHash` outputs keyed by the process's random seed over a
@@ -513,6 +534,7 @@ impl HostInstalls {
         host: &HostRef,
         runtime: InstallRuntime,
         lease: &InstallLease,
+        updating: bool,
     ) -> Result<Assessment, Refused> {
         if runtime == InstallRuntime::HerdrCore {
             return Err(herdr_unsupported());
@@ -528,7 +550,10 @@ impl HostInstalls {
             .inventory_get(host)
             .await
             .map_err(|_| Refusal::ProbeFailed)?;
-        if inventory.probe("runtimes").is_none() {
+        if !inventory
+            .probe("runtimes")
+            .is_some_and(|p| matches!(p.status, CheckStatus::Found | CheckStatus::NotFound))
+        {
             return Err(Refusal::NeedsCheck.into());
         }
         let facts = self
@@ -538,44 +563,43 @@ impl HostInstalls {
                 manual: (refusal == Refusal::NoMethod).then(|| MANUAL_GENERIC.to_owned()),
                 refusal,
             })?;
-        let (manager, program, privilege) =
-            decide(&facts, runtime, has_tmux(&inventory)).map_err(|refusal| Refused {
-                refusal,
-                manual: refusal.shows_manual().then(|| {
+        let refused = |refusal: Refusal| Refused {
+            refusal,
+            manual: refusal.shows_manual().then(|| {
+                if updating {
+                    dependencies::update_instructions(&facts).to_owned()
+                } else {
                     facts::manual_for(&facts)
-                        .map_or_else(|| MANUAL_GENERIC.to_owned(), str::to_owned)
-                }),
-            })?;
+                        .unwrap_or(MANUAL_GENERIC)
+                        .to_owned()
+                }
+            }),
+        };
+        let (manager, program, privilege) =
+            decide(&facts, runtime, !updating && has_tmux(&inventory)).map_err(refused)?;
         // The inventory lists a tmux the live read no longer finds: the check is out of date.
-        if has_tmux(&inventory) {
+        if !updating && has_tmux(&inventory) {
             return Err(Refusal::NeedsCheck.into());
         }
         // The programs that run as root are named by the canonical paths the read checked, and
         // those are the words the dialog shows and the plan runs.
-        let tools = Tools {
-            env: facts
-                .env_path
-                .clone()
-                .map(Tool::plain)
-                .ok_or(Refusal::UntrustedProgram)?,
-            sudo: (privilege == Privilege::Sudo)
-                .then(|| facts.sudo_path.clone().map(Tool::plain))
-                .flatten(),
-            truth: (privilege == Privilege::Sudo)
-                .then(|| facts.true_path.clone().map(Tool::plain))
-                .flatten(),
-            path: facts.priv_path.clone().ok_or(Refusal::UntrustedProgram)?,
+        let tools = approved_tools(&facts, privilege)?;
+        let update = if updating {
+            Some(
+                self.review_update(host, lease, &facts, &inventory, manager)
+                    .await?,
+            )
+        } else {
+            None
         };
-        let steps = tmux_steps_with(manager, &program, &tools);
+        let steps = if let Some(update) = &update {
+            commands::update_steps(manager, &program, &tools, &update.candidate)
+        } else {
+            tmux_steps_with(manager, &program, &tools)
+        };
         // The check that tells whether an interrupted install still runs needs every program it
         // uses, found with a checked chain, and a way to run as root when the install does. A plan
         // whose recovery cannot run is never offered: the check is made now, as a no-op.
-        let refused = |refusal: Refusal| Refused {
-            refusal,
-            manual: refusal.shows_manual().then(|| {
-                facts::manual_for(&facts).map_or_else(|| MANUAL_GENERIC.to_owned(), str::to_owned)
-            }),
-        };
         let recovery = Recovery::from_facts(&facts, privilege)
             .ok_or_else(|| refused(Refusal::RecoveryUnavailable))?;
         if !self
@@ -594,7 +618,8 @@ impl HostInstalls {
         // before each command is sent (`run::gate`).
         let guard = self.read_guard(host).await?;
         Ok(Assessment {
-            repair: !facts.tmux.is_empty(),
+            repair: !updating && !facts.tmux.is_empty(),
+            update,
             manager,
             program: program.clone(),
             user: facts.user,
@@ -631,7 +656,11 @@ impl HostInstalls {
         if matches!(output.code, Some(126 | 127)) {
             return Err(Refusal::NoMethod);
         }
-        if output.truncated || output.code != Some(0) {
+        if output.truncated
+            || output.stopped_at_cap
+            || output.post_pin_error.is_some()
+            || output.code != Some(0)
+        {
             return Err(Refusal::ProbeFailed);
         }
         let parsed = facts::parse(&output.stdout, &token).ok_or(Refusal::ProbeFailed)?;
@@ -641,6 +670,24 @@ impl HostInstalls {
     /// Reads the host and offers one approval that names the commands. Runs nothing that
     /// changes the host.
     pub async fn plan(&self, host: &HostRef, runtime: InstallRuntime) -> Result<PlanView, Refused> {
+        self.offer(host, runtime, false).await
+    }
+
+    /// Reviews the package source, the available version and live sessions for a single update.
+    pub async fn update_plan(
+        &self,
+        host: &HostRef,
+        runtime: InstallRuntime,
+    ) -> Result<PlanView, Refused> {
+        self.offer(host, runtime, true).await
+    }
+
+    async fn offer(
+        &self,
+        host: &HostRef,
+        runtime: InstallRuntime,
+        updating: bool,
+    ) -> Result<PlanView, Refused> {
         if runtime == InstallRuntime::HerdrCore {
             return Err(herdr_unsupported());
         }
@@ -652,15 +699,16 @@ impl HostInstalls {
         }
         if locked(&self.slots)
             .get(host)
-            .is_some_and(|slot| slot.phase.holds_slot())
+            .is_some_and(|slot| slot.checking || slot.phase.holds_slot())
         {
             return Err(Refusal::InProgress.into());
         }
         let lease = self.leases.lease(host).await?;
-        let assessed = self.assess(host, runtime, &lease).await?;
+        let assessed = self.assess(host, runtime, &lease, updating).await?;
         let plan = InstallPlan {
             id: self.new_id(),
             repair: assessed.repair,
+            update: assessed.update,
             label: assessed.guard.label.clone(),
             runtime,
             manager: assessed.manager,
@@ -680,6 +728,9 @@ impl HostInstalls {
         let view = plan_view(&plan);
         let mut slots = locked(&self.slots);
         let slot = slots.entry(host.clone()).or_insert_with(Slot::new);
+        if slot.checking {
+            return Err(Refusal::InProgress.into());
+        }
         slot.phase
             .apply(Event::Offer {
                 plan: plan.id.clone(),
@@ -698,6 +749,19 @@ impl HostInstalls {
     /// interruption on another endpoint is named, and leaves the host's own state alone.
     pub async fn status_now(&self, host: &HostRef) -> StatusView {
         let current = self.preflight.current_binding(host).await;
+        {
+            let mut slots = locked(&self.slots);
+            if let Some(slot) = slots.get_mut(host)
+                && matches!(slot.phase, Phase::Offered { .. })
+                && slot
+                    .plan
+                    .as_ref()
+                    .is_some_and(|p| self.clock.unix_ms().saturating_sub(p.built_ms) > PLAN_TTL_MS)
+            {
+                slot.phase = Phase::Idle;
+                slot.plan = None;
+            }
+        }
         self.status_for(host, current.as_ref(), None)
     }
 
@@ -849,6 +913,19 @@ impl HostInstalls {
         Ok(self.status_now(host).await)
     }
 
+    /// Withdraw only the reviewed, unclaimed offer. A stale review cannot stop another
+    /// window's newer plan or an update that has already started.
+    pub fn postpone(&self, host: &HostRef, id: &str) -> Result<(), Refusal> {
+        let mut slots = locked(&self.slots);
+        let slot = slots.get_mut(host).ok_or(Refusal::PlanGone)?;
+        if !matches!(&slot.phase, Phase::Offered { plan, .. } if plan.as_str() == id) {
+            return Err(Refusal::PlanGone);
+        }
+        slot.phase.apply(Event::Cancel)?;
+        slot.plan = None;
+        Ok(())
+    }
+
     /// Withdraws an offer, or asks a running install to stop. A stopping install holds the slot
     /// until the installer is confirmed gone, and ends interrupted: the package manager may have
     /// changed the host, so it is never reported as undone.
@@ -880,6 +957,9 @@ impl HostInstalls {
     ) -> Result<Claimed, Refusal> {
         let mut slots = locked(&self.slots);
         let slot = slots.get_mut(host).ok_or(Refusal::PlanGone)?;
+        if slot.checking {
+            return Err(Refusal::InProgress);
+        }
         let plan = slot
             .plan
             .clone()
@@ -949,13 +1029,31 @@ struct Claimed {
     log: Arc<Mutex<log::LogRing>>,
 }
 
-/// The first thing that differs between the approved plan and what the host is now.
+/// Uses the canonical programs and privilege level verified on this host.
+fn approved_tools(facts: &HostFacts, privilege: Privilege) -> Result<Tools, Refusal> {
+    Ok(Tools {
+        env: facts
+            .env_path
+            .clone()
+            .map(Tool::plain)
+            .ok_or(Refusal::UntrustedProgram)?,
+        sudo: (privilege == Privilege::Sudo)
+            .then(|| facts.sudo_path.clone().map(Tool::plain))
+            .flatten(),
+        truth: (privilege == Privilege::Sudo)
+            .then(|| facts.true_path.clone().map(Tool::plain))
+            .flatten(),
+        path: facts.priv_path.clone().ok_or(Refusal::UntrustedProgram)?,
+    })
+}
+
+/// Compares the single-use approval with the host at confirmation.
 fn differs(plan: &InstallPlan, now: &Assessment) -> Option<Difference> {
     if plan.uid != now.uid || plan.user != now.user || plan.privilege != now.privilege {
         Some(Difference::Account)
     } else if plan.guard != now.guard {
         Some(Difference::GuardPolicy)
-    } else if plan.inventory_rev != now.inventory_rev {
+    } else if plan.inventory_rev != now.inventory_rev || plan.update != now.update {
         Some(Difference::Inventory)
     } else if plan.manager != now.manager {
         Some(Difference::Manager)
@@ -1037,13 +1135,27 @@ fn plan_view(plan: &InstallPlan) -> PlanView {
         ),
     };
     PlanView {
+        update: plan.update.is_some(),
+        sessions: plan
+            .update
+            .as_ref()
+            .map_or_else(Vec::new, |u| u.sessions.clone()),
         id: plan.id.to_string(),
         host_label: plan.label.clone(),
         runtime: plan.runtime,
         account,
         permission,
         changes: {
-            let mut changes = plan.manager.changes().to_owned();
+            let mut changes = if let Some(update) = &plan.update {
+                format!(
+                    "{} will update tmux from package {} to {} and may install required dependencies. Running tmux sessions keep their existing server.",
+                    plan.manager.program(),
+                    update.installed,
+                    update.candidate
+                )
+            } else {
+                plan.manager.changes().to_owned()
+            };
             if plan.repair {
                 let _ = write!(changes, " {REPAIR_NOTE}");
             }
