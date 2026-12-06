@@ -12,7 +12,7 @@ use tauminus_domain::{
 };
 
 use crate::connections::LiveKey;
-use crate::host_links::{TmuxSessionIdentity, TmuxSessionScan};
+use crate::host_links::{TmuxSessionIdentity, TmuxSessionScan, TmuxVersionRead};
 use crate::ports::{
     AdmissionFence, AgentRuntimeError, AgentTmux, AgentTmuxCreated, AgentTmuxStart, BoxFuture,
     CancelKey, ProcessCheck, ProcessTarget, ProcessVerdict,
@@ -402,6 +402,31 @@ impl SshHosts {
             Err(ProbeError::NotInstalled) => Err(TmuxError::NotInstalled),
             Err(ProbeError::Unreadable) => Err(unreadable()),
         }
+    }
+
+    /// The host's tmux sessions, and what the version check a create runs
+    /// says, for the host's state. Listing can work where the check fails (a
+    /// wrapper that lists sessions and answers `-V` with no version); the
+    /// failure is kept, since a create fails on it. No check where tmux is
+    /// missing. Two execs of the client; neither starts a server.
+    ///
+    /// # Errors
+    /// What [`Self::scan_tmux`] fails with.
+    pub async fn scan_tmux_state(
+        &self,
+        host: &HostId,
+        connection: &Arc<dyn SshConnection>,
+    ) -> Result<(TmuxSessionScan, TmuxVersionRead), ExecError> {
+        let scan = self.scan_tmux(host, connection).await?;
+        let version = if matches!(scan, TmuxSessionScan::NotInstalled) {
+            TmuxVersionRead::NotAsked
+        } else {
+            match self.tmux_client_version(host, connection).await {
+                Ok(version) => TmuxVersionRead::Read(version),
+                Err(error) => TmuxVersionRead::Failed(error.to_string()),
+            }
+        };
+        Ok((scan, version))
     }
 
     /// The version of the host's tmux, as `tmux -V` names it (`3.1c`): the

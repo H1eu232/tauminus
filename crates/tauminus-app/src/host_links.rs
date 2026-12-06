@@ -95,12 +95,23 @@ pub struct JournalCursor {
     pub offset: u64,
 }
 
+/// The host's tmux version as `tmux -V` gives it, the check a create runs
+/// before it makes a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TmuxVersionRead {
+    /// Not asked: tmux is not on the host.
+    NotAsked,
+    /// The version as `tmux -V` names it (`3.1c`).
+    Read(String),
+    /// The check failed, so a create fails with it: why.
+    Failed(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostSnapshot {
     pub tmux: TmuxSessionScan,
-    /// The host's tmux version as `tmux -V` names it (`3.1c`), the one a
-    /// create checks; `None` when tmux is missing or its reply was not read.
-    pub tmux_version: Option<String>,
+    /// What `tmux -V`, the check a create runs, said at this read.
+    pub tmux_version: TmuxVersionRead,
     pub herdr: HerdrScan,
     pub journal: Option<JournalCursor>,
 }

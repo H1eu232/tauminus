@@ -126,7 +126,7 @@ impl LinkSource for Source {
                 Snapshot::Fresh => Ok(CheckedSnapshot::new(
                     Ok(HostSnapshot {
                         tmux: TmuxSessionScan::NotRunning,
-                        tmux_version: None,
+                        tmux_version: TmuxVersionRead::NotAsked,
                         herdr: HerdrScan::Absent,
                         journal: Some(JournalCursor {
                             generation: 1,

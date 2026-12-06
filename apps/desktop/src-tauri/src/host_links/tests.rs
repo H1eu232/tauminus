@@ -428,7 +428,7 @@ fn saved_source_watches_transport_settings_even_during_admission() {
 fn a_failed_herdr_or_journal_read_is_incomplete_but_an_absence_is_complete() {
     let absent = snapshot_result(
         TmuxSessionScan::NotRunning,
-        None,
+        TmuxVersionRead::NotAsked,
         Ok((HerdrScan::Absent, None)),
     )
     .unwrap();
@@ -438,7 +438,7 @@ fn a_failed_herdr_or_journal_read_is_incomplete_but_an_absence_is_complete() {
 
     let state = snapshot_result(
         TmuxSessionScan::NotRunning,
-        None,
+        TmuxVersionRead::NotAsked,
         Err(ExecError::Spawn(
             "Could not read Herdr session state".into(),
         )),
@@ -451,7 +451,7 @@ fn a_failed_herdr_or_journal_read_is_incomplete_but_an_absence_is_complete() {
 fn snapshot(tmux: TmuxSessionScan) -> LinkStatus {
     LinkStatus::Connected(Arc::new(HostSnapshot {
         tmux,
-        tmux_version: None,
+        tmux_version: TmuxVersionRead::NotAsked,
         herdr: HerdrScan::Absent,
         journal: None,
     }))
@@ -655,7 +655,7 @@ fn a_connected_host_whose_herdr_core_needs_an_update_says_so_on_the_runtime_axis
     let connected = |herdr| {
         LinkStatus::Connected(Arc::new(HostSnapshot {
             tmux: TmuxSessionScan::NotRunning,
-            tmux_version: None,
+            tmux_version: TmuxVersionRead::NotAsked,
             herdr,
             journal: None,
         }))
@@ -714,7 +714,7 @@ fn a_connected_host_whose_tmux_is_too_old_to_create_says_so_on_the_runtime_axis(
     let connected = |tmux, version: &str, herdr| {
         LinkStatus::Connected(Arc::new(HostSnapshot {
             tmux,
-            tmux_version: Some(version.to_owned()),
+            tmux_version: TmuxVersionRead::Read(version.to_owned()),
             herdr,
             journal: None,
         }))
@@ -771,8 +771,50 @@ fn a_connected_host_whose_tmux_is_too_old_to_create_says_so_on_the_runtime_axis(
             version: Some("3.4".into())
         }
     );
-    // An unread version leaves the create's own check to say it.
+    // A version not asked for names none.
     let unread = snapshot(TmuxSessionScan::Sessions(vec![]));
     let view = tracker.update(&unread, &fresh(Some(50), None));
     assert_eq!(axes(&view).1, &HostRuntimeView::Running { version: None });
+}
+
+#[test]
+fn a_connected_host_whose_tmux_lists_sessions_but_fails_its_version_check_says_so() {
+    // A wrapper lists the sessions, and `tmux -V` gives no version, which a
+    // create checks first and fails on.
+    let failed = LinkStatus::Connected(Arc::new(HostSnapshot {
+        tmux: TmuxSessionScan::Sessions(vec![]),
+        tmux_version: TmuxVersionRead::Failed("The reply of tmux could not be read.".into()),
+        herdr: HerdrScan::Running {
+            version: "0.1.22".into(),
+            sessions: vec![],
+        },
+        journal: None,
+    }));
+    let mut tracker = StatusTracker::new();
+    let view = tracker.update(&failed, &fresh(Some(10), Some(&failed)));
+    // The host stays Connected, its sessions are still listed, and the
+    // runtime axis says why a new tmux session fails, a running Herdr core
+    // beside it or not.
+    assert_eq!(axes(&view).0, &ConnectionView::Connected);
+    assert_eq!(
+        axes(&view).1,
+        &HostRuntimeView::CheckFailed {
+            reason: "tmux sessions are listed, but new ones cannot start: \
+                     The reply of tmux could not be read."
+                .into()
+        }
+    );
+    assert!(
+        matches!(&view, LinkView::Status { runtimes, .. } if runtimes.iter().any(|r| r == "tmux"))
+    );
+    // Down, the reason is the last one read.
+    let lost = tracker.update(
+        &LinkStatus::Unreachable {
+            since_ms: 20,
+            reason: "no route".into(),
+            class: ConnectionErrorClass::NetworkOrDns,
+        },
+        &fresh(Some(10), Some(&failed)),
+    );
+    assert!(matches!(axes(&lost).1, HostRuntimeView::CheckFailed { .. }));
 }

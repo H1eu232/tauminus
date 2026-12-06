@@ -9,7 +9,7 @@ use serde::Serialize;
 use specta::Type;
 use tauminus_app::host_links::{
     CheckedSnapshot, Fresh, HerdrScan, HostLinks, HostSnapshot, IncompleteState, JournalCursor,
-    LinkFailure, LinkSource, LinkStatus, TmuxSessionScan,
+    LinkFailure, LinkSource, LinkStatus, TmuxSessionScan, TmuxVersionRead,
 };
 use tauminus_app::ports::{BoxFuture, ExecError, SshConnection};
 use tauminus_app::vault::{Vault, VaultError};
@@ -225,19 +225,13 @@ impl LinkSource for SavedSource {
             if !current() {
                 return Err("Saved host authorization changed during refresh".into());
             }
-            let tmux = access
-                .scan_tmux(host, connection)
+            // With what a create would check, so the runtime axis can say
+            // why tmux makes no new session there before the person tries:
+            // a version too old, or a check that fails.
+            let (tmux, tmux_version) = access
+                .scan_tmux_state(host, connection)
                 .await
                 .map_err(|error| format!("Could not read tmux session state: {error}"))?;
-            // What a create would check, so the runtime axis can say why
-            // tmux makes no new session there before the person tries. A
-            // failed read leaves the version unknown, and the create's own
-            // check stands.
-            let tmux_version = if matches!(tmux, TmuxSessionScan::NotInstalled) {
-                None
-            } else {
-                access.tmux_client_version(host, connection).await.ok()
-            };
             if !current() {
                 return Err("Saved host authorization changed during refresh".into());
             }
@@ -259,7 +253,7 @@ impl LinkSource for SavedSource {
 /// is missing. An absent Herdr or journal is a complete snapshot.
 fn snapshot_result(
     tmux: TmuxSessionScan,
-    tmux_version: Option<String>,
+    tmux_version: TmuxVersionRead,
     additional: Result<(HerdrScan, Option<JournalCursor>), ExecError>,
 ) -> Result<HostSnapshot, IncompleteState> {
     match additional {
@@ -739,8 +733,8 @@ pub(crate) enum FreshnessView {
 
 /// The runtime axis from a full host snapshot. A runtime that refuses what
 /// the person may ask of it (a Herdr core outside the supported range, a
-/// tmux too old to create a session) is the axis's issue even while the
-/// other runtime runs (spec 2.4-R3).
+/// tmux too old to create a session or whose version check fails) is the
+/// axis's issue even while the other runtime runs (spec 2.4-R3).
 fn runtime_of(snapshot: &HostSnapshot) -> HostRuntime {
     // A core outside the supported range is told apart from an empty one.
     if let HerdrScan::NeedsUpdate { version } = &snapshot.herdr {
@@ -749,7 +743,16 @@ fn runtime_of(snapshot: &HostSnapshot) -> HostRuntime {
             version: Some(version.clone()),
         };
     }
-    let tmux_version = snapshot.tmux_version.as_ref();
+    let tmux_version = match &snapshot.tmux_version {
+        TmuxVersionRead::Read(version) => Some(version),
+        TmuxVersionRead::NotAsked => None,
+        // Listing worked, and a create would fail on this check.
+        TmuxVersionRead::Failed(error) => {
+            return HostRuntime::CheckFailed {
+                reason: format!("tmux sessions are listed, but new ones cannot start: {error}"),
+            };
+        }
+    };
     let tmux_too_old = tmux_version
         .and_then(|version| TmuxVersion::parse(version))
         .is_some_and(|version| version < TmuxVersion::MIN);
