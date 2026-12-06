@@ -842,6 +842,58 @@ async fn revision(book: &HostBook, id: &HostId) -> u64 {
 }
 
 #[tokio::test]
+async fn the_policy_marks_follow_each_published_revision_without_awaiting() {
+    let (_store, book) = book().await;
+    let marks = book.policy_marks();
+    let absent = HostId::parse("absent").unwrap();
+    assert_eq!(marks.revision(&absent), None);
+    let (id, group) = guarded_host(&book).await;
+    let mark = |id: &HostId| marks.revision(id).map(PolicyRevision::get);
+    // The handle taken before the host was saved sees it.
+    assert_eq!(mark(&id), Some(1));
+    // An edit that leaves the policy as it was moves nothing.
+    book.edit(|inventory| {
+        let mut host = inventory.host(&id).unwrap().clone();
+        host.address = HostName::parse("db2.example.com").unwrap();
+        inventory.put_host(host)
+    })
+    .await
+    .unwrap();
+    assert_eq!(mark(&id), Some(1));
+    // The host's own guard, then its group's, then the prod tag.
+    book.edit(|inventory| {
+        let mut host = inventory.host(&id).unwrap().clone();
+        host.settings.guard = deny(&["reboot*"]);
+        inventory.put_host(host)
+    })
+    .await
+    .unwrap();
+    assert_eq!(mark(&id), Some(2));
+    book.edit(|inventory| {
+        let mut team = inventory.group(&group).unwrap().clone();
+        team.settings.guard = deny(&["halt"]);
+        inventory.put_group(team)
+    })
+    .await
+    .unwrap();
+    assert_eq!(mark(&id), Some(3));
+    book.edit(|inventory| {
+        let mut host = inventory.host(&id).unwrap().clone();
+        host.set_tags(vec![tauminus_domain::Tag::parse("prod").unwrap()])?;
+        inventory.put_host(host)
+    })
+    .await
+    .unwrap();
+    assert_eq!(mark(&id), Some(4));
+    assert_eq!(
+        book.policy_revision(&id).await.unwrap().get(),
+        4,
+        "the marks and the list agree"
+    );
+    assert_eq!(marks.revision(&absent), None);
+}
+
+#[tokio::test]
 async fn guard_edits_move_the_policy_revision_and_other_edits_do_not() {
     let (store, book) = book().await;
     let (id, group) = guarded_host(&book).await;
@@ -1298,4 +1350,87 @@ async fn after_a_failed_save_the_next_edit_saves() {
     set_deny(&a, &id, "a1").await.unwrap();
     assert_eq!(saved_deny(&file, &id), ["a1"]);
     assert_eq!(file.saved().policy_revision(&id).unwrap().get(), 2);
+}
+
+/// The saved hosts' side of the fence, with the real book: a guard turned on
+/// is published under the lock a start holds from its check to the end of the
+/// poll that queues its command. Run in each order, and with the change
+/// arriving on another thread while the command is being queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guard_edit_and_the_queueing_of_a_start_are_ordered_by_the_fence() {
+    use std::sync::atomic::AtomicUsize;
+
+    let (_store, book) = book().await;
+    let book = Arc::new(book);
+    let host = sample(&book, "Alpha");
+    let id = host.id.clone();
+    book.edit(|i| i.put_host(host)).await.unwrap();
+    let guard_on = |book: Arc<HostBook>, id: HostId| async move {
+        book.edit(|inventory| {
+            let mut host = inventory.host(&id).unwrap().clone();
+            host.set_tags(vec![tauminus_domain::Tag::parse("prod").unwrap()])?;
+            inventory.put_host(host)
+        })
+        .await
+        .unwrap();
+    };
+
+    // The edit is published before the queueing: nothing is queued.
+    let fence = book.admit_agent(&id).await.unwrap();
+    let queued = AtomicUsize::new(0);
+    guard_on(Arc::clone(&book), id.clone()).await;
+    let result = fence.enqueue(async {
+        queued.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(result, Err(crate::ports::Withheld::Stale));
+    assert_eq!(queued.load(Ordering::SeqCst), 0);
+
+    // A decision taken now is refused outright: the guard is on.
+    assert!(book.admit_agent(&id).await.is_err());
+
+    // The edit comes while the command is being queued: it waits for the
+    // queueing, so it is published after it, and the start was admitted. The
+    // edit task does not begin until the command is inside the queueing, which
+    // holds the lock, so the edit cannot come first.
+    let (_store, book) = self::book().await;
+    let book = Arc::new(book);
+    let host = sample(&book, "Beta");
+    let id = host.id.clone();
+    book.edit(|i| i.put_host(host)).await.unwrap();
+    let fence = book.admit_agent(&id).await.unwrap();
+    let log = Arc::new(StdMutex::new(Vec::<&'static str>::new()));
+    let (inside, entered) = tokio::sync::oneshot::channel::<()>();
+    let edit = {
+        let (book, id, log) = (Arc::clone(&book), id.clone(), Arc::clone(&log));
+        let edit = guard_on(book, id);
+        tokio::spawn(async move {
+            entered.await.unwrap();
+            edit.await;
+            log.lock().unwrap().push("edit published");
+        })
+    };
+    // The queueing signals that it holds the lock, then takes long enough that
+    // an edit that did not wait would be published inside it.
+    let result = fence.enqueue(async {
+        inside.send(()).unwrap();
+        std::thread::park_timeout(std::time::Duration::from_millis(300));
+        log.lock().unwrap().push("command queued");
+    });
+    assert_eq!(result, Ok(()));
+    edit.await.unwrap();
+    assert_eq!(*log.lock().unwrap(), ["command queued", "edit published"]);
+}
+
+/// A command that cannot be queued in one poll is dropped, which queues
+/// nothing, and the decision stands for the next try.
+#[tokio::test]
+async fn a_command_that_cannot_be_queued_at_once_is_busy_and_leaves_the_decision() {
+    let (_store, book) = book().await;
+    let host = sample(&book, "Gamma");
+    let id = host.id.clone();
+    book.edit(|i| i.put_host(host)).await.unwrap();
+    let fence = book.admit_agent(&id).await.unwrap();
+    let busy = fence.enqueue(std::future::pending::<()>());
+    assert_eq!(busy, Err(crate::ports::Withheld::Busy));
+    assert_eq!(fence.enqueue(async {}), Ok(()));
 }

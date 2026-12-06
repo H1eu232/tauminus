@@ -66,7 +66,8 @@ export const commands = {
 	sessionWrite: (id: SessionHandle, data: string) => typedError<null, CommandError>(__TAURI_INVOKE("session_write", { id, data })),
 	/**
 	 *  Whether session `id`'s saved host has a login password to type, and
-	 *  whose; `null` when it has none, or the session is not a saved host's.
+	 *  whose; `null` when it has none, the session is not a saved host's, or
+	 *  it runs an agent or is tmux's own client on a PTY.
 	 */
 	sessionFillOffer: (id: SessionHandle) => typedError<{
 	/**  The identity's name; `null` while the vault is locked. */
@@ -308,6 +309,29 @@ export const commands = {
 	 *  a capability that depends on it is `limited` with the condition.
 	 */
 	agentCapabilities: (family: "posix" | "windows" | null) => __TAURI_INVOKE<AgentCapabilitiesView[]>("agent_capabilities", { family }),
+	/**
+	 *  Starts an agent in a new runtime session and answers with its key. The
+	 *  session opens without agent forwarding and gets no password fill or
+	 *  vault secret (27-R8).
+	 */
+	agentStart: (request: AgentStartView) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_start", { request })),
+	/**
+	 *  Streams the Agents list of every host: every row, then each change.
+	 *  A lost link marks rows stale and never removes one.
+	 */
+	agentList: (onEvent: Channel<AgentListEventView>) => typedError<null, CommandError>(__TAURI_INVOKE("agent_list", { onEvent })),
+	/**
+	 *  Sends the agent CLI's cancel key to the session: the user asked to stop
+	 *  the turn.
+	 */
+	agentCancel: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_cancel", { key })),
+	/**
+	 *  Starts the session's conversation again in a new session; the old row
+	 *  stays.
+	 */
+	agentResume: (key: AgentKeyView) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_resume", { key })),
+	/**  This device showed the session's result to the user. */
+	agentSeen: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key })),
 	/**  The current workspace; empty when none was saved. */
 	workspaceLoad: () => typedError<LoadedWorkspaceView, CommandError>(__TAURI_INVOKE("workspace_load")),
 	/**  Named snapshots, including previously imported workspaces, in saved order. */
@@ -795,8 +819,12 @@ export const commands = {
 	 *  is refused before any I/O, as for a read or a mutation. The text and its
 	 *  metadata arrive as `fs_write`'s do: a raw body and the
 	 *  `x-tauminus-fs-write` header.
+	 * 
+	 *  With `expected`, the file is compared with it before staging and again
+	 *  before the rename (ADR 0041). Without it the save never replaces a file:
+	 *  Save as. An automatic save also passes the host's policy twice.
 	 */
-	inspectorWrite: (request: TAURI_REQUEST) => typedError<FsWriteView, CommandError>(__TAURI_INVOKE("inspector_write", { request })),
+	inspectorWrite: (request: TAURI_REQUEST) => typedError<InspectorSaveView, CommandError>(__TAURI_INVOKE("inspector_write", { request })),
 	inspectorRead: (projectId: string, scope: InspectorReadScope, path: string, onData: Channel<ArrayBuffer>) => typedError<FsReadView, CommandError>(__TAURI_INVOKE("inspector_read", { projectId, scope, path, onData })),
 	inspectorReadRange: (projectId: string, scope: InspectorReadScope, path: string, range: InspectorRange, onData: Channel<ArrayBuffer>) => typedError<FsRangeView, CommandError>(__TAURI_INVOKE("inspector_read_range", { projectId, scope, path, range, onData })),
 	/**
@@ -888,6 +916,9 @@ export type ActiveRecording = {
 	recording: RecordingView,
 };
 
+/**  What the agent does now (spec 2.1). The same words everywhere (2.3-R9). */
+export type ActivityView = "starting" | "working" | "needsInput" | "idle" | "unknown";
+
 /**  How a project the user adds came to be. */
 export type AddOrigin = "manual" | "assignSession" | 
 /**
@@ -918,12 +949,78 @@ export type AgentCapabilitiesView = {
 	preToolHook: SupportView,
 };
 
+/**
+ *  A session key over IPC: the host, the runtime instance and the id the
+ *  runtime gave the session. Opaque to the view, which compares keys whole.
+ */
+export type AgentKeyView = {
+	/**  The saved host; `null` for this computer. */
+	hostId: string | null,
+	instance: string,
+	runtimeId: string,
+};
+
+/**
+ *  What the list stream sends: every row first, and again after the view
+ *  fell behind; then one change per update.
+ */
+export type AgentListEventView = { kind: "rows"; rows: AgentRowView[] } | { kind: "row"; row: AgentRowView } | { kind: "removed"; key: AgentKeyView };
+
+/**  One agent session of the Agents list. */
+export type AgentRowView = {
+	key: AgentKeyView,
+	/**  The agent CLI's id; `null` for a session found without a launch. */
+	cli: string | null,
+	projectId: string | null,
+	activity: ActivityView,
+	inputKind: InputKindView | null,
+	result: TurnResultView | null,
+	source: EvidenceSourceView | null,
+	/**
+	 *  Evidence may have been missed: a lost link, a detach or a journal
+	 *  gap. The status may be cached.
+	 */
+	stale: boolean,
+	/**  When the status last changed, on the host's clock. */
+	changedMs: number | null,
+	attached: boolean,
+	/**  A Completed or Failed result this device has not shown. */
+	unseen: boolean,
+	/**  The agent CLI's conversation id, to resume it; never the identity. */
+	conversation: string | null,
+	/**  What reports status on the session's host. */
+	tracked: string,
+};
+
+/**  What to start. */
+export type AgentStartView = {
+	/**  The saved host; `null` for this computer. */
+	hostId: string | null,
+	/**  `claude-code`, `codex`, `opencode`, `gemini-cli` or `custom`. */
+	cli: string,
+	args: string[],
+	projectId: string | null,
+	folder: string | null,
+	/**  The executable of a custom command. */
+	executable: string | null,
+};
+
 /**  The user's reply to a prompt. */
 export type AnswerSpec = { kind: "trustHostKey"; remember: boolean } | { kind: "secret"; value: string } | { kind: "responses"; values: string[] } | { kind: "cancel" };
 
 export type ApplyModeSpec = "now" | "apply" | "newSessions" | "reconnect" | "restart";
 
 export type AuthMethodSpec = "agent" | "publicKey" | "keyboardInteractive" | "password";
+
+/**
+ *  A file's identity as a save compares it: size, modification time (seconds
+ *  since the epoch) and the SHA-256 of its bytes.
+ */
+export type BaselineView = {
+	size: number | null,
+	modified: number | null,
+	sha256: string,
+};
 
 export type BookmarkSpec = {
 	atMs: number | null,
@@ -1218,6 +1315,8 @@ export type ErrorCode = "invalid_argument" | "not_found" |
  *  still running.
  */
 "not_allowed" | 
+/**  An automatic editor write was refused by policy before it could replace the file. */
+"auto_save_refused" | 
 /**
  *  Another device changed this saved host: the view shows what a
  *  connect to it now does, and the user accepts it first.
@@ -1279,6 +1378,12 @@ export type ErrorCode = "invalid_argument" | "not_found" |
  *  by itself.
  */
 "unconfirmed" | "internal" | "not_a_repository" | "git_file_absent" | "folder_unavailable";
+
+/**
+ *  The source of the latest report that changed or confirmed the status.
+ *  `weak` means a bell or a notification only suggests the Needs input.
+ */
+export type EvidenceSourceView = "hook" | "osc7501" | "screen" | "weak" | "process";
 
 export type ExitFilterSpec = "any" | "success" | "failure";
 
@@ -1909,6 +2014,9 @@ export type ImportResult = {
 	view: HostsView,
 };
 
+/**  What Needs input waits for. */
+export type InputKindView = "permission" | "question" | "signIn";
+
 export type InspectorAction = { kind: "create"; path: string; entry: CreateKindSpec } | { kind: "rename"; from: string; to: string; replace: boolean } | { kind: "copy"; from: string; to: string; replace: boolean };
 
 export type InspectorGitView = {
@@ -1927,6 +2035,24 @@ export type InspectorReadScope = {
 	root: string,
 	context: string,
 };
+
+/**
+ *  How a save from the editor ended. A conflict and a missing file are
+ *  answers the editor offers choices for, not failures of the command.
+ */
+export type InspectorSaveView = 
+/**
+ *  The host confirmed the write: the new baseline is the entry's size and
+ *  time with this hash.
+ */
+{ kind: "saved"; entry: FsEntryView; sha256: string; bytesWritten: number | null } | 
+/**
+ *  The file changed since the baseline: what it holds now, which
+ *  Overwrite may approve.
+ */
+{ kind: "conflict"; observed: BaselineView } | 
+/**  The file is gone: Recreate or Save as. */
+{ kind: "gone" };
 
 /**
  *  The Inspector of this device. `width` is in whole CSS px; the backend
@@ -3173,6 +3299,9 @@ export type TriggerView = {
 	name: string,
 	action: ActionSpec,
 };
+
+/**  How the last turn ended (spec 2.2); `null` is not known, never success. */
+export type TurnResultView = "completed" | "failed" | "cancelled" | "interrupted" | "unconfirmed";
 
 export type UnavailableReasonSpec = 
 /**

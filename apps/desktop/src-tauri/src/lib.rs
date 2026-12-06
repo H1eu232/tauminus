@@ -155,6 +155,11 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         projects::project_check_path,
         projects::project_connect,
         agents::agent_capabilities,
+        agents::agent_start,
+        agents::agent_list,
+        agents::agent_cancel,
+        agents::agent_resume,
+        agents::agent_seen,
         workspaces::workspace_load,
         workspaces::workspace_named_list,
         workspaces::workspace_named_save,
@@ -720,6 +725,130 @@ fn manage_host_discovery<R: tauri::Runtime>(
     });
 }
 
+/// The saved hosts of a test: the production adapter over a fake connection.
+/// When one is managed, the agents are composed over it as they are over the
+/// real saved hosts.
+#[cfg(test)]
+pub(crate) struct TestHosts(pub(crate) Arc<tauminus_app::SshHosts>);
+
+/// The sources the tests put in place of the build's own, when they manage
+/// them: a process check, a locator of the guard helper and a journal stream.
+/// The retry of a journal reader is short in a test.
+#[cfg(test)]
+fn test_sources<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+    mut sources: agents::Sources,
+) -> agents::Sources {
+    sources.journal_retry = std::time::Duration::from_millis(20);
+    if let Some(check) = app.try_state::<Arc<dyn tauminus_app::ports::ProcessCheck>>() {
+        sources.process = Some(Arc::clone(&check));
+        sources.process_every = std::time::Duration::from_millis(10);
+    }
+    if let Some(helper) = app.try_state::<Arc<dyn tauminus_app::ports::HelperLocator>>() {
+        sources.helper = Arc::clone(&helper);
+    }
+    if let Some(journal) = app.try_state::<Arc<dyn tauminus_app::ports::AgentEventSource>>() {
+        sources.journal = Some(Arc::clone(&journal));
+    }
+    sources
+}
+
+/// The agent sessions of every host. An agent starts in a new tmux session on
+/// a saved host through its link, planned from the host check's inventory.
+/// Without the saved hosts or the host checks, a start says why it cannot.
+fn manage_agents<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+    sessions: &Arc<SessionManager>,
+    saved: Option<&Arc<tauminus_app::SshHosts>>,
+) {
+    let preflight = app
+        .state::<preflight::PreflightState>()
+        .0
+        .as_ref()
+        .map(|(preflight, _)| Arc::clone(preflight));
+    // The saved hosts decide, at each start, whether the host takes an agent:
+    // the guard is read for the start itself and fences it (ADR 0006).
+    if let (Some(saved), hosts::Hosts::Ready(book)) = (saved, &*app.state::<hosts::Hosts>()) {
+        saved.set_agent_admission(Arc::clone(book) as Arc<dyn tauminus_app::ports::AgentAdmission>);
+    }
+    #[cfg(test)]
+    let test_hosts = app
+        .try_state::<TestHosts>()
+        .map(|hosts| Arc::clone(&hosts.0));
+    #[cfg(test)]
+    let saved = test_hosts.as_ref().or(saved);
+    // What reads a host's panes and its hook journal besides an attached pane's
+    // screen, all over the saved hosts' own links, which never log in or prompt:
+    // the process check; the locator of a guard helper that is already on the
+    // host and verified (it plans the hook of a launch and decides whether a
+    // journal is read); and the journal stream of that helper. Installing the
+    // helper is a user action of its own (ADR 0045) and is not here. Without the
+    // saved hosts no helper is known: no hook is planned, no journal is read, and
+    // the rows say there is no helper on the host.
+    let watched = tauminus_agents::journal::Watched::default();
+    let sources = agents::Sources {
+        process: saved.map(|saved| Arc::clone(saved) as Arc<dyn tauminus_app::ports::ProcessCheck>),
+        process_every: agents::PROCESS_EVERY,
+        helper: saved.map_or_else(
+            || Arc::new(agents::NoHelperKnown) as Arc<dyn tauminus_app::ports::HelperLocator>,
+            |saved| Arc::clone(saved) as Arc<dyn tauminus_app::ports::HelperLocator>,
+        ),
+        journal: saved
+            .map(|saved| Arc::clone(saved) as Arc<dyn tauminus_app::ports::AgentEventSource>),
+        journal_retry: agents::JOURNAL_RETRY,
+        watched: watched.clone(),
+    };
+    #[cfg(test)]
+    let sources = test_sources(app, sources);
+    let helper = Arc::clone(&sources.helper);
+    let runtime: Arc<dyn tauminus_app::ports::AgentRuntime> = match (saved, preflight) {
+        (Some(saved), Some(preflight)) => Arc::new(
+            tauminus_agents::TmuxAgentRuntime::new(
+                Arc::new(agents::PreflightInventory(preflight)),
+                Arc::clone(saved) as Arc<dyn tauminus_app::ports::AgentTmux>,
+            )
+            .with_journal(Arc::clone(&helper), watched.clone()),
+        ),
+        _ => Arc::new(agents::Offline(
+            "the saved hosts or their checks could not be read".into(),
+        )),
+    };
+    #[cfg(test)]
+    let runtime = match (
+        app.try_state::<Arc<dyn tauminus_app::ports::AgentTmux>>(),
+        app.try_state::<Arc<dyn tauminus_app::ports::AgentInventory>>(),
+    ) {
+        (Some(tmux), Some(inventory)) => Arc::new(
+            tauminus_agents::TmuxAgentRuntime::new(Arc::clone(&inventory), Arc::clone(&tmux))
+                .with_journal(Arc::clone(&helper), watched.clone()),
+        ) as Arc<dyn tauminus_app::ports::AgentRuntime>,
+        _ => runtime,
+    };
+    // A guarded host, or one whose guard state cannot be read, starts nothing.
+    let runtime: Arc<dyn tauminus_app::ports::AgentRuntime> = match &*app.state::<hosts::Hosts>() {
+        hosts::Hosts::Ready(book) => Arc::new(agents::GuardedHostGate::new(
+            runtime,
+            Arc::clone(book) as Arc<dyn agents::HostGuards>,
+        )),
+        hosts::Hosts::Unavailable(_) => runtime,
+    };
+    // What an agent pane shows becomes its status: the screen rules, over the
+    // built-in rule sets.
+    let screens = Arc::new(tauminus_agents::AgentScreens::new(
+        tauminus_agents::rules::RuleBook::built_in(),
+        tauri::async_runtime::handle().inner().clone(),
+    ));
+    app.manage(agents::AgentsState::new(
+        Arc::new(tauminus_app::agents::AgentSessions::new(
+            runtime,
+            Arc::clone(sessions),
+            agents::now,
+        )),
+        screens,
+        sources,
+    ));
+}
+
 fn manage_clipboard_gate<R: tauri::Runtime>(app: &tauri::App<R>, sessions: Arc<SessionManager>) {
     let settings_book = match &*app.state::<settings::Settings>() {
         settings::Settings::Ready(book) => Some(Arc::clone(book)),
@@ -788,7 +917,6 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     app.manage(forwards);
     manage_terminals(app, connector, &sessions);
     let recording_sessions = Arc::clone(&sessions);
-    let fill_sessions = Arc::clone(&sessions);
     app.manage(Arc::clone(&sessions));
 
     manage_hosts(app, &config_dir);
@@ -819,7 +947,7 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     // Without the review list no saved host's password is typed.
     let fill = match (&*app.state::<hosts::Hosts>(), &trust) {
         (hosts::Hosts::Ready(book), Ok(trust)) => Some(Arc::new(
-            tauminus_app::Fill::new(fill_sessions, Arc::clone(book), Arc::clone(&vault))
+            tauminus_app::Fill::new(Arc::clone(&sessions), Arc::clone(book), Arc::clone(&vault))
                 .with_trust(Arc::clone(trust), fill_snippets),
         )),
         _ => None,
@@ -834,6 +962,7 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
         home.as_deref(),
         Arc::clone(&connections),
     );
+    manage_agents(app, &sessions, saved_access.as_ref());
     host_links::manage(app, connections, Arc::clone(&vault), saved_access);
     app.manage(vault);
     let local = ssh::local_user().unwrap_or_default();
@@ -1100,6 +1229,7 @@ pub fn run() -> anyhow::Result<()> {
                 webview
                     .state::<Arc<host_links::SavedLinks>>()
                     .clear_streams();
+                webview.state::<agents::AgentsState>().clear_streams();
                 host_opens::page_reloaded(webview);
             }
         })

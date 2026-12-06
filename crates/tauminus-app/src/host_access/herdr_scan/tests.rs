@@ -51,6 +51,7 @@ fn verifies_the_socket_type_and_ownership_from_raw_attributes() {
         mode: Some(0o140_600),
         owner: Some(1000),
         len: None,
+        mtime: None,
     };
     assert!(owned_socket(&socket, 1000));
     assert!(!owned_socket(&socket, 1001));
@@ -77,6 +78,7 @@ fn only_trusted_owners_and_sticky_shared_parents_can_protect_a_socket() {
         mode: Some(0o40_755),
         owner: Some(0),
         len: None,
+        mtime: None,
     };
     assert!(trusted_directory(&dir, 1000));
     for (mode, owner, allowed) in [
@@ -298,6 +300,7 @@ fn dir(owner: u32, mode: u32) -> Metadata {
         mode: Some(mode),
         owner: Some(owner),
         len: None,
+        mtime: None,
     })
 }
 
@@ -307,6 +310,7 @@ fn socket(owner: u32) -> Metadata {
         mode: Some(0o140_600),
         owner: Some(owner),
         len: None,
+        mtime: None,
     })
 }
 
@@ -728,6 +732,7 @@ async fn an_explicit_action_is_pinned_only_to_this_accounts_own_socket() {
             mode: Some(0o120_777),
             owner: Some(1000),
             len: None,
+            mtime: None,
         }),
     );
     let mut foreign = tree();
@@ -810,6 +815,7 @@ async fn a_configured_socket_wins_over_the_runtime_dir() {
             mode: Some(0o100_600),
             owner: Some(1000),
             len: Some(CONFIG_TEXT.len() as u64),
+            mtime: None,
         }),
     );
     files.insert("/custom".into(), dir(1000, 0o40_700));

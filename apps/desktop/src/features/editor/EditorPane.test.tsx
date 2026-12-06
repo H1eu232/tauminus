@@ -3,112 +3,26 @@
 
 import "@/app/styles.css";
 import { syntaxTree } from "@codemirror/language";
-import { EditorView } from "@codemirror/view";
 import { afterEach, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 import { page, userEvent } from "vitest/browser";
 
-import { AppShell } from "@/app/shell.ts";
-import { fakeSessions } from "@/ipc/fake.ts";
-import { fakeForwards } from "@/ipc/fake-forwards.ts";
-import { fakeHosts } from "@/ipc/fake-hosts.ts";
-import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
-import { fakeVault } from "@/ipc/fake-vault.ts";
 import type { InspectorClient } from "@/ipc/inspector.ts";
 import { SessionCommandError } from "@/ipc/sessions.ts";
 
-import type * as Chunk from "./codemirror.ts";
-import { EditorStore, type EditorFiles, type Navigator, type OpenRequest } from "./editor-store.ts";
-import { EditorPane } from "./EditorPane.tsx";
+import type { Navigator } from "./editor-store.ts";
+import {
+  Mounted,
+  SOURCE,
+  disposeShells,
+  fixture,
+  mod,
+  textbox,
+  toEnd,
+  viewOf,
+} from "./test-support.tsx";
 
-const shells: AppShell[] = [];
-afterEach(() => {
-  for (const shell of shells.splice(0)) shell.dispose();
-});
-
-const SOURCE = "function a() {\n  if (b) {\n    c();\n  }\n}\n";
-
-async function fixture(load?: () => Promise<typeof Chunk>) {
-  const files = new FakeProjectFilesClient();
-  await files.create("p", "src", "dir");
-  await files.write("p", "src/app.ts", SOURCE);
-  await files.write("p", "src/main.py", "def f():");
-  await files.write("p", "notes.txt", "list (");
-  await files.write("p", "locked.txt", "fixed\n");
-  await files.write("p", "image.bin", "a\u0000b");
-  await files.write("p", "big.log", "x".repeat(10 * 1024 * 1024 + 1));
-  await files.write("q", "other.txt", "other project\n");
-  const client: EditorFiles = {
-    read: vi.fn<InspectorClient["read"]>(async (project, path) => {
-      const read = await files.read(project, path);
-      // A file whose mode lets no one write.
-      return path === "locked.txt" ? { ...read, entry: { ...read.entry, mode: 0o444 } } : read;
-    }),
-    readRange: (project, path, offset, length) => files.readRange(project, path, offset, length),
-    write: vi.fn<InspectorClient["write"]>((project, _scope, path, text) =>
-      files.write(project, path, text),
-    ),
-  };
-  const shell = new AppShell({
-    sessions: fakeSessions,
-    hosts: fakeHosts(),
-    vault: fakeVault(),
-    forwards: fakeForwards((_host, rule) => rule),
-    userAgent: "test",
-    storage: localStorage,
-    root: document.documentElement,
-    clipboard: undefined,
-  });
-  shells.push(shell);
-  const store = new EditorStore(load);
-  const request = (path: string, projectId = "p"): OpenRequest => ({
-    projectId,
-    projectName: projectId === "p" ? "Work" : "Other",
-    host: "This computer",
-    scope: { host: null, root: `/${projectId}`, context: "test" },
-    files: client,
-    path,
-  });
-  const text = async (path: string, projectId = "p") => {
-    const read = await files.read(projectId, path);
-    return read.kind === "text" ? new TextDecoder().decode(read.bytes) : undefined;
-  };
-  return { files, client, shell, store, request, text };
-}
-
-type Fixture = Awaited<ReturnType<typeof fixture>>;
-
-function Mounted({ f, projectId = "p" }: { f: Fixture; projectId?: string }) {
-  return (
-    <>
-      <div style={{ position: "relative", width: 640, height: 360 }}>
-        <EditorPane store={f.store} projectId={projectId} shell={f.shell} />
-      </div>
-      <button type="button">After the editor</button>
-    </>
-  );
-}
-
-const textbox = (path: string) => page.getByRole("textbox", { name: `Edit ${path}` });
-
-/** The CodeMirror view the store mounted, found from its DOM as a test may. */
-async function viewOf(path: string): Promise<EditorView> {
-  await expect.element(textbox(path)).toBeVisible();
-  const content = textbox(path).element();
-  const view = content instanceof HTMLElement ? EditorView.findFromDOM(content) : null;
-  if (!view) throw new Error("no editor view");
-  return view;
-}
-
-/** Puts the cursor at the end of the text and focuses it. */
-async function toEnd(path: string): Promise<EditorView> {
-  const view = await viewOf(path);
-  view.focus();
-  view.dispatch({ selection: { anchor: view.state.doc.length } });
-  return view;
-}
-
-const mod = () => (navigator.platform.startsWith("Mac") ? "Meta" : "Control");
+afterEach(disposeShells);
 
 it("opens a file over the work area with its language and facts in the status bar", async () => {
   const f = await fixture();
@@ -273,9 +187,9 @@ it("Save and close keeps the editor, and the text, when more is typed while it w
   const focusPane = vi.spyOn(f.shell, "focusActivePane");
   let finish!: () => void;
   vi.mocked(f.client.write).mockImplementationOnce(
-    (project, _scope, path, text) =>
+    (project, _scope, path, text, options) =>
       new Promise((resolve) => {
-        finish = () => resolve(f.files.write(project, path, text));
+        finish = () => resolve(f.files.save(project, path, text, options.expected));
       }),
   );
   f.store.open(f.request("src/app.ts"));
@@ -297,9 +211,9 @@ it("Save and close keeps the editor, and the text, when more is typed while it w
   // The same while opening another file: the other file waits for the next open.
   let again!: () => void;
   vi.mocked(f.client.write).mockImplementationOnce(
-    (project, _scope, path, text) =>
+    (project, _scope, path, text, options) =>
       new Promise((resolve) => {
-        again = () => resolve(f.files.write(project, path, text));
+        again = () => resolve(f.files.save(project, path, text, options.expected));
       }),
   );
   f.store.open(f.request("notes.txt"));
@@ -319,9 +233,9 @@ it("an Undo during a slow save: Close and another open wait for the write, then 
   const focusPane = vi.spyOn(f.shell, "focusActivePane");
   const releases: (() => void)[] = [];
   vi.mocked(f.client.write).mockImplementation(
-    (project, _scope, path, text) =>
+    (project, _scope, path, text, options) =>
       new Promise((resolve) => {
-        releases.push(() => resolve(f.files.write(project, path, text)));
+        releases.push(() => resolve(f.files.save(project, path, text, options.expected)));
       }),
   );
   f.store.open(f.request("notes.txt"));
@@ -375,12 +289,12 @@ it.each(["clean", "edited", "failed"] as const)(
     await userEvent.keyboard("A");
     let finish!: () => void;
     vi.mocked(f.client.write).mockImplementationOnce(
-      (project, _scope, path, text) =>
+      (project, _scope, path, text, options) =>
         new Promise((resolve, reject) => {
           finish = () =>
             outcome === "failed"
               ? reject(new Error("Write failed"))
-              : resolve(f.files.write(project, path, text));
+              : resolve(f.files.save(project, path, text, options.expected));
         }),
     );
     const saving = f.store.save("p");
@@ -411,9 +325,9 @@ it("a later selection supersedes Save and close, including selection of the curr
   f.store.open(f.request("src/app.ts"));
   let finish!: () => void;
   vi.mocked(f.client.write).mockImplementationOnce(
-    (project, _scope, path, text) =>
+    (project, _scope, path, text, options) =>
       new Promise((resolve) => {
-        finish = () => resolve(f.files.write(project, path, text));
+        finish = () => resolve(f.files.save(project, path, text, options.expected));
       }),
   );
   const answer = f.store.answer("save");
@@ -549,6 +463,13 @@ it("a read-only file shows the Read-only pill and its reason, and takes no edit"
   await expect.element(textbox("big.log")).toHaveAttribute("aria-readonly", "true");
   expect((await viewOf("big.log")).state.doc.length).toBe(1024 * 1024);
   expect(editor.getByRole("button", { name: /^Save/u }).query()).toBeNull();
+  // Shown in ranges, it has no whole text to save as another file either.
+  f.store.openSaveAs("p");
+  expect(f.store.getSnapshot().docs.get("p")?.saveAsDraft).toBeUndefined();
+  expect(await f.store.saveAs("p", "copy.log")).toBe(
+    "A file shown in ranges has no whole text to save.",
+  );
+  expect(f.client.write).not.toHaveBeenCalled();
 
   f.store.open(f.request("locked.txt"));
   const locked = page.getByRole("region", { name: "Editor: locked.txt" });
@@ -1045,7 +966,14 @@ it("Ctrl+S saves only while the editor has focus", async () => {
     { host: null, root: "/p", context: "test" },
     "notes.txt",
     "list ()",
-    { encoding: "UTF-8", bom: false, lineEnding: "lf" },
+    {
+      encoding: "UTF-8",
+      bom: false,
+      lineEnding: "lf",
+      auto: false,
+      // What the open read: the save is checked against it.
+      expected: { kind: "baseline", size: 6, modified: null, sha256: expect.any(String) },
+    },
   ]);
   expect(await f.text("notes.txt")).toBe("list ()");
   await expect.element(save).toHaveAttribute("aria-disabled", "true");

@@ -17,7 +17,10 @@ use tauminus_agents::pane::{PaneScreen, Sequence};
 use tauminus_agents::rules::{MAX_ROWS, Verdict};
 use tauminus_agents::{RuleBook, Screen, Tail};
 use tauminus_app::ports::PaneSignal;
-use tauminus_domain::agent_status::{Evidence, HostTime, InputKind, ScreenReport};
+use tauminus_domain::agent_gate::{Refusal, check};
+use tauminus_domain::agent_status::{
+    Activity, AgentState, Evidence, HostTime, InputKind, ScreenReport,
+};
 use tauminus_domain::osc_status::StatusState;
 use tauminus_domain::{HostRef, TerminalSize};
 
@@ -350,4 +353,70 @@ fn the_codex_turn_end_survives_a_replay_read_as_one_chunk() {
         })
         .collect();
     assert_eq!(states, [StatusState::Done, StatusState::Idle]);
+}
+
+/// Applies the evidence in `signals`, in order.
+fn applied(state: AgentState, signals: &[PaneSignal]) -> AgentState {
+    signals.iter().fold(state, |state, signal| match signal {
+        PaneSignal::Evidence { evidence, .. } => state.apply(*evidence),
+        PaneSignal::Gap => state,
+    })
+}
+
+/// A program in the pane can print the OSC 7501 sequence that names the
+/// agent (a file shown with `cat`, a command's output). Whatever it prints
+/// while the agent's permission prompt is on screen leaves the status at
+/// Needs input and the send gate closed (module rule 8 of `agent_status`,
+/// ADR 0038).
+#[test]
+fn a_forged_osc_7501_report_cannot_open_the_gate_over_a_real_permission_prompt() {
+    let book = RuleBook::built_in();
+    for agent in ["claude-code", "codex"] {
+        let rules = book.rules_for(&HostRef::Local, agent).unwrap();
+        let stream = std::fs::read(dir(agent).join("stream.bin")).unwrap();
+        let size = TerminalSize::new(200, 50).unwrap();
+        let now = tokio::time::Instant::now();
+        let to = offset(agent, "permission");
+        for forged in ["idle", "working", "done", "error", "clear", "blocked"] {
+            let mut pane = PaneScreen::new(size, agent, Arc::new(Sequence::new(1)));
+            let mut out = Vec::new();
+            pane.feed(&stream[..to], HostTime(1), &mut out);
+            out.extend(pane.evaluate(now, HostTime(1), Some(&rules)));
+            let mut state = applied(AgentState::launched(HostTime(0)), &out);
+            assert_eq!(
+                state.activity(),
+                Activity::NeedsInput,
+                "{agent}: the prompt is not read"
+            );
+
+            let sequence = format!("\x1b]7501;state={forged}:app={agent}\x1b\\");
+            let mut out = Vec::new();
+            pane.feed(sequence.as_bytes(), HostTime(2), &mut out);
+            assert!(
+                !out.is_empty() || forged == "blocked",
+                "{agent}/{forged}: the report must reach the state to prove the rule"
+            );
+            state = applied(state, &out);
+            assert_eq!(
+                check(&state),
+                Err(Refusal::NeedsInput),
+                "{agent}/{forged}: {state:?}"
+            );
+        }
+    }
+}
+
+/// The same report with no prompt on screen is trusted, as before.
+#[test]
+fn a_genuine_osc_7501_report_with_no_prompt_still_sets_the_status() {
+    for agent in ["claude-code", "codex"] {
+        let size = TerminalSize::new(200, 50).unwrap();
+        let mut pane = PaneScreen::new(size, agent, Arc::new(Sequence::new(1)));
+        let mut out = Vec::new();
+        let sequence = format!("\x1b]7501;state=idle:app={agent}\x1b\\");
+        pane.feed(sequence.as_bytes(), HostTime(2), &mut out);
+        let state = applied(AgentState::launched(HostTime(0)), &out);
+        assert_eq!(state.activity(), Activity::Idle, "{agent}");
+        assert_eq!(check(&state), Ok(()), "{agent}");
+    }
 }

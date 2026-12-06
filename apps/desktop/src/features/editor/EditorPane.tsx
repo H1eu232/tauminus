@@ -10,29 +10,35 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { AppShell } from "@/app/shell.ts";
 import { Button, IconButton } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
+import { Field, TextInput } from "@/design/Field.tsx";
 import { ArrowLeft, ChevronRight, Close, Reveal, Warning } from "@/design/icons.tsx";
 import { Pill, type PillTone } from "@/design/Pill.tsx";
 import { SessionCommandError } from "@/ipc/sessions.ts";
 import { displayChord } from "@/features/keymap/keymap.ts";
 
-import type { EditorDoc, EditorSnapshot, EditorStore, Navigator } from "./editor-store.ts";
+import {
+  type EditorDoc,
+  type EditorSnapshot,
+  type EditorStore,
+  type Navigator,
+  overwriteReady,
+  saveFailed,
+} from "./editor-store.ts";
 import { RangeControls } from "./RangeControls.tsx";
 import { indentLabel } from "./languages.ts";
+import { savePill } from "./save-state.ts";
 import "./editor.css";
-
-/** "14:05": the local time of a save. */
-function clock(at: number): string {
-  return new Date(at).toTimeString().slice(0, 5);
-}
 
 /** The header's save state (spec 11-R14), or none before there is text. */
 export function saveState(doc: EditorDoc): { tone: PillTone; text: string } | undefined {
   if (doc.body.kind !== "text") return undefined;
-  if (doc.body.readOnly !== undefined) return { tone: "neutral", text: "Read-only" };
-  if (doc.saving) return { tone: "busy", text: "Saving" };
-  if (doc.error !== undefined) return { tone: "err", text: "Not saved" };
-  if (doc.dirty) return { tone: "warn", text: "Unsaved" };
-  return { tone: "ok", text: doc.savedAt === undefined ? "Saved" : `Saved ${clock(doc.savedAt)}` };
+  return savePill({
+    readOnly: doc.body.readOnly !== undefined,
+    dirty: doc.dirty,
+    saving: doc.saving,
+    savedAt: doc.savedAt,
+    failed: saveFailed(doc),
+  });
 }
 
 /** Control and format characters, such as bidi overrides, never reach the header. */
@@ -97,14 +103,30 @@ function DocumentView({
 }) {
   const body = useRef<HTMLDivElement>(null);
   const preview = useRef<HTMLElement>(null);
+  const comparison = useRef<HTMLElement>(null);
   const [caret, setCaret] = useState({ line: 1, column: 1 });
   const ready = doc.body.kind === "text";
-  const { projectId, path } = doc;
+  const { projectId, path, comparing, compareRound } = doc;
   useEffect(() => {
     const parent = body.current;
     if (!ready || !parent) return undefined;
     return store.attach(projectId, parent, setCaret, preview.current ?? undefined);
   }, [store, projectId, ready]);
+  useEffect(() => {
+    const parent = comparison.current;
+    if (!comparing || !parent) return undefined;
+    let detach: (() => void) | undefined;
+    let gone = false;
+    // A newer conflict counts a round: Compare reads the file again.
+    void store.compare(projectId, parent, compareRound).then((destroy) => {
+      if (gone) destroy();
+      else detach = destroy;
+    });
+    return () => {
+      gone = true;
+      detach?.();
+    };
+  }, [store, projectId, comparing, compareRound]);
 
   // Closing returns to the session the user was in.
   const leave = () => shell.focusActivePane();
@@ -125,7 +147,10 @@ function DocumentView({
   const state = saveState(doc);
   const text = doc.body.kind === "text" ? doc.body : undefined;
   const editable = text !== undefined && text.readOnly === undefined;
+  // A file shown in ranges (over 10 MiB) has no whole text to save anywhere.
+  const copyable = text !== undefined && text.rangeSize === undefined;
   const chord = displayChord(shell.platform === "mac" ? "meta+s" : "ctrl+s", shell.platform);
+  const undo = displayChord(shell.platform === "mac" ? "meta+z" : "ctrl+z", shell.platform);
   const next = asking?.next;
   const actions = store.metadataActions(doc);
   const [actionError, setActionError] = useState("");
@@ -145,6 +170,12 @@ function DocumentView({
       setPreparingPager(false);
     }
   };
+  const host = plain(doc.host);
+  const saveAs = (
+    <Button size="sm" onClick={() => store.openSaveAs(projectId)}>
+      Save as…
+    </Button>
+  );
 
   return (
     <section className="tm-editor" aria-label={`Editor: ${plain(path)}`}>
@@ -189,7 +220,9 @@ function DocumentView({
               View diff
             </Button>
           )}
-          {editable && (
+          {editable && doc.autoSave !== true && (
+            // On a guarded or production host, or after a failed save, the
+            // button says that saving is by hand (ADR 0041).
             <Button
               size="sm"
               variant="primary"
@@ -197,9 +230,10 @@ function DocumentView({
               busy={doc.saving}
               disabled={!doc.dirty}
               reason="No unsaved changes"
+              data-tip={doc.dirty ? doc.manual : undefined}
               onClick={() => void store.save(projectId)}
             >
-              Save
+              {doc.manual === undefined ? "Save" : "Manual save"}
             </Button>
           )}
           <IconButton
@@ -212,10 +246,11 @@ function DocumentView({
         </span>
       </header>
       {text?.readOnly !== undefined && (
-        <p className="tm-editor-banner" role="note">
+        <div className="tm-editor-banner" role="note">
           <Warning />
-          {text.readOnly}
-        </p>
+          <span>{text.readOnly}</span>
+          {copyable && saveAs}
+        </div>
       )}
       {doc.plainBecause !== undefined && (
         <p className="tm-editor-banner" role="note">
@@ -230,7 +265,47 @@ function DocumentView({
           <Button size="sm" busy={doc.saving} onClick={() => void store.save(projectId)}>
             Retry
           </Button>
+          {saveAs}
         </div>
+      )}
+      {doc.conflict !== undefined && (
+        <div className="tm-editor-banner tm-editor-banner-err" role="alert">
+          <Warning />
+          <span>
+            {name} changed on {host} since it was opened or last saved. Your edits are kept.
+          </span>
+          {doc.resolving !== true && (
+            <Button size="sm" onClick={() => store.setResolving(projectId, true)}>
+              Resolve…
+            </Button>
+          )}
+        </div>
+      )}
+      {doc.gone === true && (
+        <div className="tm-editor-banner tm-editor-banner-err" role="alert">
+          <Warning />
+          <span>
+            The file is gone from {host}. Recreate it, or Save as a new path. Your edits are kept.
+          </span>
+          <Button size="sm" busy={doc.saving} onClick={() => void store.recreate(projectId)}>
+            Recreate
+          </Button>
+          {saveAs}
+        </div>
+      )}
+      {doc.saveAsDraft && copyable && (
+        <SaveAsField
+          key={path}
+          value={doc.saveAsDraft.name ?? name}
+          error={doc.saveAsDraft.error}
+          busy={doc.saving}
+          change={(value) => store.setSaveAsName(projectId, value)}
+          save={(value) => store.saveAs(projectId, value)}
+          cancel={() => {
+            store.closeSaveAs(projectId);
+            requestAnimationFrame(() => store.focus(projectId));
+          }}
+        />
       )}
       {doc.body.kind === "loading" && <output className="tm-editor-empty">Opening {name}…</output>}
       {doc.body.kind === "none" && (
@@ -307,7 +382,62 @@ function DocumentView({
             <span>{text.bom ? `${text.encoding} with BOM` : text.encoding}</span>
           )}
           {lineEndingLabel(text) !== undefined && <span>{lineEndingLabel(text)}</span>}
+          {doc.manual !== undefined && <span>{doc.manual}</span>}
         </footer>
+      )}
+      {doc.conflict !== undefined && doc.resolving === true && !asking && (
+        <Dialog
+          size={comparing === true ? "lg" : "md"}
+          title={`${name} changed on ${host}`}
+          description={`${host}: ${plain(path)}`}
+          destructive
+          onClose={() => {
+            store.setResolving(projectId, false);
+            requestAnimationFrame(() => store.focus(projectId));
+          }}
+          footer={
+            <>
+              <Button
+                data-autofocus
+                onClick={() => {
+                  store.setResolving(projectId, false);
+                  requestAnimationFrame(() => store.focus(projectId));
+                }}
+              >
+                Keep editing
+              </Button>
+              <Button
+                aria-pressed={comparing === true}
+                onClick={() => store.setComparing(projectId, comparing !== true)}
+              >
+                Compare
+              </Button>
+              <Button onClick={() => void store.reload(projectId)}>Reload</Button>
+              <Button
+                variant="danger"
+                busy={doc.saving}
+                disabled={!overwriteReady(doc)}
+                reason="Compare is reading the file as it is now"
+                onClick={() => void store.overwrite(projectId)}
+              >
+                Overwrite
+              </Button>
+            </>
+          }
+        >
+          <p>
+            It changed since it was opened or last saved. Your edits are kept until you choose.
+            Reload replaces them with the file, and {undo} brings them back. Overwrite writes them
+            over the file as it is now.
+          </p>
+          {comparing === true && (
+            <section
+              ref={comparison}
+              className="tm-editor-compare"
+              aria-label={`Compare: ${name} on ${host} (left) and your edits (right)`}
+            />
+          )}
+        </Dialog>
       )}
       {asking && (
         <Dialog
@@ -352,5 +482,59 @@ function ImagePreview({ blob, name }: { blob: Blob; name: string }) {
     <div className="tm-editor-image">
       <img ref={image} alt={name} />
     </div>
+  );
+}
+
+/** Save as: a new name beside the file. Enter saves, Escape goes back to the text. */
+function SaveAsField({
+  value,
+  error,
+  change,
+  busy,
+  save,
+  cancel,
+}: {
+  value: string;
+  error: string | undefined;
+  change: (value: string) => void;
+  busy: boolean;
+  save: (name: string) => Promise<string | undefined>;
+  cancel: () => void;
+}) {
+  return (
+    <form
+      className="tm-editor-banner tm-editor-saveas"
+      aria-label="Save as"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!busy) void save(value);
+      }}
+    >
+      <Field label="Save as name" error={error} hint="A new file in the same folder.">
+        {(control) => (
+          <TextInput
+            {...control}
+            // oxlint-disable-next-line jsx-a11y/no-autofocus -- the field opens on the user's own Save as
+            autoFocus
+            value={value}
+            readOnly={busy}
+            spellCheck={false}
+            onChange={(event) => change(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key !== "Escape") return;
+              event.preventDefault();
+              event.stopPropagation();
+              if (!busy) cancel();
+            }}
+          />
+        )}
+      </Field>
+      <Button size="sm" variant="primary" type="submit" busy={busy}>
+        Save
+      </Button>
+      <Button size="sm" disabled={busy} onClick={cancel}>
+        Cancel
+      </Button>
+    </form>
   );
 }

@@ -13,6 +13,7 @@
 //! anyone telling the table. Each claim and lookup is O(1).
 
 use super::*;
+use crate::host_access::AgentMarks;
 use crate::ports::SshConnection;
 
 /// What holds a key.
@@ -32,6 +33,13 @@ pub struct AttachRequest {
     /// this run created.
     pub witness: Option<u64>,
     pub size: TerminalSize,
+    /// The session runs an agent: it attaches with agent forwarding off whatever
+    /// the host's setting, and every stream of it is flagged so no password is
+    /// filled into it (spec 27-R8, ADR 0038). Control mode carries it where it
+    /// can (the agent's pane is a stream of its own, told by its launch tag),
+    /// and tmux's own client on a PTY where it cannot. The backend decides this
+    /// from its records of agent sessions, never from the view.
+    pub agent: bool,
 }
 
 /// How an attached session reaches the view.
@@ -50,6 +58,30 @@ pub struct Attached {
     pub key: SessionKey,
     pub witness: u64,
     pub how: AttachedHow,
+    /// The session itself carries `TAUMINUS_AGENT`: a start made it, by this app
+    /// or an earlier run. This is the one fact that lets a PTY stream of the
+    /// session own a record by the session's key. A session that is protected as
+    /// an agent's only because a tagged pane sits in it (a pane moved in from
+    /// another session) is not marked: it owns nothing, and the pane's own
+    /// record, if it has one, keeps following the pane.
+    pub session_marked: bool,
+    /// The launch key the session's own marker holds: a start sets
+    /// `TAUMINUS_AGENT` to the key of the agent it made. `None` when the marker is
+    /// absent or holds anything but a key. The restart discovery binds a pane to
+    /// the session only when the pane's tag has this key.
+    pub session_key: Option<tauminus_domain::agent_launch::LaunchToken>,
+    /// The agent CLI the session's own `TAUMINUS_AGENT_CLI` names: a start sets it
+    /// to the closed id of the CLI it launched. `None` for a session an earlier
+    /// version started, and for anything in the variable that is not one id of the
+    /// closed list. The restart discovery gives it to the restored row.
+    pub session_cli: Option<tauminus_domain::agent_launch::AgentCli>,
+    /// The panes of the session that are an agent's launch pane at the attach: a
+    /// tag `<launch key>:<pid>` whose pid is the pane's own process, with the
+    /// attached session as the server's. Read in the same listing as the tags. A
+    /// PTY shows whichever window is selected, so this says nothing of what the
+    /// stream shows: it is used only to tell a marked session that still holds its
+    /// agent from one that holds a shell (the restart discovery).
+    pub launches: Vec<PaneLaunch>,
     /// For a Herdr terminal: its name and space, from the record the check
     /// verified. None for a tmux session.
     pub origin: Option<HerdrOrigin>,
@@ -277,10 +309,19 @@ impl TmuxSessions {
             let identity = match found {
                 Some(identity) => identity,
                 None => match access
-                    .create_tmux_session(&login.host, &connection, name, folder, token, &sent)
+                    .create_tmux_session(
+                        &login.host,
+                        &connection,
+                        name,
+                        folder,
+                        token,
+                        None,
+                        &sent,
+                        None,
+                    )
                     .await
                 {
-                    Ok(identity) => identity,
+                    Ok((identity, _)) => identity,
                     // The reply was lost or cannot be read: the session may
                     // exist. Ask again; what cannot be settled stays the error.
                     Err(
@@ -309,6 +350,7 @@ impl TmuxSessions {
                 key: identity.key,
                 witness: Some(identity.created_seconds),
                 size,
+                agent: false,
             };
             let attached = self
                 .attach_on(&connection, login, request, topology, sink, access)
@@ -319,7 +361,7 @@ impl TmuxSessions {
             });
             Ok(attached)
         };
-        let result = interruptible(&sent, revoked, login, create).await;
+        let result = interruptible(&sent, revoked, login.sign_in_changed(), create).await;
         match (result, lock(made).clone()) {
             (Err(cause), Some(identity)) => Err(TmuxError::Created {
                 key: identity.key,
@@ -424,7 +466,7 @@ impl TmuxSessions {
         interruptible(
             &sent,
             revoked,
-            login,
+            login.sign_in_changed(),
             access.run_guarded_tmux(&login.host, &connection, &identity, &action, &sent),
         )
         .await
@@ -443,8 +485,34 @@ impl TmuxSessions {
             .probe_tmux_session(&login.host, connection, &request.key, request.witness)
             .await?;
         let (key, created) = (request.key.clone(), probe.created);
+        // An agent's session is told by its marker and by its panes' tags, read
+        // in one listing whether or not this run started it: the backend's
+        // records are in memory and a restart empties them, and a pane that the
+        // launch wrapper tagged keeps its tag when tmux moves it into another
+        // session (`move-pane`, `join-pane`, `break-pane`), where the session's
+        // own marker is not. Any tagged pane makes the whole attach an agent's
+        // (no fill into any pane of the session, and the agent flag on every
+        // stream), whichever way it is carried. A pane that no launch wrapper tagged is a plain pane
+        // wherever it is, and an agent a user started in it by hand cannot be told
+        // from a shell: it gets the plain pane's rules. The read is of the panes
+        // at the attach: a pane joined into a session that a PTY client already
+        // shows is not seen until the next attach, since that client is one
+        // terminal and the app has no per-pane view of it. A control client reads
+        // each pane's tag as the pane is registered (`attach_window`), so it sees
+        // a join.
+        let identity = TmuxSessionIdentity {
+            key: request.key.clone(),
+            created_seconds: probe.created,
+        };
+        let marks = access
+            .agent_marks(&login.host, connection, &identity)
+            .await?;
+        let request = AttachRequest {
+            agent: request.agent || marks.agent(),
+            ..request
+        };
         match self
-            .attach_probed(connection, login, request, probe, topology, sink)
+            .attach_probed(connection, login, request, probe, &marks, topology, sink)
             .await
         {
             Err(
@@ -477,12 +545,17 @@ impl TmuxSessions {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one attach and what its probe and its marks found"
+    )]
     async fn attach_probed(
         &self,
         connection: &Arc<dyn SshConnection>,
         login: &Login,
         request: AttachRequest,
         probe: tauminus_domain::Probe,
+        marks: &AgentMarks,
         topology: impl TopologySink,
         sink: impl OutputSink,
     ) -> Result<Attached, TmuxError> {
@@ -495,21 +568,54 @@ impl TmuxSessions {
             key: request.key.clone(),
             witness: probe.created,
             how,
+            session_marked: marks.session,
+            session_key: marks
+                .session_key
+                .as_deref()
+                .and_then(|key| tauminus_domain::agent_launch::LaunchToken::parse(key).ok()),
+            session_cli: marks.session_cli,
+            launches: marks
+                .launches
+                .iter()
+                .filter_map(|(key, pane)| {
+                    Some(PaneLaunch {
+                        server: request.key.clone(),
+                        agent: tauminus_domain::agent_launch::LaunchToken::parse(key).ok()?,
+                        pane: *pane,
+                    })
+                })
+                .collect(),
             origin: None,
             first_screen_mark,
         };
+        // Control mode when the session allows it, an agent's session too: each pane
+        // a control client shows is a stream of its own, bound to that pane, so
+        // the agent's pane can be told by its launch tag and joins its record, and
+        // an agent session is not one full tmux view that shows whichever window
+        // is selected. Where control mode is not possible (tmux before 3.2, a
+        // character set that is not UTF-8, a window split in panes) tmux's own
+        // client on a PTY carries it, protected and with no screen status.
         if choose_path(probe.version, utf8, &probe.window_panes) == AttachPath::Control {
-            let command = verified_tmux_attach(&identity, Attach::Control).ok_or_else(|| {
+            let command = verified_tmux_attach(
+                &identity,
+                Attach::Control {
+                    agent: request.agent,
+                },
+            )
+            .ok_or_else(|| {
                 TmuxError::CheckFailed("The session identity is not a tmux one.".into())
             })?;
             let stream = tokio::time::timeout(ANSWER, connection.open_control(&command))
                 .await
                 .map_err(|_| TmuxError::CheckFailed("The host did not answer.".into()))??;
             match self
-                .open_client(login, request.size, topology, stream, true)
+                .open_client(login, request.size, topology, stream, true, request.agent)
                 .await
             {
-                Ok(opened) => return Ok(attached(AttachedHow::Control(opened), true)),
+                Ok(opened) => {
+                    self.set_server(opened.control, request.key.clone());
+                    return Ok(attached(AttachedHow::Control(opened), true));
+                }
                 // A window was split, or tmux changed its mind about the
                 // version, between the probe and the attach: the session
                 // opens with tmux's own client, again verified.
@@ -526,11 +632,16 @@ impl TmuxSessions {
                 utf8,
                 nonce: &nonce,
                 sync,
+                agent: request.agent,
             },
         )
         .ok_or_else(|| TmuxError::CheckFailed("The session identity is not a tmux one.".into()))?;
         let slot = self.sessions.reserve()?;
-        let mut options = login.target.session.clone();
+        let mut options = if request.agent {
+            crate::ssh::agent_options(&login.target.session)
+        } else {
+            login.target.session.clone()
+        };
         options.command = Some(command);
         let stream = tokio::time::timeout(ANSWER, connection.open_shell(request.size, &options))
             .await
@@ -550,6 +661,10 @@ impl TmuxSessions {
                 kind: SessionKind::Ssh,
                 host: Some(login.saved()),
                 transfers: false,
+                agent: request.agent,
+                // Whatever the attach found, this client shows whichever pane is
+                // active later: see `SessionMeta::tmux_client`.
+                tmux_client: true,
             },
         );
         Ok(attached(AttachedHow::Pty(session), marked))
@@ -563,10 +678,10 @@ impl TmuxSessions {
 /// `LoginChanged`, which say that nothing happened. Before the dispatch they
 /// are what they say. The cell is shared, so the branch that wins cannot
 /// forget what the operation did. ADR 0044, "Interrupted End".
-async fn interruptible<T>(
+pub(crate) async fn interruptible<T>(
     sent: &AtomicBool,
     revoked: impl Future<Output = ()>,
-    login: &Login,
+    sign_in_changed: impl Future<Output = ()>,
     operation: impl Future<Output = Result<T, TmuxError>>,
 ) -> Result<T, TmuxError> {
     let interrupted = |cause: ConnectError| {
@@ -579,7 +694,7 @@ async fn interruptible<T>(
     tokio::select! {
         biased;
         () = revoked => Err(interrupted(ConnectError::HostDisabled)),
-        () = login.sign_in_changed() => Err(interrupted(ConnectError::LoginChanged)),
+        () = sign_in_changed => Err(interrupted(ConnectError::LoginChanged)),
         result = operation => result,
     }
 }

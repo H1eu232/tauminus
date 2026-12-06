@@ -89,6 +89,7 @@ export async function checkFirstUse(loaded: readonly string[], paths: readonly s
     projectId: "p",
     projectName: "Work",
     host: "This computer",
+    hostId: null,
     scope: { host: null, root: "/p", context: "test" },
     files: client,
     path,

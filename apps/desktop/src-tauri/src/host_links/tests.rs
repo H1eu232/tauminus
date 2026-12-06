@@ -143,8 +143,9 @@ fn a_runtime_attach_with_a_key_that_is_not_one_is_refused_before_it_connects() {
     )
     .unwrap();
     for (instance, runtime_id, witness) in [
-        // A Herdr key takes a terminal address, not a tmux id.
-        ("herdr:core1", "$3", json!(1)),
+        // A Herdr terminal is a valid key since Herdr attaches (#350): this one is not
+        // a terminal address.
+        ("herdr:core1", "work", json!(1)),
         ("tmux:1", "$0", json!(1)),
         ("tmux:4242:1700000000", "work", json!(1)),
         ("tmux:4242:1700000000", "$0", json!(-1)),

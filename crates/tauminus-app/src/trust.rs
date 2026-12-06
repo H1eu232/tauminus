@@ -148,6 +148,48 @@ pub enum TrustError {
     Store(#[from] StoreError),
 }
 
+/// Live inputs to the approved fingerprints that a successful check compared.
+#[derive(Debug, Default)]
+pub struct CheckedNotes {
+    host: Option<Fingerprint>,
+    prints: Prints,
+    pub uses_identity: bool,
+}
+
+impl CheckedNotes {
+    /// Recheck the effective identity and the stored approval against the live
+    /// inputs at dispatch. An unavailable book cannot authorize publication.
+    pub fn still_matches(
+        &self,
+        hosts: &HostBook,
+        snippets: Option<&SnippetBook>,
+        id: &HostId,
+        identity: Option<&tauminus_domain::IdentityId>,
+    ) -> bool {
+        let Some(inventory) = hosts.try_reading() else {
+            return false;
+        };
+        if !hosts
+            .identity_in(&inventory, id)
+            .is_ok_and(|now| now.as_ref() == identity)
+        {
+            return false;
+        }
+        let Some(approved) = self.host else {
+            return true;
+        };
+        let matches = |library: &Library| {
+            fingerprint(&inventory, library, &self.prints, id).is_ok_and(|now| now == approved)
+        };
+        if !startup_of(&inventory, id).is_empty()
+            && let Some(book) = snippets
+        {
+            return book.try_reading().is_some_and(|library| matches(&library));
+        }
+        matches(&Library::default())
+    }
+}
+
 /// The notes, saved before they count. They are read from the store at
 /// each use: another window of the app may have noted something since.
 pub struct Trust {
@@ -603,26 +645,44 @@ impl Trust {
         id: &HostId,
         identity: Option<&tauminus_domain::IdentityId>,
     ) -> Result<(), TrustError> {
+        self.check_with_inputs(hosts, snippets, prints, id, identity)
+            .await
+            .map(|_| ())
+    }
+
+    /// Which approved notes depended on live data at this check.
+    /// A deferred action must also watch those inputs until it is dispatched.
+    ///
+    /// # Errors
+    /// The same review or storage error as [`Self::check_with`].
+    pub async fn check_with_inputs(
+        &self,
+        hosts: &HostBook,
+        snippets: Option<&SnippetBook>,
+        prints: impl AsyncFnOnce(Vec<String>) -> Prints,
+        id: &HostId,
+        identity: Option<&tauminus_domain::IdentityId>,
+    ) -> Result<CheckedNotes, TrustError> {
         let (notes, _) = self.store.load().await?;
-        if notes.is_empty() {
-            return Ok(());
-        }
         let host = notes.get(&Subject::Host(id.clone())).copied();
         let identity = identity.map(|i| i.as_str().to_owned());
         let identity_note = identity
             .as_ref()
             .and_then(|i| notes.get(&Subject::Identity(i.clone())).copied());
         if host.is_none() && identity_note.is_none() {
-            return Ok(());
+            return Ok(CheckedNotes::default());
         }
         // Read before the books' locks: the vault may take a while. A host
         // that logs in with another identity by then has no print: held.
-        let prints = &prints(identity.iter().cloned().collect()).await;
+        let prints = prints(identity.iter().cloned().collect()).await;
         if let (Some(identity), Some(kept)) = (&identity, identity_note) {
-            identity_held(prints, identity, kept)?;
+            identity_held(&prints, identity, kept)?;
         }
         let Some(kept) = host else {
-            return Ok(());
+            return Ok(CheckedNotes {
+                uses_identity: true,
+                ..CheckedNotes::default()
+            });
         };
         let inventory = hosts.reading().await;
         let empty = Library::default();
@@ -633,11 +693,15 @@ impl Trust {
         // Unreadable snippets type nothing, which differs from any approved
         // startup: the check fails closed.
         let library = library.as_deref().unwrap_or(&empty);
-        if kept.is_some() && kept == Some(fingerprint(&inventory, library, prints, id)?) {
-            return Ok(());
+        if kept.is_some() && kept == Some(fingerprint(&inventory, library, &prints, id)?) {
+            return Ok(CheckedNotes {
+                host: kept,
+                uses_identity: identity_note.is_some() || inventory.identity(id)?.is_some(),
+                prints,
+            });
         }
         Err(TrustError::NeedsReview(Box::new(review(
-            &inventory, library, prints, id, kept,
+            &inventory, library, &prints, id, kept,
         )?)))
     }
 

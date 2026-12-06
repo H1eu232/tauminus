@@ -47,6 +47,19 @@ pub struct PaneId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WindowId(pub u32);
 
+/// The pane an agent was launched in, bound by the pane's id and the pid of
+/// the process in it (`#{pane_pid}`). A key goes to the pane only while both
+/// still hold: `respawn-pane -k` keeps the id and gives the pane a new
+/// process, which no longer matches. Neither is a secret, so the binding
+/// holds against a pane that is replaced or reused, and not against code
+/// that runs as the same user in the session and can read the process table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LaunchPane {
+    pub id: PaneId,
+    /// `#{pane_pid}` when the pane was bound.
+    pub pid: u32,
+}
+
 impl std::fmt::Display for PaneId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "%{}", self.0)
@@ -338,6 +351,69 @@ pub fn layout_panes(layout: &str) -> Vec<PaneId> {
     panes
 }
 
+/// The format that prints the length of a pane's launch tag. The `n:` form
+/// counts the characters of the option's text and prints no part of it, so a
+/// value that holds format text, `#(command)` or line feeds is a number here and
+/// nothing in it is expanded or run.
+pub const PANE_TAG_FORMAT: &str = "#{n:#{@tauminus_launch}}";
+
+/// The format of [`Command::PaneLaunch`]: the tag's hex digits and the pane's
+/// own pid. `s/[^0-9a-f]//` is a regular expression over the whole value, line
+/// feeds included.
+pub const PANE_LAUNCH_FORMAT: &str = "#{s/[^0-9a-f]//:@tauminus_launch} #{pane_pid}";
+
+/// What a pane's launch tag says, as [`Command::PaneLaunch`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneLaunchTag {
+    /// The launch key: 32 lowercase hex digits.
+    pub key: String,
+    /// The pid the tag names (`<key>:<pid>`).
+    pub tag_pid: u32,
+    /// The pid of the process in the pane now, as tmux has it.
+    pub pane_pid: u32,
+}
+
+/// Reads the reply of [`Command::PaneLaunch`]: `<hex> <pane_pid>`, where the hex is
+/// a 32 digit key followed by the decimal digits of the tag's pid. `None` for a
+/// pane with no tag and for any text that is not that shape, which the caller
+/// treats as a tag it cannot attach to a record. O(1).
+#[must_use]
+pub fn pane_launch(lines: &[String]) -> Option<PaneLaunchTag> {
+    let [line] = lines else { return None };
+    let (tag, pane_pid) = line.split_once(' ')?;
+    let number = |text: &str| {
+        let plain = !text.is_empty()
+            && text.len() <= 9
+            && text.bytes().all(|b| b.is_ascii_digit())
+            && !text.starts_with('0');
+        plain.then(|| text.parse::<u32>().ok()).flatten()
+    };
+    if tag.len() <= 32 || !tag.is_char_boundary(32) {
+        return None;
+    }
+    let (key, pid) = tag.split_at(32);
+    if !key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    Some(PaneLaunchTag {
+        key: key.to_owned(),
+        tag_pid: number(pid)?,
+        pane_pid: number(pane_pid)?,
+    })
+}
+
+/// Reads the reply of [`Command::PaneTag`]: whether the pane carries a launch
+/// tag (its length is above zero). `None` for any other shape, which the caller
+/// treats as a tag, since a pane that cannot be read is not known to be plain.
+#[must_use]
+pub fn pane_tag_length(lines: &[String]) -> Option<bool> {
+    let [line] = lines else { return None };
+    (!line.is_empty() && line.len() <= 9 && line.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| line.parse::<u64>().ok())
+        .flatten()
+        .map(|length| length > 0)
+}
+
 /// A tmux version, as `#{version}` gives it: `3.2a`, `3.4`, `next-3.6`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TmuxVersion {
@@ -373,21 +449,36 @@ pub struct WindowInfo {
     /// The active pane, the one shown when the window has one.
     pub pane: PaneId,
     pub panes: u32,
+    /// Whether the active pane carries a launch tag, from the `T<length>` field
+    /// of the listing. `None` when the line has no such field.
+    pub tagged: Option<bool>,
     pub name: String,
 }
 
 impl WindowInfo {
-    /// One line of [`Command::ListWindows`]'s reply.
+    /// One line of [`Command::ListWindows`]'s reply: `@W %P PANES T<n> NAME`,
+    /// where `<n>` is the length of the active pane's launch tag (nothing of its
+    /// text is printed). A line with no `T<n>` field is read with `tagged` unset
+    /// and its whole tail as the name.
     pub fn parse(line: &str) -> Option<Self> {
         let mut parts = line.splitn(4, ' ');
         let window = window_id(parts.next()?)?;
         let pane = pane_id(parts.next()?.as_bytes())?;
         let panes = parts.next()?.parse().ok()?;
+        let rest = parts.next().unwrap_or("");
+        let (first, after) = rest.split_once(' ').unwrap_or((rest, ""));
+        let tagged = first
+            .strip_prefix('T')
+            .filter(|n| !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<u64>().ok())
+            .map(|n| n > 0);
+        let name = if tagged.is_some() { after } else { rest };
         Some(Self {
             window,
             pane,
             panes,
-            name: shown_text(parts.next().unwrap_or(""), MAX_NAME_CHARS),
+            tagged,
+            name: shown_text(name, MAX_NAME_CHARS),
         })
     }
 }
@@ -460,6 +551,22 @@ pub enum Command {
     },
     /// `cursor_x cursor_y alternate_on`.
     Cursor {
+        pane: PaneId,
+    },
+    /// The length of the pane's `@tauminus_launch`, as a number: the launch
+    /// wrapper's tag, which stays on the pane wherever tmux moves it. Only the
+    /// length is printed, so the tag's text, which a program in the pane can
+    /// set, never reaches the reply. Read by [`pane_tag_length`].
+    PaneTag {
+        pane: PaneId,
+    },
+    /// The pane's launch tag with every character but `0-9a-f` removed by tmux,
+    /// and tmux's own `#{pane_pid}`: the tag is `<32 hex>:<pid>`, so what is left
+    /// is the key and the digits of the pid. The text of the tag is set by
+    /// whatever runs in the pane and may hold line feeds or format text; nothing
+    /// but hex digits can reach the reply, so it cannot forge a reply boundary.
+    /// Read by [`pane_launch`].
+    PaneLaunch {
         pane: PaneId,
     },
     /// [`Command::Cursor`] then [`Command::Capture`], on one line: two
@@ -557,11 +664,11 @@ impl Command {
         match self {
             Self::Version => vec!["display-message -p '#{version}'\n".to_owned()],
             Self::ListWindows => vec![
-                "list-windows -F '#{window_id} #{pane_id} #{window_panes} #{window_name}'\n"
+                "list-windows -F '#{window_id} #{pane_id} #{window_panes} T#{n:#{@tauminus_launch}} #{window_name}'\n"
                     .to_owned(),
             ],
             Self::ListWindow { window } => vec![format!(
-                "list-windows -f '#{{==:#{{window_id}},{window}}}' -F '#{{window_id}} #{{pane_id}} #{{window_panes}} #{{window_name}}'\n"
+                "list-windows -f '#{{==:#{{window_id}},{window}}}' -F '#{{window_id}} #{{pane_id}} #{{window_panes}} T#{{n:#{{@tauminus_launch}}}} #{{window_name}}'\n"
             )],
             Self::ListPanes { window } => {
                 vec![format!("list-panes -t {window} -F '#{{pane_id}}'\n")]
@@ -577,6 +684,14 @@ impl Command {
             )],
             Self::Cursor { pane } => {
                 vec![format!("display-message -p -t {pane} '{CURSOR_FORMAT}'\n")]
+            }
+            Self::PaneLaunch { pane } => {
+                vec![format!("display-message -p -t {pane} '{PANE_LAUNCH_FORMAT}'\n")]
+            }
+            Self::PaneTag { pane } => {
+                vec![format!(
+                    "display-message -p -t {pane} '{PANE_TAG_FORMAT}'\n"
+                )]
             }
             Self::Keys { pane, bytes } => {
                 let head = format!("send-keys -H -t {pane}");

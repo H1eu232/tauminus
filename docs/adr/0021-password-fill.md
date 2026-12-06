@@ -27,6 +27,17 @@ the host writes the prompt, so it would pick the secret it gets. Sessions
 with no saved host (local, ad-hoc SSH, serial) get none. Telnet is
 refused: it carries what is typed in the clear.
 
+### Not into tmux's own client
+
+A tmux tab that runs on tmux's own client over a PTY (a split window, a host
+with a non-UTF-8 character set, tmux older than 3.2) gets no password fill.
+That client shows whichever pane is active, and what is written to it goes to
+that pane when it arrives. A pane an agent runs in can be moved into the
+session after the attach (`move-pane`, `join-pane`, `break-pane`,
+`swap-pane`), so what the attach found is a snapshot, and no write can be
+bound to a pane that was checked. Control mode panes keep the fill: each is
+its own session, and its writes name the pane.
+
 ### The password never reaches the view
 
 `session_fill_password` writes the password into the session as typed

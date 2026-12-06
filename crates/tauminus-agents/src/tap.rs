@@ -133,6 +133,7 @@ impl AgentScreens {
                 size,
             }),
             wake: Notify::new(),
+            agent: Mutex::new(None),
         });
         let worker = Worker {
             pane: PaneScreen::new(size, agent, Arc::clone(&self.sequence)),
@@ -170,8 +171,11 @@ struct Shared {
     /// Output bytes in the queue; the worker takes off what it reads.
     queued: AtomicUsize,
     inlet: Mutex<Inlet>,
-    /// Tells an idle worker about a loss.
+    /// Tells an idle worker about a loss or a new agent.
     wake: Notify,
+    /// The agent id [`OutputTap::set_agent`] set, until the worker takes it.
+    /// Kept apart from the queue so that a full queue cannot drop it.
+    agent: Mutex<Option<String>>,
 }
 
 /// The sending end and the loss, under one lock. The tap queues and marks
@@ -256,6 +260,13 @@ impl OutputTap for PaneTap {
     fn end(&self) {
         lock(&self.shared.inlet).queue = None;
     }
+
+    /// Hands the worker the agent id for its next turn. O(1); the latest
+    /// call wins.
+    fn set_agent(&self, agent: &str) {
+        *lock(&self.shared.agent) = Some(agent.to_owned());
+        self.shared.wake.notify_one();
+    }
 }
 
 struct Worker {
@@ -274,6 +285,7 @@ impl Worker {
         let mut out = Vec::new();
         let mut book_open = true;
         loop {
+            self.take_agent();
             let due = self.pane.due(Instant::now());
             tokio::select! {
                 // The deadline first, so a flood of output cannot starve
@@ -318,6 +330,18 @@ impl Worker {
             }
         }
         debug!(agent = %self.agent, "agent pane watch ended");
+    }
+
+    /// Switches the pane to the agent the tap was told of, so its rules and
+    /// its OSC 7501 check follow, and evaluates again.
+    fn take_agent(&mut self) {
+        let Some(agent) = lock(&self.shared.agent).take() else {
+            return;
+        };
+        if agent != self.agent {
+            self.pane.set_agent(&agent);
+            self.agent = agent;
+        }
     }
 
     /// Sends `out`; false when the consumer is gone.

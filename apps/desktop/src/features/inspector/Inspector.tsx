@@ -266,6 +266,7 @@ function TreePane({
       projectId: tree.project.id,
       projectName: tree.project.name,
       host,
+      hostId: tree.project.host,
       scope: { host: tree.project.host, root: tree.project.path, context: tree.context },
       files: tree.client,
       path: file,

@@ -5,7 +5,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use tauminus_domain::{
-    Encoding, SavedHost, SessionId, SessionKind, SessionMeta, SshTarget, TerminalSize,
+    Encoding, SavedHost, SessionId, SessionKind, SessionMeta, SessionOptions, SshTarget,
+    TerminalSize,
 };
 use thiserror::Error;
 
@@ -96,6 +97,7 @@ impl SshSessions {
         target: &SshTarget,
         sink: impl OutputSink,
         host: SavedHost,
+        agent: bool,
         connect: impl Future<Output = Result<TerminalStream, ConnectError>>,
     ) -> Result<SessionId, SshOpenError> {
         let slot = self.sessions.reserve()?;
@@ -108,6 +110,8 @@ impl SshSessions {
                 kind: SessionKind::Ssh,
                 host: Some(host),
                 transfers: target.session.encoding == Encoding::Utf8,
+                agent,
+                tmux_client: false,
             },
         ))
     }
@@ -123,7 +127,7 @@ impl SshSessions {
         prompter: Arc<dyn Prompter>,
     ) -> Result<SessionId, SshOpenError> {
         let target = &login.target;
-        self.open_for(target, sink, login.saved(), async {
+        self.open_for(target, sink, login.saved(), false, async {
             let connection = dial
                 .connect(
                     login,
@@ -135,6 +139,38 @@ impl SshSessions {
             connection.open_shell(size, &target.session).await
         })
         .await
+    }
+
+    /// As [`SshSessions::open_saved`], for an agent session: no agent
+    /// forwarding, on the connection or the channel, whatever the host's
+    /// setting, and the session is flagged so no password is filled into it
+    /// (spec 27-R8, ADR 0038).
+    pub async fn open_agent(
+        &self,
+        dial: DialPermit<'_>,
+        login: &Login,
+        size: TerminalSize,
+        sink: impl OutputSink,
+        prompter: Arc<dyn Prompter>,
+    ) -> Result<SessionId, SshOpenError> {
+        let target = &login.target;
+        let options = agent_options(&target.session);
+        self.open_for(target, sink, login.saved(), true, async {
+            let connection = dial
+                .connect(login, prompter, Arc::clone(&login.credentials), false)
+                .await?;
+            connection.open_shell(size, &options).await
+        })
+        .await
+    }
+}
+
+/// The options of an agent session: the host's, with agent forwarding off.
+#[must_use]
+pub(crate) fn agent_options(options: &SessionOptions) -> SessionOptions {
+    SessionOptions {
+        forward_agent: false,
+        ..options.clone()
     }
 }
 
@@ -166,9 +202,11 @@ mod tests {
         fn terminate(&self) {}
     }
 
-    /// Opens a shell that says nothing.
+    /// Opens a shell that says nothing, and records whether each login
+    /// and each shell asked for agent forwarding.
     struct Shells(
         Option<mpsc::UnboundedSender<tokio::sync::oneshot::Sender<Result<(), ConnectError>>>>,
+        Arc<std::sync::Mutex<Vec<(&'static str, bool)>>>,
     );
 
     impl SshConnector for Shells {
@@ -177,9 +215,10 @@ mod tests {
             target: &'a SshTarget,
             prompter: Arc<dyn Prompter>,
             credentials: Arc<Credentials>,
-            _forward_agent: bool,
+            forward_agent: bool,
         ) -> BoxFuture<'a, Result<Arc<dyn SshConnection>, ConnectError>> {
             Box::pin(async move {
+                self.1.lock().unwrap().push(("login", forward_agent));
                 if credentials.password.is_some() {
                     let question = crate::ports::Prompt::UnknownHostKey {
                         host: target.destination.host.to_string(),
@@ -200,7 +239,7 @@ mod tests {
                     started.send(finish).unwrap();
                     result.await.map_err(|_| ConnectError::Cancelled)??;
                 }
-                Ok(Arc::new(Self(None)) as Arc<dyn SshConnection>)
+                Ok(Arc::new(Self(None, Arc::clone(&self.1))) as Arc<dyn SshConnection>)
             })
         }
 
@@ -219,8 +258,12 @@ mod tests {
         fn open_shell<'a>(
             &'a self,
             _size: TerminalSize,
-            _options: &'a tauminus_domain::SessionOptions,
+            options: &'a SessionOptions,
         ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>> {
+            self.1
+                .lock()
+                .unwrap()
+                .push(("shell", options.forward_agent));
             Box::pin(async {
                 let (input, mut drain) = mpsc::channel(8);
                 let (keep, events) = mpsc::channel(8);
@@ -311,7 +354,7 @@ mod tests {
         let (asking, mut prompts) = mpsc::unbounded_channel();
         let (started, mut authentication_attempts) = mpsc::unbounded_channel();
         let ssh = SshSessions::new(
-            Arc::new(Shells(Some(started))),
+            Arc::new(Shells(Some(started), Arc::default())),
             Arc::new(SessionManager::new(SessionConfig::default())),
         );
         let probe = ssh.probe(&saved, Arc::new(Confirm(asking)), None);
@@ -333,7 +376,7 @@ mod tests {
     async fn a_probe_waiting_for_sign_in_stops_if_approval_changes() {
         let (started, mut attempts) = mpsc::unbounded_channel();
         let ssh = SshSessions::new(
-            Arc::new(Shells(Some(started))),
+            Arc::new(Shells(Some(started), Arc::default())),
             Arc::new(SessionManager::new(SessionConfig::default())),
         );
         let (revision, current) = tokio::sync::watch::channel(0);
@@ -358,8 +401,8 @@ mod tests {
     #[tokio::test]
     async fn a_saved_host_s_session_records_its_login() {
         let manager = Arc::new(SessionManager::new(SessionConfig::default()));
-        let ssh = SshSessions::new(Arc::new(Shells(None)), Arc::clone(&manager));
-        let connections = Connections::new(Arc::new(Shells(None)));
+        let ssh = SshSessions::new(Arc::new(Shells(None, Arc::default())), Arc::clone(&manager));
+        let connections = Connections::new(Arc::new(Shells(None, Arc::default())));
         let saved = login("db", "db.example");
         let id = ssh
             .open_saved(
@@ -385,7 +428,7 @@ mod tests {
         }
         let manager = Arc::new(SessionManager::new(SessionConfig::default()));
         let (started, mut attempts) = mpsc::unbounded_channel();
-        let connector = Arc::new(Shells(Some(started)));
+        let connector = Arc::new(Shells(Some(started), Arc::default()));
         let ssh = SshSessions::new(Arc::clone(&connector) as Arc<dyn SshConnector>, manager);
         let connections = Connections::new(connector);
         let saved = login("db", "db.example");
@@ -424,5 +467,55 @@ mod tests {
         attempts.try_recv().unwrap().send(Ok(())).unwrap();
         eighth.await.unwrap();
         assert!(attempts.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn an_agent_session_forwards_no_agent_even_when_the_host_does() {
+        let manager = Arc::new(SessionManager::new(SessionConfig::default()));
+        let connector = Arc::new(Shells(None, Arc::default()));
+        let ssh = SshSessions::new(
+            Arc::clone(&connector) as Arc<dyn SshConnector>,
+            Arc::clone(&manager),
+        );
+        let connections = Connections::new(Arc::clone(&connector) as Arc<dyn SshConnector>);
+        let mut saved = login("db", "db.example");
+        saved.target.session.forward_agent = true;
+
+        let plain = ssh
+            .open_saved(
+                connections.reserve_dial(&saved.host).await.unwrap(),
+                &saved,
+                TerminalSize::default(),
+                Quiet,
+                prompter(),
+            )
+            .await
+            .unwrap();
+        let agent = ssh
+            .open_agent(
+                connections.reserve_dial(&saved.host).await.unwrap(),
+                &saved,
+                TerminalSize::default(),
+                Quiet,
+                prompter(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *connector.1.lock().unwrap(),
+            [
+                ("login", true),
+                ("shell", true),
+                ("login", false),
+                ("shell", false)
+            ]
+        );
+        assert!(!manager.meta(plain).unwrap().agent);
+        assert!(manager.meta(agent).unwrap().agent);
+        assert!(
+            saved.target.session.forward_agent,
+            "the host keeps its setting"
+        );
     }
 }

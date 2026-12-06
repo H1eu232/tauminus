@@ -4,7 +4,7 @@
 import { expect, test, type Page } from "@playwright/test";
 
 import type { Seed } from "../src/ipc/fake-seed.ts";
-import { frame, palette } from "./pages/index.ts";
+import { frame, palette, settings } from "./pages/index.ts";
 
 /** Home and one more project on This computer. */
 const TWO_PROJECTS: Seed = {
@@ -17,8 +17,6 @@ const inspector = (page: Page) => page.getByRole("region", { name: "Project Insp
 const row = (page: Page, path: string) => inspector(page).locator(`[data-file-path="${path}"]`);
 const editor = (page: Page, path: string) => page.getByRole("region", { name: `Editor: ${path}` });
 const text = (page: Page, path: string) => page.getByRole("textbox", { name: `Edit ${path}` });
-const save = (page: Page) =>
-  page.keyboard.press(process.platform === "darwin" ? "Meta+s" : "Control+s");
 
 async function newFile(page: Page, name: string) {
   await inspector(page).getByRole("button", { name: "Project folder actions" }).click();
@@ -48,9 +46,10 @@ test("opens a file over the work area and leaves the tab strip as it was", async
   expect(box!.y).toBeGreaterThanOrEqual(strip!.y + strip!.height);
   await expect(editor(page, "notes.txt").getByLabel("Editor status")).toContainText("Plain text");
 
+  // Auto save is on by default: no Save button, and the text saves after a pause.
+  await expect(editor(page, "notes.txt").getByRole("button", { name: /^Save/u })).toHaveCount(0);
   await text(page, "notes.txt").pressSequentially("first line");
   await expect(editor(page, "notes.txt").getByText("Unsaved", { exact: true })).toBeVisible();
-  await save(page);
   await expect(editor(page, "notes.txt").getByText(/^Saved \d\d:\d\d$/u)).toBeVisible();
 
   // Back returns to the session the user was in.
@@ -67,6 +66,15 @@ test("unsaved text survives Host tools and a switch to another project", async (
   }, TWO_PROJECTS);
   await page.goto("/");
   const workArea = frame(page);
+  // With auto save off, the text stays unsaved until the user saves it.
+  await settings(page).openFromAppMenu();
+  await expect(settings(page).dialog).toBeVisible();
+  await settings(page).group("Files & transfers");
+  const auto = settings(page).dialog.getByRole("switch", { name: "Auto save" });
+  await auto.click();
+  await expect(auto).toHaveAttribute("aria-checked", "false");
+  await page.keyboard.press("Escape");
+  await expect(settings(page).dialog).toHaveCount(0);
   await newFile(page, "draft.txt");
   await row(page, "draft.txt").click();
   await text(page, "draft.txt").pressSequentially("kept");
@@ -87,6 +95,7 @@ test("unsaved text survives Host tools and a switch to another project", async (
   await workArea.project("Home").click();
   await expect(text(page, "draft.txt")).toHaveText("kept");
   await expect(editor(page, "draft.txt").getByText("Unsaved", { exact: true })).toBeVisible();
+  await expect(editor(page, "draft.txt").getByRole("button", { name: /^Save/u })).toBeEnabled();
 
   // Closing it now asks first.
   await editor(page, "draft.txt").getByRole("button", { name: "Close", exact: true }).click();

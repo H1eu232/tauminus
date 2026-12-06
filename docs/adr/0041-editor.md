@@ -279,7 +279,7 @@ arrive during a write coalesce into one more write of the latest text.
 | 3 | Conflict check against the baseline (next section). It records the identity it observed: size, modification time, mode and hash. | Conflict, edits kept, Reload, Compare or Overwrite. A target that vanished since step 2 goes to Recreate. |
 | 4 | Create `.<name>.tauminus-save-<random>` in the target's folder with `EXCL`, mode 0600. Write in chunks. Ask the server to flush (`fsync@openssh.com`) when it offers it. Keep the stage handle open for publication or cleanup. | Remove the staged file, report Not saved. If the connection is gone the removal cannot run: see disconnect below. |
 | 5 | Eligibility, second check: same policy version as step 2. Then the content recheck: `stat` of the target, a read of it and its SHA-256, then `stat` again. Size, modification time and hash must equal the baseline in force (see Conflicts: the last confirmed one, or the one the user approved with Overwrite). Mode is not compared. | Remove the staged file. Conflict if the target differs or changed during the read, Recreate if it is gone. Not saved on a policy change. |
-| 6 | Recheck that the existing destination is an editable regular file. Verify its kind and applicable ownership, hard-link and access restrictions, then replace using `renameat` on POSIX, `FileRenameInformationEx` with `FILE_RENAME_POSIX_SEMANTICS` on Windows, or `posix-rename@openssh.com` on SFTP. | Remove the staged file if the editability check fails and report the reason. The replacement can also fail with `CannotReplace` (below), `NotFound` if the destination is already gone when first checked, or the host's error. |
+| 6 | Recheck that the existing destination is an editable regular file. Verify its kind and applicable ownership, hard-link and access restrictions, then replace using `renameat` on POSIX, `FileRenameInformationEx` with `FILE_RENAME_POSIX_SEMANTICS` on Windows, or `posix-rename@openssh.com` on SFTP. An auto save asks the eligibility gate for its last word right before the rename is sent, after every awaited check of the stage (the close reply included) and with nothing awaited between: the policy revision of steps 2 and 5 must still be the host's current one, read without waiting. | Remove the staged file if the editability check fails or the policy changed, and report the reason. The replacement can also fail with `CannotReplace` (below), `NotFound` if the destination is already gone when first checked, or the host's error. |
 | 7 | `stat` the target, record the new baseline (size, time and mode from that `stat`, hash from the bytes written), show Saved with the time. | The write is done. A failed `stat` keeps the old baseline, so the next save reports a conflict instead of overwriting blindly. |
 
 Step 5 is the last baseline comparison before the rename. With the staged
@@ -510,8 +510,11 @@ SFTP v3 path-binding limitation described above.
   or the app asks first when text is unsaved. Auto save keeps that window to
   900 ms where it is allowed, and to the user's own pace where it is not.
 - A host policy that turns to guarded between steps 2 and 5 aborts at step 5.
-  A pending auto save then stays unsaved (M7 exit criterion 2). A policy that
-  changes after step 6 changes nothing already written.
+  One that turns after step 5 read the policy, while the target is read again
+  or the stage checks the destination, aborts at the last word of step 6, right
+  before the rename, and the staged file is removed. A pending auto save then
+  stays unsaved (M7 exit criterion 2). A policy that changes once the rename
+  is sent changes nothing already written.
 
 ### Prod guard
 

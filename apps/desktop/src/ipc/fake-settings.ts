@@ -161,6 +161,15 @@ export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
     device: true,
   },
   {
+    id: "files.autoSave",
+    group: "files",
+    kind: { type: "bool" },
+    default: true,
+    apply: "now",
+    host: false,
+    device: false,
+  },
+  {
     id: "layout.sidebarOpen",
     group: "layout",
     kind: { type: "bool" },

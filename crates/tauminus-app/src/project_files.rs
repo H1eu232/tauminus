@@ -26,8 +26,8 @@ use thiserror::Error;
 use zeroize::Zeroize as _;
 
 use crate::ports::{
-    EntryKind, FileCodec, FsError, FsStat, HostFs, ProjectFs, ProjectReadHandle, ProjectStage,
-    PublishTarget, RemoteEntry,
+    Admission, BoxFuture, EntryKind, FileCodec, FsError, FsStat, HostFs, ProjectFs,
+    ProjectReadHandle, ProjectStage, PublishTarget, RemoteEntry,
 };
 
 /// Identifies the project root and host that confines a file operation.
@@ -57,6 +57,18 @@ pub enum ProjectFilesError {
     BinaryFile,
     #[error("cannot replace a directory or merge into an existing directory")]
     IsADirectory,
+    /// The file differs from the baseline the save expected: it changed on
+    /// the host since it was opened or last saved (ADR 0041, Conflicts).
+    #[error("the file changed on the host since it was opened or last saved")]
+    Conflict { observed: Baseline },
+    /// The save expected the file, and nothing is at its path: Recreate or
+    /// Save as, never a silent recreation (ADR 0041, Recreate).
+    #[error("the file is gone from the host")]
+    Gone,
+    /// The host does not allow this automatic save, or its policy could not
+    /// be read (ADR 0041, steps 2 and 5).
+    #[error("{0}")]
+    NotEligible(String),
     #[error(transparent)]
     Fs(FsError),
     #[error("{primary}; staged file may remain at {staged_path}: {cleanup}")]
@@ -209,6 +221,58 @@ pub struct WriteOutcome {
     pub bytes_written: u64,
 }
 
+/// What a save compares the file with before replacing it (ADR 0041,
+/// Conflicts): its size, modification time and SHA-256 as of the open, the
+/// last confirmed save, or what Overwrite approved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Baseline {
+    pub size: u64,
+    /// Seconds since the epoch; unknown when the host did not say.
+    pub modified: Option<u64>,
+    pub sha256: String,
+}
+
+impl Baseline {
+    /// Same size and hash, and the same time where both sides know it.
+    fn matches(&self, other: &Self) -> bool {
+        self.size == other.size
+            && self.sha256 == other.sha256
+            && (self.modified.is_none()
+                || other.modified.is_none()
+                || self.modified == other.modified)
+    }
+}
+
+/// What a save expects to find at its path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Expected {
+    /// No check: the file tree's writes and `fs_write`.
+    #[default]
+    Anything,
+    /// A file whose contents still match the baseline. A missing file is
+    /// [`ProjectFilesError::Gone`]; a different one is a conflict.
+    Baseline(Baseline),
+    /// Nothing, for Recreate. A file found there is a conflict.
+    Missing,
+}
+
+/// Decides whether an automatic save may go on, in two parts.
+///
+/// [`check`](Self::check) reads the host's policy, which may take a while:
+/// it is called before any I/O on the host (step 2) and again before the
+/// file is read for its last baseline (step 5), and the second call also
+/// refuses when the policy changed since the first.
+///
+/// [`admission`](Self::admission) is the last word, asked by the stage right
+/// before it sends the rename with nothing awaited between: it refuses when
+/// the policy has changed since the last `check` began. Nothing slow stands
+/// between the last baseline and the rename but the stage's own checks.
+pub trait SaveGate: Send + Sync {
+    fn check(&self) -> BoxFuture<'_, Result<(), String>>;
+    /// The last word for the save that the latest `check` let on.
+    fn admission(&self) -> Admission;
+}
+
 /// Kind of entry to create in [`ProjectFiles::create`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateKind {
@@ -232,10 +296,7 @@ impl std::fmt::Debug for ProjectFiles {
 /// A separate capability for passive readers; writes are not exposed by its IPC consumer.
 struct LiveFiles(Arc<dyn HostFs>);
 impl HostFs for LiveFiles {
-    fn open<'a>(
-        &'a self,
-        host: &'a HostRef,
-    ) -> crate::ports::BoxFuture<'a, Result<Arc<dyn ProjectFs>, FsError>> {
+    fn open<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Result<Arc<dyn ProjectFs>, FsError>> {
         self.0.open_live(host)
     }
 }
@@ -770,6 +831,26 @@ impl ProjectFiles {
         lf_text: &str,
         options: WriteOptions,
     ) -> Result<WriteOutcome, ProjectFilesError> {
+        self.save(scope, path, lf_text, options, &Expected::Anything, None)
+            .await
+    }
+
+    /// [`Self::write`] with the editor's checks (ADR 0041, the save table).
+    /// `gate`, for an automatic save, runs before any I/O on the host and
+    /// again once the staged file is complete. `expected` is compared with
+    /// the file before staging and again just before the rename, each time
+    /// by reading the whole file (at most 10 MiB) and hashing it: O(size),
+    /// two reads per save. A failed check removes the staged file and leaves
+    /// the target as it was.
+    pub async fn save(
+        &self,
+        scope: &ProjectScope,
+        path: &str,
+        lf_text: &str,
+        options: WriteOptions,
+        expected: &Expected,
+        gate: Option<&dyn SaveGate>,
+    ) -> Result<WriteOutcome, ProjectFilesError> {
         let restored = restore_line_endings(lf_text, options.line_ending);
         let encoded = self
             .codec
@@ -778,48 +859,13 @@ impl ProjectFiles {
         if encoded.len() as u64 > MAX_EDIT_BYTES {
             return Err(ProjectFilesError::TooLargeToEdit);
         }
+        if let Some(gate) = gate {
+            gate.check().await.map_err(ProjectFilesError::NotEligible)?;
+        }
 
         let fs = self.open_root(scope).await?;
-        let mut target = confine_target(fs.as_ref(), &scope.root, path).await?;
-        let original = target.file_name.clone();
-
-        let mut existing = match fs.lstat(&target.full_path).await {
-            Ok(stat) => Some(stat),
-            Err(FsError::NotFound(_)) => None,
-            Err(err) => return Err(err.into()),
-        };
-
-        if let Some(stat) = &existing {
-            if stat.entry.kind == EntryKind::Dir {
-                return Err(ProjectFilesError::IsADirectory);
-            }
-            if !options.replace {
-                return Err(FsError::AlreadyExists(target.full_path).into());
-            }
-            if stat.entry.kind == EntryKind::Link {
-                let (_, resolved) = confine_existing(fs.as_ref(), &scope.root, path).await?;
-                let (parent, name) = split_parent_and_name(&resolved)?;
-                target = ConfinedTarget {
-                    parent: parse_host_path(fs.family(), &parent)?,
-                    file_name: name.to_owned(),
-                    full_path: resolved.as_str().to_owned(),
-                };
-                existing = Some(fs.lstat(&target.full_path).await?);
-            }
-        }
-
-        if let Some(ref stat) = existing {
-            if stat.entry.kind == EntryKind::Dir {
-                return Err(ProjectFilesError::IsADirectory);
-            }
-            if stat.entry.kind != EntryKind::File {
-                return Err(ProjectFilesError::Fs(FsError::NotAFile(
-                    target.full_path.clone(),
-                )));
-            }
-            ensure_editable_target(fs.as_ref(), &target, &original).await?;
-            fs.probe_writable(&target.full_path).await?;
-        }
+        let (target, original, existing) =
+            save_target(fs.as_ref(), scope, path, options, expected).await?;
 
         let mode = match (fs.family(), &scope.host, &existing) {
             (OsFamily::Windows, _, _) | (_, HostRef::Local, None) => None,
@@ -841,16 +887,20 @@ impl ProjectFiles {
         let staged_path = join_child(&target.parent, &staged_name);
 
         let stage = fs.write_staged(&staged_path, &encoded, mode).await?;
-        if let Some(stat) = &existing {
-            if let Err(primary) = ensure_editable_target(fs.as_ref(), &target, &original).await {
-                return Err(discard_after_error(stage, staged_path, primary).await);
-            }
-            stage
-                .publish_replace(&target.full_path, publish_target(stat))
-                .await?;
-        } else {
-            stage.publish_no_replace(&target.full_path).await?;
-        }
+        let staged = Staged {
+            stage,
+            path: staged_path,
+        };
+        publish_save(
+            fs.as_ref(),
+            staged,
+            &target,
+            &original,
+            existing.as_ref(),
+            expected,
+            gate,
+        )
+        .await?;
 
         let sha256 = sha256_hex(&encoded);
         let bytes_written = encoded.len() as u64;
@@ -1154,6 +1204,185 @@ enum OpenContent {
     Metadata(MetadataReason),
     Range(Vec<u8>),
     Editable(Vec<u8>),
+}
+
+/// The save's target after its links are followed: where it is, the name
+/// the user gave, and its `lstat` if it exists. Checks the expectation, that
+/// it is an editable regular file the user may write, and (step 3) that it
+/// still matches the baseline.
+async fn save_target(
+    fs: &dyn ProjectFs,
+    scope: &ProjectScope,
+    path: &str,
+    options: WriteOptions,
+    expected: &Expected,
+) -> Result<(ConfinedTarget, String, Option<FsStat>), ProjectFilesError> {
+    let mut target = confine_target(fs, &scope.root, path).await?;
+    let original = target.file_name.clone();
+
+    let mut existing = match fs.lstat(&target.full_path).await {
+        Ok(stat) => Some(stat),
+        Err(FsError::NotFound(_)) => None,
+        Err(err) => return Err(err.into()),
+    };
+    match (expected, &existing) {
+        (Expected::Baseline(_), None) => return Err(ProjectFilesError::Gone),
+        (Expected::Missing, Some(_)) => {
+            let observed = observe(fs, &target.full_path).await?;
+            return Err(ProjectFilesError::Conflict { observed });
+        }
+        _ => {}
+    }
+
+    if let Some(stat) = &existing {
+        if stat.entry.kind == EntryKind::Dir {
+            return Err(ProjectFilesError::IsADirectory);
+        }
+        if !options.replace {
+            return Err(FsError::AlreadyExists(target.full_path).into());
+        }
+        if stat.entry.kind == EntryKind::Link {
+            let (_, resolved) = confine_existing(fs, &scope.root, path).await?;
+            let (parent, name) = split_parent_and_name(&resolved)?;
+            target = ConfinedTarget {
+                parent: parse_host_path(fs.family(), &parent)?,
+                file_name: name.to_owned(),
+                full_path: resolved.as_str().to_owned(),
+            };
+            existing = Some(fs.lstat(&target.full_path).await?);
+        }
+    }
+
+    if let Some(ref stat) = existing {
+        if stat.entry.kind == EntryKind::Dir {
+            return Err(ProjectFilesError::IsADirectory);
+        }
+        if stat.entry.kind != EntryKind::File {
+            return Err(ProjectFilesError::Fs(FsError::NotAFile(
+                target.full_path.clone(),
+            )));
+        }
+        ensure_editable_target(fs, &target, &original).await?;
+        fs.probe_writable(&target.full_path).await?;
+        if let Expected::Baseline(baseline) = expected {
+            check_baseline(fs, &target.full_path, baseline).await?;
+        }
+    }
+    Ok((target, original, existing))
+}
+
+/// A complete staged file and its path, for the error that names it.
+struct Staged {
+    stage: Box<dyn ProjectStage>,
+    path: String,
+}
+
+/// Steps 5 and 6: the gate again, the baseline again, the editability check,
+/// then the rename, which the stage sends only after the gate's last word
+/// (`admission`) with nothing awaited between: a host guarded while the file
+/// was read or the stage checked it stops the save there. A failed check
+/// removes the staged file.
+async fn publish_save(
+    fs: &dyn ProjectFs,
+    staged: Staged,
+    target: &ConfinedTarget,
+    original: &str,
+    existing: Option<&FsStat>,
+    expected: &Expected,
+    gate: Option<&dyn SaveGate>,
+) -> Result<(), ProjectFilesError> {
+    let Staged { stage, path } = staged;
+    // The slow part first, before the file is read for the last time: the
+    // policy read leaves no gap after the baseline.
+    if let Some(gate) = gate
+        && let Err(reason) = gate.check().await
+    {
+        let primary = ProjectFilesError::NotEligible(reason);
+        return Err(discard_after_error(stage, path, primary).await);
+    }
+    if let Some(stat) = existing {
+        if let Expected::Baseline(baseline) = expected
+            && let Err(primary) = check_baseline(fs, &target.full_path, baseline).await
+        {
+            return Err(discard_after_error(stage, path, primary).await);
+        }
+        if let Err(primary) = ensure_editable_target(fs, target, original).await {
+            return Err(discard_after_error(stage, path, primary).await);
+        }
+        stage
+            .publish_replace_if(
+                &target.full_path,
+                publish_target(stat),
+                gate.map(SaveGate::admission),
+            )
+            .await
+            .map_err(|error| match error {
+                // The stage has removed its file.
+                FsError::NotAdmitted(reason) => ProjectFilesError::NotEligible(reason),
+                other => other.into(),
+            })?;
+    } else {
+        match stage.publish_no_replace(&target.full_path).await {
+            // Something was created there since the check: Recreate shows it as a conflict.
+            Err(FsError::AlreadyExists(_)) if *expected == Expected::Missing => {
+                let observed = observe(fs, &target.full_path).await?;
+                return Err(ProjectFilesError::Conflict { observed });
+            }
+            published => published?,
+        }
+    }
+    Ok(())
+}
+
+/// The identity of the file at `path` now: one handle, its `stat`, a read of
+/// the whole file and its SHA-256, then `stat` again. O(size), at most 10 MiB.
+async fn observe(fs: &dyn ProjectFs, path: &str) -> Result<Baseline, ProjectFilesError> {
+    let handle = match fs.open_read(path).await {
+        Err(FsError::NotFound(_)) => return Err(ProjectFilesError::Gone),
+        opened => opened?,
+    };
+    let result = async {
+        let before = handle.stat().await?;
+        let size = before.known_size.unwrap_or(before.entry.size);
+        if size > MAX_EDIT_BYTES {
+            return Err(ProjectFilesError::TooLargeToEdit);
+        }
+        let bytes = handle.read_at(0, size).await?;
+        let after = handle.stat().await?;
+        if u64::try_from(bytes.len()).ok() != Some(size)
+            || after.known_size.unwrap_or(after.entry.size) != size
+            || after.entry.modified != before.entry.modified
+        {
+            return Err(ProjectFilesError::Fs(FsError::Io(
+                "The file changed while it was read. Try again.".into(),
+            )));
+        }
+        Ok(Baseline {
+            size,
+            modified: before.entry.modified,
+            sha256: sha256_hex(&bytes),
+        })
+    }
+    .await;
+    let closed = handle.close().await;
+    let observed = result?;
+    closed?;
+    Ok(observed)
+}
+
+/// A conflict unless the file still matches `baseline`. The file is read
+/// whatever its size and time say, so the conflict carries what it holds.
+async fn check_baseline(
+    fs: &dyn ProjectFs,
+    path: &str,
+    baseline: &Baseline,
+) -> Result<(), ProjectFilesError> {
+    let observed = observe(fs, path).await?;
+    if baseline.matches(&observed) {
+        Ok(())
+    } else {
+        Err(ProjectFilesError::Conflict { observed })
+    }
 }
 
 async fn discard_after_error(

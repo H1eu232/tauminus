@@ -155,6 +155,10 @@ impl SnippetBook {
         Reading::new(self.library.lock().await)
     }
 
+    pub(crate) fn try_reading(&self) -> Option<Reading<'_, Library>> {
+        self.library.try_lock().ok().map(Reading::new)
+    }
+
     /// Bumped on every change to the library, a sync's included.
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.revision.subscribe()

@@ -390,6 +390,7 @@ impl Host {
             mode: Some(mode),
             owner: Some(owner),
             len: None,
+            mtime: None,
         };
         match path {
             "/" | "/run" | "/run/user" => Some(entry(EntryKind::Dir, 0o40_755, 0)),
@@ -640,6 +641,7 @@ impl Rig {
                     key: key.clone(),
                     witness,
                     size: TerminalSize::new(100, 30).unwrap(),
+                    agent: false,
                 },
                 prompter(),
                 sink,

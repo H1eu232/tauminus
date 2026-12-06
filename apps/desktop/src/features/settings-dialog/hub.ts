@@ -19,6 +19,7 @@ import { applyAppearance, osPrefersReducedMotion, readAppearance } from "./appea
 import { SettingsController } from "./controller.tsx";
 import {
   readAgentsRegion,
+  readAutoSave,
   readCloseBehavior,
   readHintShown,
   readKeymap,
@@ -69,6 +70,8 @@ export class SettingsHub {
   #tick = 0;
   readonly #changedAt = new Map<string, number>();
   readonly #watches = new Set<Watch>();
+  /** Told after every change of the App scope, its first read included. */
+  readonly #appChanged = new Set<() => void>();
   readonly #connectionWatches = new Set<{
     host: string | null;
     last: string;
@@ -258,6 +261,16 @@ export class SettingsHub {
       this.#keymapChanged(keymap);
     }
     this.#tellTerminals(undefined);
+    for (const changed of this.#appChanged) changed();
+  }
+
+  /**
+   * Calls `changed` after each change of the App scope, its first read
+   * included, such as `files.autoSave`, which the editor reads as it decides.
+   */
+  onAppChange(changed: () => void): () => void {
+    this.#appChanged.add(changed);
+    return () => this.#appChanged.delete(changed);
   }
 
   /** The theme the person chose, for the code that follows the OS under System. */
@@ -280,6 +293,10 @@ export class SettingsHub {
   }
   get agentsRegion() {
     return readAgentsRegion(this.#views);
+  }
+  /** The editor reads it when an automatic save would start. */
+  get autoSave() {
+    return readAutoSave(this.#views);
   }
   get closeBehavior() {
     return readCloseBehavior(this.#views);

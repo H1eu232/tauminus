@@ -283,12 +283,20 @@ impl TmuxSessions {
                 kind: SessionKind::Ssh,
                 host: Some(login.saved()),
                 transfers: false,
+                // A Herdr terminal is neither an agent record's stream nor tmux's own
+                // client: neither flag applies to it, and its fill is what it was.
+                agent: false,
+                tmux_client: false,
             },
         );
         Ok(Attached {
             key: request.key,
             witness,
             how: AttachedHow::Pty(session),
+            session_marked: false,
+            session_key: None,
+            session_cli: None,
+            launches: Vec::new(),
             origin: Some(origin),
             // A Herdr client says nowhere where its first screen ends.
             first_screen_mark: false,

@@ -161,6 +161,23 @@ pub enum LinkStatus {
     Disabled,
 }
 
+impl LinkStatus {
+    /// The link to the host cannot be used now and is being retried, waits
+    /// for the user, or was disabled. What was seen through it may be out of
+    /// date (spec 9.2-R13). Starting out (`Idle`, `Connecting`, `Syncing`) and
+    /// a link that is up, with its state read or not, are not.
+    #[must_use]
+    pub const fn is_lost(&self) -> bool {
+        matches!(
+            self,
+            Self::Reconnecting { .. }
+                | Self::NeedsAttention { .. }
+                | Self::Unreachable { .. }
+                | Self::Disabled
+        )
+    }
+}
+
 #[derive(Debug)]
 pub struct LinkFailure {
     pub kind: Failure,

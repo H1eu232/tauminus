@@ -35,6 +35,7 @@ impl File {
                 mode: Some(0o100_600),
                 owner: Some(1000),
                 len: Some(contents.len() as u64),
+                mtime: None,
             },
             closed: AtomicBool::new(false),
             stall_read: false,

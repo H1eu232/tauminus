@@ -10,6 +10,7 @@
 //!
 //! - into that session, and not over Telnet, which carries it in the
 //!   clear;
+//! - never into a session that runs an agent (spec 27-R8, ADR 0038);
 //! - while the host is still saved with that identity and address (an
 //!   edited host does not send its new password to the old server);
 //! - when the session's own last output, as the backend received it, is a
@@ -37,6 +38,12 @@ pub enum FillError {
     Session(#[from] SessionError),
     #[error(transparent)]
     Vault(#[from] VaultError),
+    #[error("this session runs an agent: no password is filled into it")]
+    AgentPane,
+    #[error(
+        "this session is tmux's own client, which shows whichever pane is active: no password is filled into it"
+    )]
+    TmuxClient,
     #[error("this session is not a saved host's: no vault password goes to it")]
     NoHost,
     #[error("the host names no vault identity to log in with")]
@@ -108,6 +115,14 @@ impl Fill {
     /// the identity to type. O(log H + d).
     async fn saved(&self, id: SessionId) -> Result<(SavedHost, String), FillError> {
         let meta = self.sessions.meta(id)?;
+        if meta.agent {
+            return Err(FillError::AgentPane);
+        }
+        // A tmux client on a PTY: whichever pane is active receives the bytes,
+        // and that can be an agent's pane that was moved in after the attach.
+        if meta.tmux_client {
+            return Err(FillError::TmuxClient);
+        }
         if meta.kind == SessionKind::Telnet {
             return Err(FillError::Telnet);
         }
@@ -214,4 +229,4 @@ impl Fill {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

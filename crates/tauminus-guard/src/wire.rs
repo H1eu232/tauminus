@@ -21,7 +21,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tauminus_domain::{MAX_LINE, MAX_POLICY_PATTERNS, Pattern, Policy, PolicyRevision};
 
 /// The wire protocol number. `version` prints it, `hello` carries it.
-pub(crate) const PROTOCOL: u64 = 1;
+pub(crate) const PROTOCOL: u64 = tauminus_domain::agent_journal::HELPER_PROTOCOL;
 /// Most bytes in one frame between the desktop and the broker.
 pub(crate) const DESKTOP_FRAME: usize = 1 << 20;
 /// Most bytes in one frame between a check and the broker.

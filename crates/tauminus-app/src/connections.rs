@@ -104,27 +104,7 @@ impl Login {
     }
 
     pub(crate) async fn sign_in_changed(&self) {
-        let mut changes = self
-            .sign_in_sources
-            .iter()
-            .map(|source| {
-                let mut revision = source.changes.clone();
-                Box::pin(async move {
-                    let _ = revision.changed().await;
-                })
-            })
-            .collect::<Vec<_>>();
-        poll_fn(|cx| {
-            if changes
-                .iter_mut()
-                .any(|change| change.as_mut().poll(cx).is_ready())
-            {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
+        sources_changed(&self.sign_in_sources).await;
     }
 
     /// What a session opened with this login records of it.
@@ -333,7 +313,36 @@ pub struct LiveKey {
     sign_in_sources: Vec<SignInSource>,
 }
 
+/// Resolves once any of `sources` has a new revision.
+async fn sources_changed(sources: &[SignInSource]) {
+    let mut changes = sources
+        .iter()
+        .map(|source| {
+            let mut revision = source.changes.clone();
+            Box::pin(async move {
+                let _ = revision.changed().await;
+            })
+        })
+        .collect::<Vec<_>>();
+    poll_fn(|cx| {
+        if changes
+            .iter_mut()
+            .any(|change| change.as_mut().poll(cx).is_ready())
+        {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
 impl LiveKey {
+    /// Resolves when the sign-in this key was resolved under changes.
+    pub(crate) async fn sign_in_changed(&self) {
+        sources_changed(&self.sign_in_sources).await;
+    }
+
     /// The key a resolved login would be found under.
     pub fn of(login: &Login) -> Self {
         Self {

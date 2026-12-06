@@ -15,7 +15,7 @@
 //!
 //! | Agent | Approval flags | Per-run hooks |
 //! |---|---|---|
-//! | Claude Code | `--permission-mode default` | `--settings` with inline JSON, on a POSIX host |
+//! | Claude Code | `--permission-mode default`, and `--session-id <uuid>` for a new conversation | `--settings` with inline JSON, on a POSIX host |
 //! | Codex | `--ask-for-approval untrusted --sandbox workspace-write` | none: they need the user's yes (ADR 0037) |
 //! | Gemini CLI | `--approval-mode default` | none known |
 //! | `OpenCode` | none on the command line | none known |
@@ -42,7 +42,7 @@
 use std::sync::Arc;
 
 use tauminus_app::ports::{AgentInventory, FoundAgent, InventoryError};
-use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
+use tauminus_domain::agent_launch::{AgentCli, LaunchToken, is_plain_path};
 use tauminus_domain::agent_status::Source;
 use tauminus_domain::{HostRef, OsFamily};
 use thiserror::Error;
@@ -84,8 +84,10 @@ pub enum LaunchError {
     Nul,
     #[error("{flag} is set by Tauminus for {cli} and cannot be passed")]
     Reserved { cli: AgentCli, flag: String },
-    #[error("the hook command is empty, too long or holds a NUL character")]
+    #[error("the hook command is not an absolute plain path, or is too long or holds a NUL")]
     BadHook,
+    #[error("the conversation id is not one this agent takes at launch")]
+    BadConversation,
     #[error(transparent)]
     Inventory(#[from] InventoryError),
 }
@@ -101,10 +103,12 @@ impl HookCommand {
     /// O(n).
     ///
     /// # Errors
-    /// [`LaunchError::BadHook`] for an empty program, a NUL, or a command
-    /// over [`MAX_HOOK_BYTES`] as the hook runs it, quotes included.
+    /// [`LaunchError::BadHook`] for a program that is not an absolute plain
+    /// path (a relative name or `~/x` would be found through the `PATH` or the
+    /// project's folder; see [`is_plain_path`]), a NUL, or a command over
+    /// [`MAX_HOOK_BYTES`] as the hook runs it, quotes included.
     pub fn new(program: &str, args: &[&str]) -> Result<Self, LaunchError> {
-        if program.is_empty()
+        if !is_plain_path(program)
             || std::iter::once(program)
                 .chain(args.iter().copied())
                 .any(|w| w.contains('\0'))
@@ -149,6 +153,22 @@ pub struct LaunchRequest {
     pub family: OsFamily,
     /// The executable of a custom command; ignored for the others.
     pub executable: Option<String>,
+    /// The conversation id the launch gives the agent's new conversation, for
+    /// the CLIs that take one (Claude Code, `--session-id`). It must be a UUID
+    /// in lower-case hex, or the plan is refused: nothing else reaches the
+    /// command line as an id.
+    pub conversation: Option<String>,
+}
+
+/// Whether `text` is a UUID in lower-case hex, `8-4-4-4-12`: the shape of a
+/// Claude Code conversation id, and the only shape the launch passes to it.
+#[must_use]
+pub fn is_conversation_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(at, b)| match at {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+        })
 }
 
 /// The argv and environment of one launch.
@@ -171,6 +191,11 @@ pub struct LaunchPlan {
 /// character.
 pub fn plan(executable: &str, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
     check_args(request.cli, &request.args)?;
+    if let Some(id) = &request.conversation
+        && (request.cli != AgentCli::ClaudeCode || !is_conversation_uuid(id))
+    {
+        return Err(LaunchError::BadConversation);
+    }
     if executable.is_empty() || executable.chars().any(char::is_control) {
         return Err(LaunchError::BadExecutable);
     }
@@ -179,6 +204,9 @@ pub fn plan(executable: &str, request: &LaunchRequest) -> Result<LaunchPlan, Lau
     match request.cli {
         AgentCli::ClaudeCode => {
             argv.extend(["--permission-mode".into(), "default".into()]);
+            if let Some(id) = &request.conversation {
+                argv.extend(["--session-id".into(), id.clone()]);
+            }
             match (&request.hook, request.family) {
                 (Some(hook), OsFamily::Posix) => {
                     argv.extend(["--settings".into(), claude_settings(hook)]);
@@ -262,6 +290,7 @@ fn flags(cli: AgentCli) -> Flags {
         AgentCli::ClaudeCode => Flags {
             long: &[
                 "--permission-mode",
+                "--session-id",
                 "--settings",
                 "--dangerously-skip-permissions",
                 "--allow-dangerously-skip-permissions",

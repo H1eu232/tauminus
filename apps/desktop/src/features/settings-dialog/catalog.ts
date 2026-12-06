@@ -331,4 +331,12 @@ export const CATALOG: readonly Entry[] = [
     keywords: "queue finished clear",
     unit: "transfers",
   },
+  {
+    id: "files.autoSave",
+    group: "files",
+    label: "Auto save",
+    description:
+      "Saves a file in the editor 900 ms after you stop typing. Guarded and production hosts always save by hand, and so does a file whose last save did not go through, until you save it by hand.",
+    keywords: "editor save automatic",
+  },
 ];

@@ -36,7 +36,7 @@ use tauminus_domain::{
     Acted, AttachPath, ControlEvent, ControlParser, Encoding, GuardRefusal, HostRef,
     MAX_NAME_CHARS, MAX_WINDOWS, PaneCursor, PaneId, SavedHost, SessionId, SessionKey, SessionKind,
     SessionMeta, SessionName, TerminalSize, TmuxCommand, TmuxVersion, WindowId, WindowInfo,
-    choose_path, layout_panes, shown_text,
+    choose_path, layout_panes, pane_launch, pane_tag_length, shown_text,
 };
 use thiserror::Error;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -61,8 +61,11 @@ use pane_life::{Effect, Event, Life, Pane as LifeState, step};
 /// again below [`LOW`].
 pub(crate) const HIGH: usize = 1 << 20;
 pub(crate) const LOW: usize = 256 << 10;
-/// How long a reply to the app's own commands may take.
-const ANSWER: Duration = Duration::from_secs(15);
+/// How long a reply to the app's own commands may take: the deadline of every
+/// command the app sends to tmux. A wait on a host query that is shorter than
+/// this makes a slow but valid reply a failure.
+pub const COMMAND_DEADLINE: Duration = Duration::from_secs(15);
+const ANSWER: Duration = COMMAND_DEADLINE;
 /// Replies awaited past this means tmux stopped answering: the client ends.
 const MAX_PENDING: usize = 1 << 16;
 /// How long the client stays with no pane shown while windows remain in
@@ -209,6 +212,17 @@ pub trait TopologySink: Send + Sync + 'static {
     fn send(&self, event: TopologyEvent) -> Result<(), SinkClosed>;
 }
 
+/// The launch a pane's tag names, as [`TmuxSessions::pane_launch`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneLaunch {
+    /// The session the control client is attached to.
+    pub server: SessionKey,
+    /// The launch key in the tag.
+    pub agent: tauminus_domain::agent_launch::LaunchToken,
+    /// The pane and the pid of its process now, which the tag names.
+    pub pane: tauminus_domain::LaunchPane,
+}
+
 /// A control client just started: its id and the windows it shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opened {
@@ -235,6 +249,10 @@ pub const MAX_PAGE: usize = 100;
 /// The most windows beyond the first [`MAX_WINDOWS`] a client tracks at once,
 /// those a page offered. The oldest that is not shown goes first.
 const EXTRA_TRACKED: usize = 128;
+/// The panes whose launch tag a client remembers from the listings: the
+/// windows it tracks and a margin for the pages. Past it the entries go and
+/// the next listing writes them again; an attach with no entry asks.
+const MAX_TAGS: usize = 2 * (MAX_WINDOWS + EXTRA_TRACKED);
 
 /// The points of an attach where a test lets another task act.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -425,6 +443,19 @@ struct Control {
     /// The pane each window shows.
     windows: StdMutex<HashMap<WindowId, PaneId>>,
     host: Option<SavedHost>,
+    /// Whether each pane the listings named carries a launch tag, as the last
+    /// listing of its window said: [`Control::note_tags`] writes it, so the tag
+    /// is known before the pane is attached. Bounded by [`MAX_TAGS`].
+    tags: StdMutex<HashMap<PaneId, bool>>,
+    /// The session this client is attached to, once the attach is verified: the
+    /// server it runs on is what a pane's launch tag is resolved against.
+    server: StdMutex<Option<SessionKey>>,
+    /// The session is an agent's: every pane this client shows is registered
+    /// as an agent's, so no password is filled into it (spec 27-R8). Read when
+    /// the client attached. A pane of a session that is not marked is still an
+    /// agent's when its own `@tauminus_launch` tag is there, which `attach_window`
+    /// reads at each pane's registration.
+    agent: bool,
     terminator: Box<dyn Terminator>,
     /// A pane was shown: once none is, the client detaches.
     shown: AtomicBool,
@@ -477,6 +508,9 @@ impl Control {
             panes: StdMutex::default(),
             windows: StdMutex::default(),
             host: None,
+            tags: StdMutex::default(),
+            server: StdMutex::default(),
+            agent: false,
             terminator: Box::new(Nothing),
             shown: AtomicBool::new(false),
             started: AtomicBool::new(true),
@@ -678,6 +712,7 @@ impl TmuxSessions {
         topology: impl TopologySink,
         stream: TerminalStream,
         verify_attach: bool,
+        agent: bool,
     ) -> Result<Opened, TmuxError> {
         let (outgoing, requests) = mpsc::channel(256);
         let control = Arc::new(Control {
@@ -685,6 +720,9 @@ impl TmuxSessions {
             panes: StdMutex::default(),
             windows: StdMutex::default(),
             host: Some(login.saved()),
+            tags: StdMutex::default(),
+            server: StdMutex::default(),
+            agent,
             terminator: stream.terminator,
             shown: AtomicBool::new(false),
             started: AtomicBool::new(false),
@@ -790,6 +828,7 @@ impl TmuxSessions {
             .iter()
             .filter_map(|line| WindowInfo::parse(line))
             .collect();
+        control.note_tags(&listed);
         if listed.iter().any(|w| w.panes > 1) {
             return Err(TmuxError::Split);
         }
@@ -906,6 +945,17 @@ impl TmuxSessions {
                 return Err(TmuxError::NoSuchPane);
             }
         }
+        // The pane's own tag decides whether it is an agent's, whatever the
+        // client's session says: a pane the launch wrapper tagged keeps its tag
+        // when another client moves it into this session (`break-pane`,
+        // `move-pane`, `join-pane`), and the session-level flag, read when the
+        // client attached, does not see it. The tag came with the listing that
+        // tracked the pane's window, so a pane that joined after the attach has
+        // its own, and no round trip waits behind the replies already queued. A
+        // pane no listing said anything of is asked now. A reply that cannot be
+        // read counts as a tag: a pane that cannot be shown to be plain is not
+        // offered a password.
+        let tagged = control.pane_is_tagged(pane).await;
         // A slot first: a full table leaves the pane as it was.
         let slot = self.sessions.reserve()?;
         let (epoch, generation) = Self::begin(&shared)?;
@@ -948,6 +998,8 @@ impl TmuxSessions {
                 kind: SessionKind::Ssh,
                 host: control.host.clone(),
                 transfers: false,
+                agent: control.agent || tagged,
+                tmux_client: false,
             },
         );
         // The sink is installed: the reader finds the pane through the map, and
@@ -1028,6 +1080,41 @@ impl TmuxSessions {
         self.attach_window(id, window, pane, size, sink).await
     }
 
+    /// Remembers the session the control client `id` attached to.
+    pub(crate) fn set_server(&self, id: ControlId, key: SessionKey) {
+        if let Ok(control) = self.control(id) {
+            *lock(&control.server) = Some(key);
+        }
+    }
+
+    /// What a control client's pane says it was launched as: the launch key its
+    /// tag names, with the pane's own id and pid, and the session the client is
+    /// attached to (the server's identity is in its key). The tag is read as
+    /// hex digits only, so what runs in the pane cannot put anything else in the
+    /// reply. `None` when the pane has no tag, when its text is not
+    /// `<key>:<pid>`, when the pid the tag names is not the pane's own process
+    /// (a tag copied from another pane or left from an older process), or when
+    /// the read fails: the caller then attaches the pane to no record. The tag
+    /// proves nothing about who wrote it (the key is in the agent's environment),
+    /// so the caller still checks the record it names.
+    pub async fn pane_launch(&self, id: ControlId, pane: PaneId) -> Option<PaneLaunch> {
+        let control = self.control(id).ok()?;
+        let server = lock(&control.server).clone()?;
+        let lines = control.ask(TmuxCommand::PaneLaunch { pane }).await.ok()?;
+        let tag = pane_launch(&lines)?;
+        if tag.tag_pid != tag.pane_pid {
+            return None;
+        }
+        Some(PaneLaunch {
+            server,
+            agent: tauminus_domain::agent_launch::LaunchToken::parse(&tag.key).ok()?,
+            pane: tauminus_domain::LaunchPane {
+                id: pane,
+                pid: tag.pane_pid,
+            },
+        })
+    }
+
     /// A point of the attach where a test lets another task act.
     #[cfg(test)]
     async fn handoff(&self, step: HandoffStep) {
@@ -1089,6 +1176,7 @@ impl TmuxSessions {
             .iter()
             .filter_map(|line| WindowInfo::parse(line))
             .collect();
+        control.note_tags(&listed);
         control.total.store(listed.len(), Ordering::Relaxed);
         let needle = query.trim().to_lowercase();
         let matching: Vec<&WindowInfo> = listed
@@ -1142,6 +1230,7 @@ impl TmuxSessions {
             .filter_map(|line| WindowInfo::parse(line))
             .find(|w| w.window == window)
             .ok_or(TmuxError::WindowGone)?;
+        control.note_tags(std::slice::from_ref(&found));
         if found.panes != 1 {
             return Err(TmuxError::Split);
         }
@@ -1180,6 +1269,7 @@ impl TmuxSessions {
                 .filter_map(|line| WindowInfo::parse(line))
                 .find(|w| w.window == window)
                 .ok_or(TmuxError::WindowGone)?;
+            control.note_tags(std::slice::from_ref(&found));
             if found.panes != 1 {
                 return Err(TmuxError::Split);
             }
@@ -1277,6 +1367,38 @@ impl Control {
                 &reply.lines.join(" "),
                 MAX_NAME_CHARS,
             )))
+        }
+    }
+
+    /// Remembers whether each listed window's pane carries a launch tag, from
+    /// the listing's own `T<length>` field. A line without one says nothing, and
+    /// a pane that was remembered keeps what it had. O(listed).
+    fn note_tags(&self, listed: &[WindowInfo]) {
+        let mut tags = lock(&self.tags);
+        for info in listed {
+            let Some(tagged) = info.tagged else { continue };
+            if tags.len() >= MAX_TAGS && !tags.contains_key(&info.pane) {
+                tags.clear();
+            }
+            tags.insert(info.pane, tagged);
+        }
+    }
+
+    /// Whether the listings said `pane` carries a launch tag; `None` when none
+    /// of them said anything of it.
+    fn tag_of(&self, pane: PaneId) -> Option<bool> {
+        lock(&self.tags).get(&pane).copied()
+    }
+
+    /// Whether `pane` carries a launch tag: what the listings said, else asked of
+    /// tmux now. A reply that cannot be read counts as a tag.
+    async fn pane_is_tagged(&self, pane: PaneId) -> bool {
+        if let Some(tagged) = self.tag_of(pane) {
+            return tagged;
+        }
+        match self.ask(TmuxCommand::PaneTag { pane }).await {
+            Ok(lines) => pane_tag_length(&lines).unwrap_or(true),
+            Err(_) => true,
         }
     }
 
@@ -1554,6 +1676,7 @@ impl Control {
     /// about to end, and a window new to the
     /// tracking unless an attach holds its pane already. O(n) for n listed.
     fn follow_windows(&self, infos: &[WindowInfo], complete: bool) -> Followed {
+        self.note_tags(infos);
         let _tracking = lock(&self.extras);
         if self.retired.load(Ordering::SeqCst) {
             return Followed {
@@ -2516,6 +2639,7 @@ impl Terminator for PaneTerminator {
 
 mod attach;
 pub(crate) mod herdr;
+pub(crate) use attach::interruptible;
 mod pane_life;
 
 pub use attach::{AttachRequest, Attached, AttachedHow, CreateProgress, EndOutcome, HerdrOrigin};

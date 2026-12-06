@@ -10,7 +10,8 @@
 //! time. Secrets leave only through [`Vault::credentials`], for a connect;
 //! the view sees [`IdentitySummary`] values, which hold none.
 
-use std::sync::{Arc, Weak};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use thiserror::Error;
@@ -508,6 +509,41 @@ struct State {
     /// Whether the vault is open, for whoever follows it (the history).
     unlocked: watch::Sender<bool>,
     authorization: watch::Sender<u64>,
+    availability: watch::Sender<u64>,
+}
+
+/// Only identities being checked or edited need a revision. Holding the map
+/// lock across subscribe/begin lets a new reader observe an edit in flight.
+#[derive(Default)]
+struct IdentityRevisions(StdMutex<HashMap<String, watch::Sender<u64>>>);
+
+impl IdentityRevisions {
+    fn active(&self) -> MutexGuard<'_, HashMap<String, watch::Sender<u64>>> {
+        let mut revisions = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        revisions.retain(|_, revision| {
+            revision.receiver_count() != 0 || !revision.borrow().is_multiple_of(2)
+        });
+        revisions
+    }
+
+    fn subscribe(&self, id: &str) -> watch::Receiver<u64> {
+        self.active().entry(id.to_owned()).or_default().subscribe()
+    }
+
+    fn editing<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<crate::host_links::AuthorizationEdit> {
+        let mut revisions = self.active();
+        ids.into_iter()
+            .filter_map(|id| {
+                let revision = revisions.entry(id.to_owned()).or_default();
+                // A repeated id in a batch has one write fence.
+                let stable = revision.borrow().is_multiple_of(2);
+                stable.then(|| crate::host_links::AuthorizationEdit::begin(revision))
+            })
+            .collect()
+    }
 }
 
 /// Locks and unlocks the vault and keeps it locked when unused. Operations
@@ -524,6 +560,8 @@ pub struct Vault {
     kdf: Mutex<()>,
     secrets: std::sync::OnceLock<Arc<dyn SecretSource>>,
     authorization: watch::Sender<u64>,
+    availability: watch::Sender<u64>,
+    identities: Arc<IdentityRevisions>,
 }
 
 impl std::fmt::Debug for Vault {
@@ -546,6 +584,7 @@ impl Vault {
         presence: Arc<dyn Presence>,
     ) -> Arc<Self> {
         let authorization = watch::Sender::new(0);
+        let availability = watch::Sender::new(0);
         let vault = Arc::new(Self {
             backend,
             presence,
@@ -554,6 +593,7 @@ impl Vault {
                 open: None,
                 unlocked: watch::Sender::new(false),
                 authorization: authorization.clone(),
+                availability: availability.clone(),
                 idle: idle.clamp(MIN_IDLE, MAX_IDLE),
                 locks: 0,
                 sessions: 0,
@@ -561,6 +601,8 @@ impl Vault {
             kdf: Mutex::new(()),
             secrets: std::sync::OnceLock::new(),
             authorization,
+            availability,
+            identities: Arc::default(),
         });
         tokio::spawn(auto_lock(Arc::downgrade(&vault)));
         vault
@@ -574,6 +616,17 @@ impl Vault {
 
     pub fn sign_in_changes(&self) -> watch::Receiver<u64> {
         self.authorization.subscribe()
+    }
+
+    /// Changes to the open vault and to this identity respectively. Capture
+    /// both before reading its fingerprint. An odd revision means an edit is
+    /// in flight; a later change invalidates the fingerprint just checked.
+    #[must_use]
+    pub fn identity_changes(&self, id: &tauminus_domain::IdentityId) -> [watch::Receiver<u64>; 2] {
+        [
+            self.availability.subscribe(),
+            self.identities.subscribe(id.as_str()),
+        ]
     }
 
     /// Whether the vault is open now: past its idle time it locks first,
@@ -746,8 +799,10 @@ impl Vault {
         check_identity(&input)?;
         let new_id = self.backend.new_id();
         let revision = self.authorization.clone();
+        let identities = Arc::clone(&self.identities);
         self.with_open(move |vault| {
             let _change = crate::host_links::AuthorizationEdit::begin(&revision);
+            let _identity = identities.editing([input.id.as_deref().unwrap_or(&new_id)]);
             save_into(vault, &input, new_id)
         })
         .await
@@ -755,8 +810,10 @@ impl Vault {
 
     pub async fn delete_identity(&self, id: String) -> Result<(), VaultError> {
         let revision = self.authorization.clone();
+        let identities = Arc::clone(&self.identities);
         self.with_open(move |vault| {
             let _change = crate::host_links::AuthorizationEdit::begin(&revision);
+            let _identity = identities.editing([id.as_str()]);
             if !vault.remove_identity(&id) {
                 return Err(VaultError::NoSuchIdentity(id).into());
             }
@@ -946,6 +1003,12 @@ impl Vault {
     async fn keep(&self, vault: Box<dyn OpenVault>, locks: u64) {
         let mut state = self.state.lock().await;
         if state.locks == locks {
+            if state.open.is_some() {
+                // Reopening can install a different snapshot without an intervening lock.
+                state
+                    .availability
+                    .send_modify(|revision| *revision = revision.wrapping_add(2));
+            }
             state.sessions += 1;
             state.open = Some(Open {
                 vault,
@@ -1098,6 +1161,8 @@ impl State {
             .unlocked
             .send_if_modified(|was| std::mem::replace(was, open) != open)
         {
+            self.availability
+                .send_modify(|revision| *revision = revision.wrapping_add(2));
             self.authorization
                 .send_modify(|revision| *revision = revision.wrapping_add(2));
         }

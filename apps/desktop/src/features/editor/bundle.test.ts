@@ -5,7 +5,8 @@
 // This builds the app as it ships and reads the chunks: CodeMirror stays out
 // of everything the app loads at start, comes in one chunk loaded with
 // `import()` on the first open, and each language package comes in a chunk
-// of its own that the editor chunk loads with `import()` on first use.
+// of its own that the editor chunk loads with `import()` on first use. The
+// merge view that Compare shows loads with `import()` on the first Compare.
 
 import { join } from "node:path";
 
@@ -102,4 +103,14 @@ test("the editor chunk and each language chunk load only on first use", async ()
     expect(onDemand.has(language), `${name} loaded by the editor`).toBe(true);
   }
   expect(languageChunks.size, "one chunk per language").toBe(LANGUAGES.length);
+
+  // The merge view comes with Compare, after a conflict, and with nothing else.
+  const compare = owner(/features\/editor\/compare\.ts$/u);
+  const merge = owner(/@codemirror\/merge\//u);
+  for (const chunk of [compare, merge]) {
+    expect(startup.has(chunk), `${chunk.fileName} at start`).toBe(false);
+    expect(withEditor.has(chunk), `${chunk.fileName} with the editor chunk`).toBe(false);
+  }
+  expect(chunks.some((chunk) => chunk.dynamicImports.includes(compare.fileName))).toBe(true);
+  expect(staticClosure([compare], byFile).has(merge)).toBe(true);
 }, 120_000);

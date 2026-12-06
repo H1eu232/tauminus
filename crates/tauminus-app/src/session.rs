@@ -65,6 +65,12 @@ pub enum SessionError {
 /// The longest [`SessionManager::close_and_wait`] waits for a permit.
 const RELEASE_WAIT: Duration = Duration::from_secs(10);
 
+/// How long the pump of an agent's session holds its first output for the
+/// screen model's tap, so the model sees the stream from its first byte, the
+/// full redraw of an attach included. A session whose tap never comes shows
+/// its output after this and the model starts mid-stream, as before.
+pub(crate) const AGENT_TAP_WAIT: Duration = Duration::from_secs(5);
+
 /// A reserved place for one session. Reserve before starting a process or a
 /// connection, so a full session table never leaves a stray process behind.
 /// Dropping the slot returns it; the pump holds it until the stream ends.
@@ -118,6 +124,9 @@ struct SessionControl {
     acked_bytes: AtomicUsize,
     acked: Notify,
     closed: Notify,
+    /// The agent slot of the taps was set: the pump of an agent's session
+    /// stops holding its output.
+    agent_tap_set: Notify,
     /// A recording and an agent screen model listening to the output.
     tap: TapSlot,
     /// Bytes of output the session has shown.
@@ -342,6 +351,7 @@ impl SessionManager {
             terminator,
         } = stream;
         let id = SessionId::new(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let agent = meta.agent;
         let control = Arc::new(SessionControl::default());
         let transfer = match (meta.transfers, self.transfers.get()) {
             (true, Some(host)) => {
@@ -405,6 +415,7 @@ impl SessionManager {
             last_flush: None,
             closing: false,
             transfer,
+            awaiting_tap: agent,
         };
         let registry = Arc::clone(&self.sessions);
         let ending = Arc::clone(&pump.control);
@@ -526,7 +537,27 @@ impl SessionManager {
         if taps.ended {
             return Err(SessionError::NotFound(id));
         }
-        Ok(std::mem::replace(taps.slot(kind), tap))
+        let replaced = std::mem::replace(taps.slot(kind), tap);
+        if matches!(kind, TapKind::Agent) {
+            // After the tap is in place, under the lock, so what the pump
+            // reads next is tapped from its first byte.
+            control.agent_tap_set.notify_one();
+        }
+        Ok(replaced)
+    }
+
+    /// Tells the session's agent tap which agent CLI its pane runs (see
+    /// [`OutputTap::set_agent`]). The tap stays in its slot and the stream
+    /// is untouched; nothing happens when the session has no agent tap or is
+    /// gone. O(1): the tap is cloned under the lock and called outside it.
+    pub fn set_agent_of_tap(&self, id: SessionId, agent: &str) {
+        let Ok(control) = self.control(id) else {
+            return;
+        };
+        let tap = lock(&control.tap.0).agent.clone();
+        if let Some(tap) = tap {
+            tap.set_agent(agent);
+        }
     }
 
     /// Ends the session. The stream is terminated even while output is
@@ -657,6 +688,9 @@ struct Pump<S> {
     closing: bool,
     /// File transfers, where the session can carry one.
     transfer: Option<transfer::Transfer>,
+    /// An agent's session holds its output until its screen model's tap is
+    /// in, or [`AGENT_TAP_WAIT`] passed, or the session closed.
+    awaiting_tap: bool,
 }
 
 enum Step {
@@ -675,14 +709,27 @@ impl<S: OutputSink> Pump<S> {
         // While files come: nothing from the host for a while.
         let idle = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(idle);
+        // An agent's session waits for its screen model's tap.
+        let tap_wait = tokio::time::sleep(AGENT_TAP_WAIT);
+        tokio::pin!(tap_wait);
 
         loop {
             let step = tokio::select! {
                 biased;
                 () = self.control.closed.notified(), if !self.closing => {
                     self.closing = true;
+                    self.awaiting_tap = false;
                     self.terminator.terminate();
                     grace.as_mut().reset(Instant::now() + self.close_grace);
+                    Step::Continue
+                }
+                () = self.control.agent_tap_set.notified(), if self.awaiting_tap => {
+                    self.awaiting_tap = false;
+                    Step::Continue
+                }
+                () = &mut tap_wait, if self.awaiting_tap => {
+                    warn!(id = %self.id, "no screen model tap came; showing the output");
+                    self.awaiting_tap = false;
                     Step::Continue
                 }
                 () = &mut grace, if self.closing => {
@@ -733,7 +780,7 @@ impl<S: OutputSink> Pump<S> {
                 // While paused, events stay in the bounded channel. The adapter's
                 // reader then blocks, and the remote process blocks on its
                 // terminal write.
-                event = self.events.recv(), if self.accepting() => {
+                event = self.events.recv(), if self.accepting() && !self.awaiting_tap => {
                     let step = self.absorb_burst(event);
                     self.rearm(idle.as_mut());
                     if matches!(step, Step::Continue) && !self.batcher.is_empty() {

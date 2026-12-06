@@ -2598,3 +2598,103 @@ async fn closing_a_session_that_is_not_open_says_so() {
         Err(SessionError::NotFound(_))
     ));
 }
+
+/// An agent's session made by hand: the harness opens local shells only.
+fn open_agent(h: &Harness) -> (SessionId, Remote) {
+    let (events_tx, events) = mpsc::channel(64);
+    let (input_tx, input) = mpsc::channel(64);
+    let terminated = Arc::new(AtomicUsize::new(0));
+    let killed = Arc::new(AtomicUsize::new(0));
+    let stream = TerminalStream {
+        input: input_tx,
+        events,
+        terminator: Box::new(CountingTerminator {
+            terminated: Arc::clone(&terminated),
+            killed: Arc::clone(&killed),
+        }),
+    };
+    let id = h.sessions.attach(
+        h.sessions.reserve().unwrap(),
+        stream,
+        h.sink.clone(),
+        SessionMeta {
+            agent: true,
+            ..SessionMeta::local()
+        },
+    );
+    (
+        id,
+        Remote {
+            events: events_tx,
+            input,
+            terminated,
+            killed,
+        },
+    )
+}
+
+/// An attach's first output is the full redraw of the pane, and the screen
+/// model has to read it from its first byte. The pump of an agent's session
+/// holds what arrives until the model's tap is in, so the tap hears the
+/// stream from the start and the view gets the same bytes, in order.
+#[tokio::test(start_paused = true)]
+async fn an_agent_session_holds_its_first_output_for_the_tap_and_the_tap_hears_all_of_it() {
+    let h = Harness::new(config());
+    let (id, remote) = open_agent(&h);
+    output(&remote, b"\x1b[2J\x1b[Hfull redraw ").await;
+    output(&remote, b"and more").await;
+    settle().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(h.sink.output(), b"", "nothing shown before the tap");
+
+    let tap = tap_on(&h, id, TapKind::Agent);
+    settle().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(*lock(&tap.output), b"\x1b[2J\x1b[Hfull redraw and more");
+    assert_eq!(h.sink.output(), b"\x1b[2J\x1b[Hfull redraw and more");
+    // Later output goes straight through.
+    output(&remote, b"!").await;
+    settle().await;
+    assert_eq!(*lock(&tap.output), b"\x1b[2J\x1b[Hfull redraw and more!");
+}
+
+/// The tap may be in before the pump first runs: nothing is held then.
+#[tokio::test(start_paused = true)]
+async fn a_tap_set_at_once_holds_nothing() {
+    let h = Harness::new(config());
+    let (id, remote) = open_agent(&h);
+    let tap = tap_on(&h, id, TapKind::Agent);
+    output(&remote, b"first").await;
+    settle().await;
+    assert_eq!(*lock(&tap.output), b"first");
+    assert_eq!(h.sink.output(), b"first");
+}
+
+/// A session whose tap never comes is not blank for good.
+#[tokio::test(start_paused = true)]
+async fn an_agent_session_with_no_tap_shows_its_output_after_the_wait() {
+    let h = Harness::new(config());
+    let (_, remote) = open_agent(&h);
+    output(&remote, b"late").await;
+    settle().await;
+    tokio::time::sleep(AGENT_TAP_WAIT.saturating_sub(Duration::from_millis(100))).await;
+    assert_eq!(h.sink.output(), b"");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(h.sink.output(), b"late");
+}
+
+/// A close does not wait for a tap that is not coming.
+#[tokio::test(start_paused = true)]
+async fn closing_an_agent_session_that_waits_for_its_tap_ends_it_at_once() {
+    let h = Harness::new(config());
+    let (id, remote) = open_agent(&h);
+    output(&remote, b"held").await;
+    settle().await;
+    h.sessions.close(id).unwrap();
+    settle().await;
+    assert_eq!(remote.terminations(), 1);
+    drop(remote);
+    settle().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(h.sink.exits(), [None]);
+}

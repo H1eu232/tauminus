@@ -65,6 +65,7 @@ fn session(
     sessions: &SessionManager,
     meta: SessionMeta,
 ) -> (SessionId, mpsc::Sender<TerminalEvent>, Typed) {
+    let meta_is_agent = meta.agent;
     let (events_tx, events) = mpsc::channel(64);
     let (input, mut input_rx) = mpsc::channel(64);
     let typed: Typed = Arc::default();
@@ -86,7 +87,25 @@ fn session(
         Quiet,
         meta,
     );
+    // An agent's session holds its output until its screen model's tap is in
+    // (or `AGENT_TAP_WAIT` passes), as production does: the tap is put on the
+    // session the way the agent enrolment does, so the output arrives at once and
+    // the hold itself is left as it is.
+    if meta_is_agent {
+        sessions
+            .set_tap(id, crate::TapKind::Agent, Some(Arc::new(NoTap)))
+            .unwrap();
+    }
     (id, events_tx, typed)
+}
+
+/// A screen model's tap that keeps nothing: the session only needs one in.
+struct NoTap;
+
+impl crate::ports::OutputTap for NoTap {
+    fn output(&self, _bytes: &[u8]) {}
+    fn resize(&self, _size: tauminus_domain::TerminalSize) {}
+    fn end(&self) {}
 }
 
 struct World {
@@ -141,6 +160,35 @@ async fn world(password: Option<&str>) -> World {
     }
 }
 
+/// A fill for the sessions of `sessions`, over a host `db` whose login
+/// identity holds a password: what a real attach would be offered to type.
+pub(crate) async fn fill_over(sessions: Arc<SessionManager>) -> Fill {
+    let (_, vault) = vault();
+    vault.create(secret("correct horse")).await.unwrap();
+    let identity = vault
+        .save_identity(IdentityInput {
+            name: "deploy".into(),
+            user: Some("deploy".into()),
+            password: Some(secret("s3cret")),
+            ..IdentityInput::default()
+        })
+        .await
+        .unwrap();
+    let hosts = Arc::new(
+        HostBook::open(Arc::new(MemoryHosts::default()) as Arc<dyn HostStore>)
+            .await
+            .unwrap(),
+    );
+    let mut saved = Host::new(
+        HostId::parse("db").unwrap(),
+        Label::parse("db").unwrap(),
+        HostName::parse("db.example").unwrap(),
+    );
+    saved.settings.identity = Some(IdentityId::parse(&identity).unwrap());
+    hosts.edit(|i| i.put_host(saved)).await.unwrap();
+    Fill::new(sessions, hosts, vault)
+}
+
 impl World {
     /// The session meta a saved host's session gets: as it logged in.
     fn saved(&self, kind: SessionKind) -> SessionMeta {
@@ -157,6 +205,8 @@ impl World {
                 .unwrap(),
             }),
             transfers: false,
+            agent: false,
+            tmux_client: false,
         }
     }
 }
@@ -241,6 +291,53 @@ async fn a_prompt_that_names_another_user_or_machine_gets_nothing() {
             Err(FillError::NoPrompt)
         ));
     }
+    settle().await;
+    assert!(typed.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_agent_pane_is_offered_nothing_even_at_its_host_s_own_prompt() {
+    let world = world(Some("s3cret")).await;
+    let meta = SessionMeta {
+        agent: true,
+        ..world.saved(SessionKind::Ssh)
+    };
+    let (id, events, typed) = session(&world.sessions, meta);
+    let seen = show(&world, id, &events, "[sudo] password for deploy: ").await;
+    assert!(matches!(
+        world.fill.offer(id).await,
+        Err(FillError::AgentPane)
+    ));
+    assert!(matches!(
+        world.fill.type_password(id, seen).await,
+        Err(FillError::AgentPane)
+    ));
+    settle().await;
+    assert!(typed.lock().unwrap().is_empty());
+}
+
+/// tmux's own client on a PTY shows whichever pane is active, and the bytes
+/// written go to that pane when they arrive: a pane an agent runs in may have
+/// been moved in after the attach, so the attach's classification cannot be
+/// trusted and no write can be bound to a pane. Nothing is offered or typed,
+/// at the host's own prompt, whatever the session's flags say.
+#[tokio::test]
+async fn a_tmux_client_is_offered_nothing_even_at_its_host_s_own_prompt() {
+    let world = world(Some("s3cret")).await;
+    let meta = SessionMeta {
+        tmux_client: true,
+        ..world.saved(SessionKind::Ssh)
+    };
+    let (id, events, typed) = session(&world.sessions, meta);
+    let seen = show(&world, id, &events, "[sudo] password for deploy: ").await;
+    assert!(matches!(
+        world.fill.offer(id).await,
+        Err(FillError::TmuxClient)
+    ));
+    assert!(matches!(
+        world.fill.type_password(id, seen).await,
+        Err(FillError::TmuxClient)
+    ));
     settle().await;
     assert!(typed.lock().unwrap().is_empty());
 }

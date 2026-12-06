@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rand::{TryRng as _, rngs::SysRng};
 use russh_sftp::protocol::{OpenFlags, Packet};
 use tauminus_app::ports::{
-    BoxFuture, EntryKind, FsError, FsStat, ProjectFs, ProjectReadHandle, ProjectStage,
+    Admission, BoxFuture, EntryKind, FsError, FsStat, ProjectFs, ProjectReadHandle, ProjectStage,
     PublishTarget, RemoteEntry, SftpError,
 };
 use tauminus_domain::{HostPath, OsFamily, family_of_login_dir, from_sftp_path, remote_join};
@@ -1112,6 +1112,7 @@ impl SftpStage {
         mut self: Box<Self>,
         to: &str,
         expected: Option<PublishTarget>,
+        admit: Option<Admission>,
     ) -> BoxFuture<'static, Result<(), FsError>> {
         let to = to.to_owned();
         Box::pin(async move {
@@ -1146,6 +1147,12 @@ impl SftpStage {
                     .expect("stage owns the open handle");
                 self.fs.close(&self.path, handle).await?;
                 self.check_publish(&from, &to, expected).await?;
+                // The last word, with nothing awaited between it and the
+                // rename: a host guarded since the policy was read keeps the
+                // original, and the staged file is removed.
+                if let Some(admit) = admit {
+                    admit().map_err(FsError::NotAdmitted)?;
+                }
                 let renamed = if replace {
                     self.fs.sftp.posix_rename(&from, &to).await
                 } else {
@@ -1193,16 +1200,17 @@ impl ProjectStage for SftpStage {
             .expect("sealed stage has metadata")
     }
 
-    fn publish_replace(
+    fn publish_replace_if(
         self: Box<Self>,
         to: &str,
         expected: PublishTarget,
+        admit: Option<Admission>,
     ) -> BoxFuture<'static, Result<(), FsError>> {
-        self.publish(to, Some(expected))
+        self.publish(to, Some(expected), admit)
     }
 
     fn publish_no_replace(self: Box<Self>, to: &str) -> BoxFuture<'static, Result<(), FsError>> {
-        self.publish(to, None)
+        self.publish(to, None, None)
     }
 
     fn discard(mut self: Box<Self>) -> BoxFuture<'static, Result<(), FsError>> {

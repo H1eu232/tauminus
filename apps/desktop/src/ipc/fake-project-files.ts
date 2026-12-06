@@ -2,7 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { notifyGitRefresh } from "./git-refresh.ts";
-import type { InspectorReadScope, InspectorAction } from "./bindings.ts";
+import type {
+  BaselineView,
+  InspectorAction,
+  InspectorReadScope,
+  InspectorSaveView,
+} from "./bindings.ts";
+import type { InspectorExpected } from "./inspector.ts";
 import type {
   CreateKindSpec,
   FsEntryView,
@@ -22,6 +28,21 @@ interface FakeNode {
 }
 
 const encoder = new TextEncoder();
+
+/**
+ * Stands in for SHA-256: FNV-1a over the bytes, as hex. The fake compares
+ * contents the way the backend does, by size and digest.
+ */
+function digest(bytes: Uint8Array): string {
+  let hash = 0x81_1c_9d_c5;
+  for (const byte of bytes) hash = Math.imul(hash ^ byte, 0x01_00_01_93) >>> 0;
+  return `${hash.toString(16).padStart(8, "0")}:${bytes.byteLength}`;
+}
+
+/** What a save compares: the fake has no times. */
+function identity(node: FakeNode): BaselineView {
+  return { size: node.bytes.byteLength, modified: null, sha256: digest(node.bytes) };
+}
 
 const MAX_EDIT_BYTES = 10 * 1024 * 1024;
 const MAX_READ_BYTES = 100 * 1024 * 1024;
@@ -223,7 +244,7 @@ export class FakeProjectFilesClient implements ProjectFilesClient {
       bom: false,
       lineEnding: "lf",
       mixedLineEndings: false,
-      sha256: "",
+      sha256: digest(node.bytes),
       byteLength: node.bytes.byteLength,
     };
   }
@@ -279,7 +300,38 @@ export class FakeProjectFilesClient implements ProjectFilesClient {
     const node: FakeNode = { kind: "file", bytes };
     t.set(key, node);
     notifyGitRefresh(projectId, "editorSaved");
-    return { entry: entryView(key, node), sha256: "", bytesWritten: bytes.byteLength };
+    return { entry: entryView(key, node), sha256: digest(bytes), bytesWritten: bytes.byteLength };
+  }
+
+  /**
+   * The editor's save, as `inspector_write` answers it: against a baseline,
+   * a different file is a conflict and a missing one is gone; Recreate
+   * (`missing`) finds a conflict in any file there; with no expectation it
+   * never replaces a file (Save as).
+   */
+  async save(
+    projectId: string,
+    path: string,
+    text: string,
+    expected: InspectorExpected | null,
+  ): Promise<InspectorSaveView> {
+    const key = normalize(path);
+    const t = this.tree(projectId);
+    requireParent(t, key);
+    const existing = t.get(key);
+    if (expected?.kind === "baseline") {
+      if (!existing) return { kind: "gone" };
+      const observed = identity(existing);
+      if (observed.size !== expected.size || observed.sha256 !== expected.sha256) {
+        return { kind: "conflict", observed };
+      }
+    } else if (existing && existing.kind === "file" && expected?.kind === "missing") {
+      return { kind: "conflict", observed: identity(existing) };
+    }
+    const saved = await this.write(projectId, path, text, {
+      replace: expected?.kind === "baseline",
+    });
+    return { kind: "saved", ...saved };
   }
 
   async create(projectId: string, path: string, kind: CreateKindSpec): Promise<FsEntryView> {

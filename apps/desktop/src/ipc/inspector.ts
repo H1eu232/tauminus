@@ -3,13 +3,20 @@
 
 import {
   commands,
+  type BaselineView,
   type BranchSnapshot,
   type InspectorAction,
   type InspectorReadScope,
   type SearchPageView,
   type SearchVersion,
+  type InspectorSaveView,
 } from "./bindings.ts";
-export type { BranchSnapshot, InspectorReadScope } from "./bindings.ts";
+export type {
+  BaselineView,
+  BranchSnapshot,
+  InspectorReadScope,
+  InspectorSaveView,
+} from "./bindings.ts";
 export type RangeVersion = Omit<SearchVersion, "encoding">;
 import {
   createByteCollector,
@@ -17,7 +24,6 @@ import {
   type FsReadResult,
   type FsRangeResult,
   type FsListingView,
-  type FsWriteView,
   type LineEndingSpec,
 } from "./project-files.ts";
 import { SessionCommandError } from "./sessions.ts";
@@ -26,11 +32,23 @@ export interface Change {
   readonly path: string;
   readonly status: string;
 }
-/** How a save encodes text: as the file was read, its encoding, byte order mark and line endings. */
+/**
+ * What a save expects at its path (ADR 0041): a file that still matches a
+ * baseline, or nothing, for Recreate.
+ */
+export type InspectorExpected =
+  | ({ readonly kind: "baseline" } & BaselineView)
+  | { readonly kind: "missing" };
+
+/** How a save encodes text, as the file was read, and what the backend checks first. */
 export interface InspectorWriteOptions {
   readonly encoding: string | null;
   readonly bom: boolean;
   readonly lineEnding: LineEndingSpec | null;
+  /** An automatic save, which the host's policy may refuse. */
+  readonly auto: boolean;
+  /** What the file must still be. Null for Save as, which never replaces a file. */
+  readonly expected: InspectorExpected | null;
 }
 
 export interface InspectorClient {
@@ -62,7 +80,10 @@ export interface InspectorClient {
     encoding: string,
     version: RangeVersion,
   ): Promise<SearchPageView>;
-  /** Saves text in the scope the file was read in; refused once that scope changed. */
+  /**
+   * Saves text in the scope the file was read in; refused once that scope
+   * changed. A file that differs from `expected`, or is gone, is an answer.
+   */
   write(
     this: void,
     project: string,
@@ -70,7 +91,7 @@ export interface InspectorClient {
     path: string,
     text: string,
     options: InspectorWriteOptions,
-  ): Promise<FsWriteView>;
+  ): Promise<InspectorSaveView>;
   status(
     this: void,
     project: string,
@@ -140,7 +161,11 @@ export const tauriInspector: InspectorClient = {
       commands.inspectorSearchRange(project, scope, path, offset, query, { ...version, encoding }),
     ),
   write: (project, scope, path, text, options) =>
-    rawWrite("inspector_write", { projectId: project, scope, path, ...options }, text),
+    rawWrite<InspectorSaveView>(
+      "inspector_write",
+      { projectId: project, scope, path, ...options },
+      text,
+    ),
   status: (project) => unwrap(commands.inspectorGitStatus(project)),
   diff: async (project, path, staged) => {
     const collector = createByteCollector();

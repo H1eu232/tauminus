@@ -256,9 +256,11 @@ impl Vault {
     ) -> Result<(String, Prints, Prints), VaultError> {
         check_identity(&input)?;
         let new_id = self.backend.new_id();
+        let identities = Arc::clone(&self.identities);
         self.with_open(move |vault| {
             let ids = [input.id.clone().unwrap_or_else(|| new_id.clone())];
             let before = prints_of(vault, Some(&ids))?;
+            let _change = identities.editing([ids[0].as_str()]);
             let id = save_into(vault, &input, new_id)?;
             let after = prints_of(vault, Some(std::slice::from_ref(&id)))?;
             Ok((id, before, after))
@@ -271,8 +273,10 @@ impl Vault {
         &self,
         id: String,
     ) -> Result<(Prints, Prints), VaultError> {
+        let identities = Arc::clone(&self.identities);
         self.with_open(move |vault| {
             let before = prints_of(vault, Some(std::slice::from_ref(&id)))?;
+            let _change = identities.editing([id.as_str()]);
             if !vault.remove_identity(&id) {
                 return Err(VaultError::NoSuchIdentity(id).into());
             }
@@ -306,6 +310,7 @@ impl Vault {
         } else {
             derive_keys(&expected, &merged, deriver).await?
         };
+        let identities = Arc::clone(&self.identities);
         self.with_open_as(false, move |vault| {
             if shared(vault)? != expected {
                 return Ok(None);
@@ -351,6 +356,7 @@ impl Vault {
             if changed.is_empty() {
                 return Ok(Some(applied));
             }
+            let _changes = identities.editing(changed.iter().map(|identity| identity.id.as_str()));
             for identity in &changed {
                 vault.put_identity(identity)?;
             }

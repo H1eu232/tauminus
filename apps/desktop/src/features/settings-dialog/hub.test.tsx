@@ -57,6 +57,24 @@ describe("SettingsHub.load", () => {
   });
 });
 
+describe("SettingsHub.onAppChange", () => {
+  it("tells each change of the App scope, the first read included, and no host scope", async () => {
+    const client = fakeSettings();
+    const h = hubOver(client);
+    let told = 0;
+    const stop = h.onAppChange(() => (told += 1));
+    await h.load();
+    expect(told).toBe(1);
+    h.take(await client.set("files.autoSave", false));
+    expect([told, h.autoSave]).toEqual([2, false]);
+    h.take(await client.override("a", "terminal.bell", "off"), "a");
+    expect(told).toBe(2);
+    stop();
+    h.take(await client.set("files.autoSave", true));
+    expect(told).toBe(2);
+  });
+});
+
 describe("SettingsHub terminal settings per host", () => {
   it("gives each host its own override and every other host the App value", async () => {
     const client = fakeSettings();

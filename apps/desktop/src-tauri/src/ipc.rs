@@ -126,6 +126,8 @@ pub(crate) enum ErrorCode {
     /// The state of the session forbids it, such as a transfer that is
     /// still running.
     NotAllowed,
+    /// An automatic editor write was refused by policy before it could replace the file.
+    AutoSaveRefused,
     /// Another device changed this saved host: the view shows what a
     /// connect to it now does, and the user accepts it first.
     NeedsReview,

@@ -84,6 +84,42 @@ pub(crate) struct Before<T> {
     prints: Prints,
 }
 
+pub(crate) struct SaveReview {
+    configured: Option<tauminus_domain::IdentityId>,
+    hosts_changed: tokio::sync::watch::Receiver<u64>,
+    snippets_changed: Option<tokio::sync::watch::Receiver<u64>>,
+    identity: Option<tauminus_domain::IdentityId>,
+    watched: Vec<tokio::sync::watch::Receiver<u64>>,
+    notes: tauminus_app::trust::CheckedNotes,
+    snippets: Option<Arc<SnippetBook>>,
+}
+
+impl SaveReview {
+    pub(crate) fn current(&self, book: &HostBook, id: &HostId) -> bool {
+        let books_unchanged = matches!(self.hosts_changed.has_changed(), Ok(false))
+            && self
+                .snippets_changed
+                .as_ref()
+                .is_none_or(|r| matches!(r.has_changed(), Ok(false)));
+        let matches = if books_unchanged {
+            self.configured
+                .clone()
+                .or_else(|| book.link_settings(id).identity)
+                == self.identity
+        } else {
+            // An unrelated edit can publish a new book. Compare this host's
+            // actual inputs before refusing the save.
+            self.notes
+                .still_matches(book, self.snippets.as_deref(), id, self.identity.as_ref())
+        };
+        matches
+            && self
+                .watched
+                .iter()
+                .all(|r| matches!(r.has_changed(), Ok(false)))
+    }
+}
+
 impl Gate {
     pub(crate) fn sign_in_changes(
         &self,
@@ -141,6 +177,56 @@ impl Gate {
     /// value instead.
     pub(crate) async fn passes(&self, hosts: &Hosts, id: &HostId) -> bool {
         self.check(hosts, id).await.is_ok()
+    }
+
+    /// Keep the subjects checked for a deferred save and, when an approved
+    /// note was compared, the live books its fingerprint depended on. A sync
+    /// can save its note before publishing the new contents of those books.
+    pub(crate) async fn save_review(
+        &self,
+        book: &HostBook,
+        id: &HostId,
+    ) -> Result<SaveReview, CommandError> {
+        let hosts_changed = book.changes();
+        let snippets_changed = self.snippets.as_ref().map(|book| book.changes());
+        let configured = book
+            .reading()
+            .await
+            .identity(id)
+            .map_err(TrustError::from)?;
+        let identity = configured
+            .clone()
+            .or_else(|| book.link_settings(id).identity);
+        let trust = self.trust()?;
+        let mut watched = trust.sign_in_changes(id, identity.as_ref());
+        let vault = identity.as_ref().map(|id| self.vault.identity_changes(id));
+        let notes = trust
+            .check_with_inputs(
+                book,
+                self.snippets.as_deref(),
+                async |ids| self.prints(Some(ids)).await,
+                id,
+                identity.as_ref(),
+            )
+            .await?;
+        if notes.uses_identity {
+            watched.extend(vault.into_iter().flatten());
+        }
+        if watched.iter().any(|r| !r.borrow().is_multiple_of(2)) {
+            return Err(CommandError::new(
+                ErrorCode::NeedsReview,
+                "Sync review is changing",
+            ));
+        }
+        Ok(SaveReview {
+            configured,
+            hosts_changed,
+            snippets_changed,
+            identity,
+            watched,
+            notes,
+            snippets: self.snippets.clone(),
+        })
     }
 
     /// The snippets and prints before a host edit; `None` without the

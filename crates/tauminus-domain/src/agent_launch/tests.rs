@@ -43,3 +43,35 @@ fn a_token_from_bytes_parses_back() {
     assert_eq!(token.as_str(), "ab".repeat(16));
     assert_eq!(LaunchToken::parse(token.as_str()), Ok(token));
 }
+
+/// A program path that the remote command line can run through `env`: absolute,
+/// and nothing a shell or `env` reads as more than a name. An `=` is out: `env`
+/// takes a word with one for an assignment and runs the next word from the
+/// `PATH`.
+#[test]
+fn a_plain_path_is_absolute_and_has_nothing_a_shell_or_env_reads() {
+    for good in [
+        "/usr/bin/tmux",
+        "/home/dev/.local/share/tauminus/guard/0.0.0/tauminus-guard",
+        "/opt/a-b_c+d@e:f,g/x",
+    ] {
+        assert!(is_plain_path(good), "{good}");
+    }
+    for bad in [
+        "",
+        "tmux",
+        "./tmux",
+        "~/bin/tmux",
+        "/opt/a=b/tmux",
+        "/a=b",
+        "/opt/my tools/x",
+        "/opt/it's/x",
+        "/opt/a;b",
+        "/opt/$HOME/x",
+        "/opt/a\nb",
+        "/opt/\u{e9}",
+        "/opt/*",
+    ] {
+        assert!(!is_plain_path(bad), "{bad:?}");
+    }
+}

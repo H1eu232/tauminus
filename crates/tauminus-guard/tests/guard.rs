@@ -287,6 +287,15 @@ fn version_prints_the_protocol() {
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.starts_with("tauminus-guard ") && text.trim_end().ends_with("protocol 1"));
+    // Exactly what the app compares with before it runs a helper on a host.
+    assert_eq!(
+        text,
+        format!(
+            "tauminus-guard {} protocol {}\n",
+            tauminus_domain::agent_journal::HELPER_VERSION,
+            tauminus_domain::agent_journal::HELPER_PROTOCOL
+        )
+    );
 }
 
 #[test]

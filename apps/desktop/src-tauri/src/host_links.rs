@@ -53,6 +53,12 @@ impl SavedLinks {
             .ok_or_else(|| CommandError::new(ErrorCode::NotAllowed, "Saved hosts are unavailable"))
     }
 
+    /// The status of `host`'s link, for what follows it. `None` without saved
+    /// hosts.
+    pub(crate) fn status(&self, host: &HostId) -> Option<tokio::sync::watch::Receiver<LinkStatus>> {
+        self.links.as_ref().map(|links| links.status(host))
+    }
+
     pub(crate) fn wake(&self) {
         if let Some(links) = &self.links {
             links.wake();

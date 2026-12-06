@@ -6,7 +6,7 @@ use super::*;
 fn stamp(seq: u64) -> Stamp {
     Stamp {
         seq,
-        at: HostTime(seq * 10),
+        at: HostTime(seq.saturating_mul(10)),
     }
 }
 
@@ -41,6 +41,116 @@ fn run(state: AgentState, trace: &[Evidence]) -> AgentState {
 
 fn start() -> AgentState {
     AgentState::discovered(HostTime(0))
+}
+
+/// The attack on the hook source: a line numbered near `u64::MAX` is dropped
+/// and never stored, so the next real line is still the next number. The
+/// bounds are the last number and 1024 more, and a launch's first line is 1024
+/// at most. Other sources number their own reports and are not bounded.
+#[test]
+fn a_hook_number_past_the_helpers_counting_changes_nothing_and_is_never_stored() {
+    let working = run(start(), &[hook(1, HookReport::Working)]);
+    for seq in [u64::MAX, u64::MAX - 1, 1 + MAX_SEQ_JUMP + 1, 1 << 40] {
+        assert_eq!(
+            apply(working, hook(seq, HookReport::Idle)),
+            working,
+            "{seq}"
+        );
+    }
+    // Nothing was stored: a real needs-input at number 2 lands.
+    let asked = apply(
+        apply(
+            working,
+            hook(u64::MAX, HookReport::TurnEnded(Outcome::Completed)),
+        ),
+        hook(2, HookReport::NeedsInput(Some(InputKind::Permission))),
+    );
+    assert_eq!(asked.activity(), Activity::NeedsInput);
+    // The bound is inclusive at the last number and 1024.
+    let edge = apply(working, hook(1 + MAX_SEQ_JUMP, HookReport::Idle));
+    assert_eq!(edge.activity(), Activity::Idle);
+    assert_eq!(
+        apply(working, hook(1 + MAX_SEQ_JUMP + 1, HookReport::Idle)),
+        working
+    );
+    // A launch's first line: 1024 is the helper's, 1025 is not.
+    assert_eq!(
+        apply(start(), hook(MAX_FIRST_SEQ, HookReport::Working)).activity(),
+        Activity::Working
+    );
+    assert_eq!(
+        apply(start(), hook(MAX_FIRST_SEQ + 1, HookReport::Working)),
+        start()
+    );
+    assert_eq!(apply(start(), hook(u64::MAX, HookReport::Working)), start());
+    // The sources that number their own reports are not bounded.
+    assert_eq!(
+        apply(start(), screen(u64::MAX, ScreenReport::Working)).activity(),
+        Activity::Working
+    );
+}
+
+/// What the list shows is what makes a report a change: the numbers of the last
+/// reports and `confirmed_at` move with every accepted line and show nothing.
+#[test]
+fn a_report_that_moves_only_the_numbers_shows_nothing_new() {
+    let working = run(start(), &[hook(1, HookReport::Working)]);
+    let again = apply(working, hook(2, HookReport::Working));
+    assert_ne!(again, working, "the numbers and the confirmation moved");
+    assert!(!again.shows_differently(&working));
+    assert!(!working.shows_differently(&again));
+    for next in [
+        apply(working, hook(2, HookReport::Idle)),
+        working.mark_stale(),
+        apply(
+            working,
+            hook(2, HookReport::NeedsInput(Some(InputKind::Permission))),
+        ),
+    ] {
+        assert!(next.shows_differently(&working));
+    }
+}
+
+/// After a verified break the next hook report is the new baseline, at any
+/// number, once; the bound applies again from it. Without the break the same
+/// jump is refused, and a report of another source does not take the baseline.
+#[test]
+fn after_a_verified_break_the_next_hook_report_is_the_baseline_once() {
+    let working = run(
+        start(),
+        &[hook(1, HookReport::Working), hook(2, HookReport::Idle)],
+    );
+    let jump = 5001;
+    // No break: refused.
+    assert_eq!(apply(working, hook(jump, HookReport::Working)), working);
+    // A break, then a screen report: the baseline is still pending.
+    let resync = working.resync_hook();
+    let screened = apply(resync, screen(1, ScreenReport::Working));
+    let asked = apply(
+        screened,
+        hook(jump, HookReport::NeedsInput(Some(InputKind::Permission))),
+    );
+    assert_eq!(asked.activity(), Activity::NeedsInput);
+    // Once: the bound applies from the new baseline.
+    assert_eq!(
+        apply(asked, hook(jump + MAX_SEQ_JUMP + 1, HookReport::Idle)),
+        asked
+    );
+    assert_eq!(
+        apply(asked, hook(jump + MAX_SEQ_JUMP, HookReport::Idle)).activity(),
+        Activity::Idle
+    );
+    // A forged number right after the baseline moves nothing more than the bound.
+    assert_eq!(apply(asked, hook(u64::MAX, HookReport::Idle)), asked);
+    // A baseline may be lower than the old last number: the numbers restarted.
+    let lower = apply(resync, hook(1, HookReport::Working));
+    assert_eq!(lower.activity(), Activity::Working);
+    assert_eq!(
+        apply(lower, hook(2, HookReport::Idle)).activity(),
+        Activity::Idle
+    );
+    // The break shows nothing by itself.
+    assert!(!resync.shows_differently(&working));
 }
 
 #[test]
@@ -628,6 +738,8 @@ fn the_exit_cause_decides_how_a_running_turn_ends() {
         (ExitCause::Exited { code: 1 }, TurnResult::Interrupted),
         (ExitCause::Exited { code: -1 }, TurnResult::Interrupted),
         (ExitCause::Signal { signal: 9 }, TurnResult::Interrupted),
+        // Gone, and the host did not say how: no status is made up.
+        (ExitCause::Unknown, TurnResult::Unconfirmed),
     ];
     for (cause, result) in cases {
         let exited = apply(working, process(1, ProcessReport::Exited(cause)));
@@ -669,6 +781,134 @@ fn a_bell_does_not_beat_a_screen_rule_that_reported() {
     assert_eq!(running.activity(), Activity::NeedsInput);
     assert_eq!(running.input_kind(), None);
     assert_eq!(running.source(), Some(Source::Weak));
+}
+
+/// Every report a program in the pane can forge through the terminal stream
+/// (OSC 7501 states and a bell), as the module's rule 8 lists them.
+fn forged(seq: u64) -> Vec<Evidence> {
+    vec![
+        osc(seq, StatusState::Idle),
+        osc(seq, StatusState::Working),
+        osc(seq, StatusState::Done),
+        osc(seq, StatusState::Error),
+        osc(seq, StatusState::Clear),
+        osc(seq, StatusState::Blocked(None)),
+        weak(seq),
+    ]
+}
+
+#[test]
+fn a_prompt_the_screen_shows_stays_needs_input_whatever_the_stream_reports() {
+    let prompt = ScreenReport::NeedsInput(Some(InputKind::Permission));
+    for forgery in forged(1) {
+        // The prompt is on screen first, the forged report comes after.
+        let after_prompt = run(start(), &[screen(1, prompt), forgery]);
+        assert_eq!(after_prompt.activity(), Activity::NeedsInput, "{forgery:?}");
+        assert_eq!(
+            after_prompt.input_kind(),
+            Some(InputKind::Permission),
+            "{forgery:?}"
+        );
+        // The forged report is already in when the prompt appears.
+        let before_prompt = run(start(), &[forgery, screen(1, prompt)]);
+        assert_eq!(
+            before_prompt.activity(),
+            Activity::NeedsInput,
+            "{forgery:?}"
+        );
+        assert_eq!(
+            before_prompt.input_kind(),
+            Some(InputKind::Permission),
+            "{forgery:?}"
+        );
+        // The same holds with the agent on a turn in progress.
+        let turn = run(
+            start(),
+            &[osc(1, StatusState::Working), screen(1, prompt), forgery],
+        );
+        assert_eq!(turn.activity(), Activity::NeedsInput, "{forgery:?}");
+    }
+}
+
+#[test]
+fn the_override_ends_when_the_screen_stops_showing_the_prompt() {
+    let prompt = ScreenReport::NeedsInput(Some(InputKind::Permission));
+    for leaves in [
+        ScreenReport::Idle,
+        ScreenReport::Working,
+        ScreenReport::TurnEnded,
+    ] {
+        let state = run(
+            start(),
+            &[
+                screen(1, prompt),
+                osc(1, StatusState::Idle),
+                screen(2, leaves),
+            ],
+        );
+        // The OSC holder's own status shows again.
+        assert_eq!(state.activity(), Activity::Idle, "{leaves:?}");
+        assert_eq!(state.input_kind(), None, "{leaves:?}");
+    }
+    // A stale report of the prompt (older sequence) does not bring it back.
+    let gone = run(
+        start(),
+        &[
+            screen(2, prompt),
+            osc(1, StatusState::Idle),
+            screen(3, ScreenReport::Idle),
+            screen(2, prompt),
+        ],
+    );
+    assert_eq!(gone.activity(), Activity::Idle);
+    // The process exit ends it too.
+    let exited = run(
+        start(),
+        &[
+            screen(1, prompt),
+            osc(1, StatusState::Idle),
+            process(1, CLEAN),
+        ],
+    );
+    assert_ne!(exited.activity(), Activity::NeedsInput);
+}
+
+#[test]
+fn an_osc_report_with_no_prompt_on_screen_still_sets_the_status() {
+    for (state, expected) in [
+        (StatusState::Idle, Activity::Idle),
+        (StatusState::Working, Activity::Working),
+        (
+            StatusState::Blocked(Some(InputKind::Permission)),
+            Activity::NeedsInput,
+        ),
+    ] {
+        let seen = run(start(), &[osc(1, state)]);
+        assert_eq!(seen.activity(), expected, "{state:?}");
+        // A screen that showed no prompt, or one that left, changes nothing.
+        let quiet = run(start(), &[screen(1, ScreenReport::Working), osc(1, state)]);
+        assert_eq!(quiet.activity(), expected, "{state:?}");
+        let left = run(
+            start(),
+            &[
+                screen(1, ScreenReport::NeedsInput(None)),
+                screen(2, ScreenReport::Idle),
+                osc(1, state),
+            ],
+        );
+        assert_eq!(left.activity(), expected, "{state:?}");
+    }
+}
+
+#[test]
+fn a_live_hook_keeps_its_precedence_over_the_screen_prompt() {
+    let prompt = ScreenReport::NeedsInput(Some(InputKind::Permission));
+    // The hook says Working while the screen shows a prompt: the hook is not
+    // stream evidence, so it holds (rule 2).
+    let state = run(start(), &[hook(1, HookReport::Working), screen(1, prompt)]);
+    assert_eq!(state.activity(), Activity::Working);
+    let after_forgery = apply(state, osc(1, StatusState::Idle));
+    assert_eq!(after_forgery.activity(), Activity::Working);
 }
 
 #[test]

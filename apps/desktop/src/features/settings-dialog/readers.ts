@@ -41,6 +41,11 @@ export function readShowAvatars(views: readonly SettingView[]): boolean {
   return valueOf(views, "appearance.avatars") !== false;
 }
 
+/** Whether the editor saves files by itself after a pause in typing (`files.autoSave`). */
+export function readAutoSave(views: readonly SettingView[]): boolean {
+  return valueOf(views, "files.autoSave") !== false;
+}
+
 /** Whether the sidebar shows the Agents region (`workspace.agentsRegion`). */
 export function readAgentsRegion(views: readonly SettingView[]): boolean {
   return valueOf(views, "workspace.agentsRegion") !== false;

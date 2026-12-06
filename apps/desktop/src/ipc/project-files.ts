@@ -217,13 +217,13 @@ const textEncoder = new TextEncoder();
  * `x-tauminus-fs-write` header: `fs_write`'s form, which `inspector_write`
  * shares.
  */
-export async function rawWrite(
+export async function rawWrite<T = FsWriteView>(
   command: "fs_write" | "inspector_write",
   meta: { projectId: string } & Record<string, unknown>,
   text: string,
-): Promise<FsWriteView> {
+): Promise<T> {
   try {
-    const written = await invoke<FsWriteView>(command, textEncoder.encode(text), {
+    const written = await invoke<T>(command, textEncoder.encode(text), {
       headers: { "x-tauminus-fs-write": asciiJsonHeader(meta) },
     });
     notifyGitRefresh(meta.projectId, "editorSaved");

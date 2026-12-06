@@ -239,3 +239,93 @@ async fn a_key_that_was_not_derived_is_never_given_the_old_public_half() {
     let saved = saved.iter().find(|i| i.id == id).unwrap();
     assert_eq!(saved.public_key.as_deref(), Some("ssh-ed25519 KEY1"));
 }
+
+#[tokio::test]
+async fn identity_revisions_follow_direct_printed_and_sync_writes_only_for_the_selected_identity() {
+    let vault = open().await;
+    let selected_id = vault.save_identity(input("selected", true)).await.unwrap();
+    let other_id = vault.save_identity(input("other", false)).await.unwrap();
+    let selected = tauminus_domain::IdentityId::parse(&selected_id).unwrap();
+    let [availability, mut revision] = vault.identity_changes(&selected);
+
+    let change = |id: &str, name: &str| IdentityInput {
+        id: Some(id.to_owned()),
+        ..input(name, true)
+    };
+    vault
+        .save_identity(change(&other_id, "other edit"))
+        .await
+        .unwrap();
+    vault
+        .save_identity_printed(change(&other_id, "other printed"))
+        .await
+        .unwrap();
+    assert!(!revision.has_changed().unwrap());
+    vault
+        .save_identity(change(&selected_id, "own edit"))
+        .await
+        .unwrap();
+    assert!(revision.has_changed().unwrap());
+    assert!(revision.borrow_and_update().is_multiple_of(2));
+    vault
+        .save_identity_printed(change(&selected_id, "own printed"))
+        .await
+        .unwrap();
+    assert!(revision.has_changed().unwrap());
+    assert!(revision.borrow_and_update().is_multiple_of(2));
+
+    for (id, expect_change) in [(&other_id, false), (&selected_id, true)] {
+        let expected = vault.synced_identities().await.unwrap();
+        let mut merged = expected.clone();
+        merged
+            .iter_mut()
+            .find(|item| &item.id == id)
+            .unwrap()
+            .name
+            .push('!');
+        let applied = vault
+            .apply_synced(expected, merged, Arc::new(Derive))
+            .await
+            .unwrap();
+        assert!(applied.is_some());
+        assert_eq!(revision.has_changed().unwrap(), expect_change);
+        assert!(revision.borrow_and_update().is_multiple_of(2));
+    }
+
+    vault.delete_identity(other_id).await.unwrap();
+    assert!(!revision.has_changed().unwrap());
+    vault.delete_identity_printed(selected_id).await.unwrap();
+    assert!(revision.has_changed().unwrap());
+    assert!(revision.borrow_and_update().is_multiple_of(2));
+    assert!(!availability.has_changed().unwrap());
+}
+
+#[tokio::test]
+async fn replacing_or_locking_the_open_vault_invalidates_every_checked_identity() {
+    let vault = open().await;
+    let id = tauminus_domain::IdentityId::parse("watched").unwrap();
+    let [mut availability, revision] = vault.identity_changes(&id);
+    vault.unlock(secret("vault password")).await.unwrap();
+    assert!(availability.has_changed().unwrap());
+    assert!(availability.borrow_and_update().is_multiple_of(2));
+    vault.lock().await;
+    assert!(availability.has_changed().unwrap());
+    assert!(availability.borrow_and_update().is_multiple_of(2));
+    vault.unlock(secret("vault password")).await.unwrap();
+    assert!(availability.has_changed().unwrap());
+    assert!(!revision.has_changed().unwrap());
+}
+
+#[test]
+fn a_subscription_started_while_an_identity_is_being_written_sees_it_as_unstable() {
+    let revisions = crate::vault::IdentityRevisions::default();
+    let editing = revisions.editing(["selected", "selected"]);
+    let other = revisions.subscribe("other");
+    let changed = revisions.subscribe("selected");
+    assert!(!changed.borrow().is_multiple_of(2));
+    assert!(other.borrow().is_multiple_of(2));
+    drop(editing);
+    assert!(changed.has_changed().unwrap());
+    assert!(changed.borrow().is_multiple_of(2));
+    assert!(!other.has_changed().unwrap());
+}

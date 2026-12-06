@@ -179,17 +179,37 @@ fn saved_preview_commands_share_files_single_subsystem() {
         assert_eq!(*bytes.lock().unwrap(), b"zzz");
     });
     // A save from the editor goes over the same file subsystem the reads used.
+    save_small(&app, &scope_json, &root);
+    assert_eq!(connector.opens.load(Ordering::SeqCst), 1);
+    assert_eq!(connector.logins.load(Ordering::SeqCst), 1);
+}
+
+/// Saves `small`, which held `hello`, as `edited`.
+fn save_small(
+    app: &tauri::App<tauri::test::MockRuntime>,
+    scope_json: &serde_json::Value,
+    root: &std::path::Path,
+) {
     let saved = crate::ipc_tests::call_raw_write(
-        &app,
+        app,
         "inspector_write",
-        &json!({ "projectId": "work", "scope": scope_json, "path": "small" }),
+        &json!({
+            "projectId": "work",
+            "scope": scope_json,
+            "path": "small",
+            "expected": {
+                "kind": "baseline",
+                "size": 5,
+                "modified": null,
+                "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+            }
+        }),
         tauri::ipc::InvokeBody::Raw(b"edited".to_vec()),
     )
     .unwrap();
+    assert_eq!(saved["kind"], "saved", "{saved}");
     assert_eq!(saved["bytesWritten"], json!(6.0));
     assert_eq!(std::fs::read(root.join("small")).unwrap(), b"edited");
-    assert_eq!(connector.opens.load(Ordering::SeqCst), 1);
-    assert_eq!(connector.logins.load(Ordering::SeqCst), 1);
 }
 
 async fn reject_stale_mutations<R: tauri::Runtime>(

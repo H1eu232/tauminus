@@ -399,6 +399,7 @@ pub const READERS: &[&str] = &[
     "input.keymap",
     "files.concurrent",
     "files.historyKeep",
+    "files.autoSave",
     "layout.sidebarOpen",
     "start.hintShown",
     "updates.auto",
@@ -608,6 +609,15 @@ pub const BUILTIN: &[Definition] = &[
         apply: ApplyMode::Now,
         host: false,
         device: true,
+    },
+    Definition {
+        id: "files.autoSave",
+        group: "files",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(true),
+        apply: ApplyMode::Now,
+        host: false,
+        device: false,
     },
     Definition {
         id: "vault.idleMinutes",

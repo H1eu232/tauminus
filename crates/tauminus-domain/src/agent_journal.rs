@@ -9,6 +9,21 @@
 //! Its first line is a header with the generation; each other line is one
 //! hook event of one agent launch, keyed by `TAUMINUS_AGENT`.
 
+/// The version of the guard helper this app is built with. `tauminus-guard
+/// version` prints it, with the protocol number, and the app runs a helper on a
+/// host only when both are equal to these (ADR 0045, "Installing and checking
+/// the version"). The helper crate and the app share the workspace version.
+pub const HELPER_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The wire protocol number of the helper. The helper prints it, and the broker
+/// frames carry it.
+pub const HELPER_PROTOCOL: u64 = 1;
+/// Where the helper is installed, after the home folder of the host's user
+/// and the version folder: `~/.local/share/tauminus/guard/<version>/` and then
+/// this file name (ADR 0045, "Installing and checking the version").
+pub const HELPER_FOLDER: &str = ".local/share/tauminus/guard";
+/// The helper's file name in its version folder.
+pub const HELPER_FILE: &str = "tauminus-guard";
+
 /// The journal's folder, relative to the home folder of the host's user.
 pub const FOLDER: &str = ".local/state/tauminus/agents";
 /// The current journal file, in [`FOLDER`].

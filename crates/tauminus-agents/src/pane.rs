@@ -171,6 +171,17 @@ impl PaneScreen {
         self.dirty = true;
     }
 
+    /// The pane runs `agent` (its id), as the launch reconciliation learned
+    /// it after the pane was attached: the OSC 7501 check names it from now
+    /// on, and the next evaluation uses its rules. The screen, what was
+    /// reported and the pane's place in the stream stay.
+    pub fn set_agent(&mut self, agent: &str) {
+        if &*self.agent != agent {
+            self.agent = agent.into();
+            self.dirty = true;
+        }
+    }
+
     /// When screen rules should next run: now for the first evaluation,
     /// then at most once per [`EVALUATE_EVERY`], and only after something
     /// changed. `None` when nothing did.

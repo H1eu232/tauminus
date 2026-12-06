@@ -293,6 +293,8 @@ mod tests {
                 .unwrap(),
             }),
             transfers: false,
+            agent: false,
+            tmux_client: false,
         };
         let id = sessions.attach(
             sessions.reserve().unwrap(),

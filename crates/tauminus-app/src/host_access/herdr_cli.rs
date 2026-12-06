@@ -471,6 +471,7 @@ fn ls_entry(line: &str) -> Option<RemoteMetadata> {
         } else {
             None
         },
+        mtime: None,
     })
 }
 

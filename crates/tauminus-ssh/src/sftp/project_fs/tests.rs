@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use russh_sftp::protocol::{Attrs, Data, File, Handle, Name, Packet, Status, Version};
 use russh_sftp::server::{self, Handler, StatusReply};
-use tauminus_app::ports::{DecodedFileText, FileCodec, HostFs, SftpPort as _};
+use tauminus_app::ports::{Admission, DecodedFileText, FileCodec, HostFs, SftpPort as _};
 use tauminus_app::project_files::contract::run_project_fs_contract;
 use tauminus_app::project_files::{
     CreateKind, ProjectFiles, ProjectFilesError, ProjectScope, WriteOptions,
@@ -1432,6 +1432,94 @@ async fn publish_refuses_destination_permissions_tightened_during_close() {
     assert!(matches!(fs.lstat(staged).await, Err(FsError::NotFound(_))));
 }
 
+/// A guard that takes effect while the stage awaits its close reply, after
+/// every earlier check passed: the last word, asked once that reply is in,
+/// stops the rename and the staged file goes.
+#[tokio::test(start_paused = true)]
+async fn publish_asks_for_its_last_word_after_the_close_reply_and_replaces_nothing_when_refused() {
+    let mut peer = Peer::new(true, false);
+    peer.original();
+    let closing = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    peer.hold_close = Some((Arc::clone(&closing), Arc::clone(&release)));
+    let rename_calls = Arc::clone(&peer.rename_calls);
+    let fs = connect(peer).await;
+    let staged = "/project/staged";
+    let original = "/project/original";
+    let stage = fs
+        .write_staged(staged, b"replacement", Some(0o644))
+        .await
+        .unwrap();
+    let guarded = Arc::new(AtomicBool::new(false));
+    let admit: Admission = {
+        let guarded = Arc::clone(&guarded);
+        Box::new(move || {
+            if guarded.load(Ordering::SeqCst) {
+                Err("guarded".into())
+            } else {
+                Ok(())
+            }
+        })
+    };
+    let mut publish = stage.publish_replace_if(
+        original,
+        PublishTarget {
+            kind: EntryKind::File,
+            mode: Some(0o644),
+        },
+        Some(admit),
+    );
+
+    tokio::select! {
+        () = closing.notified() => {}
+        result = &mut publish => panic!("publish completed before the close reply: {result:?}"),
+    }
+    guarded.store(true, Ordering::SeqCst);
+    release.notify_one();
+    let result = publish.await;
+    assert!(
+        matches!(&result, Err(FsError::NotAdmitted(reason)) if reason == "guarded"),
+        "{result:?}"
+    );
+    assert_eq!(rename_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(read_file(&fs, original).await, b"original bytes");
+    assert!(matches!(fs.lstat(staged).await, Err(FsError::NotFound(_))));
+}
+
+#[tokio::test]
+async fn publish_renames_once_when_its_last_word_passes() {
+    let mut peer = Peer::new(true, false);
+    peer.original();
+    let rename_calls = Arc::clone(&peer.rename_calls);
+    let fs = connect(peer).await;
+    let stage = fs
+        .write_staged("/project/staged", b"replacement", Some(0o644))
+        .await
+        .unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let admit: Admission = {
+        let asked = Arc::clone(&asked);
+        Box::new(move || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    };
+    stage
+        .publish_replace_if(
+            "/project/original",
+            PublishTarget {
+                kind: EntryKind::File,
+                mode: Some(0o644),
+            },
+            Some(admit),
+        )
+        .await
+        .unwrap();
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert_eq!(rename_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(read_file(&fs, "/project/original").await, b"replacement");
+}
+
 #[tokio::test]
 async fn failed_rename_reports_failed_rollback_and_remove() {
     let mut peer = Peer::new(true, false);
@@ -2274,6 +2362,8 @@ struct Peer {
     extended_size: Arc<AtomicUsize>,
     tighten_on_write: Option<&'static str>,
     tighten_during_close: Option<(Arc<Notify>, Arc<Notify>)>,
+    /// Holds the close reply of the staged file, changing nothing.
+    hold_close: Option<(Arc<Notify>, Arc<Notify>)>,
     lstat_status: Option<StatusCode>,
     readdir_statuses: VecDeque<StatusCode>,
     failed_closes: Option<Arc<AtomicUsize>>,
@@ -2315,6 +2405,7 @@ impl Peer {
             extended_size: Arc::default(),
             tighten_on_write: None,
             tighten_during_close: None,
+            hold_close: None,
             lstat_status: None,
             readdir_statuses: VecDeque::new(),
             failed_closes: None,
@@ -2554,6 +2645,12 @@ impl Handler for Peer {
                 .unwrap()
                 .attrs
                 .permissions = Some(0o100_600);
+            closing.notify_one();
+            release.notified().await;
+        }
+        if matches!(&closed, OpenHandle::File(_, flags) if flags.contains(OpenFlags::WRITE))
+            && let Some((closing, release)) = self.hold_close.take()
+        {
             closing.notify_one();
             release.notified().await;
         }

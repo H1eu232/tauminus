@@ -502,6 +502,11 @@ pub struct SshHosts {
     held: Arc<Mutex<HashMap<HostId, Held>>>,
     /// `None` inside: the host runs no commands, so it is not known.
     accounts: Mutex<HashMap<HostId, Learnt<Option<Account>>>>,
+    /// What admits an agent start. Without one no agent starts: the
+    /// production guard is decided by it, at the start.
+    agent_admission: std::sync::OnceLock<Arc<dyn crate::ports::AgentAdmission>>,
+    /// The guard helper already on each host, verified, and its journal streams.
+    helpers: helper::Helpers,
 }
 
 /// What one connection told about its host. It holds for that connection
@@ -557,7 +562,14 @@ impl SshHosts {
             opens: Mutex::default(),
             held: Arc::default(),
             accounts: Mutex::default(),
+            agent_admission: std::sync::OnceLock::new(),
+            helpers: helper::Helpers::default(),
         }
+    }
+
+    /// Sets what admits an agent start, once. Until it is set, none starts.
+    pub fn set_agent_admission(&self, admission: Arc<dyn crate::ports::AgentAdmission>) {
+        let _ = self.agent_admission.set(admission);
     }
 
     /// Logs in to a saved host, asking `prompter` whatever the login needs,
@@ -1617,6 +1629,7 @@ async fn run_exec_command(
         ExecReceipt {
             pending,
             sent: None,
+            admission: None,
         },
     )
     .await
@@ -1626,8 +1639,12 @@ async fn run_exec_command(
 struct ExecReceipt<'a> {
     pending: Option<&'a Mutex<Option<watch::Receiver<bool>>>>,
     sent: Option<&'a AtomicBool>,
+    /// The decision the command was admitted under: the command is queued
+    /// only if it still holds, in the one step the fence makes of the two.
+    admission: Option<&'a crate::ports::AdmissionFence>,
 }
 
+#[expect(clippy::too_many_arguments, reason = "one exec and what it reports")]
 async fn run_command_noting(
     channels: &ExecChannels,
     class: OpenClass,
@@ -1636,6 +1653,7 @@ async fn run_command_noting(
     cap: usize,
     timeout: Duration,
     sent: &AtomicBool,
+    admission: Option<&crate::ports::AdmissionFence>,
 ) -> Result<ExecOutput, ExecError> {
     let permits = channels.admit(class)?;
     run_admitted_exec(
@@ -1648,6 +1666,7 @@ async fn run_command_noting(
         ExecReceipt {
             sent: Some(sent),
             pending: None,
+            admission,
         },
     )
     .await
@@ -1691,6 +1710,12 @@ async fn open_exec(
     })
 }
 
+/// Whether `future` is ready on one poll that cannot wait.
+fn ready_now(future: std::pin::Pin<&mut (impl Future<Output = ()> + ?Sized)>) -> bool {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    future.poll(&mut context).is_ready()
+}
+
 async fn run_admitted_exec(
     opens: &OpenSlots,
     permits: Arc<ExecPermits>,
@@ -1711,7 +1736,28 @@ async fn run_admitted_exec(
     };
     // The caller owns the opened channel before queueing exec. A timed-out
     // open can therefore never start a command in its detached cleanup task.
-    let dispatched = {
+    let dispatched = if let Some(fence) = receipt.admission {
+        // The decision and the queueing are one step (the fence), with
+        // nothing awaited in it, so a cancel is read just before.
+        let channel = unsent.channel.as_ref().expect("confirmed SSH channel");
+        if ready_now(cancelled.as_mut()) {
+            Err(ExecError::Cancelled)
+        } else {
+            match fence.enqueue(channel.exec(command.to_owned())) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) if connection.is_open() => Err(ExecError::Spawn(error.to_string())),
+                Ok(Err(_)) => Err(ExecError::Unreachable("the connection was lost".into())),
+                Err(crate::ports::Withheld::Stale) => Err(ExecError::ScopeChanged(
+                    "the saved hosts were edited before the agent was started: nothing was started, start again"
+                        .into(),
+                )),
+                Err(crate::ports::Withheld::Busy) => Err(ExecError::ScopeChanged(
+                    "the connection could not take the command at once: nothing was started, start again"
+                        .into(),
+                )),
+            }
+        }
+    } else {
         let channel = unsent.channel.as_ref().expect("confirmed SSH channel");
         tokio::select! {
             biased;
@@ -1968,6 +2014,7 @@ impl BoundHostExec for SshBoundExec {
                 ExecReceipt {
                     pending: Some(&self.pending),
                     sent: None,
+                    admission: None,
                 },
             )
             .await?;
@@ -2895,6 +2942,7 @@ impl<L: HostFolders, S: HostFolders> HostFolders for Routed<L, S> {
 #[cfg(test)]
 mod tests;
 
+mod helper;
 mod herdr_cli;
 mod herdr_scan;
 mod journal_scan;
@@ -2902,8 +2950,11 @@ mod tmux_scan;
 pub(crate) use herdr_cli::{
     GATE_GO, HerdrAction, HerdrReply, HerdrRescan, HerdrStatus, herdr_attach_command, read_gate,
 };
+pub(crate) use tmux_scan::{AgentLink, AgentMarks};
 pub(crate) use tmux_scan::{
     Attach, Guarded, attach_acknowledgement, attach_refusal, attach_start, check_create_request,
     verified_tmux_attach,
 };
+#[cfg(test)]
+pub(crate) use tmux_scan::{FORMAT_PROCESS, LAUNCH_WRAPPER, agent_error};
 pub(crate) use tmux_scan::{ServerVersion, read_server_version, server_version_request};

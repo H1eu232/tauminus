@@ -3,6 +3,7 @@
 
 // The only entry point to the backend. Lint forbids importing @tauri-apps/*
 // anywhere else, so every IPC call goes through a typed port here.
+import type { AgentsClient } from "./agents.ts";
 import type { InspectorClient } from "./inspector.ts";
 import type { HostLinkClient } from "./host-links.ts";
 import type { ClipboardGateClient, TextClipboard } from "./clipboard.ts";
@@ -222,7 +223,16 @@ export {
   type LifecycleStatus,
   tauriLifecycle,
 } from "./lifecycle.ts";
-export { type AgentsClient, tauriAgents } from "./agents.ts";
+export {
+  type AgentKeyView,
+  type AgentListEventView,
+  type AgentRowView,
+  type AgentStartView,
+  type AgentsClient,
+  agentKeyId,
+  applyAgentEvent,
+  tauriAgents,
+} from "./agents.ts";
 export { type RecentsClient, tauriRecents } from "./recents.ts";
 export {
   type SkippedView,
@@ -335,6 +345,14 @@ export async function sessionClient(): Promise<SessionClient> {
 
 function wakeHostLinks(): void {
   void import("./bindings.ts").then(({ commands }) => commands.linkWake()).catch(() => undefined);
+}
+
+/** The agents client for this build; the `e2e` build keeps agent sessions in memory. */
+export async function agentsClient(): Promise<AgentsClient> {
+  if (import.meta.env.MODE === "e2e") {
+    return (await import("./fake-agents.ts")).fakeAgents;
+  }
+  return (await import("./agents.ts")).tauriAgents;
 }
 
 export type {
@@ -677,8 +695,10 @@ export async function inspectorClient(): Promise<InspectorClient> {
     list: (project, path) => files.list(project, path),
     read: (project, path) => files.read(project, path),
     readRange: (project, path, offset, length) => files.readRange(project, path, offset, length),
-    // The fake keeps text as UTF-8 and ignores the encoding and line endings.
-    write: (project, _scope, path, text) => files.write(project, path, text),
+    // The fake keeps text as UTF-8 and ignores the encoding and line endings,
+    // and it has no host policy: an automatic save runs as a manual one.
+    write: (project, _scope, path, text, options) =>
+      files.save(project, path, text, options.expected),
     status: async (project) => {
       const { sharedFakeGit } = await import("./fake-git.ts");
       const snapshot = await sharedFakeGit().status(project, "manual");

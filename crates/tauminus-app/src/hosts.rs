@@ -67,6 +67,45 @@ impl<T> std::ops::Deref for Reading<'_, T> {
     }
 }
 
+/// Each saved host's policy revision as of the list last published, read
+/// without awaiting and without the list's lock. The last word of an
+/// automatic save asks it, as nothing may be awaited between that word and
+/// the rename. A change is visible from the moment it is published.
+#[derive(Clone, Default)]
+pub struct PolicyMarks(Arc<StdMutex<HashMap<HostId, PolicyRevision>>>);
+
+impl std::fmt::Debug for PolicyMarks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolicyMarks").finish_non_exhaustive()
+    }
+}
+
+impl PolicyMarks {
+    fn of(inventory: &Inventory) -> HashMap<HostId, PolicyRevision> {
+        inventory
+            .hosts()
+            .filter_map(|host| {
+                let revision = inventory.policy_revision(&host.id).ok()?;
+                Some((host.id.clone(), revision))
+            })
+            .collect()
+    }
+
+    fn set(&self, inventory: &Inventory) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Self::of(inventory);
+    }
+
+    /// The revision of the host's policy, or `None` for a host not saved.
+    /// O(1).
+    pub fn revision(&self, id: &HostId) -> Option<PolicyRevision> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .copied()
+    }
+}
+
 #[derive(Default)]
 struct LoginRevision {
     transport: watch::Sender<u64>,
@@ -94,6 +133,11 @@ pub struct HostBook {
     /// `inventory`'s lock is held.
     version: StdMutex<StoreVersion>,
     revision: watch::Sender<u64>,
+    /// Held while a change becomes the list in force and the revision moves,
+    /// and by an agent start from its check of the revision to the queueing
+    /// of its command ([`crate::ports::AdmissionFence`]).
+    order: Arc<StdMutex<()>>,
+    marks: PolicyMarks,
     login_revisions: StdMutex<LoginRevisions>,
     observer: OnceLock<PublicationObserver>,
     /// Where the Connections settings are read; the defaults until set.
@@ -109,11 +153,15 @@ impl std::fmt::Debug for HostBook {
 impl HostBook {
     pub async fn open(store: Arc<dyn HostStore>) -> Result<Self, StoreError> {
         let (inventory, version) = store.load().await?;
+        let marks = PolicyMarks::default();
+        marks.set(&inventory);
         Ok(Self {
             store,
+            marks,
             inventory: Mutex::new(inventory),
             version: StdMutex::new(version),
             revision: watch::Sender::new(0),
+            order: Arc::default(),
             login_revisions: StdMutex::default(),
             observer: OnceLock::new(),
             link_settings: OnceLock::new(),
@@ -134,8 +182,17 @@ impl HostBook {
         inventory: Inventory,
         version: StoreVersion,
     ) -> Inventory {
-        let before = std::mem::replace(current, inventory);
-        *self.version.lock().unwrap_or_else(PoisonError::into_inner) = version;
+        // The list becomes the one in force and the revision moves in one step
+        // relative to an agent start's check and queueing (see the fence).
+        let before = {
+            let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = std::mem::replace(current, inventory);
+            *self.version.lock().unwrap_or_else(PoisonError::into_inner) = version;
+            // O(H): a list is copied whole to change, so this costs no more.
+            self.marks.set(current);
+            self.revision.send_modify(|revision| *revision += 1);
+            before
+        };
         self.publish(&before, current);
         before
     }
@@ -172,9 +229,46 @@ impl HostBook {
         Reading::new(self.inventory.lock().await)
     }
 
+    /// The decision whether an agent may start on `host` (ADR 0006, ADR 0038):
+    /// not where the prod guard is on, nor where its state cannot be read. The
+    /// fence is the list's revision read under the same lock as the guard: an
+    /// edit after it, a guard edit among them, bumps the revision and the
+    /// decision is stale, so a guard turned on while a start is under way is
+    /// seen before the start is sent. The fence also carries the lock a change
+    /// is published under (`order`), so the check at the moment the command
+    /// is queued and the publication of a change are ordered, not racing.
+    ///
+    /// Remove with the guard that is not yet part of the launch plan (M6-06).
+    async fn admit_agent(&self, host: &HostId) -> Result<crate::ports::AdmissionFence, String> {
+        let reading = self.reading().await;
+        let guarded = reading.guarded(host).map_err(|error| error.to_string())?;
+        let mut revision = self.changes();
+        revision.borrow_and_update();
+        drop(reading);
+        if guarded {
+            Err("agents wait for the guard on guarded hosts".to_owned())
+        } else {
+            Ok(crate::ports::AdmissionFence::new(
+                revision,
+                Arc::clone(&self.order),
+            ))
+        }
+    }
+
+    /// A read of the list that does not wait: `None` while another task holds it.
+    pub(crate) fn try_reading(&self) -> Option<Reading<'_, Inventory>> {
+        self.inventory.try_lock().ok().map(Reading::new)
+    }
+
     /// Bumped on every change to the list, a sync's included.
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.revision.subscribe()
+    }
+
+    /// Where each host's policy revision is read without awaiting, from
+    /// whatever holds the handle. O(1).
+    pub fn policy_marks(&self) -> PolicyMarks {
+        self.marks.clone()
     }
 
     /// Follows transport and channel settings for a saved shell or tmux open.
@@ -245,7 +339,6 @@ impl HostBook {
                 }
                 true
             });
-        self.revision.send_modify(|revision| *revision += 1);
         if let Some(observer) = self.observer.get() {
             observer(before, inventory);
         }
@@ -767,6 +860,22 @@ fn host_from_config(id: HostId, entry: ConfigHost) -> Result<Host, HostsError> {
         .collect::<Result<Vec<_>, _>>()?;
     settings.env = env_list(vars)?;
     Ok(host)
+}
+
+impl crate::ports::AgentAdmission for HostBook {
+    fn admit<'a>(
+        &'a self,
+        host: &'a HostId,
+    ) -> crate::ports::BoxFuture<
+        'a,
+        Result<crate::ports::AdmissionFence, crate::ports::AgentRuntimeError>,
+    > {
+        Box::pin(async move {
+            self.admit_agent(host)
+                .await
+                .map_err(crate::ports::AgentRuntimeError::Unavailable)
+        })
+    }
 }
 
 #[cfg(test)]

@@ -911,6 +911,11 @@ pub trait OutputTap: Send + Sync + 'static {
     fn resize(&self, size: TerminalSize);
     /// The session ended, or the tap was taken off.
     fn end(&self);
+    /// The agent CLI the pane runs (its id) became known, or changed, while
+    /// the tap is on: a screen model reads the pane with that agent's rules
+    /// from now on and keeps what it has seen. Never waits. Taps that do not
+    /// read an agent ignore it.
+    fn set_agent(&self, _agent: &str) {}
 }
 
 /// Keeps a headless screen per agent pane and turns what the pane shows
@@ -1332,6 +1337,10 @@ pub struct RemoteMetadata {
     pub mode: Option<u32>,
     pub owner: Option<u32>,
     pub len: Option<u64>,
+    /// Seconds since the epoch: when the file's content last changed. SFTP
+    /// v3 carries no inode, so this and the size are what tell a file that was
+    /// replaced from the one that was looked at.
+    pub mtime: Option<u64>,
 }
 
 #[derive(Debug, Error)]
@@ -2355,7 +2364,17 @@ pub enum FsError {
     },
     #[error("{0}")]
     Io(String),
+    /// The save's last check, made by the stage as it was about to rename,
+    /// refused: the reason the host no longer allows it. The stage has
+    /// removed its file and replaced nothing.
+    #[error("{0}")]
+    NotAdmitted(String),
 }
+
+/// The last check of an automatic save: the stage asks it right before it
+/// sends the rename, with nothing awaited between. `Err` carries the reason
+/// the host no longer allows the save.
+pub type Admission = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
 /// Destination metadata used to select the staged file's permissions.
 #[derive(Debug, Clone, Copy)]
@@ -2455,6 +2474,17 @@ pub trait ProjectStage: Send + Sync + 'static {
         self: Box<Self>,
         to: &str,
         expected: PublishTarget,
+    ) -> BoxFuture<'static, Result<(), FsError>> {
+        self.publish_replace_if(to, expected, None)
+    }
+    /// [`Self::publish_replace`], asking `admit` after every other check and
+    /// right before the rename is sent. A refusal removes the staged file and
+    /// fails with [`FsError::NotAdmitted`].
+    fn publish_replace_if(
+        self: Box<Self>,
+        to: &str,
+        expected: PublishTarget,
+        admit: Option<Admission>,
     ) -> BoxFuture<'static, Result<(), FsError>>;
     /// Publish only if the destination is absent.
     fn publish_no_replace(self: Box<Self>, to: &str) -> BoxFuture<'static, Result<(), FsError>>;
@@ -2556,6 +2586,50 @@ pub trait AgentEventSource: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Box<dyn JournalStream>, EventSourceError>>;
 }
 
+/// Where the guard helper (`tauminus-guard`) is on a host, when the app
+/// knows. The helper writes the hook journal and streams it, so the launch
+/// plans a status hook and a journal reader starts only where this answers.
+pub trait HelperLocator: Send + Sync + 'static {
+    /// The absolute path of the helper on `host`, `None` when none is known to
+    /// be installed there.
+    fn path<'a>(&'a self, host: &'a HostRef) -> BoxFuture<'a, Option<String>>;
+}
+
+/// An agent's pane, as a process check names it: the session and the pane
+/// with the pid its process had at launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessTarget {
+    pub key: tauminus_domain::SessionKey,
+    pub pane: tauminus_domain::LaunchPane,
+}
+
+/// What a process check found for one pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessVerdict {
+    /// The pane is there and runs the process it had at launch.
+    Running,
+    /// The process is gone: the pane or its session ended, a new process runs
+    /// in the pane (`respawn-pane`), or the host's server restarted. `code`
+    /// and `signal` are what the host kept of its end, which is something only
+    /// where dead panes are kept (`remain-on-exit`, never set by the app).
+    Ended {
+        code: Option<i32>,
+        signal: Option<i32>,
+    },
+}
+
+/// Whether the processes of agents still run, one answer per target, from the
+/// host itself over a verified link. An error is a host that could not be
+/// asked, which is no evidence.
+pub trait ProcessCheck: Send + Sync + 'static {
+    /// One check of every `targets` of `host`, which are all on that host.
+    fn check<'a>(
+        &'a self,
+        host: &'a HostRef,
+        targets: &'a [ProcessTarget],
+    ) -> BoxFuture<'a, Result<Vec<(tauminus_domain::SessionKey, ProcessVerdict)>, AgentRuntimeError>>;
+}
+
 /// What the journal reader passes on, in journal order, through a channel
 /// bounded at [`tauminus_domain::agent_journal::EVIDENCE_CAPACITY`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2565,6 +2639,9 @@ pub enum JournalItem {
         agent: tauminus_domain::agent_launch::LaunchToken,
         evidence: Evidence,
         position: tauminus_domain::agent_journal::Position,
+        /// How many verified restarts of the journal the reader had passed when
+        /// it decoded this line: a row that applied it is past those restarts.
+        restart: u64,
     },
     /// Numbers were skipped before this agent's next line: evidence was
     /// lost. The session is stale, with the gap named, until that next line
@@ -2575,11 +2652,344 @@ pub enum JournalItem {
         next: u64,
     },
     /// The journal is read again from the start: per-agent numbers may
-    /// restart, and the host's sessions are stale until their next event.
-    Restarted,
+    /// restart, and the host's sessions are stale until their next event. `restart`
+    /// is the count of verified restarts this one made, which a row compares with
+    /// the restarts its applied lines were decoded after: a row whose lines
+    /// followed this restart is already past it.
+    Restarted { restart: u64 },
     /// Every line since the stored position is read, and with it each
     /// session's last state (4.6-R11): what follows is new.
     CaughtUp {
         position: tauminus_domain::agent_journal::Position,
     },
+}
+
+/// What the journal reader passed for one launch before the launch was watched,
+/// kept in order and given to the row when it exists
+/// ([`crate::agents::AgentSessions::replay`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Replay {
+    /// A line, and how many restarts of the journal had been passed when it was
+    /// decoded.
+    Evidence(Evidence, u64),
+    /// The verified restart of the journal that is number `.0`: the numbers of
+    /// what followed are a new baseline.
+    Restarted(u64),
+    /// Events of this launch were dropped to a cap before this point.
+    Gap,
+}
+
+/// Why the runtime could not start or reach an agent session.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum AgentRuntimeError {
+    /// No runtime can start agent sessions in this build or on this host.
+    #[error("agent sessions cannot be started here: {0}")]
+    Unavailable(String),
+    /// The runtime holds no session with this key any more.
+    #[error("the runtime holds no such session")]
+    NotFound,
+    #[error("the agent session could not be started: {0}")]
+    Failed(String),
+    /// The request reached the host and what came of it is not known: the
+    /// session may exist. Not [`AgentRuntimeError::Unavailable`], which says
+    /// nothing was done.
+    #[error("the agent session may exist on the host: {0}")]
+    MayExist(String),
+    /// The host has as many unconfirmed starts as the runtime keeps, so no
+    /// start is sent: nothing was done. Not [`AgentRuntimeError::MayExist`],
+    /// which is about this start.
+    #[error("too many agent starts on this host are unconfirmed: {0}")]
+    Full(String),
+}
+
+/// A session an unconfirmed start made, found by its own token: what the use
+/// case needs to list it as a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reconciled {
+    pub cli: tauminus_domain::agent_launch::AgentCli,
+    pub folder: Option<String>,
+    /// The project of the start that made the session, as that start gave it.
+    pub project: Option<tauminus_domain::ProjectId>,
+    pub started: AgentStarted,
+}
+
+/// What to start: one agent CLI in a new runtime session (spec 9.1-R1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentStart {
+    pub host: HostRef,
+    pub cli: tauminus_domain::agent_launch::AgentCli,
+    /// The user's arguments, as words. The adapter plans the launch and
+    /// refuses arguments that turn approvals off (27-R7).
+    pub args: Vec<String>,
+    /// The folder the agent starts in, in the host's spelling.
+    pub folder: Option<String>,
+    /// The executable of a custom command; ignored for the others.
+    pub executable: Option<String>,
+    /// The conversation to resume (1-R15), `None` for a new one.
+    pub resume: Option<tauminus_domain::AgentRef>,
+    /// The project the start is for. The runtime does not use it to launch or
+    /// to match a retry: it keeps it with an unconfirmed start so the row of a
+    /// session found later ([`Reconciled`]) is still the project's.
+    pub project: Option<tauminus_domain::ProjectId>,
+}
+
+/// A started agent session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentStarted {
+    /// The new runtime session: the record's identity.
+    pub key: tauminus_domain::SessionKey,
+    /// The launch's key, as `TAUMINUS_AGENT`: the journal names the launch
+    /// by it.
+    pub agent: tauminus_domain::agent_launch::LaunchToken,
+    /// The agent's conversation reference, when the launch gave the
+    /// conversation an id of its own (Claude Code, `--session-id`): what a
+    /// resume names. `None` for an agent whose reference cannot be known at
+    /// launch.
+    pub conversation: Option<tauminus_domain::AgentRef>,
+    /// The pane the agent runs in and the pid of its process, `None` when the
+    /// host could not say or could not verify the pane. A cancel goes to this
+    /// pane and no other, and only while the pane's process is that pid: the
+    /// session's active pane may
+    /// be another window's.
+    pub pane: Option<tauminus_domain::LaunchPane>,
+}
+
+/// Starts agent CLIs in runtime sessions and reaches them by key (ADR 0044).
+/// It has no way to end a session on purpose: a start that is in doubt is
+/// listed or retried, never ended, since the user may have attached the
+/// session it may have made.
+/// The adapter plans the launch (`tauminus-agents`), makes the session on an
+/// exec channel, which never asks for agent forwarding, and puts no vault
+/// secret in the environment (27-R8). A session that attaches later does so
+/// flagged as an agent's ([`crate::AttachRequest::agent`]).
+pub trait AgentRuntime: Send + Sync + 'static {
+    fn start<'a>(
+        &'a self,
+        start: &'a AgentStart,
+    ) -> BoxFuture<'a, Result<AgentStarted, AgentRuntimeError>>;
+
+    /// Sends the agent CLI's own cancel key to the session: the user asked
+    /// to stop the turn. Not a send the gate checks: the user gave it for
+    /// this session. `cli` is the agent the record names, `None` for a
+    /// session found without a launch of Tauminus. `launch` is the record's
+    /// launch key: the key goes only to a pane that carries it, with the id
+    /// and pid `pane` holds, so a record without one sends nothing.
+    fn cancel<'a>(
+        &'a self,
+        key: &'a tauminus_domain::SessionKey,
+        cli: Option<tauminus_domain::agent_launch::AgentCli>,
+        pane: Option<tauminus_domain::LaunchPane>,
+        launch: Option<&'a tauminus_domain::agent_launch::LaunchToken>,
+    ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
+
+    /// Settles the oldest unconfirmed start of `host` by its own token, for
+    /// a start that found the host full ([`AgentRuntimeError::Full`]).
+    /// `Ok(Some)` is a session such a start made and nothing lists: the caller
+    /// records it as a row. It is never ended, since the user may have found
+    /// it through the host's sessions and attached it. A start that made no
+    /// session is dropped and the next is tried. `Ok(None)` is none left, and
+    /// an error is a host that cannot be asked, with the entry kept.
+    fn reconcile_one<'a>(
+        &'a self,
+        host: &'a HostRef,
+    ) -> BoxFuture<'a, Result<Option<Reconciled>, AgentRuntimeError>>;
+
+    /// The host was removed: whatever the runtime kept of unconfirmed starts
+    /// on it is dropped.
+    fn host_removed(&self, host: &HostRef);
+
+    /// The pane the session's agent runs in, asked of the host when a start
+    /// could not say: the one pane of the session that carries `launch`, the
+    /// launch key the start tagged its pane with, with the pid of the process
+    /// in it. `None` when no pane does (the agent's pane ended and a shell is
+    /// what is left) or when `launch` is `None`. The binding of a cancel is the
+    /// server's identity, the pane's id and the pane's pid; the tag defends
+    /// against mistakes only, since the launch key is in the session's
+    /// environment. A cancel is never sent to "the active pane" or to "the
+    /// only pane".
+    fn locate_pane<'a>(
+        &'a self,
+        key: &'a tauminus_domain::SessionKey,
+        launch: Option<&'a tauminus_domain::agent_launch::LaunchToken>,
+    ) -> BoxFuture<'a, Result<Option<tauminus_domain::LaunchPane>, AgentRuntimeError>>;
+}
+
+/// A key an agent CLI stops its turn on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelKey {
+    Escape,
+    CtrlC,
+}
+
+impl CancelKey {
+    /// The name tmux's `send-keys` knows the key by.
+    #[must_use]
+    pub const fn tmux_name(self) -> &'static str {
+        match self {
+            Self::Escape => "Escape",
+            Self::CtrlC => "C-c",
+        }
+    }
+}
+
+/// One agent launch for tmux on a saved host. The planner already checked
+/// the arguments, and the host side checks the shape again before it sends
+/// anything: it is the one that puts the words on a command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentTmuxStart {
+    /// The name of the new tmux session. Never a way to find it again.
+    pub name: tauminus_domain::SessionName,
+    /// The folder the session starts in, in the host's spelling.
+    pub folder: Option<String>,
+    /// `TAUMINUS_SESSION`: the session's own token, also how a lost reply is
+    /// found again.
+    pub session: tauminus_domain::agent_launch::LaunchToken,
+    /// `TAUMINUS_AGENT`: the launch's key in the journal.
+    pub agent: tauminus_domain::agent_launch::LaunchToken,
+    /// `TAUMINUS_AGENT_CLI`: which agent CLI the session runs, by its closed id,
+    /// so a later run of the app that finds the session after a restart knows
+    /// it. Never text the user wrote.
+    pub cli: tauminus_domain::agent_launch::AgentCli,
+    /// The executable first, then its arguments, as words.
+    pub argv: Vec<String>,
+}
+
+/// A tmux session the host made for an agent: the key and the creation
+/// second the host's own server reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentTmuxCreated {
+    pub key: tauminus_domain::SessionKey,
+    pub witness: u64,
+    /// The pane the new session's program runs in, with the pid of its
+    /// process, once the host tagged it and read the tag back. `None` when it
+    /// could not.
+    pub pane: Option<tauminus_domain::LaunchPane>,
+}
+
+/// What decides whether an agent may start on a saved host, and for how long
+/// that decision holds. The decision is made again for every start, at the
+/// start, and a start that has not been sent when it goes stale is not sent.
+pub trait AgentAdmission: Send + Sync + 'static {
+    /// Decides now. `Ok` carries the fence of the decision. `Err` is the
+    /// reason the host takes no agent now, such as a guard that is on; a host
+    /// whose state cannot be read is refused too.
+    fn admit<'a>(
+        &'a self,
+        host: &'a tauminus_domain::HostId,
+    ) -> BoxFuture<'a, Result<AdmissionFence, AgentRuntimeError>>;
+}
+
+/// Why a command was not queued under a fence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Withheld {
+    /// The saved hosts changed after the decision was read.
+    Stale,
+    /// The transport could not take the command at once: its send queue is
+    /// full. Nothing was queued.
+    Busy,
+}
+
+/// The mark of one decision of an [`AgentAdmission`].
+///
+/// The invariant: a command goes to the host only if no change of the saved
+/// hosts came before it was queued, and the check and the queueing are one
+/// step relative to every change. The list publishes a change (it becomes the
+/// list in force and the revision moves) while holding `order`; a start holds
+/// `order` from its check of the revision to the end of the single poll that
+/// queues its command, a poll that never waits. So a guard turned on is
+/// either published before the check, and the command is not queued, or after
+/// the command was queued, which is a start that was admitted. No lock is held
+/// across an await, and none across any I/O.
+#[derive(Debug, Clone)]
+pub struct AdmissionFence {
+    revision: watch::Receiver<u64>,
+    order: Arc<std::sync::Mutex<()>>,
+}
+
+impl AdmissionFence {
+    /// A fence over `revision`, read with the decision it marks, and the
+    /// `order` lock the list publishes its changes under.
+    #[must_use]
+    pub const fn new(revision: watch::Receiver<u64>, order: Arc<std::sync::Mutex<()>>) -> Self {
+        Self { revision, order }
+    }
+
+    /// Resolves when the decision may no longer hold.
+    pub async fn stale(mut self) {
+        // A sender that is gone leaves nothing to decide against: stale too.
+        let _ = self.revision.changed().await;
+    }
+
+    /// Queues the command `queue` builds, if the decision still holds: the
+    /// check of the revision and one poll of `queue` happen under the order
+    /// lock. `queue` must queue its command on that first poll and may not
+    /// wait; a future that does not finish in one poll is dropped, which
+    /// sends nothing (the exec future's contract), and is [`Withheld::Busy`].
+    ///
+    /// # Errors
+    /// [`Withheld`], with nothing queued.
+    pub fn enqueue<T>(&self, queue: impl std::future::Future<Output = T>) -> Result<T, Withheld> {
+        let _order = self
+            .order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.revision.has_changed().unwrap_or(true) {
+            return Err(Withheld::Stale);
+        }
+        let mut queue = std::pin::pin!(queue);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match queue.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(done) => Ok(done),
+            std::task::Poll::Pending => Err(Withheld::Busy),
+        }
+    }
+}
+
+/// The tmux of a host, as far as agent sessions need it: start one running
+/// an agent, and send a key to one by its verified key. Never attaches and
+/// never opens a shell channel, so no agent forwarding is asked for.
+pub trait AgentTmux: Send + Sync + 'static {
+    /// Makes a detached session that runs `start.argv`.
+    fn start<'a>(
+        &'a self,
+        host: &'a HostRef,
+        start: &'a AgentTmuxStart,
+    ) -> BoxFuture<'a, Result<AgentTmuxCreated, AgentRuntimeError>>;
+
+    /// Sends `key` to `pane` of the session `session` names, after the host's
+    /// server confirmed its instance and id and that the pane is still in it.
+    /// [`AgentRuntimeError::NotFound`] when the session or the pane is gone or
+    /// another server holds that id: nothing is sent. Without a pane nothing is
+    /// sent either, since the session's active pane may be another's, and the
+    /// server sends only to a pane with that id and pid that carries the
+    /// `launch` key the start tagged it with.
+    fn send_key<'a>(
+        &'a self,
+        session: &'a tauminus_domain::SessionKey,
+        pane: Option<tauminus_domain::LaunchPane>,
+        key: CancelKey,
+        launch: &'a tauminus_domain::agent_launch::LaunchToken,
+    ) -> BoxFuture<'a, Result<(), AgentRuntimeError>>;
+
+    /// Looks, on the verified path, for the session a start made with
+    /// `session` as its `TAUMINUS_SESSION`, whatever its name is now. `Some`
+    /// is that session, alive; `None` is a host that listed its sessions and
+    /// none carries the token; an error is a host that could not be asked,
+    /// which settles nothing. The pane of a session found is the one that
+    /// carries `agent`, the start's launch key.
+    fn find<'a>(
+        &'a self,
+        host: &'a HostRef,
+        session: &'a tauminus_domain::agent_launch::LaunchToken,
+        agent: &'a tauminus_domain::agent_launch::LaunchToken,
+    ) -> BoxFuture<'a, Result<Option<AgentTmuxCreated>, AgentRuntimeError>>;
+
+    /// The launch pane of the session `session` names, after the host's server
+    /// confirmed its instance and id: the one pane that carries `launch`.
+    /// `None` when none does.
+    fn pane_of<'a>(
+        &'a self,
+        session: &'a tauminus_domain::SessionKey,
+        launch: &'a tauminus_domain::agent_launch::LaunchToken,
+    ) -> BoxFuture<'a, Result<Option<tauminus_domain::LaunchPane>, AgentRuntimeError>>;
 }

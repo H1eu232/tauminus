@@ -463,6 +463,25 @@ fn close_attached(
     }
 }
 
+/// The attach of `key`. A session the backend holds a record of is an agent's:
+/// the flag comes from the backend's records, never from the view, so no
+/// password is filled into it and no agent is forwarded to it. A session that
+/// is an agent's without a record here, after a restart, is found by the
+/// marker it carries, which the attach reads on the host.
+pub(crate) fn attach_request(
+    agents: &tauminus_app::agents::AgentSessions,
+    key: SessionKey,
+    witness: Option<u64>,
+    size: tauminus_domain::TerminalSize,
+) -> AttachRequest {
+    AttachRequest {
+        agent: agents.is_agent(&key),
+        key,
+        witness,
+        size,
+    }
+}
+
 /// Attaches the session `key` names on saved host `id`, after the host's
 /// server confirmed the key and `witness`. Control mode when the session
 /// allows it, else tmux's own client, which streams to `on_output`. The
@@ -502,7 +521,15 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
     let vault = app.state::<Arc<tauminus_app::vault::Vault>>();
     let gate = app.state::<crate::sync::Gate>();
     let links = app.state::<Arc<crate::host_links::SavedLinks>>();
+    let agents = app.state::<crate::agents::AgentsState>();
+    // A PTY of a session never joins an agent record, so nothing is reserved
+    // against the stream cap for it: see `AgentsState::pty_attached`.
+    let sink = ChannelSink {
+        output: on_output,
+        exit: on_exit,
+    };
     let monitor = crate::host_links::start_after_open(&hosts, &links, &host).await;
+    let record_key = key.clone();
     let attached = opening
         .run(
             async {
@@ -513,18 +540,20 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
                     .map_err(SshOpenError::from)?;
                 let login = login(&hosts, &vault, &gate, &id).await?;
                 let access = ssh_hosts(&app)?;
-                let sink = ChannelSink {
-                    output: on_output,
-                    exit: on_exit,
-                };
-                // A Herdr terminal attaches with the Herdr client in a PTY,
-                // after a Rescan the person's click asked for.
+                // A Herdr terminal attaches with the Herdr client in a PTY, after a
+                // Rescan the person's click asked for. It owns no agent record and
+                // is no tmux client of ours: its stream is the plain one.
                 if herdr {
                     return Ok(tmux
                         .attach_herdr(
                             dial,
                             &login,
-                            AttachRequest { key, witness, size },
+                            AttachRequest {
+                                key,
+                                witness,
+                                size,
+                                agent: false,
+                            },
                             prompter(&broker, on_prompt),
                             sink,
                             &access,
@@ -535,7 +564,7 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
                     .attach(
                         dial,
                         &login,
-                        AttachRequest { key, witness, size },
+                        attach_request(&agents.sessions, key, witness, size),
                         prompter(&broker, on_prompt),
                         ChannelTopology(on_topology),
                         sink,
@@ -546,6 +575,25 @@ pub(crate) async fn runtime_attach<R: tauri::Runtime>(
             |attached| close_attached(&tmux, &sessions, attached),
         )
         .await?;
+    // Before anything is awaited: a stream flagged as an agent's holds its output
+    // for a screen model for 5 s. A PTY joins no record (it shows whichever window
+    // is selected), so that hold is released at once, and only the restart
+    // discovery of a marked session that holds a launch pane may make a row.
+    if let AttachedHow::Pty(session) = &attached.how {
+        crate::agents::release_pty(&sessions, *session);
+    }
+    // The restart discovery, with the host's link tracking, for either way of
+    // attaching (a control client's panes join the row by their tags).
+    agents
+        .restore(
+            &hosts,
+            &links,
+            &record_key,
+            attached.session_key.as_ref(),
+            &attached.launches,
+            attached.session_cli,
+        )
+        .await;
     if let Some(monitor) = monitor {
         let _ = monitor.await;
     }
@@ -708,8 +756,13 @@ fn ssh_hosts<R: tauri::Runtime>(
 /// is shown.
 #[tauri::command]
 #[specta::specta]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri passes each IPC argument separately"
+)]
 pub(crate) async fn runtime_pane_attach(
     tmux: State<'_, Arc<TmuxSessions>>,
+    agents: State<'_, crate::agents::AgentsState>,
     control: u32,
     window: u32,
     pane: u32,
@@ -717,17 +770,20 @@ pub(crate) async fn runtime_pane_attach(
     on_output: Channel<OutputChunk>,
     on_exit: Channel<SessionExit>,
 ) -> Result<SessionHandle, CommandError> {
-    let sink = ChannelSink {
-        output: on_output,
-        exit: on_exit,
-    };
-    let session = tmux
-        .attach_window(
+    // One path for a pane's stream: wrap the sink, show the pane, set the held tap
+    // before anything is asked, read the pane's tag and enrol it. See
+    // `AgentSessions::show_pane`.
+    let session = agents
+        .show_pane(
+            &tmux,
             control_id(control),
             WindowId(window),
             PaneId(pane),
             size.try_into()?,
-            sink,
+            ChannelSink {
+                output: on_output,
+                exit: on_exit,
+            },
         )
         .await?;
     SessionHandle::try_from(session)

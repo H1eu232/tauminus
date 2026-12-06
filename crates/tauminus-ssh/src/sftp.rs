@@ -407,6 +407,7 @@ fn snapshot_metadata(attrs: &FileAttributes) -> RemoteMetadata {
         mode: attrs.permissions,
         owner: attrs.uid,
         len: attrs.size,
+        mtime: attrs.mtime.map(u64::from),
     }
 }
 

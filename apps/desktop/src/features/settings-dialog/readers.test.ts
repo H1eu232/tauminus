@@ -86,7 +86,7 @@ describe("transfer queue settings", () => {
 
   it("are catalogued under Files & transfers", () => {
     const ids = CATALOG.filter((e) => e.group === "files").map((e) => e.id);
-    expect(ids).toEqual(["files.concurrent", "files.historyKeep"]);
+    expect(ids).toEqual(["files.concurrent", "files.historyKeep", "files.autoSave"]);
   });
 });
 

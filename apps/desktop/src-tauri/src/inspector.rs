@@ -275,7 +275,7 @@ pub(crate) async fn inspector_mutate<R: tauri::Runtime>(
 }
 
 /// What a save from the editor names: the file, the scope it was read in,
-/// and how to encode the text.
+/// how to encode the text, and what it expects to find (ADR 0041).
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct InspectorWriteMeta {
@@ -288,6 +288,198 @@ struct InspectorWriteMeta {
     bom: bool,
     #[serde(default)]
     line_ending: Option<fs::LineEndingSpec>,
+    /// An automatic save, which the host's policy may refuse.
+    #[serde(default)]
+    auto: bool,
+    /// Absent for Save as, which never replaces a file.
+    #[serde(default)]
+    expected: Option<ExpectedSpec>,
+}
+
+/// A file's identity as a save compares it: size, modification time (seconds
+/// since the epoch) and the SHA-256 of its bytes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BaselineView {
+    size: f64,
+    modified: Option<f64>,
+    sha256: String,
+}
+
+impl From<tauminus_app::Baseline> for BaselineView {
+    fn from(baseline: tauminus_app::Baseline) -> Self {
+        Self {
+            size: fs::as_number(baseline.size),
+            modified: baseline.modified.map(fs::as_number),
+            sha256: baseline.sha256,
+        }
+    }
+}
+
+impl BaselineView {
+    fn parse(self) -> Result<tauminus_app::Baseline, CommandError> {
+        Ok(tauminus_app::Baseline {
+            size: fs::parse_u64(self.size, "size")?,
+            modified: self
+                .modified
+                .map(|modified| fs::parse_u64(modified, "modified"))
+                .transpose()?,
+            sha256: self.sha256,
+        })
+    }
+}
+
+/// What the file must still be for the save to replace it.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum ExpectedSpec {
+    /// The baseline in force: the open, the last confirmed save, or the
+    /// identity Overwrite approved.
+    Baseline(BaselineView),
+    /// Nothing at the path: Recreate.
+    Missing,
+}
+
+/// How a save from the editor ended. A conflict and a missing file are
+/// answers the editor offers choices for, not failures of the command.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum InspectorSaveView {
+    /// The host confirmed the write: the new baseline is the entry's size and
+    /// time with this hash.
+    Saved {
+        entry: fs::FsEntryView,
+        sha256: String,
+        bytes_written: f64,
+    },
+    /// The file changed since the baseline: what it holds now, which
+    /// Overwrite may approve.
+    Conflict { observed: BaselineView },
+    /// The file is gone: Recreate or Save as.
+    Gone,
+}
+
+/// Why an automatic save on a saved host does not run (ADR 0041, prod
+/// guard). Each ends in a sentence the editor shows before "Your edits are kept".
+const AUTO_PRODUCTION: &str = "Auto save is off on a production host. Save by hand";
+const AUTO_GUARDED: &str = "Auto save is off on a guarded host. Save by hand";
+const AUTO_HELD: &str =
+    "Auto save is off until you review this host's changes from another device. Save by hand";
+const AUTO_UNREADABLE: &str =
+    "The host's policy could not be read, so auto save did not run. Save by hand";
+const AUTO_CHANGED: &str =
+    "The host's policy changed during the save, so it did not finish. Save by hand";
+
+/// How long an automatic save waits for the host's policy; past it, the
+/// answer is no.
+const POLICY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Decides an automatic save (ADR 0041, steps 2 and 5). This computer has no
+/// policy. A saved host allows one only when its guard is off, it is not
+/// tagged production, no change from another device waits for review, and
+/// its policy could be read in time. The second check also needs the policy
+/// revision the first one saw, and the admission, the last word right before
+/// the rename, needs it again, read without awaiting.
+pub(crate) struct AutoSaveGate<R: tauri::Runtime> {
+    app: tauri::AppHandle<R>,
+    host: tauminus_domain::HostRef,
+    first: std::sync::Mutex<Option<Arc<SaveEligibility>>>,
+}
+
+struct SaveEligibility {
+    policy: tauminus_domain::PolicyRevision,
+    review: crate::sync::SaveReview,
+}
+
+impl<R: tauri::Runtime> AutoSaveGate<R> {
+    pub(crate) const fn new(app: tauri::AppHandle<R>, host: tauminus_domain::HostRef) -> Self {
+        Self {
+            app,
+            host,
+            first: std::sync::Mutex::new(None),
+        }
+    }
+
+    async fn decide(&self, id: &tauminus_domain::HostId) -> Result<(), &'static str> {
+        let hosts = self.app.state::<crate::hosts::Hosts>();
+        let book = hosts.book().map_err(|_| AUTO_UNREADABLE)?;
+        let policy = book.guard_policy(id).await.map_err(|_| AUTO_UNREADABLE)?;
+        if policy.prod {
+            return Err(AUTO_PRODUCTION);
+        }
+        if policy.active {
+            return Err(AUTO_GUARDED);
+        }
+        let review = self
+            .app
+            .state::<crate::sync::Gate>()
+            .save_review(book, id)
+            .await
+            .map_err(|_| AUTO_HELD)?;
+        if !review.current(book, id) {
+            return Err(AUTO_CHANGED);
+        }
+        let mut first = self
+            .first
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if first
+            .as_ref()
+            .is_some_and(|seen| seen.policy != policy.revision)
+        {
+            return Err(AUTO_CHANGED);
+        }
+        *first = Some(Arc::new(SaveEligibility {
+            policy: policy.revision,
+            review,
+        }));
+        Ok(())
+    }
+}
+
+impl<R: tauri::Runtime> tauminus_app::SaveGate for AutoSaveGate<R> {
+    fn admission(&self) -> tauminus_app::ports::Admission {
+        let tauminus_domain::HostRef::Saved(id) = &self.host else {
+            return Box::new(|| Ok(()));
+        };
+        let seen = self
+            .first
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let app = self.app.clone();
+        let id = id.clone();
+        Box::new(move || {
+            let hosts = app.state::<crate::hosts::Hosts>();
+            let book = hosts.book().map_err(|_| AUTO_UNREADABLE.to_owned())?;
+            let seen = seen.ok_or_else(|| AUTO_UNREADABLE.to_owned())?;
+            if book.policy_marks().revision(&id) == Some(seen.policy)
+                && seen.review.current(book, &id)
+            {
+                Ok(())
+            } else {
+                Err(AUTO_CHANGED.to_owned())
+            }
+        })
+    }
+
+    fn check(&self) -> tauminus_app::ports::BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            match &self.host {
+                tauminus_domain::HostRef::Local => Ok(()),
+                tauminus_domain::HostRef::Saved(id) => {
+                    tokio::time::timeout(POLICY_WAIT, self.decide(id))
+                        .await
+                        .unwrap_or(Err(AUTO_UNREADABLE))
+                        .map_err(str::to_owned)
+                }
+            }
+        })
+    }
 }
 
 /// Saves editor text over the connection and root the file was read from,
@@ -295,22 +487,64 @@ struct InspectorWriteMeta {
 /// is refused before any I/O, as for a read or a mutation. The text and its
 /// metadata arrive as `fs_write`'s do: a raw body and the
 /// `x-tauminus-fs-write` header.
+///
+/// With `expected`, the file is compared with it before staging and again
+/// before the rename (ADR 0041). Without it the save never replaces a file:
+/// Save as. An automatic save also passes the host's policy twice.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn inspector_write<R: tauri::Runtime>(
     request: tauri::ipc::Request<'_>,
     app: tauri::AppHandle<R>,
-) -> Result<fs::FsWriteView, CommandError> {
+) -> Result<InspectorSaveView, CommandError> {
     let (meta, text) = fs::write_request::<InspectorWriteMeta>(&request)?;
     let current = resolve_preview(&app, &meta.project_id, "Reconnect before saving.").await?;
     meta.scope.check(&current.scope, &current.context)?;
-    let options = fs::write_options(meta.encoding.as_deref(), meta.bom, meta.line_ending, true)?;
-    let outcome = current
+    let (expected, replace) = match meta.expected {
+        None => (tauminus_app::Expected::Anything, false),
+        Some(ExpectedSpec::Missing) => (tauminus_app::Expected::Missing, false),
+        Some(ExpectedSpec::Baseline(baseline)) => {
+            (tauminus_app::Expected::Baseline(baseline.parse()?), true)
+        }
+    };
+    let options = fs::write_options(
+        meta.encoding.as_deref(),
+        meta.bom,
+        meta.line_ending,
+        replace,
+    )?;
+    let gate = meta
+        .auto
+        .then(|| AutoSaveGate::new(app.clone(), current.scope.host.clone()));
+    let saved = current
         .files
-        .write(&current.scope, &meta.path, text, options)
-        .await
-        .map_err(fs::fs_error)?;
-    Ok(outcome.into())
+        .save(
+            &current.scope,
+            &meta.path,
+            text,
+            options,
+            &expected,
+            gate.as_ref()
+                .map(|gate| gate as &dyn tauminus_app::SaveGate),
+        )
+        .await;
+    match saved {
+        Ok(outcome) => Ok(InspectorSaveView::Saved {
+            entry: outcome.entry.into(),
+            sha256: outcome.sha256,
+            bytes_written: fs::as_number(outcome.bytes_written),
+        }),
+        Err(tauminus_app::ProjectFilesError::Conflict { observed }) => {
+            Ok(InspectorSaveView::Conflict {
+                observed: observed.into(),
+            })
+        }
+        Err(tauminus_app::ProjectFilesError::Gone) => Ok(InspectorSaveView::Gone),
+        Err(tauminus_app::ProjectFilesError::NotEligible(reason)) => {
+            Err(CommandError::new(ErrorCode::AutoSaveRefused, reason))
+        }
+        Err(error) => Err(fs::fs_error(error)),
+    }
 }
 
 #[tauri::command]

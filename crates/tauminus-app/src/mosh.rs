@@ -98,6 +98,8 @@ impl MoshSessions {
                 kind: SessionKind::Mosh,
                 host: Some(login.saved()),
                 transfers: false,
+                agent: false,
+                tmux_client: false,
             },
         ))
     }

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
 use tauminus_domain::{
-    Forward, Host, HostName, IdentityId, Label, LinkTuning, SessionOptions, SshTarget,
+    Forward, Host, HostName, HostRef, IdentityId, Label, LinkTuning, SessionOptions, SshTarget,
     TerminalSize, UserName,
 };
 use tokio::time::advance;
@@ -1787,4 +1787,138 @@ fn connect_errors_map_to_the_eight_classes() {
             failure.reason
         );
     }
+}
+
+/// An agent runtime that makes the sessions `$1`, `$2`, … on the host asked
+/// and counts the hosts it was told are removed.
+#[derive(Default)]
+struct Sessions {
+    next: AtomicUsize,
+    removed: Mutex<Vec<HostRef>>,
+}
+
+impl crate::ports::AgentRuntime for Sessions {
+    fn start<'a>(
+        &'a self,
+        start: &'a crate::ports::AgentStart,
+    ) -> BoxFuture<'a, Result<crate::ports::AgentStarted, crate::ports::AgentRuntimeError>> {
+        let n = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        Box::pin(async move {
+            Ok(crate::ports::AgentStarted {
+                key: SessionKey::new(
+                    start.host.clone(),
+                    tauminus_domain::RuntimeInstance::tmux(4242, 1_700_000_000),
+                    tauminus_domain::RuntimeId::parse(&format!("${n}")).unwrap(),
+                ),
+                agent: tauminus_domain::agent_launch::LaunchToken::from_bytes(
+                    [u8::try_from(n).unwrap(); 16],
+                ),
+                conversation: None,
+                pane: None,
+            })
+        })
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        _key: &'a SessionKey,
+        _cli: Option<tauminus_domain::agent_launch::AgentCli>,
+        _pane: Option<tauminus_domain::LaunchPane>,
+        _launch: Option<&'a tauminus_domain::agent_launch::LaunchToken>,
+    ) -> BoxFuture<'a, Result<(), crate::ports::AgentRuntimeError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn locate_pane<'a>(
+        &'a self,
+        _key: &'a SessionKey,
+        _launch: Option<&'a tauminus_domain::agent_launch::LaunchToken>,
+    ) -> BoxFuture<'a, Result<Option<tauminus_domain::LaunchPane>, crate::ports::AgentRuntimeError>>
+    {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn reconcile_one<'a>(
+        &'a self,
+        _host: &'a HostRef,
+    ) -> BoxFuture<'a, Result<Option<crate::ports::Reconciled>, crate::ports::AgentRuntimeError>>
+    {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn host_removed(&self, host: &HostRef) {
+        self.removed.lock().unwrap().push(host.clone());
+    }
+}
+
+/// Starts, over the real link: the agent records of a host whose monitored
+/// link drops stay listed and go stale, once per loss, and stay while the link
+/// returns; a host that is removed ends the watch and tells the runtime.
+#[tokio::test(start_paused = true)]
+async fn a_monitored_link_that_drops_keeps_the_agent_rows_and_marks_them_stale() {
+    use crate::agents::{AgentSessions, StartRequest};
+    use tauminus_domain::agent_launch::AgentCli;
+    use tauminus_domain::agent_status::HostTime;
+
+    let mut rig = Rig::new(Snapshot::Fresh);
+    let first = rig.online().await;
+    let runtime = Arc::new(Sessions::default());
+    let sessions = Arc::new(AgentSessions::new(
+        Arc::clone(&runtime) as Arc<dyn crate::ports::AgentRuntime>,
+        Arc::new(crate::SessionManager::new(crate::SessionConfig::default())),
+        || HostTime(1),
+    ));
+    let host = HostRef::Saved(rig.host.clone());
+    let key = sessions
+        .start(StartRequest {
+            host: host.clone(),
+            cli: AgentCli::Codex,
+            args: Vec::new(),
+            project: None,
+            folder: None,
+            executable: None,
+        })
+        .await
+        .unwrap();
+    let watch = sessions.watch_link(rig.host.clone(), rig.links.status(&rig.host));
+    let stale = || {
+        let rows = sessions.rows();
+        assert_eq!(rows.len(), 1, "the row is never removed");
+        assert_eq!(rows[0].key, key);
+        rows[0].state.is_stale()
+    };
+    let wait_for_stale = |expected: bool| async move {
+        timeout(STEP_TIMEOUT, async {
+            while stale() != expected {
+                // A sleep, so the paused clock moves and the timeout can end
+                // a wait that never comes.
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the row follows the link");
+    };
+    assert!(!stale(), "a link that is up reports no staleness");
+
+    // The monitored connection stops answering: the link is retried and the
+    // row goes stale, still listed.
+    *first.reply.lock().unwrap() = ProbeReply::Failed;
+    rig.links.wake();
+    rig.wait_for(|status| matches!(status, LinkStatus::Reconnecting { .. }))
+        .await;
+    wait_for_stale(true).await;
+
+    // The link is back. Staleness ends by evidence, not by a connection.
+    rig.wait_for(|status| matches!(status, LinkStatus::Connected(_)))
+        .await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(stale());
+
+    // Removing the host ends the watch and the runtime forgets the host.
+    rig.links.remove(&rig.host);
+    timeout(STEP_TIMEOUT, watch).await.unwrap().unwrap();
+    assert_eq!(*runtime.removed.lock().unwrap(), [host]);
+    assert_eq!(sessions.rows().len(), 1);
 }

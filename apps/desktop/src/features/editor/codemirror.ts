@@ -12,6 +12,7 @@ import {
   historyKeymap,
   indentLess,
   indentMore,
+  isolateHistory,
 } from "@codemirror/commands";
 import {
   StreamLanguage,
@@ -32,6 +33,7 @@ import {
   type StateEffect,
   type Text,
   type Transaction,
+  type TransactionSpec,
   countColumn,
 } from "@codemirror/state";
 import {
@@ -53,6 +55,32 @@ import { editorTheme, highlightStyle } from "./theme.ts";
 
 /** Holds a document's language, which arrives after the document opens. */
 const language = new Compartment();
+
+/** Holds the content's accessible name, which Save as changes. */
+const label = new Compartment();
+
+function labelOf(name: string, readOnly: boolean): Extension {
+  return EditorView.contentAttributes.of({
+    "aria-label": name,
+    ...(readOnly ? { "aria-readonly": "true" } : {}),
+  });
+}
+
+/**
+ * Replaces the whole text as one step of its own in the undo history, so
+ * Ctrl+Z after Reload brings back the text as it was, and no more. O(text).
+ */
+export function replaceAll(state: EditorState, text: string): TransactionSpec {
+  return {
+    changes: { from: 0, to: state.doc.length, insert: text },
+    annotations: isolateHistory.of("full"),
+  };
+}
+
+/** The effect that names a writable document anew, after Save as moved it. */
+export function relabelEffect(name: string): StateEffect<unknown> {
+  return label.reconfigure(labelOf(name, false));
+}
 
 /**
  * Plain text has no grammar to ask, so Enter follows the line it breaks: its
@@ -136,10 +164,7 @@ export function createDocument(setup: DocumentSetup): EditorState {
       indentUnit.of(setup.indent.tabs ? "\t" : " ".repeat(setup.indent.width)),
       EditorState.tabSize.of(setup.indent.width),
       EditorState.readOnly.of(setup.readOnly),
-      EditorView.contentAttributes.of({
-        "aria-label": setup.label,
-        ...(setup.readOnly ? { "aria-readonly": "true" } : {}),
-      }),
+      label.of(labelOf(setup.label, setup.readOnly)),
       language.of(plainIndent),
     ],
   });

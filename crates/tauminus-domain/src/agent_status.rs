@@ -57,6 +57,19 @@
 //!    hook, OSC 7501 or screen report holds the status. Weak and process
 //!    reports never end it.
 //!
+//! 8. A permission prompt the screen shows cannot be hidden from the terminal
+//!    stream. OSC 7501 reaches the app through the pane's own output, so any
+//!    program that can print to the pane, a file shown with `cat` for one,
+//!    can forge a report, and an OSC `idle` outranks the screen rules (rule
+//!    2) and would let the send gate pass over a real prompt (ADR 0038, spec
+//!    9.1-R9: no automatic input answers a permission request). While the
+//!    last accepted screen report is Needs input, the status shown and given
+//!    to the gate is Needs input whatever OSC 7501 or a bell says: a forged
+//!    report adds noise and unlocks nothing. The OSC holder's own status is
+//!    kept underneath and shows again when the screen stops showing the
+//!    prompt. A live hook is not stream evidence (the host's journal carries
+//!    it), so it keeps its precedence and the rule does not apply to it.
+//!
 //! One [`AgentState`] follows one agent launch (one `TAUMINUS_AGENT` key,
 //! ADR 0037). A new launch starts a new state.
 //!
@@ -127,6 +140,32 @@ pub enum Source {
     Osc7501,
     /// The agent CLI's hooks or official integration.
     Hook,
+}
+
+/// The highest number a launch's first hook line may carry, and the most a
+/// later one may jump above the last accepted. `tauminus-guard status` numbers
+/// each launch from 1, one up per event (two after a lost lock wait, which marks
+/// the number it skipped), so the first line a reader sees of a launch is 1 or
+/// 2, and a gap is the few events a lock timeout or a rotation lost. A line past
+/// these bounds is not the helper's counting: the launch key sits in the
+/// environment of the agent and of every program it starts, so any of them can
+/// append a line with a number near `u64::MAX`, which would otherwise make every
+/// later real line a "repeat" for good. Such a line is malformed: dropped, and
+/// never stored as the last number. A forged number within the bound moves the
+/// barrier by at most this much, which a few real events pass.
+pub const MAX_SEQ_JUMP: u64 = 1024;
+/// See [`MAX_SEQ_JUMP`]: the bound of a launch's first line.
+pub const MAX_FIRST_SEQ: u64 = 1024;
+
+/// Whether a hook line numbered `seq` is within the bounds of the helper's
+/// counting, given the last number accepted for its launch (`None` before the
+/// first). A number at or below the last is a repeat and is judged elsewhere. O(1).
+#[must_use]
+pub const fn hook_seq_in_bounds(last: Option<u64>, seq: u64) -> bool {
+    match last {
+        None => seq <= MAX_FIRST_SEQ,
+        Some(last) => seq <= last.saturating_add(MAX_SEQ_JUMP),
+    }
 }
 
 impl Source {
@@ -220,6 +259,11 @@ pub enum ExitCause {
     Exited { code: i32 },
     /// A signal the user did not send through Tauminus killed the process.
     Signal { signal: i32 },
+    /// The process is gone and the host did not say how: the pane or its
+    /// session ended and the host keeps no status for it (tmux keeps a dead
+    /// pane's status only for a user who sets `remain-on-exit`). No status is
+    /// made up: a turn in progress ends with no evidence of its result.
+    Unknown,
 }
 
 impl ExitCause {
@@ -228,10 +272,13 @@ impl ExitCause {
     /// Interrupted. A close by the user is a stop someone asked for, but no
     /// cancel was sent and confirmed, so it is not Cancelled either: the turn
     /// ended with no evidence of its result, which is Unconfirmed. So is a
-    /// turn the agent ended itself with status 0.
+    /// turn the agent ended itself with status 0, and one that ended with no
+    /// status known.
     const fn turn_result(self) -> TurnResult {
         match self {
-            Self::ClosedByUser | Self::Exited { code: 0 } => TurnResult::Unconfirmed,
+            Self::ClosedByUser | Self::Exited { code: 0 } | Self::Unknown => {
+                TurnResult::Unconfirmed
+            }
             Self::Exited { .. } | Self::Signal { .. } => TurnResult::Interrupted,
         }
     }
@@ -426,6 +473,10 @@ impl Ended {
     }
 }
 
+/// The prompt the screen shows, with its kind when the rule gave one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ScreenPrompt(Option<InputKind>);
+
 /// The status of one agent launch, with when it last changed, when its
 /// source last confirmed it, and which source that was (spec 2.3-R8).
 ///
@@ -443,8 +494,15 @@ pub struct AgentState {
     /// sources that hold precedence in this run.
     live: u8,
     last_seq: [Option<u64>; Source::ALL.len()],
+    /// A verified break in the hook journal was passed: the next hook report
+    /// is the new baseline of the numbers, at whatever number it carries. See
+    /// [`AgentState::resync_hook`].
+    hook_resync: bool,
     ended: Option<Ended>,
     outranked: Option<Evidence>,
+    /// The last accepted screen report was Needs input, with its kind. See
+    /// module rule 8.
+    screen_danger: Option<ScreenPrompt>,
 }
 
 impl AgentState {
@@ -473,19 +531,38 @@ impl AgentState {
             stale: None,
             live: 0,
             last_seq: [None; Source::ALL.len()],
+            hook_resync: false,
             ended: None,
             outranked: None,
+            screen_danger: None,
         }
     }
 
+    /// Whether the screen's Needs input overrides the status the holder
+    /// gave (module rule 8): the screen shows a prompt now, no hook holds,
+    /// the run has not ended and the holder's own status is not Needs input.
+    const fn screen_danger_overrides(&self) -> bool {
+        self.screen_danger.is_some()
+            && self.live & Source::Hook.bit() == 0
+            && self.ended.is_none()
+            && !matches!(self.view.activity, Activity::NeedsInput)
+    }
+
     pub const fn activity(&self) -> Activity {
-        self.view.activity
+        if self.screen_danger_overrides() {
+            Activity::NeedsInput
+        } else {
+            self.view.activity
+        }
     }
 
     /// The Needs input kind, `None` when no source gave one or the activity
     /// is not Needs input.
     pub const fn input_kind(&self) -> Option<InputKind> {
-        self.view.kind
+        match self.screen_danger {
+            Some(ScreenPrompt(kind)) if self.screen_danger_overrides() => kind,
+            _ => self.view.kind,
+        }
     }
 
     /// How the last turn ended; `None` is not known.
@@ -569,6 +646,44 @@ impl AgentState {
         self
     }
 
+    /// A verified break in the hook journal was passed (a restart of the stream:
+    /// the reader lost lines to a rotation, so the numbers of what was lost cannot
+    /// be told): the next hook report is the new baseline of the numbers, at
+    /// whatever number it carries, and the bound of [`MAX_SEQ_JUMP`] applies again
+    /// from it. Only one report is taken so, and a second jump needs a new break.
+    ///
+    /// What this gives a forger: the launch key is in the environment of every
+    /// program the agent starts, and a line written right after a real break can
+    /// be the baseline, so a number near `u64::MAX` freezes the hook source of the
+    /// launch again until the next break. The same user can write the journal in
+    /// any case, so the hook status is advisory (ADR 0038); the bound and the
+    /// single baseline keep it from being cheaper than that: a forger has to
+    /// win a race with the next real line at every break, and one without a break
+    /// gets nothing. O(1).
+    #[must_use]
+    pub const fn resync_hook(mut self) -> Self {
+        self.hook_resync = true;
+        self
+    }
+
+    /// Whether `other` shows differently from `self` in the Agents list: the
+    /// activity, the kind of input, the result and its serial, the source that
+    /// holds the status, when it changed, staleness and what outranks it. The
+    /// numbers of the last accepted reports and `confirmed_at` are left out: a
+    /// report that moves only those shows nothing new. O(1).
+    #[must_use]
+    pub fn shows_differently(&self, other: &Self) -> bool {
+        self.activity() != other.activity()
+            || self.input_kind() != other.input_kind()
+            || self.result() != other.result()
+            || self.result_serial() != other.result_serial()
+            || self.source() != other.source()
+            || self.changed_at() != other.changed_at()
+            || self.is_stale() != other.is_stale()
+            || self.stale_source() != other.stale_source()
+            || self.outranked() != other.outranked()
+    }
+
     /// The highest live source.
     fn holder(&self) -> Option<Source> {
         Source::ALL
@@ -582,9 +697,22 @@ impl AgentState {
     pub fn apply(mut self, evidence: Evidence) -> Self {
         let source = evidence.source();
         let stamp = evidence.stamp();
+        // After a verified break in the journal the next hook report is the new
+        // baseline, whatever its number, once (see `resync_hook`).
+        let baseline = source == Source::Hook && std::mem::take(&mut self.hook_resync);
         let last = &mut self.last_seq[source.index()];
-        if last.is_some_and(|last| stamp.seq <= last) {
-            return self;
+        if !baseline {
+            if last.is_some_and(|last| stamp.seq <= last) {
+                return self;
+            }
+            // The hook journal is written by programs that hold the launch key:
+            // a number past the helper's own counting is dropped and never
+            // stored, or it would freeze the source for good (see
+            // [`MAX_SEQ_JUMP`]). The other sources number their reports
+            // themselves.
+            if source == Source::Hook && !hook_seq_in_bounds(*last, stamp.seq) {
+                return self;
+            }
         }
         *last = Some(stamp.seq);
         // The mark ends after the report is taken, so a turn end in it still
@@ -613,6 +741,12 @@ impl AgentState {
             return;
         }
 
+        if source == Source::Screen {
+            self.screen_danger = match step {
+                Step::NeedsInput(kind) => Some(ScreenPrompt(kind)),
+                _ => None,
+            };
+        }
         let holder = self.holder();
         let holds = match step {
             // A withdrawn record says nothing about a status the source did
@@ -708,6 +842,7 @@ impl AgentState {
                 self.ended = Some(ended);
                 self.live = 0;
                 self.outranked = None;
+                self.screen_danger = None;
                 let view = View {
                     activity: Activity::Unknown,
                     kind: None,

@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use tauminus_app::ports::{
-    BoxFuture, EntryKind, FsError, FsStat, ProjectFs, ProjectReadHandle, ProjectStage,
+    Admission, BoxFuture, EntryKind, FsError, FsStat, ProjectFs, ProjectReadHandle, ProjectStage,
     PublishTarget, RemoteEntry,
 };
 use tauminus_domain::OsFamily;
@@ -655,6 +655,7 @@ fn append_error_detail(mut primary: FsError, detail: &str) -> FsError {
         | FsError::NotAFile(reason)
         | FsError::Disconnected(reason)
         | FsError::Unsupported(reason)
+        | FsError::NotAdmitted(reason)
         | FsError::WithContext { detail: reason, .. }
         | FsError::Io(reason) => reason.push_str(detail),
         FsError::EscapesRoot | FsError::CrossDevice | FsError::TooManyEntries(_) => {
@@ -684,10 +685,19 @@ impl LocalStage {
         mut self: Box<Self>,
         to: &str,
         mode: RenameMode,
+        admit: Option<Admission>,
     ) -> BoxFuture<'static, Result<(), FsError>> {
         let to = PathBuf::from(to);
         run_blocking_future(move || {
-            let result = self.publish_to(&to, mode);
+            // This computer has no policy to change, but a stage honours the
+            // same last word as any other: nothing is awaited from here to
+            // the rename.
+            let result = match admit {
+                Some(admit) => admit()
+                    .map_err(FsError::NotAdmitted)
+                    .and_then(|()| self.publish_to(&to, mode)),
+                None => self.publish_to(&to, mode),
+            };
             self.finished = true;
             result.map_err(|primary| match self.cleanup() {
                 Ok(()) => primary,
@@ -797,16 +807,17 @@ impl ProjectStage for LocalStage {
         &self.stat
     }
 
-    fn publish_replace(
+    fn publish_replace_if(
         self: Box<Self>,
         to: &str,
         expected: PublishTarget,
+        admit: Option<Admission>,
     ) -> BoxFuture<'static, Result<(), FsError>> {
-        self.publish(to, RenameMode::PublishReplace(expected))
+        self.publish(to, RenameMode::PublishReplace(expected), admit)
     }
 
     fn publish_no_replace(self: Box<Self>, to: &str) -> BoxFuture<'static, Result<(), FsError>> {
-        self.publish(to, RenameMode::NoReplace)
+        self.publish(to, RenameMode::NoReplace, None)
     }
 
     fn discard(mut self: Box<Self>) -> BoxFuture<'static, Result<(), FsError>> {
@@ -1225,6 +1236,55 @@ mod tests {
             std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publish_keeps_the_original_and_removes_the_stage_when_its_last_word_refuses() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tauminus_app::ports::{Admission, FsError};
+
+        let root = temp_dir("publish-last-word");
+        let path = root.to_str().unwrap();
+        let fs = Arc::new(LocalProjectFs::new())
+            .bind_root(path)
+            .await
+            .unwrap();
+        let target = root.join("target.txt");
+        let staged = root.join("staged.txt");
+        let (staged_path, target_path) = (staged.to_str().unwrap(), target.to_str().unwrap());
+        std::fs::write(&target, b"original").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let expected = tauminus_app::ports::PublishTarget {
+            kind: tauminus_app::ports::EntryKind::File,
+            mode: Some(0o644),
+        };
+        let refuse: Admission = Box::new(|| Err("guarded".into()));
+        let stage = fs
+            .write_staged(staged_path, b"staged", Some(0o644))
+            .await
+            .unwrap();
+        let result = stage
+            .publish_replace_if(target_path, expected, Some(refuse))
+            .await;
+        assert!(
+            matches!(&result, Err(FsError::NotAdmitted(reason)) if reason == "guarded"),
+            "{result:?}"
+        );
+        assert!(!staged.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+
+        let admit: Admission = Box::new(|| Ok(()));
+        let stage = fs
+            .write_staged(staged_path, b"staged", Some(0o644))
+            .await
+            .unwrap();
+        stage
+            .publish_replace_if(target_path, expected, Some(admit))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"staged");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
