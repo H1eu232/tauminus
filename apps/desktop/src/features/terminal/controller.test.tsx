@@ -2040,19 +2040,19 @@ describe("a cached runtime pane on a host link", () => {
     await expect.poll(() => sent(sessions)).toBe("c");
   });
 
-  it("opens on the mark however busy the output after it, and never before the host is fresh", async () => {
+  it("opens on the mark however busy the output after it, with the host's inventory not read", async () => {
     const { links, sessions, controller } = await cachedPane();
+    // Connected, and the host's state not read: the pane's own session is
+    // what its screen waits for.
     links.publish(linkStatus({ kind: "connected" }, { kind: "unchecked" }, { kind: "neverRead" }));
     sessions.resolveOpen();
     sessions.events.onOutput(bytesOf("\u001b[H\u001b[2J$ top"));
+    await parsed();
+    expect(controller.status.kind).toBe("cached");
     sessions.events.onOutput(DRAWN);
     // A program that prints all the time, as top does.
     const busy = setInterval(() => sessions.events.onOutput(bytesOf("\u001b[Hload 0.42")), 10);
     try {
-      await parsed();
-      // The screen is in, the host's state is not read: still locked.
-      expect(controller.status.kind).toBe("cached");
-      links.publish(FRESH);
       await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
       expect(controller.terminal.options.disableStdin).toBe(false);
       await userEvent.keyboard("{Control>}c{/Control}");

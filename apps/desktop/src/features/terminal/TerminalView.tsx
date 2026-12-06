@@ -104,6 +104,7 @@ export function TerminalView({
             errorClass={status.errorClass}
             message={status.message}
             docked={runtime || status.afterLoss === true}
+            sessionOnHost={controller.spec.kind === "runtime"}
             {...(runtime && controller.newSession ? { onNewSession: controller.newSession } : {})}
             onRetry={() => controller.retry()}
             {...(controller.rescan ? { onRescan: controller.rescan } : {})}

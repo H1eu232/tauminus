@@ -25,6 +25,11 @@ interface PaneFailureProps {
    * is missing or too old to use.
    */
   onFixRuntime?: () => void;
+  /**
+   * The pane attaches a session already on the host, which a failed tmux
+   * client leaves there, and does not create one.
+   */
+  sessionOnHost?: boolean;
 }
 
 /**
@@ -43,6 +48,7 @@ export function PaneFailure({
   onReview,
   onRescan,
   onFixRuntime,
+  sessionOnHost = false,
 }: PaneFailureProps) {
   const klass = errorClass ?? errorClassOf(code);
   const danger = klass === "hostKey";
@@ -66,9 +72,9 @@ export function PaneFailure({
           danger ? "border-red-500/60 bg-red-500/10" : "border-current/15"
         }`}
       >
-        <h2 className="mb-2 font-semibold">{heading(code, klass, target)}</h2>
+        <h2 className="mb-2 font-semibold">{heading(code, klass, target, sessionOnHost)}</h2>
         {klass && <p className="mb-2">{ERROR_CLASSES[klass].message}</p>}
-        <p className="mb-2 opacity-80">{advice(code, klass)}</p>
+        <p className="mb-2 opacity-80">{advice(code, klass, sessionOnHost)}</p>
         <p className="mb-4 font-mono text-xs break-words opacity-70">{message}</p>
         {code === "vault_locked" && onUnlockVault && (
           <button
@@ -118,6 +124,7 @@ function heading(
   code: ErrorCode | undefined,
   klass: ErrorClassView | undefined,
   target: string,
+  sessionOnHost: boolean,
 ): string {
   // One code covers several classes: the class names the cause.
   if (code === "connect_failed" && klass === "timeout") return `${target} did not answer in time`;
@@ -152,6 +159,10 @@ function heading(
       return `Not confirmed on ${target}`;
     case "runtime_missing":
       return `tmux is not installed on ${target}`;
+    case "runtime_failed":
+      return sessionOnHost
+        ? `tmux on ${target} did not attach this session`
+        : `tmux on ${target} did not start this session`;
     case "unsupported":
       return `${target} cannot open this session here`;
     default:
@@ -159,7 +170,11 @@ function heading(
   }
 }
 
-function advice(code: ErrorCode | undefined, klass: ErrorClassView | undefined): string {
+function advice(
+  code: ErrorCode | undefined,
+  klass: ErrorClassView | undefined,
+  sessionOnHost: boolean,
+): string {
   if (code === "connect_failed" && klass === "timeout") {
     return "The host was reached but did not finish the SSH sign-in in time. Check that it is up and not overloaded, then try again.";
   }
@@ -200,6 +215,10 @@ function advice(code: ErrorCode | undefined, klass: ErrorClassView | undefined):
       return "The request was sent, and the link ended before the host answered, so it may have run. Nothing is sent again. Rescan the sessions to see what the host has.";
     case "runtime_missing":
       return "Sessions on this host run in tmux, which is missing or not on the login shell's PATH. Nothing was attached or created. Install tmux 3.2 or later on the host, then try again.";
+    case "runtime_failed":
+      return sessionOnHost
+        ? "tmux is installed there, but its client ended while the session was set up. The session is on the host: Try again attaches it, and creates nothing."
+        : "tmux is installed there, but its client ended while the session was set up. Nothing was created; Try again starts it again.";
     case "unsupported":
       return "Nothing was attached or created. The reason is below.";
     default:

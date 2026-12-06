@@ -262,6 +262,7 @@ describe("opening a saved host", () => {
       "check_failed",
       "unsupported",
       "runtime_missing",
+      "runtime_failed",
     ] as const) {
       commands.hostOpenBegin.mockResolvedValueOnce(ok(19));
       commands.runtimeAttach.mockResolvedValueOnce({

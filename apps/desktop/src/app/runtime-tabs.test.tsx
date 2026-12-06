@@ -1062,9 +1062,10 @@ describe("a session whose SSH link was lost", () => {
     fakeRuntimeControls.loseLink(host.id);
     link.publish(down);
     await waitFor(() => expect(focused().getStatus().kind).toBe("cached"));
-    // The link is up, the host's state not read yet: the session attaches
-    // again, and the pane made for window 3 in place of the one that opened
-    // the client is locked, as the cached pane was.
+    // The link is up: the session attaches again, and the pane made for
+    // window 3 in place of the one that opened the client is locked, as the
+    // cached pane was, until its own session marks its first screen.
+    fakeRuntimeControls.holdMarks();
     link.publish(stateUnavailableLink("state is not read yet"));
     await waitFor(() => expect(attaches()).toHaveLength(before + 1));
     await waitFor(() => expect(screen(focused())).toContain("window 3"));
@@ -1072,8 +1073,9 @@ describe("a session whose SSH link was lost", () => {
     expect(bar()?.active).toBe(3);
     expect(focused().awaitingFreshScreen).toBe(true);
     expect(focused().terminal.options.disableStdin).toBe(true);
-    // Its screen is in, and the host's state is fresh: keys go to it.
-    link.publish(up);
+    // Its mark is in: keys go to it, though the host's inventory is still
+    // not read, which its row says.
+    fakeRuntimeControls.releaseMarks();
     await waitFor(() => expect(focused().awaitingFreshScreen).toBe(false));
     expect(focused().terminal.options.disableStdin).toBe(false);
   });
@@ -1103,7 +1105,7 @@ describe("a session whose SSH link was lost", () => {
         l.publish(down);
         l.publish(stateUnavailableLink("state is not read yet"));
         lose();
-        // Input opens only once the host's state is read again.
+        // The host's state read again: the pane's lock was its own screen's.
         l.publish(up);
       },
     ],

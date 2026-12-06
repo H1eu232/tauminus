@@ -152,6 +152,39 @@ describe("a host without tmux", () => {
   });
 });
 
+describe("a tmux that did not start or attach the session", () => {
+  it.each([
+    [true, "tmux on web did not attach this session", "Try again attaches it, and creates nothing"],
+    [
+      false,
+      "tmux on web did not start this session",
+      "Nothing was created; Try again starts it again",
+    ],
+  ])("says what is on the host, attaching one: %s", async (sessionOnHost, name, advice) => {
+    const onRetry = vi.fn<() => void>();
+    const view = await render(
+      <PaneFailure
+        target="web"
+        code="runtime_failed"
+        message="tmux exited with status 1"
+        onRetry={onRetry}
+        onFixRuntime={vi.fn<() => void>()}
+        sessionOnHost={sessionOnHost}
+      />,
+    );
+    const alert = view.getByRole("alert");
+    await expect.element(alert.getByRole("heading", { name })).toBeVisible();
+    const text = alert.element().textContent ?? "";
+    expect(text).toContain(advice);
+    expect(text).toContain("tmux is installed there");
+    // Not a missing tmux: nothing to install.
+    expect(text).not.toContain("not installed");
+    expect(alert.getByRole("button", { name: "Install tmux" }).query()).toBeNull();
+    await alert.getByRole("button", { name: "Try again" }).click();
+    expect(onRetry).toHaveBeenCalledOnce();
+  });
+});
+
 describe("what a failed session attach offers", () => {
   it.each(["session_gone", "session_changed"] as const)(
     "offers New session, and no retry, for %s",

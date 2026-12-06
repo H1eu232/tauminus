@@ -1159,6 +1159,12 @@ export type ErrorCode = "invalid_argument" | "not_found" |
  */
 "runtime_missing" | 
 /**
+ *  tmux is on the host, and its client ended while the session was set
+ *  up. Whether a session was made is known apart: a create that made one
+ *  keeps its key.
+ */
+"runtime_failed" | 
+/**
  *  The state of the session forbids it, such as a transfer that is
  *  still running.
  */
@@ -1699,7 +1705,9 @@ export type HostOverridesView = {
 	values: OverrideView[],
 };
 
-export type HostRuntimeView = { kind: "unchecked" } | { kind: "running"; version: string | null } | { kind: "notRunning" } | { kind: "needsUpdate"; version: string | null; 
+export type HostRuntimeView = { kind: "unchecked" } | { kind: "running"; version: string | null } | { kind: "notRunning" } | 
+/**  tmux is not on the host and Herdr does not run: why, for the row. */
+{ kind: "notInstalled"; reason: string } | { kind: "needsUpdate"; version: string | null; 
 /**  Which runtime, and the range Tauminus supports, when known. */
 reason: string | null } | { kind: "checkFailed"; reason: string };
 

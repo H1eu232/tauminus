@@ -174,11 +174,18 @@ impl Server {
     /// Runs the arguments after `tmux`. `Attach` for a command line that
     /// attaches a client.
     fn run(&mut self, args: &[String]) -> Outcome {
-        let args: Vec<&str> = args
-            .iter()
-            .map(String::as_str)
-            .filter(|a| !matches!(*a, "-u" | "-C"))
-            .collect();
+        // The client's flags: -u, -C, and -T with its features.
+        let mut words = args.iter().map(String::as_str);
+        let mut args: Vec<&str> = Vec::new();
+        while let Some(word) = words.next() {
+            match word {
+                "-u" | "-C" => {}
+                "-T" => {
+                    words.next();
+                }
+                _ => args.push(word),
+            }
+        }
         match args.as_slice() {
             ["-V"] => Outcome::exit(0, format!("tmux {}\n", self.version)),
             ["display-message", ..] => self.probe(&args),
@@ -532,7 +539,7 @@ fn send_acknowledgement(stream: PtyStream, ack: Vec<u8>, to_app: &mpsc::Sender<T
             });
         }
         PtyStream::Lost => to_app.try_send(TerminalEvent::Lost).unwrap(),
-        PtyStream::Plain | PtyStream::Redraw(_) => {
+        PtyStream::Plain | PtyStream::Redraw(_) | PtyStream::RedrawAfterAck(_) => {
             to_app.try_send(TerminalEvent::Output(ack)).unwrap();
         }
     }
@@ -560,6 +567,9 @@ enum PtyStream {
     Plain,
     /// This many bytes of redraw come first, in chunks.
     Redraw(usize),
+    /// The acknowledgement first, then the redraw of this many bytes: tmux
+    /// deferred it while what it queued before went out.
+    RedrawAfterAck(usize),
     /// The acknowledgement arrives in two chunks.
     SplitAck,
     /// This many bytes and no acknowledgement ever, the channel staying open.
@@ -725,21 +735,44 @@ impl SshConnection for Host {
                     Some(())
                 }
                 Outcome::Attach(_) => {
-                    // The client draws, and only then does the queue go on to
-                    // write the acknowledgement of this attempt.
-                    to_app
-                        .try_send(TerminalEvent::Output(b"\x1b[?1049h\x1b[H".to_vec()))
-                        .unwrap();
                     let stream = self.state().pty_stream;
-                    if let PtyStream::Redraw(total) | PtyStream::Flood(total) = stream {
-                        let mut left = total;
-                        while left > 0 {
-                            let chunk = left.min(512 * 1024);
-                            to_app
-                                .try_send(TerminalEvent::Output(vec![b'x'; chunk]))
-                                .unwrap();
-                            left -= chunk;
+                    // A client with the sync feature gets its redraw between
+                    // synchronized-output marks, as tmux 3.2 and later write.
+                    let sync = args
+                        .windows(2)
+                        .any(|w| w[0] == "-T" && w[1].split([',', ':']).any(|f| f == "sync"));
+                    let draw = |to_app: &mpsc::Sender<TerminalEvent>| {
+                        let mut first = Vec::new();
+                        if sync {
+                            first.extend_from_slice(b"\x1b[?2026h");
                         }
+                        first.extend_from_slice(b"\x1b[?1049h\x1b[H");
+                        to_app.try_send(TerminalEvent::Output(first)).unwrap();
+                        if let PtyStream::Redraw(total)
+                        | PtyStream::Flood(total)
+                        | PtyStream::RedrawAfterAck(total) = stream
+                        {
+                            let mut left = total;
+                            while left > 0 {
+                                let chunk = left.min(512 * 1024);
+                                to_app
+                                    .try_send(TerminalEvent::Output(vec![b'x'; chunk]))
+                                    .unwrap();
+                                left -= chunk;
+                            }
+                        }
+                        if sync {
+                            to_app
+                                .try_send(TerminalEvent::Output(b"\x1b[?2026l".to_vec()))
+                                .unwrap();
+                        }
+                    };
+                    // The client draws, and the queue goes on to write the
+                    // acknowledgement of this attempt; a redraw tmux deferred
+                    // comes after it.
+                    let after_ack = matches!(stream, PtyStream::RedrawAfterAck(_));
+                    if !after_ack {
+                        draw(&to_app);
                     }
                     if let Some(text) = self.state().pty_fails_after_guard.take() {
                         // tmux says why and ends: no acknowledgement follows.
@@ -754,6 +787,9 @@ impl SshConnection for Host {
                         let nonce = nonce_of(&args).expect("a pty attach carries its nonce");
                         let ack = format!("\x1b]777;tauminus-ack;{nonce}\x07").into_bytes();
                         send_acknowledgement(stream, ack, &to_app);
+                        if after_ack {
+                            draw(&to_app);
+                        }
                         // The client stays attached: keep the sender alive.
                         tokio::spawn(async move {
                             let _keep = to_app;
@@ -1133,8 +1169,71 @@ async fn a_session_with_a_split_window_an_old_tmux_or_another_character_set_uses
         assert!(!args.contains(&"-C".to_owned()));
         assert_eq!(args.contains(&"-u".to_owned()), encoding == Encoding::Utf8);
         assert!(!args.contains(&"-d".to_owned()));
+        // The sync feature, which marks where the redraw ends, from 3.2 on.
+        let sync = args.windows(2).any(|w| w[0] == "-T" && w[1] == "sync");
+        assert_eq!(sync, version != "3.1c", "{version}");
         assert!(!rig.host.created_any());
     }
+}
+
+/// Acknowledges what the view got, as xterm does, until the first screen is
+/// marked or two seconds passed.
+async fn until_drawn(rig: &Rig, attached: &Attached, sink: &Sink) {
+    let AttachedHow::Pty(id) = attached.how else {
+        unreachable!("not a control client");
+    };
+    let mut acknowledged = 0;
+    for _ in 0..400 {
+        if !sink.drawn().is_empty() {
+            return;
+        }
+        let shown = sink.bytes().len();
+        if shown > acknowledged {
+            let _ = rig.sessions.acknowledge(id, shown - acknowledged);
+            acknowledged = shown;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn tmuxs_own_client_marks_its_first_screen_where_the_redraw_ends_after_the_acknowledgement() {
+    // tmux deferred the redraw: it comes after the acknowledgement, large.
+    for total in [20 * 1024, 300 * 1024] {
+        let (rig, key, witness) = pty_rig();
+        rig.host.state().pty_stream = PtyStream::RedrawAfterAck(total);
+        let sink = Sink::default();
+        let attached = rig
+            .attach_into(&rig.login, &key, Some(witness), sink.clone())
+            .await
+            .unwrap();
+        until_drawn(&rig, &attached, &sink).await;
+        let drawn = sink.drawn();
+        assert_eq!(drawn.len(), 1, "{total}: {drawn:?}");
+        // The mark is right after the redraw's end, with all of it before.
+        let screen = &sink.bytes()[..drawn[0]];
+        assert!(screen.ends_with(b"\x1b[?2026l"), "{total}");
+        assert_eq!(screen.iter().filter(|b| **b == b'x').count(), total);
+    }
+}
+
+#[tokio::test]
+async fn an_old_tmux_client_marks_no_first_screen() {
+    let mut server = Server::new("3.1c");
+    let session = server.add("work", &[1]);
+    let (key, witness) = server.key(&session);
+    let rig = rig(server);
+    let sink = Sink::default();
+    let attached = rig
+        .attach_into(&rig.login, &key, Some(witness), sink.clone())
+        .await
+        .unwrap();
+    assert!(!is_control(&attached));
+    until_drawn(&rig, &attached, &sink).await;
+    // tmux before 3.2 says nowhere where its redraw ends: nothing is taken
+    // for its end.
+    assert!(!sink.bytes().is_empty());
+    assert_eq!(sink.drawn(), Vec::<usize>::new());
 }
 
 /// A session with a split window, so the attach takes tmux's own client.
@@ -1346,27 +1445,38 @@ async fn a_full_redraw_before_the_acknowledgement_is_no_sign_of_failure() {
                 .count(),
             before
         );
-        // The first screen is marked once, after all that came before the
-        // acknowledgement. The view acknowledges what it parsed, as xterm
-        // does, so a large screen does not hold the mark behind flow control.
-        let AttachedHow::Pty(id) = attached.how else {
-            unreachable!("not a control client");
-        };
-        let mut acknowledged = 0;
-        for _ in 0..400 {
-            if !sink.drawn().is_empty() {
-                break;
-            }
-            let shown = sink.bytes().len();
-            if shown > acknowledged {
-                let _ = rig.sessions.acknowledge(id, shown - acknowledged);
-                acknowledged = shown;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        // The first screen is marked once, where tmux ended the redraw.
+        until_drawn(&rig, &attached, &sink).await;
         let drawn = sink.drawn();
         assert_eq!(drawn.len(), 1, "{before}: {drawn:?}");
         assert!(drawn[0] >= before, "{before}: {drawn:?}");
+        assert!(sink.bytes()[..drawn[0]].ends_with(b"\x1b[?2026l"));
+    }
+}
+
+#[test]
+fn the_redraws_end_is_found_however_the_stream_is_cut() {
+    for (start, end) in [
+        (&b"\x1b[?2026h"[..], &b"\x1b[?2026l"[..]),
+        (b"\x1bP=1s\x1b\\", b"\x1bP=2s\x1b\\"),
+    ] {
+        // An end before any start is not the redraw's.
+        let mut stream = b"greeting".to_vec();
+        stream.extend_from_slice(end);
+        stream.extend_from_slice(start);
+        stream.extend_from_slice(b"screen");
+        stream.extend_from_slice(end);
+        let at = stream.len();
+        stream.extend_from_slice(b"after");
+        stream.extend_from_slice(end);
+        for cut in 1..stream.len() {
+            let mut finder = attach::RedrawEnd::default();
+            let (a, b) = stream.split_at(cut);
+            let found = finder
+                .feed(a)
+                .or_else(|| finder.feed(b).map(|end| cut + end));
+            assert_eq!(found, Some(at), "cut at {cut}");
+        }
     }
 }
 
@@ -1415,7 +1525,7 @@ async fn an_acknowledgement_cut_across_two_chunks_is_found() {
             events,
             terminator: Box::new(Ended),
         };
-        let mut confirmed = attach::confirm_client(stream, &marker, b"MISMATCH x")
+        let mut confirmed = attach::confirm_client(stream, &marker, b"MISMATCH x", false)
             .await
             .unwrap();
         let mut all = Vec::new();

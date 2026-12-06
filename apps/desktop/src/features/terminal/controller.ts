@@ -192,11 +192,6 @@ function linkIsUp(link: LinkView | undefined): boolean {
   return connectionOf(link)?.kind === "connected";
 }
 
-/** A link up with the host's state freshly read (spec 4.6-R7). */
-function linkIsFresh(link: LinkView | undefined): boolean {
-  return link?.kind === "status" && linkIsUp(link) && link.freshness.kind === "live";
-}
-
 /**
  * One terminal and the session behind it, independent of React.
  *
@@ -755,7 +750,6 @@ export class TerminalController {
         if (!linkIsUp(link)) this.#linkWasDown = true;
         this.#refreshCached();
         this.#linkChanged(link);
-        this.#maybeFresh();
       },
       (error) => this.#linkFailed(error),
     );
@@ -812,13 +806,15 @@ export class TerminalController {
   }
 
   /**
-   * A stale screen counts as fresh once the open after it resolved, xterm
-   * applied that session's first screen up to the backend's mark, and the
-   * host's state is fresh. What the session prints after does not matter.
+   * A stale screen counts as fresh once the open after it resolved and xterm
+   * applied that session's first screen up to the backend's mark. The pane's
+   * own session is the authority for its screen: the host's inventory may
+   * still be cached or unreadable, which its row says, and that keeps no
+   * keys from a pane that shows what is there. What the session prints after
+   * the mark does not matter.
    */
   #maybeFresh(): void {
     if (!this.#staleScreen || !this.#session || !this.#screenDrawn) return;
-    if (this.#savedLinkHost && this.#hostLinks && !linkIsFresh(this.#link)) return;
     this.#screenFresh();
   }
 

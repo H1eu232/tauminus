@@ -12,7 +12,7 @@
 import type { MigrationNoticeClient } from "./migration-notice.ts";
 import { fakeHostAddress } from "./fake-hosts.ts";
 import { FAKE_SESSIONS, OUTSIDE, registerFakeRuntimeInventory } from "./fake-inventory.ts";
-import { fakeHostAuth } from "./fake.ts";
+import { fakeHostAuth, fakeShellMarks } from "./fake.ts";
 import {
   type EndView,
   type GridSize,
@@ -221,7 +221,12 @@ export const fakeRuntimeControls = {
     resolveWaiters.length = 0;
     endOverride = null;
     nextControl = 1;
+    fakeShellMarks.reset();
   },
+  /** Panes that open from here on hold their first screen's mark. */
+  holdMarks: () => fakeShellMarks.hold(),
+  /** The marks held go out, in the order the panes drew. */
+  releaseMarks: () => fakeShellMarks.release(),
   /** The server restarts: another instance, no sessions, ids from `$0` again. */
   restart(hostId: string) {
     const state = host(hostId);

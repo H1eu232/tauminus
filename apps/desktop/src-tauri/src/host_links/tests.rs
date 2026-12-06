@@ -473,6 +473,22 @@ fn fresh(at_ms: Option<u64>, link: Option<&LinkStatus>) -> Fresh {
 }
 
 #[test]
+fn a_host_without_tmux_reads_as_not_installed_and_a_stopped_server_as_not_running() {
+    let mut tracker = StatusTracker::new();
+    let missing = snapshot(TmuxSessionScan::NotInstalled);
+    let view = tracker.update(&missing, &fresh(Some(20), Some(&missing)));
+    assert_eq!(axes(&view).0, &ConnectionView::Connected);
+    let HostRuntimeView::NotInstalled { reason } = axes(&view).1 else {
+        panic!("{:?}", axes(&view).1);
+    };
+    assert!(reason.contains("tmux is not installed"), "{reason}");
+
+    let stopped = snapshot(TmuxSessionScan::NotRunning);
+    let view = tracker.update(&stopped, &fresh(Some(30), Some(&stopped)));
+    assert_eq!(axes(&view).1, &HostRuntimeView::NotRunning);
+}
+
+#[test]
 fn status_axes_change_independently_and_freshness_follows_the_link() {
     let mut tracker = StatusTracker::new();
     let first = tracker.update(&LinkStatus::Connecting, &Fresh::default());

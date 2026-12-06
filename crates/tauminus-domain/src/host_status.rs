@@ -127,7 +127,11 @@ pub enum Runtime {
     Running {
         version: Option<String>,
     },
+    /// Installed, with no server: a session starts one.
     NotRunning,
+    /// No runtime on the host: tmux is not installed, or not on the login
+    /// shell's PATH, and Herdr does not run. A tmux tab cannot open there.
+    NotInstalled,
     NeedsUpdate {
         version: Option<String>,
     },
@@ -140,7 +144,10 @@ impl Runtime {
     /// The issue that blocks a terminal on a Connected host, shown beside the
     /// connection state (spec 2.4-R3).
     pub fn blocks_terminal(&self) -> bool {
-        matches!(self, Self::NeedsUpdate { .. } | Self::CheckFailed { .. })
+        matches!(
+            self,
+            Self::NotInstalled | Self::NeedsUpdate { .. } | Self::CheckFailed { .. }
+        )
     }
 }
 

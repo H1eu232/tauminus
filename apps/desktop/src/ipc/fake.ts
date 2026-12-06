@@ -115,6 +115,26 @@ export const fakeZmodem: ZmodemClient = {
   async reveal() {},
 };
 
+/** First-screen marks held back, while tests hold them. */
+let holdingMarks = false;
+const heldMarks: (() => void)[] = [];
+
+/** Holds the first-screen marks of the shells that open, for tests. */
+export const fakeShellMarks = {
+  hold() {
+    holdingMarks = true;
+  },
+  /** Sends every mark held, and holds no more. */
+  release() {
+    holdingMarks = false;
+    for (const send of heldMarks.splice(0)) send();
+  },
+  reset() {
+    holdingMarks = false;
+    heldMarks.length = 0;
+  },
+};
+
 class FakeShell implements TerminalSession {
   readonly id: number;
   readonly #events: SessionEvents;
@@ -142,7 +162,12 @@ class FakeShell implements TerminalSession {
     this.#events = events;
     queueMicrotask(() => {
       this.#print(banner + this.#prompt);
-      if (drawn && !this.#ended) events.onOutput(new Uint8Array(0));
+      if (!drawn) return;
+      const mark = () => {
+        if (!this.#ended) events.onOutput(new Uint8Array(0));
+      };
+      if (holdingMarks) heldMarks.push(mark);
+      else mark();
     });
   }
 

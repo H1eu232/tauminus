@@ -119,6 +119,10 @@ pub(crate) enum ErrorCode {
     /// or not on the login shell's PATH. Installing it is the fix, not
     /// another platform.
     RuntimeMissing,
+    /// tmux is on the host, and its client ended while the session was set
+    /// up. Whether a session was made is known apart: a create that made one
+    /// keeps its key.
+    RuntimeFailed,
     /// The state of the session forbids it, such as a transfer that is
     /// still running.
     NotAllowed,

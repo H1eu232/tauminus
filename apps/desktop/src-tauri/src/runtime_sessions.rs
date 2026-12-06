@@ -74,7 +74,10 @@ impl From<TmuxError> for CommandError {
                     .with_class(ErrorClassView::RuntimeNeedsUpdate);
             }
             // A missing tmux is installed on the host; the platform is fine.
-            TmuxError::NotInstalled | TmuxError::NotStarted => ErrorCode::RuntimeMissing,
+            TmuxError::NotInstalled => ErrorCode::RuntimeMissing,
+            // tmux ran and its client ended during the setup: no install
+            // fixes that, and a create says apart whether it made the session.
+            TmuxError::NotStarted => ErrorCode::RuntimeFailed,
             TmuxError::Split => ErrorCode::Unsupported,
             TmuxError::Refused(_) => ErrorCode::ProtocolError,
             TmuxError::WindowGone => ErrorCode::WindowGone,

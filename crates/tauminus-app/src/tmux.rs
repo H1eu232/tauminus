@@ -135,7 +135,7 @@ pub enum TmuxError {
     Refused(String),
     #[error("the tmux session ended")]
     Ended,
-    #[error("tmux did not start on the host: is it installed, and on the login shell's PATH?")]
+    #[error("the tmux client ended while the session was set up")]
     NotStarted,
     #[error("no such tmux pane")]
     NoSuchPane,

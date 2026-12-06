@@ -494,7 +494,14 @@ pub(crate) enum Attach<'a> {
     /// UTF-8. The guard prints `TAUMINUS-ATTACH <nonce>` once it passed,
     /// immediately before the attach, and the reader takes nothing else as
     /// the acknowledgement: a greeting the login shell prints cannot know it.
-    Pty { utf8: bool, nonce: &'a str },
+    /// `sync` (tmux 3.2 and later) gives the client the `sync` feature, so
+    /// tmux brackets its redraw with synchronized-output marks and the reader
+    /// knows where the first screen ends.
+    Pty {
+        utf8: bool,
+        nonce: &'a str,
+        sync: bool,
+    },
 }
 
 /// The acknowledgement of this attempt: an operating system command that the
@@ -533,10 +540,18 @@ pub(crate) fn verified_tmux_attach(
     how: Attach<'_>,
 ) -> Option<String> {
     let (id, guard) = identity_guard(identity)?;
-    let (wire, flags): (Wire, &[&str]) = match how {
-        Attach::Control => (Wire::Listing, &["-u", "-C"]),
-        Attach::Pty { utf8: true, .. } => (Wire::Client, &["-u"]),
-        Attach::Pty { utf8: false, .. } => (Wire::Client, &[]),
+    let (wire, flags): (Wire, Vec<&str>) = match how {
+        Attach::Control => (Wire::Listing, vec!["-u", "-C"]),
+        Attach::Pty { utf8, sync, .. } => {
+            let mut flags = Vec::new();
+            if utf8 {
+                flags.push("-u");
+            }
+            if sync {
+                flags.extend(["-T", "sync"]);
+            }
+            (Wire::Client, flags)
+        }
     };
     let (attach, otherwise) = match how {
         Attach::Pty { nonce, .. } => {

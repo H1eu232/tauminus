@@ -407,6 +407,10 @@ pub(crate) enum HostRuntimeView {
         version: Option<String>,
     },
     NotRunning,
+    /// tmux is not on the host and Herdr does not run: why, for the row.
+    NotInstalled {
+        reason: String,
+    },
     NeedsUpdate {
         version: Option<String>,
         /// Which runtime, and the range Tauminus supports, when known.
@@ -618,6 +622,9 @@ fn runtime_view(runtime: &HostRuntime, source: Option<&Arc<HostSnapshot>>) -> Ho
             version: version.clone(),
         },
         HostRuntime::NotRunning => HostRuntimeView::NotRunning,
+        HostRuntime::NotInstalled => HostRuntimeView::NotInstalled {
+            reason: "tmux is not installed, or not on the login shell's PATH".to_owned(),
+        },
         HostRuntime::NeedsUpdate { version } => HostRuntimeView::NeedsUpdate {
             version: version.clone(),
             reason: source.and_then(|snapshot| match &snapshot.herdr {
@@ -691,7 +698,9 @@ fn runtime_of(snapshot: &HostSnapshot) -> HostRuntime {
     }
     match snapshot.tmux {
         TmuxSessionScan::Sessions(_) => HostRuntime::Running { version: None },
-        TmuxSessionScan::NotRunning | TmuxSessionScan::NotInstalled => HostRuntime::NotRunning,
+        TmuxSessionScan::NotRunning => HostRuntime::NotRunning,
+        // A stopped server is no issue; a missing tmux is one.
+        TmuxSessionScan::NotInstalled => HostRuntime::NotInstalled,
     }
 }
 

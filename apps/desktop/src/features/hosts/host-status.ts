@@ -159,6 +159,8 @@ export function runtimeText(runtime: HostRuntimeView): string {
       return runtime.version ? `Running ${runtime.version}` : "Running";
     case "notRunning":
       return "Not running";
+    case "notInstalled":
+      return runtime.reason;
     case "needsUpdate":
       if (runtime.reason) return runtime.reason;
       return runtime.version ? `${runtime.version} needs update` : "Needs update";
@@ -169,7 +171,9 @@ export function runtimeText(runtime: HostRuntimeView): string {
 
 /** The runtime issue that stops a terminal on a connected host (spec 2.4-R3). */
 export function runtimeIssue(runtime: HostRuntimeView): string | undefined {
-  return runtime.kind === "needsUpdate" || runtime.kind === "checkFailed"
+  return runtime.kind === "notInstalled" ||
+    runtime.kind === "needsUpdate" ||
+    runtime.kind === "checkFailed"
     ? runtimeText(runtime)
     : undefined;
 }

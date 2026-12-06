@@ -107,6 +107,21 @@ describe("host status", () => {
     });
   });
 
+  it("warns of a missing tmux on a connected host, and not of a stopped server", () => {
+    const reason = "tmux is not installed, or not on the login shell's PATH";
+    expect(rowStatus(status({ kind: "connected" }, { kind: "notInstalled", reason }))).toEqual({
+      kind: "dot",
+      name: "Connected",
+      tone: "live",
+      runtimeIssue: reason,
+    });
+    expect(rowStatus(status({ kind: "connected" }, { kind: "notRunning" }))).toEqual({
+      kind: "dot",
+      name: "Connected",
+      tone: "live",
+    });
+  });
+
   it("shows Reconnect when unreachable and the word Disabled", () => {
     expect(
       rowStatus(
@@ -182,6 +197,7 @@ describe("host status", () => {
   it("reads runtime values as text", () => {
     expect(runtimeText({ kind: "running", version: null })).toBe("Running");
     expect(runtimeText({ kind: "notRunning" })).toBe("Not running");
+    expect(runtimeText({ kind: "notInstalled", reason: "no tmux" })).toBe("no tmux");
     expect(runtimeText({ kind: "unchecked" })).toBe("Runtime not checked yet");
   });
 

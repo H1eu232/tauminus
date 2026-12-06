@@ -136,6 +136,12 @@ fn connected_host_with_runtime_issue_stays_connected() {
 }
 
 #[test]
+fn a_missing_runtime_blocks_a_terminal_and_a_stopped_server_does_not() {
+    assert!(Runtime::NotInstalled.blocks_terminal());
+    assert!(!Runtime::NotRunning.blocks_terminal());
+}
+
+#[test]
 fn lost_link_never_exits_a_process() {
     assert_eq!(Process::Live.link_lost(), Process::Unverifiable);
     assert_eq!(

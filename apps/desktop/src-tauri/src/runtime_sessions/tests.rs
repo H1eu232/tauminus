@@ -242,11 +242,14 @@ fn an_old_tmux_core_needs_a_runtime_update_not_another_platform() {
 
 #[test]
 fn a_missing_tmux_is_a_runtime_to_install_not_an_unsupported_platform() {
-    for error in [TmuxError::NotInstalled, TmuxError::NotStarted] {
-        let failure = CommandError::from(error);
-        assert_eq!(failure.code, ErrorCode::RuntimeMissing);
-        assert_eq!(failure.class, None);
-    }
+    let failure = CommandError::from(TmuxError::NotInstalled);
+    assert_eq!(failure.code, ErrorCode::RuntimeMissing);
+    assert_eq!(failure.class, None);
+    // A tmux that ran and whose client then ended is no missing one.
+    assert_eq!(
+        CommandError::from(TmuxError::NotStarted).code,
+        ErrorCode::RuntimeFailed
+    );
     // A split window is something tabs cannot show, on any platform.
     assert_eq!(
         CommandError::from(TmuxError::Split).code,
