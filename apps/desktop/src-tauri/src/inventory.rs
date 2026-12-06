@@ -99,6 +99,10 @@ struct RuntimeView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[specta(optional)]
     observed_ms: Option<f64>,
+    /// Whether all session identities were read, independently of child details.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    session_list_complete: Option<bool>,
 }
 
 #[derive(Serialize, Type)]
@@ -289,6 +293,7 @@ fn view(snapshot: Snapshot, new: u32) -> SessionInventoryView {
                     _ => None,
                 },
                 observed_ms: r.observed_ms.map(timestamp),
+                session_list_complete: r.session_list_complete,
             })
             .collect(),
         sessions: sessions

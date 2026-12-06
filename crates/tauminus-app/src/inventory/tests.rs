@@ -51,6 +51,7 @@ fn facts(sessions: Vec<SessionRecord>) -> ScanFacts {
             state: RuntimeState::Running,
             version: Some("3.4".to_owned()),
             observed_ms: None,
+            session_list_complete: None,
         }],
         sessions,
         skipped: 0,
@@ -141,6 +142,7 @@ fn a_runtime_read_replaces_its_own_sessions_and_fact_and_nothing_else() {
         state,
         version: None,
         observed_ms: None,
+        session_list_complete: None,
     };
     let mut inventory = HostSessions::default();
     inventory.apply_success(facts(vec![record(1, "$0", "a", "/srv")]), 1);

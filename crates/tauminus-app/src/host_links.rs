@@ -307,6 +307,9 @@ struct Control {
 }
 
 struct Link {
+    // Only this entry owns the sender. Removing it retires outstanding launches
+    // synchronously, even while the old status worker is being cancelled.
+    lifetime: watch::Sender<()>,
     status: watch::Sender<LinkStatus>,
     fresh: Arc<Mutex<Fresh>>,
     runner: Option<Runner>,
@@ -320,6 +323,7 @@ impl Link {
     fn new(incarnation: u64) -> Self {
         Self {
             status: watch::Sender::new(LinkStatus::Idle),
+            lifetime: watch::Sender::new(()),
             fresh: Arc::default(),
             runner: None,
             incarnation,
@@ -451,6 +455,13 @@ impl HostLinks {
     /// number, so a follower that holds an older one knows it is behind.
     pub fn status_with_incarnation(&self, host: &HostId) -> (watch::Receiver<LinkStatus>, u64) {
         self.entry(host, |link| (link.status.subscribe(), link.incarnation))
+    }
+
+    /// Captures the lifetime of this saved host entry for dispatch and token recovery.
+    pub fn agent_link(&self, host: &HostId) -> crate::ports::AgentLink {
+        self.entry(host, |link| {
+            crate::ports::AgentLink(link.lifetime.subscribe())
+        })
     }
 
     /// Starts monitoring after an explicit open, without prompting or

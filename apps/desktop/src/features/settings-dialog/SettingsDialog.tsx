@@ -27,6 +27,7 @@ import { HostDependenciesSection } from "@/features/updates/HostDependenciesSect
 import { AppUpdateSection } from "@/features/updates/AppUpdateSection.tsx";
 import type { UpdatesStore } from "@/features/updates/updates-store.ts";
 import { ConnectionActions } from "./ConnectionActions.tsx";
+import { AgentInventory } from "./AgentInventory.tsx";
 import { EnvironmentPanel } from "./EnvironmentPanel.tsx";
 import { CATALOG, catalogForTray, type Entry, GROUPS, type GroupId } from "./catalog.ts";
 import { readKeymap } from "./readers.ts";
@@ -714,6 +715,19 @@ export function SettingsDialog({
             )
           ) : null}
         </div>
+        {group === "agents" && (
+          <>
+            <p className="tm-set-note">Tauminus starts an agent only from New tab.</p>
+            {preflight && (
+              <AgentInventory
+                key={hostId ?? "local"}
+                client={preflight}
+                host={hostId ?? null}
+                online={host?.ssh !== false && host?.online !== false}
+              />
+            )}
+          </>
+        )}
         {group === "terminal" && preflight ? (
           hostScope && host?.ssh === false ? (
             <p className="tm-set-note">
@@ -747,6 +761,7 @@ export function SettingsDialog({
           />
         ) : null}
         {all.length === 0 &&
+        group !== "agents" &&
         !(group === "terminal" && preflight) &&
         !(group === "updates" && (updates || dependencies)) ? (
           <p className="tm-set-note">

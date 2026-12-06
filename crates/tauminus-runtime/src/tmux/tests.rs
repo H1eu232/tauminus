@@ -295,6 +295,25 @@ fn lines_without_a_valid_shape_are_skipped_and_counted() {
 }
 
 #[test]
+fn excess_child_panes_leave_the_session_list_complete() {
+    let mut rows = vec![
+        "S 10 20 $0 30 1 0 other".to_owned(),
+        "=W=".to_owned(),
+        "W $0 @0 0 65 sh".to_owned(),
+        "=P=".to_owned(),
+    ];
+    rows.extend((0..65).map(|i| format!("P $0 @0 0 {i} %{i} 40 0 /srv")));
+    let lines: Vec<_> = rows.iter().map(String::as_str).collect();
+    let facts = ok(&listing(&lines));
+    assert_eq!((facts.sessions[0].panes.len(), facts.skipped), (64, 1));
+    assert_eq!(facts.runtimes[0].session_list_complete, Some(true));
+    for invalid in ["S malformed", "corrupt row"] {
+        let facts = ok(&named("live").replace("=W=", &format!("{invalid}\n=W=")));
+        assert_eq!(facts.runtimes[0].session_list_complete, Some(false));
+    }
+}
+
+#[test]
 fn an_invalid_utf8_line_is_skipped_and_the_rest_is_read() {
     let mut bytes = b"#version\ttmux 3.4\nS 10 20 $0 30 1 0 ok\n".to_vec();
     bytes.extend_from_slice(b"S 10 20 $1 30 1 0 \xff\xfe\n=W=\n=P=\n#end\t0\tok\n");
@@ -309,6 +328,7 @@ fn an_invalid_utf8_line_is_skipped_and_the_rest_is_read() {
     let facts = TmuxScanner
         .parse(&host(), OsFamily::Posix, &output)
         .unwrap();
+    assert_eq!(facts.runtimes[0].session_list_complete, Some(false));
     assert_eq!((facts.sessions.len(), facts.skipped), (1, 1));
 }
 

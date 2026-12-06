@@ -113,6 +113,7 @@ export function SettingRow({
         kind={kind}
         value={shown}
         unit={entry.unit}
+        validateText={entry.validateText}
         disabled={inherited}
         onChange={onChange}
       />
@@ -164,6 +165,7 @@ function TextControl({
   id,
   describedBy,
   kind,
+  validateText,
   value,
   unit,
   disabled,
@@ -171,6 +173,7 @@ function TextControl({
 }: {
   id: string;
   describedBy: string;
+  validateText: Entry["validateText"];
   kind: Extract<SettingView["kind"], { type: "int" | "text" }>;
   value: SettingValue;
   unit: string | undefined;
@@ -180,7 +183,8 @@ function TextControl({
   // The text typed while it is not a valid value. Otherwise the value shows.
   const [draft, setDraft] = useState<string>();
   const errorId = `${id}-error`;
-  const invalid = draft === undefined ? undefined : problem(kind, draft);
+  const validate = (text: string) => problem(kind, text) ?? validateText?.(text);
+  const invalid = draft === undefined ? undefined : validate(draft);
   return (
     <span className="tm-set-num">
       <TextInput
@@ -193,7 +197,7 @@ function TextControl({
         onBlur={() => setDraft(undefined)}
         onChange={(e) => {
           const text = e.currentTarget.value;
-          if (problem(kind, text)) {
+          if (validate(text)) {
             setDraft(text);
             return;
           }

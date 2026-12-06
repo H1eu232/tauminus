@@ -166,8 +166,32 @@ impl std::fmt::Debug for Core {
     }
 }
 
+/// Checks the setting's storage representation at the application boundary.
+fn check_value(def: &Definition, value: &Value) -> Result<(), SettingsError> {
+    def.kind.check(def.id, value)?;
+    if !matches!(
+        def.id,
+        "agents.claudeArgs" | "agents.codexArgs" | "agents.opencodeArgs" | "agents.geminiArgs"
+    ) {
+        return Ok(());
+    }
+    let invalid = |why: String| SettingsError::Invalid {
+        id: def.id.into(),
+        why,
+    };
+    if let Value::Text(raw) = value
+        && !raw.is_empty()
+    {
+        let args: Vec<String> = serde_json::from_str(raw)
+            .map_err(|_| invalid("must be a JSON array of string arguments".into()))?;
+        tauminus_domain::agent_launch::validate_arg_list(&args)
+            .map_err(|why| invalid(why.to_string()))?;
+    }
+    Ok(())
+}
+
 fn resolve(inner: &Inner, def: &Definition, host: Option<&HostId>) -> (Value, ValueSource) {
-    let fits = |v: &&Value| def.kind.check(def.id, v).is_ok();
+    let fits = |v: &&Value| check_value(def, v).is_ok();
     if def.device {
         return match inner.device.get(def.id).filter(fits) {
             Some(v) => (v.clone(), ValueSource::Device),
@@ -353,7 +377,7 @@ impl Core {
                     .iter()
                     .filter_map(|(id, value)| {
                         let def = self.registry.get(id)?;
-                        (def.host && def.kind.check(def.id, value).is_ok())
+                        (def.host && check_value(def, value).is_ok())
                             .then(|| (def.id, value.clone()))
                     })
                     .collect();
@@ -395,7 +419,7 @@ impl Core {
     /// error when the write fails.
     async fn write(&self, scope: &Scope, id: &str, value: Value) -> Result<(), SettingsBookError> {
         let def = *self.def(id)?;
-        def.kind.check(id, &value)?;
+        check_value(&def, &value)?;
         match scope {
             Scope::App if def.device => {
                 let state = self.state()?;
@@ -898,7 +922,7 @@ impl SettingsBook {
     ) -> Result<(), SettingsBookError> {
         // Refused before it takes the guard or any I/O.
         let def = *self.core.def(id)?;
-        def.kind.check(id, &value)?;
+        check_value(&def, &value)?;
         let (scope, id) = (scope.clone(), id.to_owned());
         self.run(move |c| async move { c.write(&scope, &id, value).await })
             .await
@@ -927,7 +951,7 @@ impl SettingsBook {
         // Refused before it takes the guard or any I/O.
         let def = *self.core.def(id)?;
         if let Some(value) = &next {
-            def.kind.check(id, value)?;
+            check_value(&def, value)?;
         }
         let id = id.to_owned();
         self.run(move |c| async move { c.write_if(&id, &expected, next).await })

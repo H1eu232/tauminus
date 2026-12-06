@@ -83,6 +83,7 @@ const MAX_PENDING: usize = 16;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AttemptKey {
     host: HostRef,
+    link: Option<tauminus_app::ports::AgentLink>,
     cli: AgentCli,
     args: Vec<String>,
     folder: Option<String>,
@@ -94,6 +95,7 @@ impl AttemptKey {
     fn of(start: &AgentStart) -> Self {
         Self {
             host: start.host.clone(),
+            link: start.link.clone(),
             cli: start.cli,
             args: start.args.clone(),
             folder: start.folder.clone(),
@@ -320,7 +322,12 @@ impl TmuxAgentRuntime {
         while let Some((attempt, held)) = self.claim(key) {
             match self
                 .tmux
-                .find(&key.host, &attempt.tokens.session, &attempt.tokens.agent)
+                .find(
+                    &key.host,
+                    attempt.key.link.as_ref(),
+                    &attempt.tokens.session,
+                    &attempt.tokens.agent,
+                )
                 .await
             {
                 Ok(Some(created)) if created.key.host == key.host => {
@@ -363,11 +370,11 @@ impl TmuxAgentRuntime {
         loop {
             let (attempt, held) = {
                 let mut registry = self.registry();
-                let Some(entry) = registry
-                    .entries
-                    .iter_mut()
-                    .find(|entry| &entry.key.host == host && entry.phase == Phase::Unsettled)
-                else {
+                let Some(entry) = registry.entries.iter_mut().find(|entry| {
+                    &entry.key.host == host
+                        && entry.phase == Phase::Unsettled
+                        && !entry.key.link.as_ref().is_some_and(|link| link.retired())
+                }) else {
                     return Ok(None);
                 };
                 entry.phase = Phase::Claimed;
@@ -384,7 +391,12 @@ impl TmuxAgentRuntime {
             };
             match self
                 .tmux
-                .find(host, &attempt.tokens.session, &attempt.tokens.agent)
+                .find(
+                    host,
+                    attempt.key.link.as_ref(),
+                    &attempt.tokens.session,
+                    &attempt.tokens.agent,
+                )
                 .await
             {
                 Ok(Some(created)) if &created.key.host == host => {
@@ -448,6 +460,15 @@ impl TmuxAgentRuntime {
     }
 
     async fn start_session(&self, start: &AgentStart) -> Result<AgentStarted, AgentRuntimeError> {
+        // A replacement can register before an old watcher exits. The channel
+        // proves which attempts belong to a retired link in either ordering.
+        ensure_live_link(start)?;
+        if start.link.is_some() {
+            self.registry().entries.retain(|attempt| {
+                attempt.key.host != start.host
+                    || !attempt.key.link.as_ref().is_some_and(|link| link.retired())
+            });
+        }
         let key = AttemptKey::of(start);
         if let Some(adopted) = self.settle_pending(&key).await? {
             return Ok(adopted);
@@ -568,10 +589,12 @@ impl TmuxAgentRuntime {
         }
         let name = SessionName::parse(&format!("tauminus-agent-{}", &session.as_str()[..8]))
             .map_err(|error| AgentRuntimeError::Failed(error.to_string()))?;
+        ensure_live_link(start)?;
         let created = self
             .tmux
             .start(
                 &start.host,
+                start.link.as_ref(),
                 &AgentTmuxStart {
                     name,
                     folder: start.folder.clone(),
@@ -649,10 +672,26 @@ impl AgentRuntime for TmuxAgentRuntime {
     }
 
     fn host_removed(&self, host: &HostRef) {
-        self.registry()
-            .entries
-            .retain(|attempt| &attempt.key.host != host);
+        self.registry().entries.retain(|attempt| {
+            &attempt.key.host != host
+                || attempt
+                    .key
+                    .link
+                    .as_ref()
+                    .is_some_and(|link| !link.retired())
+        });
     }
+}
+
+/// A closed link is a removed host. Inventory and helper discovery may have
+/// waited since the request first captured it.
+fn ensure_live_link(start: &AgentStart) -> Result<(), AgentRuntimeError> {
+    if start.link.as_ref().is_some_and(|link| link.retired()) {
+        return Err(AgentRuntimeError::Unavailable(
+            "the saved host link was removed".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The words that make a launch resume `conversation`, or none for a new

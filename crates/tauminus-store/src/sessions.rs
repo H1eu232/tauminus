@@ -67,6 +67,8 @@ struct Runtime {
     /// When this runtime was last read. Absent in rows written before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     observed_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_list_complete: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -151,6 +153,7 @@ fn encode(sessions: &HostSessions) -> Result<String, StateError> {
                 state: r.state.code().to_owned(),
                 version: r.version.clone(),
                 observed_ms: r.observed_ms,
+                session_list_complete: r.session_list_complete,
             })
             .collect(),
         sessions: sessions.sessions.iter().map(session).collect(),
@@ -240,6 +243,7 @@ fn decode(host: &HostRef, payload: &str) -> Result<HostSessions, StateError> {
             state,
             version: r.version,
             observed_ms: r.observed_ms,
+            session_list_complete: r.session_list_complete,
         });
     }
     let mut seen = HashSet::new();

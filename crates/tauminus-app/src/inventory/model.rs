@@ -175,6 +175,8 @@ pub struct RuntimeFact {
     /// failed beside a Herdr read. `None` until a scan records it, and in
     /// rows written before it.
     pub observed_ms: Option<i64>,
+    /// Whether this observation accounted for every session identity of this runtime.
+    pub session_list_complete: Option<bool>,
 }
 
 /// One pane, with the directory it started in and the one it is in now.
@@ -306,6 +308,7 @@ impl HostSessions {
         match self.runtimes.iter_mut().find(|r| r.kind == kind) {
             Some(slot) => {
                 slot.state = RuntimeState::Unconfirmed;
+                slot.session_list_complete = None;
                 slot.observed_ms = Some(now_ms);
             }
             None => self.runtimes.push(RuntimeFact {
@@ -313,6 +316,7 @@ impl HostSessions {
                 state: RuntimeState::Unconfirmed,
                 version: None,
                 observed_ms: Some(now_ms),
+                session_list_complete: None,
             }),
         }
     }

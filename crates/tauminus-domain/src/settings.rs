@@ -385,6 +385,10 @@ impl SettingsDoc {
 
 /// Ids that have a reader in the app.
 pub const READERS: &[&str] = &[
+    "agents.claudeArgs",
+    "agents.codexArgs",
+    "agents.opencodeArgs",
+    "agents.geminiArgs",
     "appearance.theme",
     "appearance.uiFont",
     "appearance.uiSize",
@@ -429,9 +433,28 @@ pub const READERS: &[&str] = &[
 /// Largest whole number a JavaScript number holds exactly.
 const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
 
+const fn agent_args(id: &'static str) -> Definition {
+    Definition {
+        id,
+        group: "agents",
+        kind: Kind::Text {
+            max: MAX_VALUE_BYTES,
+            check: TextCheck::Any,
+        },
+        default: DefaultValue::Text(""),
+        apply: ApplyMode::NewSessions,
+        host: true,
+        device: false,
+    }
+}
+
 /// The first settings (M1-10). Later issues add definitions with their
 /// readers.
 pub const BUILTIN: &[Definition] = &[
+    agent_args("agents.claudeArgs"),
+    agent_args("agents.codexArgs"),
+    agent_args("agents.opencodeArgs"),
+    agent_args("agents.geminiArgs"),
     Definition {
         id: "appearance.theme",
         group: "appearance",

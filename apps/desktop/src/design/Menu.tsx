@@ -23,6 +23,8 @@ export interface MenuItem {
   icon?: ReactNode;
   /** Absent means the item is unavailable. */
   run?: () => void;
+  /** Disclosure items change the menu in place. */
+  expanded?: boolean;
   /** Why the item is unavailable. Shown beside the label, together with `hint`. */
   reason?: string;
   danger?: boolean;
@@ -170,6 +172,7 @@ export function Menu({
         type="button"
         role="menuitem"
         className={cx("tm-menu-item", it.danger && "tm-menu-danger")}
+        aria-expanded={it.expanded}
         aria-disabled={off || undefined}
         aria-labelledby={`${baseId}-l${i}`}
         aria-describedby={describedBy(
@@ -180,7 +183,7 @@ export function Menu({
         data-reason={it.reason}
         onClick={() => {
           if (off) return;
-          onClose(true);
+          if (it.expanded === undefined) onClose(true);
           it.run?.();
         }}
       >

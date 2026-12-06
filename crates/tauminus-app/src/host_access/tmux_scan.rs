@@ -1114,6 +1114,23 @@ impl SshHosts {
         })
     }
 
+    /// Resolve the lease first, then verify the lifetime captured under the host
+    /// book lock. Any lease obtained after replacement fails this check. After
+    /// it succeeds, all I/O uses this particular connection.
+    pub(super) async fn launch_lease(
+        &self,
+        host: &HostRef,
+        expected: Option<&crate::ports::AgentLink>,
+    ) -> Result<AgentLink, AgentRuntimeError> {
+        let lease = self.agent_link(host).await?;
+        if expected.is_some_and(crate::ports::AgentLink::retired) {
+            return Err(AgentRuntimeError::Unavailable(
+                "the saved host link was removed".into(),
+            ));
+        }
+        Ok(lease)
+    }
+
     /// Starts an agent over `link`, raced against the host being disabled
     /// and its sign-in changing, as End and rename are: once the request was
     /// sent the result is [`TmuxError::Unconfirmed`], before it the cause.
@@ -1470,10 +1487,11 @@ impl AgentTmux for SshHosts {
     fn start<'a>(
         &'a self,
         host: &'a HostRef,
+        expected: Option<&'a crate::ports::AgentLink>,
         start: &'a AgentTmuxStart,
     ) -> BoxFuture<'a, Result<AgentTmuxCreated, AgentRuntimeError>> {
         Box::pin(async move {
-            let link = self.agent_link(host).await?;
+            let link = self.launch_lease(host, expected).await?;
             let (made, pane) = self.start_on(&link, start).await.map_err(agent_error)?;
             Ok(AgentTmuxCreated {
                 key: made.key,
@@ -1534,11 +1552,12 @@ impl AgentTmux for SshHosts {
     fn find<'a>(
         &'a self,
         host: &'a HostRef,
+        expected: Option<&'a crate::ports::AgentLink>,
         session: &'a LaunchToken,
         agent: &'a LaunchToken,
     ) -> BoxFuture<'a, Result<Option<AgentTmuxCreated>, AgentRuntimeError>> {
         Box::pin(async move {
-            let link = self.agent_link(host).await?;
+            let link = self.launch_lease(host, expected).await?;
             let found = self
                 .find_on(&link, session.as_str(), agent.as_str())
                 .await

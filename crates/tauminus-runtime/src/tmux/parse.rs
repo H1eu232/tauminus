@@ -63,6 +63,7 @@ struct Scan<'a> {
     trailer: Option<Trailer>,
     records: Vec<Record<'a>>,
     skipped: u32,
+    session_rows_well_formed: bool,
 }
 
 pub(super) fn parse(
@@ -78,11 +79,12 @@ pub(super) fn parse(
     }
     let scan = sort_lines(&output.stdout)?;
     let version = scan.version.and_then(version_token);
-    let runtime = |state| RuntimeFact {
+    let runtime = |state, session_list_complete| RuntimeFact {
         kind: RuntimeKind::Tmux,
         state,
         version: version.clone(),
         observed_ms: None,
+        session_list_complete: Some(session_list_complete),
     };
     let status = output.code.ok_or(Reason::RuntimeFailed)?;
     match (status, scan.trailer.as_ref()) {
@@ -99,6 +101,7 @@ pub(super) fn parse(
                 state: RuntimeState::Absent,
                 version: None,
                 observed_ms: None,
+                session_list_complete: Some(scan.session_rows_well_formed),
             }],
             sessions: Vec::new(),
             skipped: scan.skipped,
@@ -110,7 +113,7 @@ pub(super) fn parse(
                 ..
             }),
         ) if scan.records.is_empty() => Ok(ScanFacts {
-            runtimes: vec![runtime(RuntimeState::NotRunning)],
+            runtimes: vec![runtime(RuntimeState::NotRunning, scan.session_rows_well_formed)],
             sessions: Vec::new(),
             skipped: scan.skipped,
         }),
@@ -134,6 +137,7 @@ fn sort_lines(stdout: &[u8]) -> Result<Scan<'_>, Reason> {
         trailer: None,
         records: Vec::new(),
         skipped: 0,
+        session_rows_well_formed: true,
     };
     // 0: sessions, 1: windows, 2: panes.
     let mut section = 0_u8;
@@ -146,6 +150,9 @@ fn sort_lines(stdout: &[u8]) -> Result<Scan<'_>, Reason> {
             return Err(Reason::BadOutput);
         }
         let Ok(line) = std::str::from_utf8(raw) else {
+            if section == 0 && !raw.starts_with(b"D ") {
+                scan.session_rows_well_formed = false;
+            }
             scan.skipped = scan.skipped.saturating_add(1);
             continue;
         };
@@ -170,6 +177,9 @@ fn sort_lines(stdout: &[u8]) -> Result<Scan<'_>, Reason> {
                     text: &line[2..],
                 });
             } else {
+                if section == 0 {
+                    scan.session_rows_well_formed = false;
+                }
                 scan.skipped = scan.skipped.saturating_add(1);
             }
         }
@@ -289,7 +299,7 @@ fn listing(
     host: &HostRef,
     family: OsFamily,
     scan: &Scan<'_>,
-    runtime: &dyn Fn(RuntimeState) -> RuntimeFact,
+    runtime: &dyn Fn(RuntimeState, bool) -> RuntimeFact,
 ) -> Result<ScanFacts, Reason> {
     let mut skipped = scan.skipped;
     // The server itself printed its session count and pid. An empty listing without this
@@ -306,7 +316,7 @@ fn listing(
             return Err(Reason::BadOutput);
         }
         return Ok(ScanFacts {
-            runtimes: vec![runtime(RuntimeState::Running)],
+            runtimes: vec![runtime(RuntimeState::Running, true)],
             sessions: Vec::new(),
             skipped,
         });
@@ -316,6 +326,7 @@ fn listing(
         // No `S` line at all under exit 0: not an empty list.
         return Err(Reason::BadOutput);
     };
+    let session_list_complete = scan.session_rows_well_formed && skipped == scan.skipped;
     attach(scan, &mut sessions, &mut skipped);
     if skipped > MAX_SKIPPED {
         return Err(Reason::BadOutput);
@@ -334,7 +345,7 @@ fn listing(
         })
         .collect::<Result<Vec<_>, Reason>>()?;
     Ok(ScanFacts {
-        runtimes: vec![runtime(RuntimeState::Running)],
+        runtimes: vec![runtime(RuntimeState::Running, session_list_complete)],
         sessions: records,
         skipped,
     })

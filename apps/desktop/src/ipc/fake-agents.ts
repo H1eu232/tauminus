@@ -18,6 +18,7 @@ import {
 } from "./agents.ts";
 import type { AgentCapabilitiesView, ErrorCode, HostFamilyView } from "./bindings.ts";
 import { SessionCommandError } from "./sessions.ts";
+import { createFakeAgentSession } from "./fake-runtime.ts";
 
 /** Sessions attached at once, as the backend caps them. */
 export const MAX_ATTACHED = 64;
@@ -34,6 +35,10 @@ function failure(code: ErrorCode, message: string): SessionCommandError {
 }
 
 export class FakeAgents implements AgentsClient {
+  readonly #createSession: typeof createFakeAgentSession | undefined;
+  constructor(createSession?: typeof createFakeAgentSession) {
+    this.#createSession = createSession;
+  }
   readonly #rows = new Map<string, AgentRowView>();
   readonly #listeners = new Set<(event: AgentListEventView) => void>();
   /** Hosts whose hooks report; `null` is this computer. */
@@ -151,7 +156,10 @@ export class FakeAgents implements AgentsClient {
 
   #add(request: AgentStartView, conversation: string | null): AgentKeyView {
     this.#next += 1;
-    const key = { hostId: request.hostId, instance: INSTANCE, runtimeId: `$${this.#next}` };
+    const key =
+      request.hostId && this.#createSession
+        ? this.#createSession(request.hostId, request.cli, request.folder)
+        : { hostId: request.hostId, instance: INSTANCE, runtimeId: `$${this.#next}` };
     const hooks = this.#hooks.has(request.hostId);
     const row: AgentRowView = {
       key,
@@ -190,4 +198,4 @@ export class FakeAgents implements AgentsClient {
   }
 }
 
-export const fakeAgents = new FakeAgents();
+export const fakeAgents = new FakeAgents(createFakeAgentSession);

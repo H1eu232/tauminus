@@ -40,6 +40,8 @@ import { type Activity, mostUrgent } from "@/features/terminal/controller.ts";
 import type { AppShell } from "@/app/shell.ts";
 
 import { Launcher } from "./Launcher.tsx";
+import { AgentTabStatus } from "./AgentTabStatus.tsx";
+import { agentKeyId } from "@/ipc/index.ts";
 import { paneIds } from "./layout.ts";
 import { LIFECYCLE_LABEL, type OriginKind, tabLifecycleOf, tabOriginOf } from "./origin.ts";
 import { useKeymap } from "@/app/use-keymap.ts";
@@ -326,6 +328,12 @@ function TabItem({
   // Read as plain values, so a render sees the change.
   const originKind = useSyncExternalStore(subscribeSpecs, () => originNow()?.kind);
   const originLabel = useSyncExternalStore(subscribeSpecs, () => originNow()?.label);
+  const agentSession = useSyncExternalStore(subscribeSpecs, () => {
+    if (tab.kind !== "agent") return undefined;
+    const spec = workspace.terminal(tab.focused)?.spec;
+    return spec?.kind === "runtime" ? agentKeyId({ hostId: spec.hostId, ...spec.key }) : undefined;
+  });
+  const agentStatusId = `tab-agent-status-${tab.id}`;
   const origin =
     originKind === undefined || originLabel === undefined
       ? undefined
@@ -333,6 +341,7 @@ function TabItem({
   const lifecycle = tabLifecycleOf(paneIds(tab.root).map((id) => workspace.terminal(id)?.spec));
   // The tab's name overrides what it holds, so the marks describe it.
   const described = [
+    agentSession ? agentStatusId : undefined,
     origin ? originId : undefined,
     guarded ? prodId : undefined,
     mark ? markId : undefined,
@@ -439,6 +448,14 @@ function TabItem({
             className={cx("size-3.5 shrink-0", selected ? "text-accent" : "text-faint")}
           />
           <span className="min-w-0 flex-1 truncate">{name}</span>
+          {agentSession && (
+            <AgentTabStatus
+              key={agentSession}
+              agents={shell.agents}
+              session={agentSession}
+              id={agentStatusId}
+            />
+          )}
           {origin && (
             <span
               data-tip={origin.label}

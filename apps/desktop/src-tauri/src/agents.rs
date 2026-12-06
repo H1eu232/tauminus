@@ -1122,6 +1122,11 @@ impl GuardedHostGate {
     }
 }
 
+/// A missing saved host cannot supply a guard decision either.
+fn guarded_start() -> AgentRuntimeError {
+    AgentRuntimeError::Unavailable("agents wait for the guard on guarded hosts".into())
+}
+
 impl AgentRuntime for GuardedHostGate {
     fn start<'a>(
         &'a self,
@@ -1132,9 +1137,7 @@ impl AgentRuntime for GuardedHostGate {
             if let HostRef::Saved(id) = &start.host
                 && self.guards.guarded(id).await.unwrap_or(true)
             {
-                return Err(AgentRuntimeError::Unavailable(
-                    "agents wait for the guard on guarded hosts".into(),
-                ));
+                return Err(guarded_start());
             }
             self.inner.start(start).await
         })
@@ -1471,15 +1474,38 @@ pub(crate) async fn agent_start(
 ) -> Result<AgentKeyView, CommandError> {
     let request: StartRequest = request.try_into()?;
     let host = request.host.clone();
+    let link = launch_link(&hosts, &links, &host).await?;
+
     let sessions = Arc::clone(&agents.sessions);
     // The start runs on its own task: a call that is dropped between the
     // host making the session and the record being made would otherwise
     // leave a session running that the list does not show.
-    let started = tauri::async_runtime::spawn(async move { sessions.start(request).await })
-        .await
-        .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))?;
+    let started =
+        tauri::async_runtime::spawn(async move { sessions.start_on_link(request, link).await })
+            .await
+            .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))?;
     followed(&agents, &hosts, &links, &host, &started).await;
     Ok((&started?).into())
+}
+
+/// Capture the link under the host book lock. Watching the host and starting
+/// its feeds still follows only a start that made a session or may have done so.
+async fn launch_link(
+    hosts: &crate::hosts::Hosts,
+    links: &crate::host_links::SavedLinks,
+    host: &HostRef,
+) -> Result<Option<tauminus_app::ports::AgentLink>, CommandError> {
+    let HostRef::Saved(id) = host else {
+        return Ok(None);
+    };
+    let link = crate::host_links::with_ssh_host(hosts, id.as_str(), |id| {
+        links
+            .agent_link(&id)
+            .ok_or_else(|| AgentError::Runtime(guarded_start()).into())
+    })
+    .await
+    .map_err(|_| AgentError::Runtime(guarded_start()))?;
+    Ok(Some(link))
 }
 
 /// A start that made a session, or may have, puts the host's records on its
@@ -1557,11 +1583,14 @@ pub(crate) async fn agent_resume(
 ) -> Result<AgentKeyView, CommandError> {
     let old: SessionKey = key.try_into()?;
     let host = old.host.clone();
+    let link = launch_link(&hosts, &links, &host).await?;
+
     let sessions = Arc::clone(&agents.sessions);
     // As a start: it runs to its record even if this call is dropped.
-    let started = tauri::async_runtime::spawn(async move { sessions.resume(&old).await })
-        .await
-        .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))?;
+    let started =
+        tauri::async_runtime::spawn(async move { sessions.resume_on_link(&old, link).await })
+            .await
+            .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))?;
     followed(&agents, &hosts, &links, &host, &started).await;
     Ok((&started?).into())
 }

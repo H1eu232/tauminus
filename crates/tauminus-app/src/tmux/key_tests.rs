@@ -4430,8 +4430,13 @@ mod agent {
         let old = rig.start_agent(&start_of(&["/usr/bin/codex"])).await;
         assert!(matches!(old, Err(TmuxError::TooOld(_))), "{old:?}");
         assert!(rig.server().sessions.is_empty());
-        let runtime =
-            AgentTmux::start(&rig.access, &HostRef::Local, &start_of(&["/usr/bin/codex"])).await;
+        let runtime = AgentTmux::start(
+            &rig.access,
+            &HostRef::Local,
+            None,
+            &start_of(&["/usr/bin/codex"]),
+        )
+        .await;
         assert!(
             matches!(runtime, Err(AgentRuntimeError::Unavailable(_))),
             "{runtime:?}"
@@ -4442,7 +4447,8 @@ mod agent {
     async fn a_host_that_is_not_connected_is_unavailable_and_nothing_is_sent() {
         let rig = rig(Server::new("3.4"));
         let host = HostRef::Saved(rig.login.host.clone());
-        let started = AgentTmux::start(&rig.access, &host, &start_of(&["/usr/bin/codex"])).await;
+        let started =
+            AgentTmux::start(&rig.access, &host, None, &start_of(&["/usr/bin/codex"])).await;
         assert!(
             matches!(started, Err(AgentRuntimeError::Unavailable(_))),
             "{started:?}"

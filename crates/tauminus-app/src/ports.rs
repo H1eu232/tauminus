@@ -2713,10 +2713,32 @@ pub struct Reconciled {
     pub started: AgentStarted,
 }
 
+/// A saved host link for an agent launch. Reconnects keep the channel;
+/// removing and restoring the host creates a different one, even for the same ID.
+#[derive(Debug, Clone)]
+pub struct AgentLink(pub watch::Receiver<()>);
+
+impl AgentLink {
+    #[must_use]
+    pub fn retired(&self) -> bool {
+        self.0.has_changed().is_err()
+    }
+}
+
+impl PartialEq for AgentLink {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
+}
+
+impl Eq for AgentLink {}
+
 /// What to start: one agent CLI in a new runtime session (spec 9.1-R1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentStart {
     pub host: HostRef,
+    /// The saved link this request was made on, when managed by the host monitor.
+    pub link: Option<AgentLink>,
     pub cli: tauminus_domain::agent_launch::AgentCli,
     /// The user's arguments, as words. The adapter plans the launch and
     /// refuses arguments that turn approvals off (27-R7).
@@ -2794,8 +2816,8 @@ pub trait AgentRuntime: Send + Sync + 'static {
         host: &'a HostRef,
     ) -> BoxFuture<'a, Result<Option<Reconciled>, AgentRuntimeError>>;
 
-    /// The host was removed: whatever the runtime kept of unconfirmed starts
-    /// on it is dropped.
+    /// A link of the host was removed. Forget its pending attempts while
+    /// preserving attempts on a live replacement link with the same host ID.
     fn host_removed(&self, host: &HostRef);
 
     /// The pane the session's agent runs in, asked of the host when a start
@@ -2953,6 +2975,7 @@ pub trait AgentTmux: Send + Sync + 'static {
     fn start<'a>(
         &'a self,
         host: &'a HostRef,
+        link: Option<&'a AgentLink>,
         start: &'a AgentTmuxStart,
     ) -> BoxFuture<'a, Result<AgentTmuxCreated, AgentRuntimeError>>;
 
@@ -2980,6 +3003,7 @@ pub trait AgentTmux: Send + Sync + 'static {
     fn find<'a>(
         &'a self,
         host: &'a HostRef,
+        link: Option<&'a AgentLink>,
         session: &'a tauminus_domain::agent_launch::LaunchToken,
         agent: &'a tauminus_domain::agent_launch::LaunchToken,
     ) -> BoxFuture<'a, Result<Option<AgentTmuxCreated>, AgentRuntimeError>>;

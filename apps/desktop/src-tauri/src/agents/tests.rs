@@ -319,6 +319,7 @@ mod runtime {
         fn start<'a>(
             &'a self,
             host: &'a HostRef,
+            _link: Option<&'a tauminus_app::ports::AgentLink>,
             start: &'a AgentTmuxStart,
         ) -> BoxFuture<'a, Result<AgentTmuxCreated, AgentRuntimeError>> {
             self.starts
@@ -368,6 +369,7 @@ mod runtime {
         fn find<'a>(
             &'a self,
             _host: &'a HostRef,
+            _link: Option<&'a tauminus_app::ports::AgentLink>,
             _session: &'a LaunchToken,
             _agent: &'a LaunchToken,
         ) -> BoxFuture<'a, Result<Option<AgentTmuxCreated>, AgentRuntimeError>> {
@@ -799,6 +801,7 @@ mod runtime {
             );
             let launch = LaunchToken::from_bytes([3; 16]);
             let start = AgentStart {
+                link: None,
                 host: host.clone(),
                 cli: AgentCli::Codex,
                 args: Vec::new(),

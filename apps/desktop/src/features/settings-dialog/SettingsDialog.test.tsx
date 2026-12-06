@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
@@ -56,6 +56,33 @@ function dialogs(): number {
 }
 
 describe("SettingsDialog structure", () => {
+  it("saves literal agent arguments for just the selected host after a valid edit", async () => {
+    const client = fakeSettings();
+    const screen = await render(
+      <SettingsDialog
+        client={client}
+        hosts={HOSTS}
+        host="h1"
+        group="agents"
+        onClose={() => undefined}
+      />,
+    );
+    const label = "Codex launch arguments";
+    const field = screen.getByRole("textbox", { name: label });
+    await expect.element(field).toBeDisabled();
+    await userEvent.click(rowButton(label, "Override"));
+    await expect.element(field).toBeEnabled();
+    await field.fill("[1]");
+    await expect.element(field).toHaveAttribute("aria-invalid", "true");
+    expect(await value(client, "agents.codexArgs", "h1")).toBe("");
+    const args = '["--model","my model",""]';
+    await field.fill(args);
+    await screen.getByRole("button", { name: "Apply", exact: true }).click();
+    await expect.poll(() => value(client, "agents.codexArgs", "h1")).toBe(args);
+    expect(await value(client, "agents.codexArgs", "h2")).toBe("");
+    expect(await value(client, "agents.codexArgs")).toBe("");
+  });
+
   it("lists the twelve groups in the fixed order and names the milestone of an empty one", async () => {
     const screen = await render(
       <SettingsDialog client={fakeSettings()} hosts={HOSTS} onClose={() => undefined} />,
@@ -447,4 +474,36 @@ describe("keyboard and screen reader", () => {
     await userEvent.keyboard("{Escape}");
     expect(closed).toBe(1);
   });
+});
+
+it("reads the host agent inventory and rescans only when requested", async () => {
+  const inventory = {
+    probes: [],
+    defaultShell: null,
+    tmuxControl: { enabled: false, needsUpdate: false, reason: "none" },
+    herdrBackgroundSessions: { enabled: false, needsUpdate: false, reason: "none" },
+  };
+  const preflight = {
+    get: vi.fn(async () => inventory),
+    run: vi.fn(async () => inventory),
+    setDefaultShell: vi.fn(async () => inventory),
+  };
+  const screen = await render(
+    <SettingsDialog
+      client={fakeSettings()}
+      hosts={HOSTS}
+      group="agents"
+      host="h1"
+      onClose={() => {}}
+      preflight={preflight}
+    />,
+  );
+  await expect
+    .element(screen.getByText("Tauminus starts an agent only from New tab."))
+    .toBeVisible();
+  await expect.element(screen.getByText("Agent CLIs have not been checked yet.")).toBeVisible();
+  expect(preflight.get).toHaveBeenCalledWith("h1");
+  expect(preflight.run).not.toHaveBeenCalled();
+  await screen.getByRole("button", { name: "Rescan" }).click();
+  expect(preflight.run).toHaveBeenCalledExactlyOnceWith("h1");
 });

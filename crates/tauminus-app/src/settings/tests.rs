@@ -1473,3 +1473,25 @@ async fn overrides_lists_each_host_override_that_reads_back_and_nothing_else() {
         ]
     );
 }
+
+#[test]
+fn launch_arguments_preserve_literal_values_and_reject_invalid_settings() {
+    let registry = Registry::builtin();
+    for id in [
+        "agents.claudeArgs",
+        "agents.codexArgs",
+        "agents.opencodeArgs",
+        "agents.geminiArgs",
+    ] {
+        let def = registry.get(id).unwrap();
+        assert!(def.host);
+        for valid in ["", "[]", r#"["--model","a b",""]"#] {
+            check_value(def, &Value::Text(valid.into())).unwrap();
+        }
+        for invalid in [r#"["--model",3]"#, r#"["\u0000"]"#, "{}", "unfinished"] {
+            assert!(check_value(def, &Value::Text(invalid.into())).is_err());
+        }
+        let many = serde_json::to_string(&vec![""; 65]).unwrap();
+        assert!(check_value(def, &Value::Text(many)).is_err());
+    }
+}

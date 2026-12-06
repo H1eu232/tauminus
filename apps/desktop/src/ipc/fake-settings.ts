@@ -10,6 +10,7 @@
 
 import type { LegacyEntryInput, LegacyReportView, SettingView } from "./bindings.ts";
 import { SessionCommandError } from "./sessions.ts";
+import { parseAgentArguments } from "./agent-arguments.ts";
 import { LEGACY_KEYS, type SettingValue, type SettingsClient, toSpec } from "./settings.ts";
 
 type Kind = SettingView["kind"];
@@ -24,13 +25,23 @@ export interface FakeDefinition {
   readonly host: boolean;
   readonly device: boolean;
   /** What else a text value must satisfy; the backend's `TextCheck`. */
-  readonly check?: "proxyJump" | "identity";
+  readonly check?: "proxyJump" | "identity" | "agentArgs";
 }
 
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 
 /** The settings of the backend's registry. */
 export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
+  ...["claude", "codex", "opencode", "gemini"].map((cli): FakeDefinition => ({
+    id: `agents.${cli}Args`,
+    group: "agents",
+    kind: { type: "text", max: 16384 },
+    default: "",
+    apply: "newSessions",
+    host: true,
+    device: false,
+    check: "agentArgs",
+  })),
   {
     id: "appearance.theme",
     group: "appearance",
@@ -401,6 +412,7 @@ interface State {
 
 /** The backend's `TextCheck` for a text setting, by the name a definition gives. */
 const TEXT_CHECKS: Record<NonNullable<FakeDefinition["check"]>, (text: string) => boolean> = {
+  agentArgs: (text) => parseAgentArguments(text) !== undefined,
   // At most eight hops, each `[user@]host[:port]` with no space or control character.
   proxyJump: (text) =>
     text === "" ||

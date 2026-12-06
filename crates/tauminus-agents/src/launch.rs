@@ -49,10 +49,7 @@ use thiserror::Error;
 
 use crate::capability::capabilities;
 
-/// User arguments in one launch.
-pub const MAX_ARGS: usize = 64;
-/// Bytes in all user arguments together.
-pub const MAX_ARG_BYTES: usize = 8 * 1024;
+pub use tauminus_domain::agent_launch::{MAX_ARG_BYTES, MAX_ARGS};
 /// Bytes in a hook command, program and arguments together.
 pub const MAX_HOOK_BYTES: usize = 1024;
 
@@ -251,15 +248,12 @@ fn claude_settings(hook: &HookCommand) -> String {
 }
 
 fn check_args(cli: AgentCli, args: &[String]) -> Result<(), LaunchError> {
-    if args.len() > MAX_ARGS {
-        return Err(LaunchError::TooManyArgs);
-    }
-    if args.iter().map(String::len).sum::<usize>() > MAX_ARG_BYTES {
-        return Err(LaunchError::ArgsTooLong);
-    }
-    if args.iter().any(|arg| arg.contains('\0')) {
-        return Err(LaunchError::Nul);
-    }
+    use tauminus_domain::agent_launch::{ArgumentError, validate_arg_list};
+    validate_arg_list(args).map_err(|why| match why {
+        ArgumentError::Count => LaunchError::TooManyArgs,
+        ArgumentError::Bytes => LaunchError::ArgsTooLong,
+        ArgumentError::Nul => LaunchError::Nul,
+    })?;
     match reserved(cli, args) {
         Some(flag) => Err(LaunchError::Reserved { cli, flag }),
         None => Ok(()),

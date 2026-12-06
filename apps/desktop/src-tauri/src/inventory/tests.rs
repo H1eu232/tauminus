@@ -65,6 +65,7 @@ fn facts() -> HostSessions {
                 state: RuntimeState::NotRunning,
                 version: Some("3.4".into()),
                 observed_ms: None,
+                session_list_complete: None,
             }],
             sessions: vec![record("$0", "build")],
             skipped: 4,
@@ -151,6 +152,7 @@ fn herdr_spaces_reach_the_ui_as_projects_of_the_host_with_the_runtime_state() {
             state: RuntimeState::NeedsUpdate,
             version: Some("0.1.20".into()),
             observed_ms: None,
+            session_list_complete: None,
         },
         Some(vec![
             herdr("t1", Some("s1"), false),
@@ -477,6 +479,7 @@ fn a_runtime_whose_last_read_failed_reaches_the_ui_as_unconfirmed_with_why() {
             state: RuntimeState::Running,
             version: Some("0.1.22".into()),
             observed_ms: None,
+            session_list_complete: None,
         },
         Some(vec![]),
         1,

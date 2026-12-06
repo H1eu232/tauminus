@@ -602,29 +602,58 @@ struct Rig {
     web: HostRef,
 }
 
-#[tokio::test]
-async fn acknowledged_disable_revokes_a_pending_open_before_its_receiver_is_polled() {
-    use crate::host_links::{CheckedSnapshot, HostLinks, LinkFailure, LinkSource};
+use crate::host_links::{CheckedSnapshot, HostLinks, LinkFailure, LinkSource};
 
-    struct IdleSource(watch::Sender<u64>);
-    impl LinkSource for IdleSource {
-        fn revisions(&self, _: &HostId) -> watch::Receiver<u64> {
-            self.0.subscribe()
-        }
-
-        fn login<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<Login, LinkFailure>> {
-            Box::pin(std::future::pending())
-        }
-
-        fn refresh<'a>(
-            &'a self,
-            _: &'a HostId,
-            _: &'a Arc<dyn SshConnection>,
-        ) -> BoxFuture<'a, Result<CheckedSnapshot, String>> {
-            Box::pin(std::future::pending())
-        }
+struct IdleSource(watch::Sender<u64>);
+impl LinkSource for IdleSource {
+    fn revisions(&self, _: &HostId) -> watch::Receiver<u64> {
+        self.0.subscribe()
     }
 
+    fn login<'a>(&'a self, _: &'a HostId) -> BoxFuture<'a, Result<Login, LinkFailure>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn refresh<'a>(
+        &'a self,
+        _: &'a HostId,
+        _: &'a Arc<dyn SshConnection>,
+    ) -> BoxFuture<'a, Result<CheckedSnapshot, String>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn an_agent_lease_belongs_to_the_captured_host_incarnation() {
+    let r = connected().await;
+    let HostRef::Saved(id) = &r.web else {
+        unreachable!()
+    };
+    let links = HostLinks::new(
+        Arc::clone(&r.hosts.connections),
+        Arc::new(IdleSource(watch::Sender::new(0))),
+    );
+    let old = links.agent_link(id);
+    assert!(!old.retired());
+    let acquiring = r.hosts.launch_lease(&r.web, Some(&old));
+
+    links.remove(id);
+    let restored = links.agent_link(id);
+    let replacement = Arc::new(FakeConn::default());
+    *r.connector.conn.lock().unwrap() = Arc::clone(&replacement);
+    r.hosts.connect(&r.web, Arc::new(NoPrompts)).await.unwrap();
+
+    assert!(
+        matches!(acquiring.await, Err(crate::ports::AgentRuntimeError::Unavailable(reason))
+        if reason == "the saved host link was removed")
+    );
+    let fresh = r.hosts.launch_lease(&r.web, Some(&restored)).await.unwrap();
+    let replacement: Arc<dyn SshConnection> = replacement;
+    assert!(Arc::ptr_eq(&fresh.connection, &replacement));
+}
+
+#[tokio::test]
+async fn acknowledged_disable_revokes_a_pending_open_before_its_receiver_is_polled() {
     for success in [false, true] {
         let r = rig();
         let host = HostId::parse("web").unwrap();

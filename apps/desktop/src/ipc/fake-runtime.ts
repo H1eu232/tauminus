@@ -162,6 +162,34 @@ function host(id: string): HostState {
 const keyOf = (hostId: string, instance: string, id: string) =>
   `${hostId}\u0000${instance}\u0000${id}`;
 
+/** A saved host's terminal and agent launchers create sessions in the same runtime. */
+function createSession(state: HostState, name: string, folder?: string): FakeSession {
+  if (state.sessions.some((session) => session.name === name))
+    throw fail("already_exists", `a tmux session named ${name} exists`);
+  state.running = true;
+  const session: FakeSession = {
+    id: `$${state.nextId++}`,
+    name,
+    witness: ++state.clock,
+    windows: [
+      {
+        index: 0,
+        name: "shell",
+        panes: 1,
+        ...(folder ? { startDir: folder, currentDir: folder } : {}),
+      },
+    ],
+  };
+  state.sessions.push(session);
+  return session;
+}
+
+export function createFakeAgentSession(hostId: string, cli: string, folder: string | null) {
+  const state = host(hostId);
+  const session = createSession(state, `tauminus-${cli}-${state.nextId}`, folder ?? undefined);
+  return { hostId, instance: state.instance, runtimeId: session.id };
+}
+
 /** Most windows the backend tracks and lists for the bar; the rest are paged. */
 const MAX_WINDOWS = 256;
 /** Most windows one page holds. */
@@ -753,19 +781,8 @@ export const fakeRuntime = {
           state.running = true;
           state.instance = fakeRuntimeControls.instance(spec.hostId);
         }
-        state.clock += 1;
         const name = spec.name ?? `tauminus-${state.nextId}`;
-        if (state.sessions.some((s) => s.name === name)) {
-          throw fail("already_exists", `a tmux session named ${name} exists`);
-        }
-        session = {
-          id: `$${state.nextId}`,
-          name,
-          witness: state.clock,
-          windows: [{ index: 0, name: "shell", panes: 1 }],
-        };
-        state.nextId += 1;
-        state.sessions.push(session);
+        session = createSession(state, name);
         instance = state.instance;
         if (spec.token !== undefined) state.tokens.set(spec.token, session.id);
         const gate = createReplyGate;

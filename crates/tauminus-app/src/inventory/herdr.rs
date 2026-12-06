@@ -42,6 +42,7 @@ pub fn read(scan: HerdrScan) -> (RuntimeFact, Option<Vec<SessionRecord>>) {
         state,
         version,
         observed_ms: None,
+        session_list_complete: None,
     };
     match scan {
         HerdrScan::Absent => (fact(RuntimeState::Absent, None), Some(Vec::new())),

@@ -45,6 +45,7 @@ impl SessionScanner for Scanner {
                 state: RuntimeState::Running,
                 version: Some("3.4".into()),
                 observed_ms: None,
+                session_list_complete: None,
             }],
         })
     }

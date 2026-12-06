@@ -55,6 +55,7 @@ fn row(sessions: Vec<SessionRecord>) -> HostSessions {
             state: RuntimeState::Running,
             version: Some("3.4".to_owned()),
             observed_ms: None,
+            session_list_complete: Some(true),
         }],
         sessions,
         skipped: 3,
@@ -109,6 +110,7 @@ async fn a_herdr_terminal_keeps_its_space_and_unread_metadata_and_old_rows_still
         state: RuntimeState::NeedsUpdate,
         version: Some("0.1.20".into()),
         observed_ms: Some(77),
+        session_list_complete: None,
     });
     sessions.put(&saved(), &value, 78).await.unwrap();
     assert_eq!(sessions.get(&saved()).await.unwrap(), value);
@@ -129,6 +131,7 @@ async fn a_herdr_terminal_keeps_its_space_and_unread_metadata_and_old_rows_still
     assert_eq!(read.sessions[0].space, None);
     assert!(!read.sessions[0].metadata_unavailable);
     assert_eq!(read.runtimes[0].observed_ms, None);
+    assert_eq!(read.runtimes[0].session_list_complete, None);
 }
 
 #[tokio::test]

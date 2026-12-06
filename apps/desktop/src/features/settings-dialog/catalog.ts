@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { parseAgentArguments } from "@/ipc/agent-arguments.ts";
+
 /** The twelve groups of spec 22.1-R3, in their fixed order. */
 export const GROUPS = [
   { id: "appearance", label: "Appearance", fills: null },
@@ -37,6 +39,7 @@ export interface Entry {
   /** The family a missing font falls back to, when it is not the interface fallback. */
   readonly fontFallback?: string;
   readonly unit?: string;
+  readonly validateText?: (text: string) => string | undefined;
 }
 
 export const NO_TRAY_CLOSE_REASON =
@@ -71,6 +74,22 @@ export function catalogForTray(
 
 /** The settings this build shows. A group without entries names the milestone that fills it. */
 export const CATALOG: readonly Entry[] = [
+  ...Object.entries({
+    claude: "Claude Code",
+    codex: "Codex",
+    opencode: "OpenCode",
+    gemini: "Gemini CLI",
+  }).map(([cli, name]): Entry => ({
+    id: `agents.${cli}Args`,
+    group: "agents",
+    label: `${name} launch arguments`,
+    validateText: (text) =>
+      parseAgentArguments(text)
+        ? undefined
+        : "Enter a JSON array with up to 64 string arguments and 8192 bytes of text.",
+    description:
+      'Enter a JSON array such as ["--model", "my model"]. Each entry is passed as one argument at the next launch.',
+  })),
   {
     id: "appearance.theme",
     group: "appearance",

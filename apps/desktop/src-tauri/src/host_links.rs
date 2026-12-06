@@ -66,6 +66,10 @@ impl SavedLinks {
             .map(|links| links.status_with_incarnation(host))
     }
 
+    pub(crate) fn agent_link(&self, host: &HostId) -> Option<tauminus_app::ports::AgentLink> {
+        self.links.as_ref().map(|links| links.agent_link(host))
+    }
+
     pub(crate) fn wake(&self) {
         if let Some(links) = &self.links {
             links.wake();
@@ -316,7 +320,7 @@ fn check_ssh(inventory: &Inventory, id: &HostId) -> Result<(), CommandError> {
     }
 }
 
-async fn with_ssh_host<T>(
+pub(crate) async fn with_ssh_host<T>(
     hosts: &Hosts,
     value: &str,
     register: impl FnOnce(HostId) -> Result<T, CommandError>,

@@ -817,8 +817,18 @@ impl AgentSessions {
     /// key that a record has already is no error: the session is listed
     /// without it, and nothing is ended.
     pub async fn start(&self, request: StartRequest) -> Result<SessionKey, AgentError> {
+        self.start_on_link(request, None).await
+    }
+
+    /// Starts on the saved link captured by the caller before dispatch.
+    pub async fn start_on_link(
+        &self,
+        request: StartRequest,
+        link: Option<crate::ports::AgentLink>,
+    ) -> Result<SessionKey, AgentError> {
         let start = AgentStart {
             host: request.host.clone(),
+            link,
             cli: request.cli,
             args: request.args,
             folder: request.folder.clone(),
@@ -900,6 +910,15 @@ impl AgentSessions {
     /// record has no conversation reference or no known agent, and the
     /// errors of [`Self::start`].
     pub async fn resume(&self, key: &SessionKey) -> Result<SessionKey, AgentError> {
+        self.resume_on_link(key, None).await
+    }
+
+    /// Resumes the conversation on the saved link captured for this launch.
+    pub async fn resume_on_link(
+        &self,
+        key: &SessionKey,
+        link: Option<crate::ports::AgentLink>,
+    ) -> Result<SessionKey, AgentError> {
         let (start, project) = {
             let book = self.book();
             let record = book.records.get(key).ok_or(AgentError::NotFound)?;
@@ -908,6 +927,7 @@ impl AgentSessions {
             };
             let start = AgentStart {
                 host: key.host.clone(),
+                link,
                 cli,
                 args: Vec::new(),
                 folder: record.folder.clone(),
@@ -2187,10 +2207,8 @@ impl AgentSessions {
     /// that finds a newer link than the one it registered for the host calls
     /// this again: the new watcher is the current one at once, and the replaced
     /// watcher changes nothing when it ends, whether its channel closed or it was
-    /// cancelled. The runtime is not told of the removal at the replacement: the
-    /// restored host's own starts may be recorded already (a start precedes the
-    /// registration), and the runtime has no incarnation to tell them from the
-    /// removed host's.
+    /// cancelled. Runtime cleanup uses the captured launch link: a delayed
+    /// notification for a retired link preserves live replacement-link attempts.
     pub fn watch_link(
         self: &Arc<Self>,
         host: HostId,

@@ -83,6 +83,7 @@ impl AgentTmux for Tmux {
     fn start<'a>(
         &'a self,
         host: &'a HostRef,
+        _link: Option<&'a tauminus_app::ports::AgentLink>,
         start: &'a AgentTmuxStart,
     ) -> BoxFuture<'a, Result<AgentTmuxCreated, AgentRuntimeError>> {
         self.starts
@@ -127,6 +128,7 @@ impl AgentTmux for Tmux {
     fn find<'a>(
         &'a self,
         _host: &'a HostRef,
+        _link: Option<&'a tauminus_app::ports::AgentLink>,
         session: &'a LaunchToken,
         _agent: &'a LaunchToken,
     ) -> BoxFuture<'a, Result<Option<AgentTmuxCreated>, AgentRuntimeError>> {
@@ -225,6 +227,7 @@ fn web() -> HostRef {
 
 fn start(cli: AgentCli, args: &[&str]) -> AgentStart {
     AgentStart {
+        link: None,
         host: web(),
         cli,
         args: args.iter().map(|&a| a.to_owned()).collect(),
@@ -1105,6 +1108,89 @@ async fn a_lost_reply_then_a_reconnect_and_a_retry_leave_one_session_and_one_row
     let rows = sessions.rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].key, key);
+}
+
+/// The restored request is already on the remote host while the previous
+/// incarnation's watcher is still the registered one. Its delayed cleanup
+/// must leave the new token available after the remote reply is lost.
+#[tokio::test]
+async fn old_watcher_cleanup_during_a_restored_start_preserves_its_lost_reply_for_retry() {
+    use tauminus_app::agents::AgentSessions;
+    use tauminus_app::host_links::LinkStatus;
+    use tauminus_app::ports::AgentLink;
+    use tauminus_app::{SessionConfig, SessionManager};
+    use tauminus_domain::agent_status::HostTime;
+
+    let world = world();
+    let tmux = world.tmux;
+    let sessions = Arc::new(AgentSessions::new(
+        Arc::new(world.runtime),
+        Arc::new(SessionManager::new(SessionConfig::default())),
+        || HostTime(1),
+    ));
+    let request = request_with("--restored");
+    let HostRef::Saved(id) = request.host.clone() else {
+        panic!("expected a saved host")
+    };
+    let (old_sender, old_status) = tokio::sync::watch::channel(LinkStatus::Idle);
+    let old = sessions.watch_link(id.clone(), old_status);
+    let (_restored_sender, restored_status) = tokio::sync::watch::channel(LinkStatus::Idle);
+    let (_lifetime, restored_lifetime) = tokio::sync::watch::channel(());
+    let restored = AgentLink(restored_lifetime);
+    *tmux.hold_starts.lock().unwrap() = true;
+    *tmux.lose_reply.lock().unwrap() = true;
+    *tmux.lookup_fails.lock().unwrap() = true;
+    let starting = sessions.start_on_link(request.clone(), Some(restored.clone()));
+    let retire = async {
+        tmux.start_entered.notified().await;
+        assert_eq!(tmux.made.lock().unwrap().len(), 1);
+        drop(old_sender);
+        old.await.unwrap();
+        tmux.start_release.notify_one();
+    };
+    let (lost, ()) = tokio::join!(starting, retire);
+    assert!(lost.is_err());
+    assert!(sessions.rows().is_empty());
+    let new = sessions.watch_link(id, restored_status);
+    *tmux.hold_starts.lock().unwrap() = false;
+    *tmux.lose_reply.lock().unwrap() = false;
+    *tmux.lookup_fails.lock().unwrap() = false;
+    let key = sessions
+        .start_on_link(request, Some(restored))
+        .await
+        .unwrap();
+    assert_eq!(tmux.starts.lock().unwrap().len(), 1);
+    assert_eq!(tmux.made.lock().unwrap()[0].1.key, key);
+    assert_eq!(sessions.rows().len(), 1);
+    assert_eq!(sessions.rows()[0].key, key);
+    new.abort();
+}
+
+#[tokio::test]
+async fn a_restored_link_cannot_adopt_a_previous_incarnations_attempt() {
+    use tauminus_app::ports::AgentLink;
+
+    let world = world();
+    let (old, old_status) = tokio::sync::watch::channel(());
+    let (_new, new_status) = tokio::sync::watch::channel(());
+    let mut request = start(AgentCli::Codex, &[]);
+    request.link = Some(AgentLink(old_status));
+    *world.tmux.lose_reply.lock().unwrap() = true;
+    *world.tmux.lookup_fails.lock().unwrap() = true;
+    assert!(world.runtime.start(&request).await.is_err());
+    let retired = request.clone();
+    request.link = Some(AgentLink(new_status));
+    *world.tmux.lose_reply.lock().unwrap() = false;
+    *world.tmux.lookup_fails.lock().unwrap() = false;
+    let started = world.runtime.start(&request).await.unwrap();
+    drop(old);
+    assert!(matches!(
+        world.runtime.start(&retired).await,
+        Err(AgentRuntimeError::Unavailable(_))
+    ));
+    let made = world.tmux.made.lock().unwrap();
+    assert_eq!(made.len(), 2);
+    assert_eq!(started.key, made[1].1.key);
 }
 
 // The ordering model. The runtime keeps, for each start that may have made a

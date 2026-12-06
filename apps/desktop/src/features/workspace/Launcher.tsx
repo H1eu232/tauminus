@@ -8,15 +8,19 @@
 // Unavailable rows stay, and Up, Down, Home and End stop on them so their
 // reasons are read (24-R4).
 
+import type { AgentKeyView } from "@/ipc/agents.ts";
+import { parseAgentArguments } from "@/ipc/agent-arguments.ts";
+import { HOME_PROJECT } from "./workspace.ts";
+import { tauriLinks } from "@/ipc/links.ts";
 import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { type AppShell, type LaunchPlace, type TabLauncher, sessionHost } from "@/app/shell.ts";
 import { AgentMark, Settings, TerminalMark, WebPage } from "@/design/icons.tsx";
-import { Menu, type MenuEntry } from "@/design/Menu.tsx";
-import type { LocalShellView } from "@/ipc/index.ts";
+import { Menu, type MenuEntry, type MenuItem } from "@/design/Menu.tsx";
+import type { InventoryView, LocalShellView } from "@/ipc/index.ts";
 
 /** Why the Coding agents rows wait: agents start from New tab with M5-07 (#154). */
-export const NO_AGENTS = "Coding agents need agent launch, which this build does not have yet";
+export const NO_AGENTS = "Agent inventory has not been checked";
 /** Why Web preview waits: the preview tab arrives with M8-11 (#196). */
 export const NO_PREVIEW = "Web preview needs the preview tab, which this build does not have yet";
 /** Why Host settings waits in a window without the settings store. */
@@ -42,6 +46,7 @@ export function launcherEntries(
   place: LaunchPlace,
   shells: readonly LocalShellView[],
   actions: LaunchActions,
+  agents?: MenuEntry[],
 ): MenuEntry[] {
   const why = place.unavailable;
   const runs = (run: () => void) => (why === undefined ? { run } : { reason: why });
@@ -71,14 +76,66 @@ export function launcherEntries(
     { heading: "Terminal" },
     ...terminals,
     { heading: "Coding agents" },
-    { label: "Coding agent", icon: <AgentMark />, reason: NO_AGENTS },
+    ...(agents ?? [{ label: "Coding agent", icon: <AgentMark />, reason: NO_AGENTS }]),
     { heading: "Preview & settings" },
     { label: "Web preview", icon: <WebPage />, reason: NO_PREVIEW },
     { label: "Host settings", icon: <Settings />, hint: place.host, ...settings },
   ];
 }
 
+const agentTools = [
+  ["claude", "Claude Code", "https://code.claude.com/docs/en/setup"],
+  ["codex", "Codex", "https://developers.openai.com/codex/cli/"],
+  ["opencode", "OpenCode", "https://opencode.ai/docs/"],
+  ["gemini", "Gemini CLI", "https://geminicli.com/docs/get-started/installation/"],
+] as const;
+
+export function agentRows(
+  inventory: InventoryView,
+  expanded: boolean,
+  toggle: () => void,
+  setup: (url: string) => void,
+  unavailable?: string,
+  launch?: (group: string) => void,
+): MenuItem[] {
+  const installed: MenuItem[] = [];
+  const missing: MenuItem[] = [];
+  for (const [group, label, url] of agentTools) {
+    const probe = inventory.probes.find((p) => p.group === group);
+    if (probe?.status === "notFound") {
+      missing.push(
+        { label, reason: "Not installed" },
+        { label: "Setup " + label, run: () => setup(url) },
+      );
+    } else {
+      installed.push({
+        label,
+        icon: <AgentMark />,
+        ...(probe?.data[0] ? { hint: probe.data[0].path } : {}),
+        ...(launch && !unavailable && probe?.status === "found" && probe.data.length
+          ? { run: () => launch(group) }
+          : {
+              reason:
+                unavailable ??
+                (probe?.data.length ? "Agent launch is unavailable" : (probe?.reason ?? NO_AGENTS)),
+            }),
+      });
+    }
+  }
+  return [
+    ...installed,
+    ...(missing.length
+      ? [
+          { label: missing.length / 2 + " more agents not installed", expanded, run: toggle },
+          ...(expanded ? missing : []),
+        ]
+      : []),
+  ];
+}
+
 /** The same launcher opens under the tab strip button or a project row's opener. */
+const unclaimedStarts = new WeakMap<AppShell, Map<string, Promise<AgentKeyView>>>();
+
 export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLauncher }) {
   const { at, target, menuId } = launcher;
   useSyncExternalStore(shell.hosts.subscribe, shell.hosts.getSnapshot);
@@ -101,6 +158,20 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
     hostId === null ? undefined : shell.disconnectedReason(hostId),
   );
 
+  const [expanded, setExpanded] = useState(false);
+  const [inventory, setInventory] = useState<{ host: string | null; value: InventoryView }>();
+  useEffect(() => {
+    let active = true;
+    void shell.preflight?.get(hostId).then(
+      (value) => {
+        if (active) setInventory({ host: hostId, value });
+      },
+      () => {},
+    );
+    return () => {
+      active = false;
+    };
+  }, [shell, hostId]);
   const [shells, setShells] = useState<LocalShellView[]>([]);
   useEffect(() => {
     if (hostId !== null) return undefined;
@@ -113,6 +184,97 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
     };
   }, [hostId, shell]);
 
+  const launch = async (group: string) => {
+    const store = shell.inventory;
+    const current = shell.launchPlace(target);
+    if (!hostId || !store || current.hostId !== hostId || current.unavailable) return;
+    const project = target.kind === "project" ? target.project.id : null;
+    try {
+      const settings = await shell.settings.client?.list(hostId);
+      const saved = settings?.find((item) => item.id === `agents.${group}Args`)?.value;
+      const args = parseAgentArguments(saved && "text" in saved ? saved.text : "");
+      if (!args) throw new Error("Check the agent's launch arguments in Settings.");
+      const placeNow = shell.launchPlace(target);
+      if (placeNow.hostId !== hostId || placeNow.path !== current.path || placeNow.unavailable)
+        throw new Error("The launch target changed before the agent could start.");
+      const identity = JSON.stringify([hostId, project, current.path ?? null, group, args]);
+      let pending = unclaimedStarts.get(shell);
+      if (!pending) {
+        pending = new Map();
+        unclaimedStarts.set(shell, pending);
+      }
+      let start = pending.get(identity);
+      if (!start) {
+        start = shell.agents().then((client) =>
+          client.start({
+            hostId,
+            projectId: project,
+            folder: current.path ?? null,
+            cli: group === "claude" ? "claude-code" : group === "gemini" ? "gemini-cli" : group,
+            executable: null,
+            args,
+          }),
+        );
+        pending.set(identity, start);
+        const attempts = pending;
+        void start.catch(() => {
+          if (attempts.get(identity) === start) attempts.delete(identity);
+        });
+      }
+      const key = await start;
+      if (key.hostId !== hostId) throw new Error("Started session belongs to another host");
+      // A scan already underway may predate the successful start.
+      const joined = store.state(hostId).scanning;
+      await store.scan(hostId);
+      const state = store.state(hostId);
+      const row = state.view?.sessions.find(
+        (item) => item.instance === key.instance && item.id === key.runtimeId,
+      );
+      const view = state.view;
+      const confirmed =
+        view !== undefined &&
+        !view.scanning &&
+        !state.scanning &&
+        !state.error &&
+        !view.failure &&
+        state.confirmedScanMs !== undefined &&
+        state.confirmedScanMs === view.scannedMs;
+      // The native agent launcher starts tmux sessions. A scan can succeed
+      // for another runtime while tmux itself is unconfirmed.
+      const tmux = view?.runtimes.find((runtime) => runtime.kind === "tmux");
+      const listed = tmux?.state === "running" || tmux?.state === "notRunning";
+      if (
+        !row &&
+        confirmed &&
+        listed &&
+        (tmux.sessionListComplete ?? view.skipped === 0) &&
+        !joined &&
+        pending.get(identity) === start
+      ) {
+        pending.delete(identity);
+        throw new Error(
+          "The started agent session has ended. Select the agent again to start a new session.",
+        );
+      }
+      if (!confirmed || tmux?.state !== "running" || row?.witness == null) {
+        throw new Error(
+          "Agent started. Select this agent again to retry attaching its existing session.",
+        );
+      }
+      const latest = shell.launchPlace(target);
+      if (latest.hostId !== hostId || latest.path !== current.path || latest.unavailable)
+        throw new Error("The launch target changed before the agent could attach.");
+      const attached = shell.attachRuntimeSession(
+        hostId,
+        { instance: key.instance, runtimeId: key.runtimeId },
+        row.witness,
+        { host: hostId, project: project ?? HOME_PROJECT, kind: "agent" },
+      );
+      if (attached.ok && pending.get(identity) === start) pending.delete(identity);
+    } catch (error) {
+      shell.hosts.notify(error instanceof Error ? error.message : String(error));
+    }
+  };
   const actions = {
     openShell: (path: string | undefined) => void shell.openLauncherShell(target, path),
     openHostSettings: () => shell.openHostSettings(hostId),
@@ -132,7 +294,23 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
           {windowsProject && <span>Terminals start in the host's default folder</span>}
         </>
       }
-      items={launcherEntries(place, shells, actions)}
+      items={launcherEntries(
+        place,
+        shells,
+        actions,
+        inventory?.host === hostId
+          ? agentRows(
+              inventory.value,
+              expanded,
+              () => setExpanded(!expanded),
+              (url) => {
+                void tauriLinks.open(url).catch((error) => shell.hosts.notify(String(error)));
+              },
+              place.unavailable,
+              hostId && shell.inventory ? (group) => void launch(group) : undefined,
+            )
+          : undefined,
+      )}
       focusDisabled
       refocusOnOutside
       onClose={(refocus) => shell.closeTabLauncher(refocus)}
