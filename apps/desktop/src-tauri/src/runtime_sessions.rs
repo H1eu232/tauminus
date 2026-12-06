@@ -26,6 +26,7 @@ use tauminus_domain::{
 use tauri::State;
 use tauri::ipc::Channel;
 
+use crate::host_links::ErrorClassView;
 use crate::host_opens::{HostOpenKind, PendingOpens, check_saved_host, parse_host};
 use crate::ipc::{
     ChannelSink, CommandError, ErrorCode, GridSize, OutputChunk, SessionExit, SessionHandle,
@@ -67,11 +68,14 @@ impl From<TmuxError> for CommandError {
             }
             TmuxError::CheckFailed(_) => ErrorCode::CheckFailed,
             TmuxError::Unconfirmed => ErrorCode::Unconfirmed,
-            TmuxError::NotInstalled
-            | TmuxError::TooOld(_)
-            | TmuxError::Version(_)
-            | TmuxError::Split
-            | TmuxError::NotStarted => ErrorCode::Unsupported,
+            // An old tmux core is fixed by updating it, not a platform limit.
+            TmuxError::TooOld(_) | TmuxError::Version(_) => {
+                return Self::new(ErrorCode::Unsupported, message)
+                    .with_class(ErrorClassView::RuntimeNeedsUpdate);
+            }
+            TmuxError::NotInstalled | TmuxError::Split | TmuxError::NotStarted => {
+                ErrorCode::Unsupported
+            }
             TmuxError::Refused(_) => ErrorCode::ProtocolError,
             TmuxError::WindowGone => ErrorCode::WindowGone,
             TmuxError::WindowChanged => ErrorCode::WindowChanged,
@@ -92,6 +96,9 @@ impl From<TmuxError> for CommandError {
 pub(crate) struct RuntimeCreateError {
     pub(crate) code: ErrorCode,
     pub(crate) message: String,
+    /// The failure's class of spec 4.3, as a [`CommandError`] carries it.
+    #[specta(optional)]
+    pub(crate) class: Option<ErrorClassView>,
     pub(crate) created: Option<CreatedSessionView>,
 }
 
@@ -100,6 +107,7 @@ impl From<CommandError> for RuntimeCreateError {
         Self {
             code: error.code,
             message: error.message,
+            class: error.class,
             created: None,
         }
     }
@@ -784,3 +792,6 @@ pub(crate) async fn runtime_end<R: tauri::Runtime>(
         EndOutcome::AlreadyGone => EndView::AlreadyGone,
     })
 }
+
+#[cfg(test)]
+mod tests;

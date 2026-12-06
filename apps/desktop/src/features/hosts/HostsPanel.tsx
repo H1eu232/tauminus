@@ -189,6 +189,11 @@ export function HostsPanel({
   // The dialog follows the host's status while it is open.
   const fixingLink = useHostLink(shell.hostLinks, fixing?.host.id);
   const fixingStatus = fixingLink?.kind === "status" ? fixingLink : fixing?.status;
+  // Open in Host tools shows the host's live status above its settings.
+  const editingLink = useHostLink(
+    shell.hostLinks,
+    editing?.kind === "host" ? editing.host?.id : undefined,
+  );
   const hostReconnect = useHostReconnect(shell.hostLinks);
   const reconnectHost = (host: HostView) =>
     hostReconnect
@@ -940,6 +945,7 @@ export function HostsPanel({
           identities={identities}
           {...(snippets ? { snippets } : {})}
           {...(highlightSets ? { highlightSets } : {})}
+          status={editingLink?.kind === "status" ? editingLink : undefined}
           onClose={closeEditor}
         />
       )}

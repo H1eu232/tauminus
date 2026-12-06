@@ -783,16 +783,15 @@ describe("HostsPanel", () => {
       const held = new HeldInventory();
       const { app } = await setup({ inventory: held, links });
       await show(app);
-      links.emit({ kind: "connected" });
+      links.emit(linkStatus({ kind: "connected" }, { kind: "running", version: "0.1.22" }));
       await expect.poll(() => webStatus()?.textContent).toBe("Connected");
-      links.emit({
-        kind: "connected",
-        herdrNeedsUpdate: "Herdr 0.1.20 needs an update. Tauminus supports version 0.1.22 or later",
-      });
-      await expect
-        .poll(() => webStatus()?.textContent)
-        .toBe("Connected. Herdr 0.1.20 needs an update. Tauminus supports version 0.1.22 or later");
-      expect(webStatus()?.className).toContain("bg-warn");
+      const reason = "Herdr 0.1.20 needs an update. Tauminus supports version 0.1.22 or later";
+      links.emit(
+        linkStatus({ kind: "connected" }, { kind: "needsUpdate", version: "0.1.20", reason }),
+      );
+      // The connection stays Connected; the runtime axis says what to update.
+      await expect.poll(() => webStatus()?.textContent).toBe(`${reason}Connected`);
+      expect(webStatus()?.querySelector(".bg-warn")).not.toBeNull();
       held.end(inventoryAnswer([]));
     });
 

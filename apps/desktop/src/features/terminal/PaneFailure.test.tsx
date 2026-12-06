@@ -103,6 +103,30 @@ async function show(code: ErrorCode) {
   return { view, onRetry, onNewSession, onRescan };
 }
 
+describe("an old runtime core", () => {
+  it("names the runtime update and offers it beside a retry", async () => {
+    const onUpdateRuntime = vi.fn<() => void>();
+    const view = await render(
+      <PaneFailure
+        target="web"
+        code="unsupported"
+        errorClass="runtimeNeedsUpdate"
+        message="tmux 3.1 is too old to start sessions: 3.2 or later is needed"
+        onRetry={vi.fn<() => void>()}
+        onUpdateRuntime={onUpdateRuntime}
+      />,
+    );
+    const alert = view.getByRole("alert");
+    await expect.element(alert).toHaveAttribute("data-class", "runtimeNeedsUpdate");
+    await expect
+      .element(alert.getByRole("heading", { name: "The runtime on web needs an update" }))
+      .toBeVisible();
+    await alert.getByRole("button", { name: "Update the runtime" }).click();
+    expect(onUpdateRuntime).toHaveBeenCalledOnce();
+    await expect.element(alert.getByRole("button", { name: "Try again" })).toBeVisible();
+  });
+});
+
 describe("what a failed session attach offers", () => {
   it.each(["session_gone", "session_changed"] as const)(
     "offers New session, and no retry, for %s",

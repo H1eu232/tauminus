@@ -11,7 +11,10 @@ fn a_witness_is_a_whole_number_of_seconds_below_two_to_the_53() {
     for ok in [0.0, -0.0, 1.0, 1_700_000_005.0, largest] {
         let witness = witness_of(ok).unwrap_or_else(|e| panic!("{ok}: {}", e.message));
         // What reaches the view reads back to the same number.
-        assert!((witness_f64(witness) - ok.abs()).abs() < f64::EPSILON, "{ok}");
+        assert!(
+            (witness_f64(witness) - ok.abs()).abs() < f64::EPSILON,
+            "{ok}"
+        );
     }
     for bad in [
         -1.0,
@@ -159,7 +162,10 @@ fn what_the_host_proved_after_a_failed_attach_picks_the_code_and_so_the_action()
     use tauminus_app::ports::ConnectError;
     // Evidence: New session is offered for these codes.
     for (error, code) in [
-        (TmuxError::Changed(Change::NotRunning), ErrorCode::SessionGone),
+        (
+            TmuxError::Changed(Change::NotRunning),
+            ErrorCode::SessionGone,
+        ),
         (TmuxError::Changed(Change::Gone), ErrorCode::SessionGone),
         (
             TmuxError::Changed(Change::InstanceChanged),
@@ -191,10 +197,65 @@ fn what_the_host_proved_after_a_failed_attach_picks_the_code_and_so_the_action()
 }
 
 #[test]
+fn a_failed_create_keeps_the_class_of_its_connect_failure() {
+    use tauminus_app::ports::ConnectError;
+    let progress = tauminus_app::CreateProgress::default();
+    for (error, class) in [
+        (
+            ConnectError::Timeout {
+                host: "web".into(),
+                port: 22,
+                seconds: 15,
+            },
+            ErrorClassView::Timeout,
+        ),
+        (
+            ConnectError::Proxy("bastion refused the forward".into()),
+            ErrorClassView::ProxyOrJump,
+        ),
+    ] {
+        let failure = create_failure(
+            CommandError::from(TmuxError::Connect(error)),
+            None,
+            &progress,
+        );
+        assert_eq!(failure.code, ErrorCode::ConnectFailed);
+        assert_eq!(failure.class, Some(class));
+        let json = serde_json::to_value(&failure).unwrap();
+        assert!(json["class"].is_string(), "{json}");
+    }
+}
+
+#[test]
+fn an_old_tmux_core_needs_a_runtime_update_not_another_platform() {
+    for error in [
+        TmuxError::TooOld("3.1".into()),
+        TmuxError::Version("3.0a".into()),
+    ] {
+        let failure = CommandError::from(error);
+        assert_eq!(failure.code, ErrorCode::Unsupported);
+        assert_eq!(failure.class, Some(ErrorClassView::RuntimeNeedsUpdate));
+    }
+    // Not installed is no update: it keeps no class.
+    assert_eq!(CommandError::from(TmuxError::NotInstalled).class, None);
+}
+
+#[test]
 fn a_creation_token_is_32_lowercase_hex_digits() {
     let good = "0123456789abcdef0123456789abcdef";
     assert_eq!(creation_token(good).unwrap(), good);
-    for bad in ["", "abc", &good.to_uppercase(), &format!("{good}0"), "g123456789abcdef0123456789abcdef", "é123456789abcdef0123456789abcde"] {
-        assert_eq!(creation_token(bad).unwrap_err().code, ErrorCode::InvalidArgument, "{bad:?}");
+    for bad in [
+        "",
+        "abc",
+        &good.to_uppercase(),
+        &format!("{good}0"),
+        "g123456789abcdef0123456789abcdef",
+        "é123456789abcdef0123456789abcde",
+    ] {
+        assert_eq!(
+            creation_token(bad).unwrap_err().code,
+            ErrorCode::InvalidArgument,
+            "{bad:?}"
+        );
     }
 }

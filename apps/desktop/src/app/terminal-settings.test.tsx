@@ -10,6 +10,7 @@ import { page } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { Root } from "@/app/Root.tsx";
+import { reconnectingLink } from "@/features/hosts/test-support.ts";
 import { AppShell } from "@/app/shell.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
 import { fakeSessionsOver } from "@/ipc/fake.ts";
@@ -18,7 +19,7 @@ import { fakeInventory, fakePreflight } from "@/ipc/fake-preflight.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
-import type { SettingsClient } from "@/ipc/index.ts";
+import type { HostLinkClient, SettingsClient } from "@/ipc/index.ts";
 
 const apps: AppShell[] = [];
 beforeEach(() => fakeInventory.reset());
@@ -36,6 +37,7 @@ interface Started {
 /** Two saved hosts, web and db, and the settings the test seeded. */
 async function start(
   seed: (settings: SettingsClient, hosts: Record<string, string>) => Promise<void>,
+  hostLinks?: HostLinkClient,
 ) {
   const hosts = fakeHosts();
   await hosts.saveHost({ label: "web", address: "web.test", tags: [] });
@@ -60,6 +62,7 @@ async function start(
     clipboard: undefined,
     settings,
     preflight: fakePreflight(),
+    ...(hostLinks ? { hostLinks } : {}),
   });
   apps.push(app);
   await app.settings.load();
@@ -199,6 +202,26 @@ describe("Terminal settings in the dialog", () => {
     await expect.element(page.getByRole("dialog", { name: "Edit web" })).toBeVisible();
     expect(app.settings.controller.request).toBeUndefined();
     expect(page.getByRole("dialog", { name: "Settings" }).elements()).toHaveLength(0);
+  });
+
+  it("shows the host's live connection above its settings in the editor it opens", async () => {
+    const hostLinks: HostLinkClient = {
+      subscribe(_id, status) {
+        status(reconnectingLink(3, Date.now() + 60_000));
+        return () => {};
+      },
+      reconnect: async () => {},
+      cancel: async () => {},
+      async disable() {},
+    };
+    const { app, web } = await start(async () => {}, hostLinks);
+    app.settings.open({ group: "connections", host: web });
+    await page.getByRole("button", { name: "Open in Host tools" }).click();
+    const editor = page.getByRole("dialog", { name: "Edit web" });
+    await expect.element(editor.getByText(/^Reconnecting, attempt 3, next try /)).toBeVisible();
+    await expect.element(editor.getByText("The SSH link stopped answering")).toBeVisible();
+    await expect.element(editor.getByText("Runtime not checked yet")).toBeVisible();
+    await expect.element(editor.getByText("Not read yet")).toBeVisible();
   });
 
   it("opens no editor for a host that is not saved", async () => {

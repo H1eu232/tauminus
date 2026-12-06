@@ -20,6 +20,8 @@ interface PaneFailureProps {
   onReview?: (retry: () => void) => void;
   /** Reads the host's sessions again, to see what an unconfirmed request did. */
   onRescan?: () => void;
+  /** Opens where the host's runtime is updated, for a core too old to use. */
+  onUpdateRuntime?: () => void;
 }
 
 /**
@@ -37,6 +39,7 @@ export function PaneFailure({
   onUnlockVault,
   onReview,
   onRescan,
+  onUpdateRuntime,
 }: PaneFailureProps) {
   const klass = errorClass ?? errorClassOf(code);
   const danger = klass === "hostKey";
@@ -78,6 +81,11 @@ export function PaneFailure({
             Review the change
           </button>
         )}
+        {klass === "runtimeNeedsUpdate" && onUpdateRuntime && (
+          <button type="button" onClick={onUpdateRuntime} className="btn btn-primary mr-2">
+            Update the runtime
+          </button>
+        )}
         {unconfirmed && onRescan && (
           <button type="button" onClick={onRescan} className="btn btn-primary">
             Rescan sessions
@@ -108,6 +116,7 @@ function heading(
   if (code === "connect_failed" && klass === "proxyOrJump") {
     return `Could not reach ${target} through its jump host`;
   }
+  if (klass === "runtimeNeedsUpdate") return `The runtime on ${target} needs an update`;
   switch (code) {
     case "host_key_changed":
       return `Warning: the host key for ${target} has changed`;
@@ -144,6 +153,9 @@ function advice(code: ErrorCode | undefined, klass: ErrorClassView | undefined):
   }
   if (code === "connect_failed" && klass === "proxyOrJump") {
     return "A jump host or proxy refused to pass the connection on. Check the jump hosts in this host's settings.";
+  }
+  if (klass === "runtimeNeedsUpdate") {
+    return "The host's tmux is older than Tauminus supports. Nothing was attached or created. Update it on the host, then try again.";
   }
   switch (code) {
     case "host_key_changed":

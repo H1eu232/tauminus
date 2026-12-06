@@ -653,6 +653,9 @@ export class RuntimeTabs {
       this.#adopting = undefined;
     }
     if (fresh === undefined) return;
+    // The pane it replaces was cached and locked: so is this one, until its
+    // own session has sent a fresh screen. Keys typed before are never sent.
+    workspace.terminal(fresh)?.lockUntilFreshScreen();
     record.reattaching = fresh;
     if (record.primary === paneId) record.primary = fresh;
   }

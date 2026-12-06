@@ -304,9 +304,9 @@ impl Default for Link {
 /// The last full state of a host and when it was fresh.
 #[derive(Debug, Clone, Default)]
 pub struct Fresh {
-    /// Unix milliseconds the link last held fresh state: the time of the
-    /// snapshot while it is [`LinkStatus::Connected`], the moment it left
-    /// that state otherwise. `None` before any full state was read.
+    /// Unix milliseconds the last full state was read. Losing the link does
+    /// not move it: a state read hours before a loss is cached from then.
+    /// `None` before any full state was read.
     pub at_ms: Option<u64>,
     /// The last full state read, kept while the link is down.
     pub snapshot: Option<Arc<HostSnapshot>>,
@@ -340,15 +340,10 @@ impl StatusOut {
     }
 
     fn send_replace(&self, next: LinkStatus) -> LinkStatus {
-        let was_fresh = matches!(*self.status.borrow(), LinkStatus::Connected(_));
-        {
+        if let LinkStatus::Connected(snapshot) = &next {
             let mut fresh = self.fresh.lock().unwrap_or_else(PoisonError::into_inner);
-            if let LinkStatus::Connected(snapshot) = &next {
-                fresh.snapshot = Some(Arc::clone(snapshot));
-                fresh.at_ms = Some(SystemClock.unix_ms());
-            } else if was_fresh {
-                fresh.at_ms = Some(SystemClock.unix_ms());
-            }
+            fresh.snapshot = Some(Arc::clone(snapshot));
+            fresh.at_ms = Some(SystemClock.unix_ms());
         }
         self.status.send_replace(next)
     }

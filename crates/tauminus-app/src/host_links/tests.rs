@@ -628,14 +628,19 @@ async fn the_link_keeps_its_last_fresh_state_for_late_subscribers() {
     let last = rig.links.last_fresh(&rig.host);
     assert!(last.get().at_ms.is_none());
     assert!(last.get().snapshot.is_none());
-    rig.online().await.disconnect();
+    let connection = rig.online().await;
+    let read_at = last.get().at_ms;
+    assert!(read_at.is_some());
+    // Some time after the read, the link is lost.
+    std::thread::sleep(Duration::from_millis(5));
+    connection.disconnect();
     rig.wait_for(|status| matches!(status, LinkStatus::Reconnecting { .. }))
         .await;
-    // Down, the link still has the state it read and the time it was fresh;
-    // a handle taken now reads the same.
+    // Down, the link still has the state it read and the time it read it,
+    // not the time of the loss; a handle taken now reads the same.
     let late = rig.links.last_fresh(&rig.host).get();
-    assert!(late.at_ms.is_some());
     assert!(late.snapshot.is_some());
+    assert_eq!(late.at_ms, read_at);
     assert_eq!(late.at_ms, last.get().at_ms);
 }
 

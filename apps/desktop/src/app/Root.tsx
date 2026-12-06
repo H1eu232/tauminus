@@ -398,6 +398,7 @@ export function Root({
                       onSpace={shell.setWorkArea}
                       projectOf={projectOf}
                       onUnlockVault={(retry) => shell.unlockVaultThen(retry)}
+                      onUpdateRuntime={(host) => shell.openHostSettings(host ?? null)}
                       {...(shell.sync
                         ? {
                             onReview: (retry: () => void, host: string | undefined) =>

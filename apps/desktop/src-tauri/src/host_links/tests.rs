@@ -625,3 +625,60 @@ fn needs_attention_carries_its_class_to_the_view() {
     assert_eq!(json["survivesLogout"], "unknown");
     assert_eq!(json["freshness"]["kind"], "neverRead");
 }
+
+#[test]
+fn a_connected_host_whose_herdr_core_needs_an_update_says_so_on_the_runtime_axis() {
+    let connected = |herdr| {
+        LinkStatus::Connected(Arc::new(HostSnapshot {
+            tmux: TmuxSessionScan::NotRunning,
+            herdr,
+            journal: None,
+        }))
+    };
+    let old = connected(HerdrScan::NeedsUpdate {
+        version: "0.1.20".into(),
+    });
+    let mut tracker = StatusTracker::new();
+    let view = tracker.update(&old, &fresh(Some(10), Some(&old)));
+    // The connection stays Connected; the runtime says what to update, and
+    // a core that needs an update is not a running runtime.
+    assert_eq!(axes(&view).0, &ConnectionView::Connected);
+    assert_eq!(
+        axes(&view).1,
+        &HostRuntimeView::NeedsUpdate {
+            version: Some("0.1.20".into()),
+            reason: Some(format!(
+                "Herdr 0.1.20 needs an update. {}",
+                crate::inventory::HERDR_RANGE
+            )),
+        }
+    );
+    assert!(matches!(&view, LinkView::Status { runtimes, .. } if runtimes.is_empty()));
+    // Down, the runtime and its reason are the last ones read.
+    let lost = tracker.update(
+        &LinkStatus::Unreachable {
+            since_ms: 20,
+            reason: "no route".into(),
+            class: ConnectionErrorClass::NetworkOrDns,
+        },
+        &fresh(Some(10), Some(&old)),
+    );
+    assert!(matches!(
+        axes(&lost).1,
+        HostRuntimeView::NeedsUpdate {
+            reason: Some(_),
+            ..
+        }
+    ));
+    let running = connected(HerdrScan::Running {
+        version: "0.1.22".into(),
+        sessions: vec![],
+    });
+    let view = tracker.update(&running, &fresh(Some(30), Some(&running)));
+    assert_eq!(
+        axes(&view).1,
+        &HostRuntimeView::Running {
+            version: Some("0.1.22".into())
+        }
+    );
+}

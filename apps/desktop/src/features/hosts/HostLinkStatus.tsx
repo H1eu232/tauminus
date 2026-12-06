@@ -299,7 +299,6 @@ export function HostFixDialog({
   // Reconnect stays wherever the link is not up, beside a class's own fix.
   const canReconnect =
     !reviews && connection.kind !== "connected" && connection.kind !== "disabled";
-  const reason = "reason" in connection && connection.reason ? connection.reason : undefined;
   return (
     <Dialog
       title={action ? `${HEADINGS[action]}: ${name}` : `Connection: ${name}`}
@@ -333,19 +332,7 @@ export function HostFixDialog({
     >
       <div className="flex flex-col gap-2 text-sm">
         {copy && <p>{copy.message}</p>}
-        {reason && <p className="font-mono text-xs break-words text-muted">{reason}</p>}
-        <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
-          <dt className="text-muted">Connection</dt>
-          <dd>{connectionDetail(connection)}</dd>
-          <dt className="text-muted">Runtime</dt>
-          <dd>{runtimeText(status.runtime)}</dd>
-          <dt className="text-muted">Freshness</dt>
-          <dd>{freshnessText(status)}</dd>
-          <dt className="text-muted">Survives logout</dt>
-          <dd>{knownText(status.survivesLogout)}</dd>
-          <dt className="text-muted">Survives reboot</dt>
-          <dd>{knownText(status.survivesReboot)}</dd>
-        </dl>
+        <HostStatusDetails status={status} />
         {failure && (
           <p role="alert" className="text-error">
             {failure}
@@ -353,5 +340,38 @@ export function HostFixDialog({
         )}
       </div>
     </Dialog>
+  );
+}
+
+/**
+ * A host's status on its axes, as Host tools and the fix dialog show it
+ * (spec 2.4-R1, 2.4-R2): connection with attempt, next try and reason,
+ * runtime, freshness and survival.
+ */
+export function HostStatusDetails({ status }: { status: HostStatusView }) {
+  const connection = status.connection;
+  const reason = "reason" in connection && connection.reason ? connection.reason : undefined;
+  return (
+    <dl
+      aria-label="Connection status"
+      className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs"
+    >
+      <dt className="text-muted">Connection</dt>
+      <dd>{connectionDetail(connection)}</dd>
+      {reason && (
+        <>
+          <dt className="text-muted">Reason</dt>
+          <dd className="font-mono break-words">{reason}</dd>
+        </>
+      )}
+      <dt className="text-muted">Runtime</dt>
+      <dd>{runtimeText(status.runtime)}</dd>
+      <dt className="text-muted">Freshness</dt>
+      <dd>{freshnessText(status)}</dd>
+      <dt className="text-muted">Survives logout</dt>
+      <dd>{knownText(status.survivesLogout)}</dd>
+      <dt className="text-muted">Survives reboot</dt>
+      <dd>{knownText(status.survivesReboot)}</dd>
+    </dl>
   );
 }

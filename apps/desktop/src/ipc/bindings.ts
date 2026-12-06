@@ -1693,7 +1693,9 @@ export type HostOverridesView = {
 	values: OverrideView[],
 };
 
-export type HostRuntimeView = { kind: "unchecked" } | { kind: "running"; version: string | null } | { kind: "notRunning" } | { kind: "needsUpdate"; version: string | null } | { kind: "checkFailed"; reason: string };
+export type HostRuntimeView = { kind: "unchecked" } | { kind: "running"; version: string | null } | { kind: "notRunning" } | { kind: "needsUpdate"; version: string | null; 
+/**  Which runtime, and the range Tauminus supports, when known. */
+reason: string | null } | { kind: "checkFailed"; reason: string };
 
 export type HostView = {
 	id: string,
@@ -2416,6 +2418,8 @@ total: number } |
 export type RuntimeCreateError = {
 	code: ErrorCode,
 	message: string,
+	/**  The failure's class of spec 4.3, as a [`CommandError`] carries it. */
+	class?: ErrorClassView | null,
 	created: CreatedSessionView | null,
 };
 

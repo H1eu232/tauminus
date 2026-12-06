@@ -1071,6 +1071,8 @@ describe("a session whose SSH link was lost", () => {
         l.publish(down);
         l.publish(stateUnavailableLink("state is not read yet"));
         lose();
+        // Input opens only once the host's state is read again.
+        l.publish(up);
       },
     ],
     [

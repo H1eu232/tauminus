@@ -55,7 +55,10 @@ const CLASSES: ErrorClassView[] = [
 describe("host status", () => {
   it("changes connection, runtime and freshness independently", () => {
     const base = status({ kind: "connected" });
-    const runtimeOnly = { ...base, runtime: { kind: "needsUpdate", version: "2.9" } as const };
+    const runtimeOnly = {
+      ...base,
+      runtime: { kind: "needsUpdate", version: "2.9", reason: null } as const,
+    };
     const cachedOnly = { ...base, freshness: { kind: "cached", atMs: 1_000 } as const };
     const lines = statusLines(base);
     const runtimeLines = statusLines(runtimeOnly);

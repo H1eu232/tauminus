@@ -403,10 +403,18 @@ pub(crate) enum ConnectionView {
 )]
 pub(crate) enum HostRuntimeView {
     Unchecked,
-    Running { version: Option<String> },
+    Running {
+        version: Option<String>,
+    },
     NotRunning,
-    NeedsUpdate { version: Option<String> },
-    CheckFailed { reason: String },
+    NeedsUpdate {
+        version: Option<String>,
+        /// Which runtime, and the range Tauminus supports, when known.
+        reason: Option<String>,
+    },
+    CheckFailed {
+        reason: String,
+    },
 }
 
 /// The eight connection error classes of spec 4.3.
@@ -509,19 +517,14 @@ impl StatusTracker {
         };
         LinkView::Status {
             connection: view,
-            runtime: match &self.status.runtime {
-                HostRuntime::Unchecked => HostRuntimeView::Unchecked,
-                HostRuntime::Running { version } => HostRuntimeView::Running {
-                    version: version.clone(),
+            runtime: runtime_view(
+                &self.status.runtime,
+                match link {
+                    LinkStatus::Connected(snapshot) => Some(snapshot),
+                    LinkStatus::StateUnavailable(_) => None,
+                    _ => fresh.snapshot.as_ref(),
                 },
-                HostRuntime::NotRunning => HostRuntimeView::NotRunning,
-                HostRuntime::NeedsUpdate { version } => HostRuntimeView::NeedsUpdate {
-                    version: version.clone(),
-                },
-                HostRuntime::CheckFailed { reason } => HostRuntimeView::CheckFailed {
-                    reason: reason.clone(),
-                },
-            },
+            ),
             freshness: match self.status.freshness {
                 // The link records the read before it publishes it; the clock
                 // stands in only if it has not.
@@ -606,6 +609,31 @@ fn connection_of(link: &LinkStatus) -> (HostConnection, ConnectionView) {
     }
 }
 
+/// The runtime axis as the view reads it; `source` is the snapshot it came
+/// from, which names the runtime that needs an update.
+fn runtime_view(runtime: &HostRuntime, source: Option<&Arc<HostSnapshot>>) -> HostRuntimeView {
+    match runtime {
+        HostRuntime::Unchecked => HostRuntimeView::Unchecked,
+        HostRuntime::Running { version } => HostRuntimeView::Running {
+            version: version.clone(),
+        },
+        HostRuntime::NotRunning => HostRuntimeView::NotRunning,
+        HostRuntime::NeedsUpdate { version } => HostRuntimeView::NeedsUpdate {
+            version: version.clone(),
+            reason: source.and_then(|snapshot| match &snapshot.herdr {
+                HerdrScan::NeedsUpdate { version } => Some(format!(
+                    "Herdr {version} needs an update. {}",
+                    crate::inventory::HERDR_RANGE
+                )),
+                _ => None,
+            }),
+        },
+        HostRuntime::CheckFailed { reason } => HostRuntimeView::CheckFailed {
+            reason: reason.clone(),
+        },
+    }
+}
+
 /// The persistent runtimes a host snapshot shows running.
 fn persistent_runtimes(snapshot: &HostSnapshot) -> Vec<String> {
     let mut runtimes = Vec::new();
@@ -647,10 +675,19 @@ pub(crate) enum FreshnessView {
 
 /// The runtime axis from a full host snapshot.
 fn runtime_of(snapshot: &HostSnapshot) -> HostRuntime {
-    if let HerdrScan::Running { version, .. } = &snapshot.herdr {
-        return HostRuntime::Running {
-            version: Some(version.clone()),
-        };
+    match &snapshot.herdr {
+        HerdrScan::Running { version, .. } => {
+            return HostRuntime::Running {
+                version: Some(version.clone()),
+            };
+        }
+        // A core outside the supported range is told apart from an empty one.
+        HerdrScan::NeedsUpdate { version } => {
+            return HostRuntime::NeedsUpdate {
+                version: Some(version.clone()),
+            };
+        }
+        HerdrScan::Absent => {}
     }
     match snapshot.tmux {
         TmuxSessionScan::Sessions(_) => HostRuntime::Running { version: None },

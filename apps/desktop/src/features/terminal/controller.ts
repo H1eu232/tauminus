@@ -192,6 +192,18 @@ function linkIsUp(link: LinkView | undefined): boolean {
   return connectionOf(link)?.kind === "connected";
 }
 
+/** A link up with the host's state freshly read (spec 4.6-R7). */
+function linkIsFresh(link: LinkView | undefined): boolean {
+  return link?.kind === "status" && linkIsUp(link) && link.freshness.kind === "live";
+}
+
+/**
+ * How long a recovered session's output must stay quiet before its screen
+ * counts as redrawn. A greeting before the redraw, or a redraw in several
+ * chunks, keeps input locked until the last of it is on screen.
+ */
+export const FRESH_SCREEN_SETTLE_MS = 150;
+
 /**
  * One terminal and the session behind it, independent of React.
  *
@@ -270,6 +282,11 @@ export class TerminalController {
    * fresh screen, even once it is attached again (spec 4.6-R7).
    */
   #staleScreen = false;
+  /** While the screen is stale: the open after it resolved. */
+  #recoveredOpen = false;
+  /** While the screen is stale: bytes of the new session xterm has parsed. */
+  #recoveredBytes = 0;
+  #freshTimer: ReturnType<typeof setTimeout> | undefined;
   /** Set while a pointer event is being handled, so its keys stay here. */
   #fromPointer = false;
   /** What the shell's OSC 133 marks say. */
@@ -501,6 +518,10 @@ export class TerminalController {
       },
       (bytes) => {
         const first = this.#outputEpochs[0];
+        if (this.#staleScreen && first?.epoch === this.#openEpoch) {
+          this.#recoveredBytes += bytes;
+          this.#maybeFresh();
+        }
         if (first) {
           first.bytes -= bytes;
           if (!first.bytes) this.#outputEpochs.shift();
@@ -736,6 +757,7 @@ export class TerminalController {
         if (!linkIsUp(link)) this.#linkWasDown = true;
         this.#refreshCached();
         this.#linkChanged(link);
+        this.#maybeFresh();
       },
       (error) => this.#linkFailed(error),
     );
@@ -762,10 +784,45 @@ export class TerminalController {
       this.#reattach?.();
       return;
     }
-    // The screen is the user's work: it stays, as after any lost connection.
+    // The screen is the user's work: it stays, as after any lost connection,
+    // and so do the Cached bar and the lock until the fresh screen is in.
     this.#afterLoss = true;
-    this.#setStatus({ kind: "starting" });
     this.#open();
+  }
+
+  /**
+   * Keeps input locked until this pane's session has sent a fresh screen:
+   * for a pane that takes the place of a cached one, whose keys must not
+   * reach the session before it shows what is there (spec 4.6-R7).
+   */
+  lockUntilFreshScreen(): void {
+    this.#staleScreen = true;
+    this.#recoveredOpen = false;
+    this.#recoveredBytes = 0;
+    clearTimeout(this.#freshTimer);
+    this.terminal.options.disableStdin = this.#inputLocked();
+  }
+
+  /**
+   * A stale screen counts as fresh once the open after it resolved, its
+   * output was parsed and stayed quiet, and the host's state is fresh.
+   */
+  #maybeFresh(): void {
+    clearTimeout(this.#freshTimer);
+    if (!this.#staleScreen || !this.#recoveredOpen || this.#recoveredBytes === 0) return;
+    if (this.#savedLinkHost && this.#hostLinks && !linkIsFresh(this.#link)) return;
+    this.#freshTimer = setTimeout(() => this.#screenFresh(), FRESH_SCREEN_SETTLE_MS);
+  }
+
+  #screenFresh(): void {
+    if (this.#disposed || !this.#staleScreen || !this.#session) return;
+    this.#staleScreen = false;
+    if (this.#status.kind === "cached") {
+      this.#setStatus({ kind: "running" });
+    } else {
+      this.terminal.options.disableStdin = this.#inputLocked();
+      this.#notify();
+    }
   }
 
   #linkFailed(error: unknown): void {
@@ -1956,6 +2013,7 @@ export class TerminalController {
       return;
     }
     this.#disposed = true;
+    clearTimeout(this.#freshTimer);
     this.#stopSuggestions?.();
     this.#clearGhost();
     this.#suggestCache = undefined;
@@ -2072,12 +2130,7 @@ export class TerminalController {
         onPrompt: (prompt, withdrawn) =>
           current() ? this.#ask(prompt, withdrawn) : Promise.resolve(CANCEL),
         onOutput: (data) => {
-          if (!current()) return;
-          if (this.#staleScreen && data.length > 0) {
-            this.#staleScreen = false;
-            this.#notify();
-          }
-          this.#write(data);
+          if (current()) this.#write(data);
         },
         onExit: (code, lost) => {
           ended = true;
@@ -2123,7 +2176,15 @@ export class TerminalController {
           this.terminal.write("\u001b[2m[connected again]\u001b[0m\r\n");
           this.#afterLoss = false;
         }
-        this.#setStatus({ kind: "running" });
+        if (this.#staleScreen) {
+          // Attached again: the Cached bar and the lock stay until the
+          // session's own screen is in.
+          this.#recoveredOpen = true;
+          if (this.#status.kind !== "cached") this.#setStatus({ kind: "running" });
+          this.#maybeFresh();
+        } else {
+          this.#setStatus({ kind: "running" });
+        }
         this.#flushAcknowledgements();
         // The grid may have changed while the session was opening.
         this.#resizeSession();
@@ -2173,7 +2234,7 @@ export class TerminalController {
     if (this.#savedLinkHost) {
       this.#watchLink();
       if (!linkIsUp(this.#link)) this.#linkWasDown = true;
-      this.#staleScreen = true;
+      this.lockUntilFreshScreen();
       this.#setStatus({ kind: "cached", since: now, link: this.#link, error: this.#linkError });
       // The link may have gone down and come back before this loss arrived.
       if (this.#link) this.#linkChanged(this.#link);

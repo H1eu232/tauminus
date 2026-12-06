@@ -160,6 +160,7 @@ export function runtimeText(runtime: HostRuntimeView): string {
     case "notRunning":
       return "Not running";
     case "needsUpdate":
+      if (runtime.reason) return runtime.reason;
       return runtime.version ? `${runtime.version} needs update` : "Needs update";
     default:
       return `Check failed: ${runtime.reason}`;
