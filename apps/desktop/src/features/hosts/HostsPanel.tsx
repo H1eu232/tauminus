@@ -1024,6 +1024,12 @@ export function HostsPanel({
           identities={identities}
           host={verifying}
           verifyNow
+          // The host-key failure is not retried by itself: once the person
+          // accepted the key and the check passed, the host's own link
+          // connects again, and its panes with it. Cancel leaves it waiting.
+          onVerified={() => {
+            hostReconnect.reconnect(verifying.id).catch(() => {});
+          }}
           onClose={() => setVerifying(undefined)}
         />
       )}

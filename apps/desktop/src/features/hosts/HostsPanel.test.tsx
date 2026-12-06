@@ -73,6 +73,8 @@ interface Options {
   /** The session inventory and the links that decide when it scans. */
   inventory?: SessionInventoryClient;
   links?: HostLinkClient;
+  /** web's address, `web.test` by default. */
+  address?: string;
 }
 
 /** This computer with Home and one tab, and host web with project api. */
@@ -80,7 +82,7 @@ async function setup(options: Options = {}): Promise<Setup> {
   const hosts = fakeHosts();
   await hosts.saveHost({
     label: "web",
-    address: "web.test",
+    address: options.address ?? "web.test",
     tags: options.prod ? ["prod"] : [],
   });
   const [saved] = await hosts.list().then((list) => list.hosts);
@@ -187,7 +189,11 @@ class DrivenLinks implements HostLinkClient {
     this.#now = link;
     for (const watcher of this.#watchers) watcher(link);
   }
-  reconnect = () => Promise.resolve();
+  readonly reconnected: string[] = [];
+  reconnect = (id: string) => {
+    this.reconnected.push(id);
+    return Promise.resolve();
+  };
   cancel = () => Promise.resolve();
   disable = () => Promise.resolve();
 }
@@ -811,6 +817,34 @@ describe("HostsPanel", () => {
     const live = page.getByRole("dialog", { name: "Connection: web" });
     await expect.element(live).toBeVisible();
     await expect.element(live.getByText("Live")).toBeVisible();
+  });
+
+  it("verifies a changed key from Needs attention, then reconnects the host's link", async () => {
+    const links = new DrivenLinks();
+    const { app } = await setup({ links, address: "changed.test" });
+    await show(app);
+    links.emit(
+      linkStatus({
+        kind: "needsAttention",
+        reason: "the host key for changed.test:22 has changed",
+        retryAtMs: null,
+        class: "hostKey",
+      }),
+    );
+    await page.getByRole("button", { name: "More actions for web" }).click();
+    await page.getByRole("menuitem", { name: "Connection details…" }).click();
+    const review = page.getByRole("dialog", { name: "Review host key: web" });
+    await review.getByRole("button", { name: "Verify identity" }).click();
+    // The check connects at once and shows both keys; nothing reconnects
+    // until the person accepts the new one.
+    await expect.element(page.getByText("Host key changed for changed.test")).toBeVisible();
+    expect(links.reconnected).toEqual([]);
+    await page.getByRole("button", { name: "Replace saved key and continue" }).click();
+    const web = app.hosts.getSnapshot().view.hosts.find((host) => host.label === "web");
+    await expect.poll(() => links.reconnected).toEqual([web?.id]);
+    // The supervised link comes back, and the row says so.
+    links.emit(linkStatus({ kind: "connected" }));
+    await expect.element(page.getByText("Connected", { exact: true })).toBeInTheDocument();
   });
 
   describe("session scans", () => {

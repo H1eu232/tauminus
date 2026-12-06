@@ -328,6 +328,13 @@ export class TerminalController {
   #unmarked = false;
   /** The Cached bar was drawn again for Take input, for this attach. */
   #askShown = false;
+  /**
+   * This attach's own output reset the screen: erased it whole, erased it
+   * from the top, or entered the alternate screen. A client's redraw starts
+   * so (tmux clears the terminal as it attaches); an acknowledgement, a mode
+   * it turns on or a login banner does not, and leaves the cached screen.
+   */
+  #redrawn = false;
   /** When the screen was cached, for the Cached bar. */
   #cachedSince: number | undefined;
   /** Set while a pointer event is being handled, so its keys stay here. */
@@ -705,6 +712,28 @@ export class TerminalController {
         void this.#refreshGhost();
       });
     }
+    // A screen reset parsed from the current attach's output: the redraw
+    // has begun over the cached screen (see `#redrawn`).
+    const reset = () => {
+      if (
+        this.#outputEpochs[0]?.epoch === this.#openEpoch &&
+        this.#sessionParsed < this.#sessionWritten
+      )
+        this.#redrawn = true;
+      return false;
+    };
+    this.terminal.parser.registerCsiHandler({ final: "J" }, (params) => {
+      const mode = typeof params[0] === "number" ? params[0] : 0;
+      const cursor = this.terminal.buffer.active;
+      return mode === 2 ||
+        mode === 3 ||
+        (mode === 0 && cursor.cursorX === 0 && cursor.cursorY === 0)
+        ? reset()
+        : false;
+    });
+    this.terminal.parser.registerCsiHandler({ prefix: "?", final: "h" }, (params) =>
+      params.some((mode) => mode === 1049 || mode === 1047 || mode === 47) ? reset() : false,
+    );
     // iTerm2 shell integration identifies itself separately from its OSC 133
     // prompt marks. Remember only a bounded shell name for this session.
     this.terminal.parser.registerOscHandler(1337, (data) => {
@@ -888,10 +917,10 @@ export class TerminalController {
   }
 
   /**
-   * The attach is live on a PTY, and xterm applied all the output this
-   * attach sent, of which there is some: input opens when the person, who
-   * sees that screen, takes it. Never before the attach drew anything: the
-   * cached screen is not this attach's. A first screen's mark still opens
+   * The attach is live on a PTY, its own output reset the screen, and xterm
+   * applied all of that output: input opens when the person, who sees the
+   * screen it drew, takes it. Never while the cached screen still shows,
+   * whatever came before the redraw. A first screen's mark still opens
    * input by itself when it comes.
    */
   get canTakeInput(): boolean {
@@ -899,6 +928,7 @@ export class TerminalController {
       !this.#disposed &&
       this.#staleScreen &&
       this.#ptyAttach &&
+      this.#redrawn &&
       this.#session !== undefined &&
       !this.#opening &&
       this.#sessionWritten > 0 &&
@@ -2361,6 +2391,7 @@ export class TerminalController {
     this.#ptyAttach = false;
     this.#unmarked = false;
     this.#askShown = false;
+    this.#redrawn = false;
     // A pane that took the place of another waits for that one's session to
     // close first, so the two never hold the session limit at once.
     const gate = this.#openGate;

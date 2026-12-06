@@ -106,6 +106,8 @@ export interface AddHostDialogProps {
    * and is replaced only on the person's decision.
    */
   verifyNow?: boolean;
+  /** The host connected and was saved: a changed key the person accepted is in place. */
+  onVerified?: () => void;
   onClose: () => void;
 }
 
@@ -114,6 +116,7 @@ export function AddHostDialog({
   identities,
   host,
   verifyNow = false,
+  onVerified,
   onClose,
 }: AddHostDialogProps) {
   // A saved host's form as it opened: a save writes only what changed from it.
@@ -268,7 +271,7 @@ export function AddHostDialog({
    * Saves `input`, then the limits Advanced set for it, and closes. A save
    * under way when the dialog closed still finishes, and says so.
    */
-  const save = async (input: HostInput, mine: number): Promise<void> => {
+  const save = async (input: HostInput, mine: number, connected: boolean): Promise<void> => {
     const id = await shell.hosts.saveHost(input);
     const name = input.label;
     const limits = limitsOf(form);
@@ -288,14 +291,15 @@ export function AddHostDialog({
         `Saved ${name}, but its keepalive and timeout could not be set: ${messageOf(error)}`,
       );
     }
+    if (connected) onVerified?.();
     if (mine === attempt.current) onClose();
   };
 
   /** {@link save}, or back on Connection saying why the save failed. */
-  const persist = async (input: HostInput, mine: number): Promise<void> => {
+  const persist = async (input: HostInput, mine: number, connected: boolean): Promise<void> => {
     setBusy(`Saving ${input.label}…`);
     try {
-      await save(input, mine);
+      await save(input, mine, connected);
     } catch (error) {
       if (mine !== attempt.current) return;
       setBusy(undefined);
@@ -323,7 +327,7 @@ export function AddHostDialog({
         return;
       }
       // The form was read-only throughout, so what was tried is what it shows.
-      await persist(draft, mine);
+      await persist(draft, mine, true);
     } catch (error) {
       if (mine !== attempt.current) return;
       // Offline, a refused credential or a cancel: back on Connection with
@@ -351,7 +355,7 @@ export function AddHostDialog({
     if (busy !== undefined) return;
     const mine = ++attempt.current;
     if (!(await ready()) || mine !== attempt.current) return;
-    await persist(draft, mine);
+    await persist(draft, mine, false);
   };
 
   const back = () => {

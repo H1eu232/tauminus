@@ -2098,6 +2098,12 @@ describe("a cached runtime pane on a host link", () => {
     controller.takeInput();
     expect(controller.status.kind).toBe("cached");
     await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
+    // A login banner alone, before tmux's redraw: the cached screen still
+    // shows under it, so Take input is not there yet.
+    sessions.events.onOutput(bytesOf("Welcome to db\r\nLast login: today\r\n"));
+    await parsed();
+    expect(controller.canTakeInput).toBe(false);
+    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
     sessions.events.onOutput(bytesOf("\u001b[H\u001b[2J$ "));
     await parsed();
     // However long it waits, nothing opens by itself.
@@ -2310,7 +2316,12 @@ describe("a Herdr session whose link comes back", () => {
     sessions.resolveOpen();
     await vi.waitFor(() => expect(controller.status.kind).toBe("cached"));
     expect(controller.canTakeInput).toBe(false);
-    sessions.events.onOutput(bytesOf("\u001b[H\u001b[2Jherdr> "));
+    // Herdr's acknowledgement turns focus reporting on before the screen:
+    // that is no redraw.
+    sessions.events.onOutput(bytesOf("\u001b[?1004h"));
+    await parsed();
+    expect(controller.canTakeInput).toBe(false);
+    sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[Hherdr> "));
     await vi.waitFor(() => expect(controller.canTakeInput).toBe(true));
     expect(controller.status.kind).toBe("cached");
     expect(controller.terminal.options.disableStdin).toBe(true);
