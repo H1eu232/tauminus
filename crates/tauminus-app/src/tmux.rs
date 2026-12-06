@@ -2642,7 +2642,9 @@ pub(crate) mod herdr;
 pub(crate) use attach::interruptible;
 mod pane_life;
 
-pub use attach::{AttachRequest, Attached, AttachedHow, CreateProgress, EndOutcome, HerdrOrigin};
+pub use attach::{
+    AttachRequest, Attached, AttachedHow, CreateProgress, EndOutcome, HerdrOrigin, RuntimeScreen,
+};
 
 #[cfg(test)]
 mod key_tests;

@@ -750,6 +750,13 @@ export class AppShell {
                 rescan: () => void this.inventory?.scan(spec.hostId),
               }
             : {}),
+          ...(spec?.kind === "runtime" && spec.control === undefined && this.runtime?.screen
+            ? {
+                readScreen: (ask: PromptHandler) =>
+                  this.runtime?.screen?.(spec.hostId, spec.key, spec.witness, ask) ??
+                  Promise.reject(new Error("no runtime client")),
+              }
+            : {}),
           ...(spec?.kind === "runtime" &&
           spec.key.instance.startsWith("herdr:") &&
           this.runtime?.startHerdr

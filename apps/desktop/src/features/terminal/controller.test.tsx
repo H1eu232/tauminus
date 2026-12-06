@@ -29,6 +29,7 @@ import { ENTER_GUARD_MS } from "@/design/focus.ts";
 
 import { ACK_THRESHOLD_BYTES } from "./ack-batcher.ts";
 import { TerminalController, mostUrgent } from "./controller.ts";
+import type { HostScreen } from "./host-screen.ts";
 import { OutputScheduler } from "./output-scheduler.ts";
 import type { RecordedCommand } from "./recorder.ts";
 import { ZmodemHub, SETTLE } from "./zmodem.ts";
@@ -2019,6 +2020,11 @@ function parsed(): Promise<unknown> {
   return new Promise((resolve) => setTimeout(resolve, 100));
 }
 
+/** A tmux pane's rows as the host reads them, from the screen's top. */
+function hostRows(rows: string[]): HostScreen {
+  return { rows, left: 0, top: 0, width: 0, fromEnd: false };
+}
+
 describe("a cached runtime pane on a host link", () => {
   const VERIFIED: SessionSpec = {
     kind: "runtime",
@@ -2033,9 +2039,16 @@ describe("a cached runtime pane on a host link", () => {
     { kind: "live", atMs: 1 },
   );
 
-  async function cachedPane(screen?: string) {
+  async function cachedPane(
+    screen?: string,
+    extra: ConstructorParameters<typeof TerminalController>[1] = {},
+  ) {
     const links = linked();
-    const { sessions, controller } = setup({ spec: VERIFIED, hostLinks: links.hostLinks });
+    const { sessions, controller } = setup({
+      spec: VERIFIED,
+      hostLinks: links.hostLinks,
+      ...extra,
+    });
     const view = await mount(controller);
     sessions.resolveOpen();
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
@@ -2168,6 +2181,97 @@ describe("a cached runtime pane on a host link", () => {
     expect(sent(sessions)).toBe("");
   });
 
+  /** A markerless attach over a cached pane that reads `host` as the session's screen. */
+  const markerless = async (host: () => HostScreen) => {
+    const readScreen = vi.fn<() => Promise<HostScreen>>(async () => host());
+    const pane = await cachedPane("cached top\r\n", { readScreen });
+    pane.links.publish(FRESH);
+    pane.sessions.opened[1]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: false,
+    });
+    pane.sessions.resolveOpen();
+    return { ...pane, readScreen };
+  };
+
+  it("opens a markerless attach once its screen matches the host's, never on an acknowledgement or a clear alone", async () => {
+    const { sessions, controller, view, readScreen } = await markerless(() =>
+      hostRows(["$ vim", "press a key", ""]),
+    );
+    // The acknowledgement: the host's screen is read once it is quiet, and
+    // the pane does not show it.
+    sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[?25l"));
+    await vi.waitFor(() => expect(readScreen).toHaveBeenCalledTimes(1));
+    await parsed();
+    expect(controller.status.kind).toBe("cached");
+    await expect
+      .element(view.getByText(/read only until it matches what the host reads/u))
+      .toBeVisible();
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
+    // The clear tmux 3.1c sends before its redraw, in a batch of its own.
+    sessions.events.onOutput(bytesOf("\u001b[H\u001b[2J"));
+    await vi.waitFor(() => expect(readScreen).toHaveBeenCalledTimes(2));
+    await parsed();
+    expect(controller.status.kind).toBe("cached");
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
+    // The redraw, later: the pane now shows the host's screen.
+    sessions.events.onOutput(bytesOf("$ vim\r\npress a key"));
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    await userEvent.keyboard("b");
+    await expect.poll(() => sent(sessions)).toBe("b");
+  });
+
+  it("opens a markerless attach over a blank redraw when the host's screen is blank", async () => {
+    const { sessions, controller } = await markerless(() => hostRows(["", "", ""]));
+    sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[H\u001b[2J"));
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(viewportText(controller).trim()).toBe("");
+  });
+
+  it("compares only the pane where a split tmux client draws it, below its status lines", async () => {
+    const { sessions, controller, readScreen } = await markerless(() => ({
+      rows: ["right $"],
+      left: 10,
+      top: 1,
+      width: 8,
+      fromEnd: false,
+    }));
+    // Status at the top, a pane at the left: neither is compared.
+    sessions.events.onOutput(bytesOf("\u001b[H[0] bash\u001b[2;1Hleft $   |right $"));
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(readScreen).toHaveBeenCalled();
+  });
+
+  it("keeps the lock when the host's screen cannot be read, or shows something else", async () => {
+    let reads = 0;
+    const readScreen = vi.fn<() => Promise<HostScreen>>(async () => {
+      reads += 1;
+      if (reads === 1) throw new Error("check_failed");
+      return hostRows(["other"]);
+    });
+    const { links, sessions, controller } = await cachedPane("cached top\r\n", { readScreen });
+    links.publish(FRESH);
+    sessions.opened[1]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: false,
+    });
+    sessions.resolveOpen();
+    sessions.events.onOutput(bytesOf("$ "));
+    await vi.waitFor(() => expect(readScreen).toHaveBeenCalledTimes(1));
+    sessions.events.onOutput(bytesOf("more"));
+    await vi.waitFor(() => expect(readScreen).toHaveBeenCalledTimes(2));
+    await parsed();
+    expect(controller.status.kind).toBe("cached");
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
+  });
+
   it("sets the cached screen aside only after the old stream's queued output", async () => {
     // A lane whose turns run only when the test lets them.
     const tasks: (() => void)[] = [];
@@ -2208,11 +2312,23 @@ describe("a cached runtime pane on a host link", () => {
     await parsed();
     // The new attach's acknowledgement only switches a mode.
     sessions.events.onOutput(bytesOf("\u001b[?25l"));
+    await parsed();
+    // The reset waits for the old output: the old screen still shows, and
+    // the bar keeps its cached time.
+    expect(viewportText(controller)).toContain("connection lost");
+    expect(controller.liveReadOnly).toBeUndefined();
+    await expect.element(view.getByText(/^Cached at /u)).toBeVisible();
+    await expect
+      .element(view.getByText(/the screen above is the session/u))
+      .not.toBeInTheDocument();
     await drain();
     // The old output went with the cached screen, after it was parsed.
     expect(scrollbackText(controller)).toContain("old text");
     expect(viewportText(controller)).not.toContain("old text");
     expect(controller.status.kind).toBe("cached");
+    // Only now does the bar say the screen is the session's own.
+    expect(controller.liveReadOnly).toBe("unmarked");
+    await expect.element(view.getByText(/the screen above is the session/u)).toBeVisible();
     await userEvent.keyboard("a");
     expect(sent(sessions)).toBe("");
   });
@@ -2468,7 +2584,14 @@ describe("a Herdr session whose link comes back", () => {
       async disable() {},
     };
     const startHerdr = vi.fn<(ask: unknown) => Promise<void>>(async () => {});
-    const { sessions, controller } = setup({ spec: HERDR, hostLinks, startHerdr });
+    const readScreen = vi.fn<() => Promise<HostScreen>>(async () => ({
+      rows: ["older output", "herdr>"],
+      left: 0,
+      top: 0,
+      width: 0,
+      fromEnd: true,
+    }));
+    const { sessions, controller } = setup({ spec: HERDR, hostLinks, startHerdr, readScreen });
     await mount(controller);
     sessions.resolveOpen();
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
@@ -2527,13 +2650,16 @@ describe("a Herdr session whose link comes back", () => {
     await parsed();
     expect(controller.terminal.options.disableStdin).toBe(true);
     expect(controller.liveReadOnly).toBe("unmarked");
-    // Its client draws, and nothing says the screen is complete: it stays
-    // read only.
-    sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[Hherdr> "));
+    // The core's read ends at the screen's last row that holds anything,
+    // with history above it: the acknowledgement alone does not show it.
+    await vi.waitFor(() => expect(readScreen).toHaveBeenCalled());
     await parsed();
-    expect(viewportText(controller)).toContain("herdr>");
     expect(controller.status.kind).toBe("cached");
-    expect(controller.terminal.options.disableStdin).toBe(true);
+    // Its client draws: the pane shows the core's screen, and input opens.
+    sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[Hherdr> "));
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(viewportText(controller)).toContain("herdr>");
+    expect(controller.terminal.options.disableStdin).toBe(false);
     controller.dispose();
   });
 

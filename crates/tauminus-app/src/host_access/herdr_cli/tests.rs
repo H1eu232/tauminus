@@ -700,3 +700,33 @@ esac"#,
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+#[test]
+fn a_read_gives_the_core_and_the_text_through_the_socket_gate() {
+    let read = HerdrAction::Read(RuntimeId::parse("t1").unwrap());
+    let body = r#"{"text":"$ ls\na b","complete":true,"how":"screen"}"#;
+    let reply = parse(&read, &output(&framed("hc", &[(0, STATUS), (0, body)]))).unwrap();
+    let HerdrReply::Screen { status, text } = reply else {
+        panic!("expected a screen");
+    };
+    assert_eq!(status.instance, RuntimeInstance::herdr("core-1").unwrap());
+    assert_eq!(text, "$ ls\na b");
+    // The script refuses before any `hc` call unless the pinned socket is
+    // there and not a symlink: a read never starts a core.
+    let gate = SCRIPT.find("read) k=${HC_SOCKET-}").unwrap();
+    let run = SCRIPT[gate..]
+        .find("run server status && run read")
+        .unwrap();
+    assert!(SCRIPT[gate..gate + run].contains(r#"[ -S "$k" ] && [ ! -L "$k" ]"#));
+    let command = herdr_command(&read, Some("/run/user/1000/herdr-core/default.sock")).unwrap();
+    assert!(command.contains("'read' 't1'"), "{command}");
+    // Not a terminal address: nothing is sent.
+    let bad = HerdrAction::Read(RuntimeId::parse("t1;x").unwrap());
+    assert!(herdr_command(&bad, None).is_err());
+    // A failed read is the core's refusal.
+    let failed = r#"{"error":{"kind":"not_found","message":"no t1"}}"#;
+    assert!(matches!(
+        parse(&read, &output(&framed("hc", &[(0, STATUS), (1, failed)]))),
+        Err(HerdrError::Refused(_))
+    ));
+}

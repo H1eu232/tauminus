@@ -12,6 +12,7 @@ import { type IMarker, type ITheme, Terminal } from "@xterm/xterm";
 import { SerializeAddon } from "@xterm/addon-serialize";
 
 import { snapshot } from "@/features/recording/snapshot.ts";
+import { type HostScreen, showsHostScreen } from "./host-screen.ts";
 import type { RecordingView } from "@/ipc/recordings.ts";
 import { describePort } from "@/ipc/serial.ts";
 import { connectionOf } from "@/features/hosts/host-status.ts";
@@ -245,6 +246,18 @@ function plainModes(terminal: Terminal): string {
   return `\u0018\u001b]8;;\u0007${alternate}\u001b[!p\u001b[?1000l\u001b[?1002l\u001b[?1003l\u001b[?1006l\u001b[?1l\u001b[?2004l`;
 }
 
+/**
+ * How long this attach's output must have been quiet before the host's own
+ * screen of the session is read to compare: a screen still being drawn is
+ * not compared.
+ */
+const SCREEN_QUIET_MS = 300;
+/** Reads again with no new output, at this interval, before the bar says no match. */
+const SCREEN_RETRY_MS = 1500;
+const SCREEN_IDLE_READS = 3;
+/** Most reads of the host's screen for one attach. */
+const SCREEN_READS = 20;
+
 export class TerminalController {
   readonly terminal: Terminal;
   /** What the session opens: the runtime spec of a created session once it is attached. */
@@ -263,6 +276,17 @@ export class TerminalController {
   readonly rescan: (() => void) | undefined;
   /** Start core on the host of a waiting Herdr session (ADR 0044). */
   readonly startHerdr: (() => Promise<void>) | undefined;
+  /** Reads what the session's runtime holds on its screen now, on the host. */
+  readonly #readScreen: (() => Promise<HostScreen>) | undefined;
+  #screenTimer: ReturnType<typeof setTimeout> | undefined;
+  #screenReading = false;
+  /** Output came while the host's screen was being read. */
+  #screenAgain = false;
+  #screenReads = 0;
+  /** Reads since this attach's output last changed the screen. */
+  #screenIdleReads = 0;
+  /** The pane's screen did not match the host's after reads with no new output. */
+  #screenUnmatched = false;
   readonly #reattach: (() => void) | undefined;
   readonly #retryByKey: (() => boolean) | undefined;
   readonly #mayReattach: (() => boolean) | undefined;
@@ -359,6 +383,12 @@ export class TerminalController {
    * the person takes input over.
    */
   #asidePending: (() => void) | undefined;
+  /**
+   * xterm applied the reset that moved the cached screen aside: only from
+   * then does the bar say the screen is the session's own. Until then the
+   * old screen may still show, and the bar keeps its cached time.
+   */
+  #asideShown = false;
   /** When the screen was cached, for the Cached bar. */
   #cachedSince: number | undefined;
   /** Set while a pointer event is being handled, so its keys stay here. */
@@ -509,6 +539,16 @@ export class TerminalController {
       /** Starts a new session in this pane's place, offered once its session is gone. */
       newSession?: () => void;
       rescan?: () => void;
+      /**
+       * For a pane that attaches a session with a PTY client: reads what the
+       * session's runtime holds on its screen now, on the host apart from
+       * the attach's stream, asking SSH questions through `ask`. An attach
+       * over a cached screen whose client marks no first screen opens input
+       * once its screen shows that.
+       */
+      readScreen?: (
+        ask: (prompt: PromptKind, withdrawn?: AbortSignal) => Promise<AnswerSpec>,
+      ) => Promise<HostScreen>;
       /** Runs Start core on the host of this pane's Herdr session, asking SSH questions through `ask`. */
       startHerdr?: (
         ask: (prompt: PromptKind, withdrawn?: AbortSignal) => Promise<AnswerSpec>,
@@ -569,6 +609,10 @@ export class TerminalController {
     this.#runtime = options.runtime;
     this.newSession = options.newSession;
     this.rescan = options.rescan;
+    const readScreen = options.readScreen;
+    this.#readScreen = readScreen
+      ? () => readScreen((prompt, withdrawn) => this.#ask(prompt, withdrawn))
+      : undefined;
     const startHerdr = options.startHerdr;
     this.startHerdr = startHerdr
       ? () => startHerdr((prompt, withdrawn) => this.#ask(prompt, withdrawn))
@@ -611,6 +655,7 @@ export class TerminalController {
         if (first?.epoch === this.#openEpoch) {
           this.#sessionParsed += bytes;
           this.#checkDrawn();
+          this.#screenChanged();
         }
         if (first) {
           first.bytes -= bytes;
@@ -945,12 +990,100 @@ export class TerminalController {
     if (
       this.#disposed ||
       !this.#staleScreen ||
-      !this.#cacheAside ||
+      !this.#asideShown ||
       this.#session === undefined ||
       this.#opening
     )
       return undefined;
     return this.#unmarked ? "unmarked" : "marked";
+  }
+
+  /** Whether the pane compares its screen with the host's to open input. */
+  get checksHostScreen(): boolean {
+    return this.#readScreen !== undefined;
+  }
+
+  /**
+   * The read-only screen did not match what the host reads of the session,
+   * after reads with no new output between them.
+   */
+  get hostScreenUnmatched(): boolean {
+    return this.#screenUnmatched && this.liveReadOnly !== undefined;
+  }
+
+  /**
+   * This attach's output changed the read-only screen: the host's own
+   * screen of the session is read once the output has been quiet a moment.
+   */
+  #screenChanged(): void {
+    if (!this.#readScreen || this.liveReadOnly === undefined) return;
+    this.#screenIdleReads = 0;
+    if (this.#screenReading) this.#screenAgain = true;
+    this.#readScreenAfter(SCREEN_QUIET_MS);
+  }
+
+  #readScreenAfter(delay: number): void {
+    clearTimeout(this.#screenTimer);
+    this.#screenTimer = setTimeout(() => void this.#compareScreen(), delay);
+  }
+
+  /**
+   * Reads what the session's runtime holds on its screen, on the host apart
+   * from the attach's stream, and opens input once the pane, all of this
+   * attach's output applied, shows it (`showsHostScreen`). That is the
+   * evidence a client that marks no first screen cannot give: an
+   * acknowledgement or a clear alone shows something else than the session,
+   * and a redraw that is complete, a blank one too, shows the same.
+   */
+  async #compareScreen(): Promise<void> {
+    this.#screenTimer = undefined;
+    const read = this.#readScreen;
+    if (!read || this.liveReadOnly === undefined || this.#screenReading) return;
+    if (this.#screenReads >= SCREEN_READS) return;
+    // Output still to parse: its parse asks again.
+    if (this.#sessionParsed < this.#sessionWritten) return;
+    this.#screenReads += 1;
+    this.#screenIdleReads += 1;
+    this.#screenReading = true;
+    this.#screenAgain = false;
+    const epoch = this.#openEpoch;
+    let host: HostScreen | undefined;
+    try {
+      host = await read();
+    } catch {
+      host = undefined;
+    }
+    this.#screenReading = false;
+    if (epoch !== this.#openEpoch || this.liveReadOnly === undefined) return;
+    if (
+      host &&
+      this.#sessionParsed >= this.#sessionWritten &&
+      showsHostScreen(
+        (row, start, end) =>
+          this.terminal.buffer.active
+            .getLine(this.terminal.buffer.active.baseY + row)
+            ?.translateToString(true, start, end) ?? "",
+        this.terminal.rows,
+        host,
+      )
+    ) {
+      this.#screenFresh();
+      return;
+    }
+    if (this.#screenAgain) {
+      this.#screenAgain = false;
+      this.#readScreenAfter(SCREEN_QUIET_MS);
+      return;
+    }
+    if (this.#screenIdleReads >= SCREEN_IDLE_READS) {
+      if (!this.#screenUnmatched) {
+        this.#screenUnmatched = true;
+        this.#showCached();
+      }
+      return;
+    }
+    // Nothing new came: the read may have raced the screen. Read again.
+    this.#readScreenAfter(SCREEN_RETRY_MS);
   }
 
   /** Every byte xterm still has to parse is the current attach's. */
@@ -982,10 +1115,11 @@ export class TerminalController {
    * restored first, or line feeds would scroll only a region of it and
    * leave old rows on the screen.
    */
-  #setCacheAside(): void {
+  #setCacheAside(applied: () => void): void {
     const rows = this.terminal.rows;
     this.terminal.write(
       `${plainModes(this.terminal)}\u001b[r\u001b[${rows};1H${"\n".repeat(rows)}\u001b[H`,
+      applied,
     );
   }
 
@@ -2321,6 +2455,7 @@ export class TerminalController {
     this.#stopZmodem?.();
     this.detach();
     clearTimeout(this.#ackRetry);
+    clearTimeout(this.#screenTimer);
     this.#openEpoch += 1;
     this.#startupClipboard = [];
     this.#startupClipboardBytes = 0;
@@ -2423,6 +2558,13 @@ export class TerminalController {
     this.#unmarked = false;
     this.#cacheAside = false;
     this.#asidePending = undefined;
+    this.#asideShown = false;
+    clearTimeout(this.#screenTimer);
+    this.#screenTimer = undefined;
+    this.#screenAgain = false;
+    this.#screenReads = 0;
+    this.#screenIdleReads = 0;
+    this.#screenUnmatched = false;
     // Over a cached screen, this attach's output waits for its answer.
     this.#held = this.#staleScreen ? [] : undefined;
     // A pane that took the place of another waits for that one's session to
@@ -2527,7 +2669,12 @@ export class TerminalController {
             if (!current()) return;
             const waiting = this.#held ?? [];
             this.#held = undefined;
-            this.#setCacheAside();
+            this.#setCacheAside(() => {
+              if (!current()) return;
+              this.#asideShown = true;
+              this.#showCached();
+              this.#screenChanged();
+            });
             for (const data of waiting) this.#write(data);
           };
           this.#showCached();

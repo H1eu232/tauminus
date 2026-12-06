@@ -17,7 +17,7 @@ use specta::Type;
 use tauminus_app::ports::SinkClosed;
 use tauminus_app::{
     AttachRequest, AttachedHow, Change, ControlId, EndOutcome, HerdrChange, HerdrError,
-    SshOpenError, TabWindow, TmuxError, TmuxSessions, TopologyEvent, TopologySink,
+    RuntimeScreen, SshOpenError, TabWindow, TmuxError, TmuxSessions, TopologyEvent, TopologySink,
 };
 use tauminus_domain::workspace::MAX_WITNESS;
 use tauminus_domain::{
@@ -346,6 +346,37 @@ pub(crate) enum EndView {
     Requested,
     /// No server runs: the session is gone, and this call killed nothing.
     AlreadyGone,
+}
+
+/// What a session's runtime holds on its screen now, read on the host apart
+/// from the attach's stream: an attach over a cached screen compares its own
+/// screen with it before it takes input.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RuntimeScreenView {
+    /// The rows, top to bottom, right-trimmed.
+    pub(crate) rows: Vec<String>,
+    /// The first column and row the client draws them at.
+    pub(crate) left: u16,
+    pub(crate) top: u16,
+    /// How many columns of a row are the session's; `0`: the whole width.
+    pub(crate) width: u16,
+    /// The rows are the last lines of the session's history and screen, its
+    /// blank rows at the end left out (Herdr): they end at the screen's last
+    /// row that holds anything, and where they start on it is not given.
+    pub(crate) from_end: bool,
+}
+
+impl From<RuntimeScreen> for RuntimeScreenView {
+    fn from(screen: RuntimeScreen) -> Self {
+        Self {
+            rows: screen.rows,
+            left: screen.left,
+            top: screen.top,
+            width: screen.width,
+            from_end: screen.from_end,
+        }
+    }
 }
 
 fn control_id(control: u32) -> ControlId {
@@ -952,6 +983,47 @@ pub(crate) async fn runtime_end<R: tauri::Runtime>(
         EndOutcome::Requested => EndView::Requested,
         EndOutcome::AlreadyGone => EndView::AlreadyGone,
     })
+}
+
+/// Reads what the session `key` names on saved host `id` shows now: tmux's
+/// active pane where the server and `witness` still match, or the Herdr
+/// terminal through the attach's socket gate, which starts no core. Changes
+/// nothing on the host.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn runtime_screen<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    id: String,
+    key: SessionKeyView,
+    witness: f64,
+    on_prompt: Channel<PromptRequest>,
+) -> Result<RuntimeScreenView, CommandError> {
+    use tauri::Manager as _;
+    let host = parse_host(&id)?;
+    let key = attach_key_of(&host, &key)?;
+    check_saved_host(&app.state::<crate::hosts::Hosts>(), &host).await?;
+    let connections = app.state::<Arc<tauminus_app::Connections>>();
+    let tmux = app.state::<Arc<TmuxSessions>>();
+    let broker = app.state::<Arc<PromptBroker>>();
+    let hosts = app.state::<crate::hosts::Hosts>();
+    let vault = app.state::<Arc<tauminus_app::vault::Vault>>();
+    let gate = app.state::<crate::sync::Gate>();
+    let dial = connections
+        .reserve_dial(&host)
+        .await
+        .map_err(SshOpenError::from)?;
+    let login = login(&hosts, &vault, &gate, &id).await?;
+    let access = ssh_hosts(&app)?;
+    let prompter = prompter(&broker, on_prompt);
+    let screen = if key.instance.kind() == tauminus_domain::RuntimeKind::Herdr {
+        tmux.herdr_screen(dial, &login, &key, prompter, &access)
+            .await?
+    } else {
+        let witness = witness_of(witness)?;
+        tmux.tmux_screen(dial, &login, &key, witness, prompter, &access)
+            .await?
+    };
+    Ok(screen.into())
 }
 
 /// Start core: runs `hc server start` on saved host `id` (ADR 0044). A core

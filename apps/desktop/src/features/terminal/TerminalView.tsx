@@ -422,7 +422,11 @@ function CachedPane({
         <output className="min-w-0 flex-1">
           {readOnly === "marked"
             ? "Attached again. The cached screen is in the scrollback, and the screen above is the session's own, read only until the session says it is complete."
-            : "Attached again. The cached screen is in the scrollback, and the screen above is the session's own, read only: its client never says when its screen is complete, so input stays locked. Open a new terminal to type."}
+            : !controller.checksHostScreen
+              ? "Attached again. The cached screen is in the scrollback, and the screen above is the session's own, read only: its client never says when its screen is complete, so input stays locked. Open a new terminal to type."
+              : controller.hostScreenUnmatched
+                ? "Attached again. The cached screen is in the scrollback, and the screen above is the session's own, read only: it does not match what the host reads of the session, so input stays locked. Open a new terminal to type."
+                : "Attached again. The cached screen is in the scrollback, and the screen above is the session's own, read only until it matches what the host reads of the session."}
         </output>
         {controller.openFresh && (
           <button type="button" className="btn btn-ghost btn-xs" onClick={controller.openFresh}>
