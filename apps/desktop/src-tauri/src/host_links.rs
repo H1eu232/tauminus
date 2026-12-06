@@ -17,7 +17,7 @@ use tauminus_app::{Connections, HostBook, Login, LoginError, SshHosts};
 use tauminus_domain::reconnect::Failure;
 use tauminus_domain::{
     ConnectionErrorClass, Freshness, HostConnection, HostId, HostRuntime, HostStatus, Inventory,
-    Known, Protocol, UserName,
+    Known, Protocol, RuntimeKind, TmuxVersion, UserName,
 };
 use tauri::{Manager, State, ipc::Channel};
 
@@ -229,6 +229,15 @@ impl LinkSource for SavedSource {
                 .scan_tmux(host, connection)
                 .await
                 .map_err(|error| format!("Could not read tmux session state: {error}"))?;
+            // What a create would check, so the runtime axis can say why
+            // tmux makes no new session there before the person tries. A
+            // failed read leaves the version unknown, and the create's own
+            // check stands.
+            let tmux_version = if matches!(tmux, TmuxSessionScan::NotInstalled) {
+                None
+            } else {
+                access.tmux_client_version(host, connection).await.ok()
+            };
             if !current() {
                 return Err("Saved host authorization changed during refresh".into());
             }
@@ -240,7 +249,7 @@ impl LinkSource for SavedSource {
             if !current() {
                 return Err("Saved host authorization changed during refresh".into());
             }
-            let result = snapshot_result(tmux, additional);
+            let result = snapshot_result(tmux, tmux_version, additional);
             Ok(CheckedSnapshot::new(result, revisions))
         })
     }
@@ -250,11 +259,13 @@ impl LinkSource for SavedSource {
 /// is missing. An absent Herdr or journal is a complete snapshot.
 fn snapshot_result(
     tmux: TmuxSessionScan,
+    tmux_version: Option<String>,
     additional: Result<(HerdrScan, Option<JournalCursor>), ExecError>,
 ) -> Result<HostSnapshot, IncompleteState> {
     match additional {
         Ok((herdr, journal)) => Ok(HostSnapshot {
             tmux,
+            tmux_version,
             herdr,
             journal,
         }),
@@ -429,6 +440,8 @@ pub(crate) enum HostRuntimeView {
         reason: String,
     },
     NeedsUpdate {
+        /// The runtime to update, as `runtimes` names it: `tmux` or `herdr`.
+        name: String,
         version: Option<String>,
         /// Which runtime, and the range Tauminus supports, when known.
         reason: Option<String>,
@@ -642,19 +655,46 @@ fn runtime_view(runtime: &HostRuntime, source: Option<&Arc<HostSnapshot>>) -> Ho
         HostRuntime::NotInstalled => HostRuntimeView::NotInstalled {
             reason: "tmux is not installed, or not on the login shell's PATH".to_owned(),
         },
-        HostRuntime::NeedsUpdate { version } => HostRuntimeView::NeedsUpdate {
+        HostRuntime::NeedsUpdate { runtime, version } => HostRuntimeView::NeedsUpdate {
+            name: runtime_name(*runtime).to_owned(),
             version: version.clone(),
-            reason: source.and_then(|snapshot| match &snapshot.herdr {
-                HerdrScan::NeedsUpdate { version } => Some(format!(
-                    "Herdr {version} needs an update. {}",
-                    crate::inventory::HERDR_RANGE
-                )),
-                _ => None,
-            }),
+            reason: match runtime {
+                RuntimeKind::Herdr => source.and_then(|snapshot| match &snapshot.herdr {
+                    HerdrScan::NeedsUpdate { version } => Some(format!(
+                        "Herdr {version} needs an update. {}",
+                        crate::inventory::HERDR_RANGE
+                    )),
+                    _ => None,
+                }),
+                RuntimeKind::Tmux | RuntimeKind::Plain => version.as_ref().map(|version| {
+                    let running = source.is_some_and(|snapshot| {
+                        matches!(snapshot.tmux, TmuxSessionScan::Sessions(_))
+                    });
+                    format!(
+                        "tmux {version} needs an update: new tmux sessions need tmux {}.{} or later.{}",
+                        TmuxVersion::MIN.major,
+                        TmuxVersion::MIN.minor,
+                        if running {
+                            " Its running sessions still open."
+                        } else {
+                            ""
+                        }
+                    )
+                }),
+            },
         },
         HostRuntime::CheckFailed { reason } => HostRuntimeView::CheckFailed {
             reason: reason.clone(),
         },
+    }
+}
+
+/// A runtime as the view names it, as in `runtimes`.
+fn runtime_name(runtime: RuntimeKind) -> &'static str {
+    match runtime {
+        RuntimeKind::Plain => "plain",
+        RuntimeKind::Tmux => "tmux",
+        RuntimeKind::Herdr => "herdr",
     }
 }
 
@@ -697,24 +737,37 @@ pub(crate) enum FreshnessView {
     NeverRead,
 }
 
-/// The runtime axis from a full host snapshot.
+/// The runtime axis from a full host snapshot. A runtime that refuses what
+/// the person may ask of it (a Herdr core outside the supported range, a
+/// tmux too old to create a session) is the axis's issue even while the
+/// other runtime runs (spec 2.4-R3).
 fn runtime_of(snapshot: &HostSnapshot) -> HostRuntime {
-    match &snapshot.herdr {
-        HerdrScan::Running { version, .. } => {
-            return HostRuntime::Running {
-                version: Some(version.clone()),
-            };
-        }
-        // A core outside the supported range is told apart from an empty one.
-        HerdrScan::NeedsUpdate { version } => {
-            return HostRuntime::NeedsUpdate {
-                version: Some(version.clone()),
-            };
-        }
-        HerdrScan::Absent => {}
+    // A core outside the supported range is told apart from an empty one.
+    if let HerdrScan::NeedsUpdate { version } = &snapshot.herdr {
+        return HostRuntime::NeedsUpdate {
+            runtime: RuntimeKind::Herdr,
+            version: Some(version.clone()),
+        };
+    }
+    let tmux_version = snapshot.tmux_version.as_ref();
+    let tmux_too_old = tmux_version
+        .and_then(|version| TmuxVersion::parse(version))
+        .is_some_and(|version| version < TmuxVersion::MIN);
+    if tmux_too_old && !matches!(snapshot.tmux, TmuxSessionScan::NotInstalled) {
+        return HostRuntime::NeedsUpdate {
+            runtime: RuntimeKind::Tmux,
+            version: tmux_version.cloned(),
+        };
+    }
+    if let HerdrScan::Running { version, .. } = &snapshot.herdr {
+        return HostRuntime::Running {
+            version: Some(version.clone()),
+        };
     }
     match snapshot.tmux {
-        TmuxSessionScan::Sessions(_) => HostRuntime::Running { version: None },
+        TmuxSessionScan::Sessions(_) => HostRuntime::Running {
+            version: tmux_version.cloned(),
+        },
         TmuxSessionScan::NotRunning => HostRuntime::NotRunning,
         // A stopped server is no issue; a missing tmux is one.
         TmuxSessionScan::NotInstalled => HostRuntime::NotInstalled,

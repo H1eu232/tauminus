@@ -404,6 +404,29 @@ impl SshHosts {
         }
     }
 
+    /// The version of the host's tmux, as `tmux -V` names it (`3.1c`): the
+    /// one a create checks against [`TmuxVersion::MIN`], so the host's status
+    /// can say why a create would be refused before the person tries. One
+    /// exec of the client; it starts no server.
+    ///
+    /// # Errors
+    /// [`TmuxError::NotInstalled`] when the login shell finds no tmux, and a
+    /// failed check when the reply is not a version.
+    pub async fn tmux_client_version(
+        &self,
+        host: &HostId,
+        connection: &Arc<dyn SshConnection>,
+    ) -> Result<String, TmuxError> {
+        let output = self
+            .exec_tmux(
+                host,
+                connection,
+                &default_tmux_command(["-V"]).map_err(|e| exec_failure(&e))?,
+            )
+            .await?;
+        read_client_version(&output)
+    }
+
     /// Makes a detached session with `new-session -d`, never `-A`: an
     /// existing name fails with "duplicate session" and attaches to nothing.
     /// It is the one command here that starts a server, and only an explicit
@@ -428,25 +451,10 @@ impl SshHosts {
         if let Some(launch) = launch {
             check_launch(launch)?;
         }
-        let version = self
-            .exec_tmux(
-                host,
-                connection,
-                &default_tmux_command(["-V"]).map_err(|e| exec_failure(&e))?,
-            )
-            .await?;
-        let text = std::str::from_utf8(&version.stdout).map_err(|_| unreadable())?;
-        let found = (version.code == Some(0))
-            .then(|| text.strip_suffix('\n')?.strip_prefix("tmux "))
-            .flatten()
-            .and_then(TmuxVersion::parse);
-        match found {
-            Some(v) if v >= TmuxVersion::MIN => {}
-            Some(v) => {
-                return Err(TmuxError::TooOld(format!("{}.{}", v.major, v.minor)));
-            }
-            None if version.code == Some(127) => return Err(TmuxError::NotInstalled),
-            None => return Err(unreadable()),
+        let version = self.tmux_client_version(host, connection).await?;
+        let v = TmuxVersion::parse(&version).ok_or_else(unreadable)?;
+        if v < TmuxVersion::MIN {
+            return Err(TmuxError::TooOld(format!("{}.{}", v.major, v.minor)));
         }
         let mut args = new_session_args(name, token, folder, launch);
         let pane_command = shell.map(|(path, args)| {
@@ -2128,6 +2136,27 @@ pub(crate) fn read_server_version(output: &ExecOutput) -> Option<ServerVersion> 
         return None;
     }
     Some(ServerVersion::Running(version.to_owned()))
+}
+
+/// The version in `tmux -V`'s reply (`tmux 3.1c`), at most 32 characters of
+/// a version's alphabet, so the status can show it as is.
+fn read_client_version(output: &ExecOutput) -> Result<String, TmuxError> {
+    let text = std::str::from_utf8(&output.stdout).map_err(|_| unreadable())?;
+    let found = (output.code == Some(0))
+        .then(|| text.strip_suffix('\n')?.strip_prefix("tmux "))
+        .flatten()
+        .filter(|version| {
+            version.len() <= 32
+                && version
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+                && TmuxVersion::parse(version).is_some()
+        });
+    match found {
+        Some(version) => Ok(version.to_owned()),
+        None if output.code == Some(127) => Err(TmuxError::NotInstalled),
+        None => Err(unreadable()),
+    }
 }
 
 fn tmux_request<'a>(wire: Wire, args: impl IntoIterator<Item = &'a str>) -> ExecRequest {
@@ -5386,6 +5415,38 @@ mod tests {
         }
         assert!(!dir.join("pwned").exists() && !std::path::Path::new("pwned").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn client_version_names_the_version_tmux_reports() {
+        assert_eq!(
+            read_client_version(&reply("tmux 3.1c\n", Some(0))).unwrap(),
+            "3.1c"
+        );
+        assert_eq!(
+            read_client_version(&reply("tmux next-3.6\n", Some(0))).unwrap(),
+            "next-3.6"
+        );
+        assert!(matches!(
+            read_client_version(&reply("sh: tmux: not found\n", Some(127))),
+            Err(TmuxError::NotInstalled)
+        ));
+        let long = format!("tmux 3.{}\n", "1".repeat(40));
+        for (text, code) in [
+            ("tmux 3.1c", Some(0)),
+            ("tmux 3.1c\n", Some(1)),
+            ("tmux \u{1b}[31m3.1\n", Some(0)),
+            ("tmux unknown\n", Some(0)),
+            (long.as_str(), Some(0)),
+        ] {
+            assert!(
+                matches!(
+                    read_client_version(&reply(text, code)),
+                    Err(TmuxError::CheckFailed(_))
+                ),
+                "{text:?}"
+            );
+        }
     }
 
     #[test]

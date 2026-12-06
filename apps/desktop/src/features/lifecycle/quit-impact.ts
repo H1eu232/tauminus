@@ -162,7 +162,7 @@ function newestHerdr(link: ConnectedLink, inventory: HostInventory | undefined):
     return laterFailure ? "unknown" : "running";
   }
   if (link.runtimes.includes("herdr")) return "running";
-  if (link.needsUpdate) return "unknown";
+  if (link.herdrNeedsUpdate) return "unknown";
   return fact === undefined || fact.state === "absent" ? "absent" : "unknown";
 }
 

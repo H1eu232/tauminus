@@ -886,9 +886,31 @@ describe("HostsPanel", () => {
       await expect.poll(() => webStatus()?.textContent).toBe("Connected");
       const reason = "Herdr 0.1.20 needs an update. Tauminus supports version 0.1.22 or later";
       links.emit(
-        linkStatus({ kind: "connected" }, { kind: "needsUpdate", version: "0.1.20", reason }),
+        linkStatus(
+          { kind: "connected" },
+          { kind: "needsUpdate", name: "herdr", version: "0.1.20", reason },
+        ),
       );
       // The connection stays Connected; the runtime axis says what to update.
+      await expect.poll(() => webStatus()?.textContent).toBe(`${reason}Connected`);
+      expect(webStatus()?.querySelector(".bg-warn")).not.toBeNull();
+      held.end(inventoryAnswer([]));
+    });
+
+    it("explains on a connected host's row that its tmux is too old to create a session", async () => {
+      const links = new DrivenLinks();
+      const held = new HeldInventory();
+      const { app } = await setup({ inventory: held, links });
+      await show(app);
+      const reason =
+        "tmux 3.1c needs an update: new tmux sessions need tmux 3.2 or later. Its running sessions still open.";
+      links.emit(
+        linkStatus(
+          { kind: "connected" },
+          { kind: "needsUpdate", name: "tmux", version: "3.1c", reason },
+        ),
+      );
+      // The connection stays Connected beside the runtime issue.
       await expect.poll(() => webStatus()?.textContent).toBe(`${reason}Connected`);
       expect(webStatus()?.querySelector(".bg-warn")).not.toBeNull();
       held.end(inventoryAnswer([]));

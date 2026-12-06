@@ -9,6 +9,8 @@
 //! Cached and every live process Unverifiable; it never says a process
 //! exited (spec 2.4-R4, 2.5-R7).
 
+use crate::RuntimeKind;
+
 /// Why a connection failed (spec 4.3-R1). Each class has its own message and
 /// action in the view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -132,7 +134,10 @@ pub enum Runtime {
     /// No runtime on the host: tmux is not installed, or not on the login
     /// shell's PATH, and Herdr does not run. A tmux tab cannot open there.
     NotInstalled,
+    /// `runtime` (tmux or Herdr) is outside the range Tauminus drives: a
+    /// tmux before 3.2 attaches its sessions, yet makes no new one.
     NeedsUpdate {
+        runtime: RuntimeKind,
         version: Option<String>,
     },
     CheckFailed {

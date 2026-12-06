@@ -17,6 +17,7 @@ import {
   connectionIssues,
   errorClassOf,
   freshnessText,
+  liveState,
   offlineText,
   reconnectingText,
   rowFix,
@@ -57,7 +58,7 @@ describe("host status", () => {
     const base = status({ kind: "connected" });
     const runtimeOnly = {
       ...base,
-      runtime: { kind: "needsUpdate", version: "2.9", reason: null } as const,
+      runtime: { kind: "needsUpdate", name: "tmux", version: "2.9", reason: null } as const,
     };
     const cachedOnly = { ...base, freshness: { kind: "cached", atMs: 1_000 } as const };
     const lines = statusLines(base);
@@ -230,5 +231,28 @@ describe("host status", () => {
     expect(offlineText(1)).toBe("1 host offline");
     expect(offlineText(2)).toBe("2 hosts offline");
     expect(reconnectingText(1)).toBe("1 reconnecting");
+  });
+
+  it("keeps a connected host Connected and explains a tmux too old to create a session", () => {
+    const reason =
+      "tmux 3.1c needs an update: new tmux sessions need tmux 3.2 or later. Its running sessions still open.";
+    const old = status(
+      { kind: "connected" },
+      { kind: "needsUpdate", name: "tmux", version: "3.1c", reason },
+    );
+    expect(rowStatus(old)).toEqual({
+      kind: "dot",
+      name: "Connected",
+      tone: "live",
+      runtimeIssue: reason,
+    });
+    expect(statusLines(old)).toContain(reason);
+    // Only a Herdr core that needs an update keeps its terminals from being read.
+    expect(liveState(old)?.herdrNeedsUpdate).toBe(false);
+    const herdr = status(
+      { kind: "connected" },
+      { kind: "needsUpdate", name: "herdr", version: "0.1.20", reason: null },
+    );
+    expect(liveState(herdr)?.herdrNeedsUpdate).toBe(true);
   });
 });

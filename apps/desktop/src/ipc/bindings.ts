@@ -1904,7 +1904,9 @@ export type HostOverridesView = {
 
 export type HostRuntimeView = { kind: "unchecked" } | { kind: "running"; version: string | null } | { kind: "notRunning" } | 
 /**  tmux is not on the host and Herdr does not run: why, for the row. */
-{ kind: "notInstalled"; reason: string } | { kind: "needsUpdate"; version: string | null; 
+{ kind: "notInstalled"; reason: string } | { kind: "needsUpdate"; 
+/**  The runtime to update, as `runtimes` names it: `tmux` or `herdr`. */
+name: string; version: string | null; 
 /**  Which runtime, and the range Tauminus supports, when known. */
 reason: string | null } | { kind: "checkFailed"; reason: string };
 

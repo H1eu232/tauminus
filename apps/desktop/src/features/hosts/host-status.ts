@@ -29,8 +29,8 @@ export interface LiveState {
   /** `null` only when the backend could not give the time. */
   readonly atMs: number | null;
   readonly runtimes: readonly string[];
-  /** The host's runtime core is outside the supported range. */
-  readonly needsUpdate: boolean;
+  /** The host's Herdr core is outside the supported range: it was not asked for its terminals. */
+  readonly herdrNeedsUpdate: boolean;
 }
 
 /** The live state of a connected host whose state is fresh, if it is. */
@@ -40,7 +40,7 @@ export function liveState(link: LinkView | undefined): LiveState | undefined {
   return {
     atMs: link.freshness.atMs,
     runtimes: link.runtimes,
-    needsUpdate: link.runtime.kind === "needsUpdate",
+    herdrNeedsUpdate: link.runtime.kind === "needsUpdate" && link.runtime.name === "herdr",
   };
 }
 

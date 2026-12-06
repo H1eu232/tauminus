@@ -98,6 +98,9 @@ pub struct JournalCursor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostSnapshot {
     pub tmux: TmuxSessionScan,
+    /// The host's tmux version as `tmux -V` names it (`3.1c`), the one a
+    /// create checks; `None` when tmux is missing or its reply was not read.
+    pub tmux_version: Option<String>,
     pub herdr: HerdrScan,
     pub journal: Option<JournalCursor>,
 }

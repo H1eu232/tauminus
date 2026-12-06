@@ -20,6 +20,7 @@ fn axes_change_independently() {
 
     // Runtime changes alone.
     s.set_runtime(Runtime::NeedsUpdate {
+        runtime: RuntimeKind::Tmux,
         version: Some("2.9".into()),
     });
     assert_eq!(s.connection, Connection::Connected);
@@ -32,6 +33,7 @@ fn axes_change_independently() {
     assert_eq!(
         s.runtime,
         Runtime::NeedsUpdate {
+            runtime: RuntimeKind::Tmux,
             version: Some("2.9".into())
         }
     );
