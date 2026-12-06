@@ -398,6 +398,16 @@ function names(list: string[], more: number): string {
   return more > 0 ? `${list.join(", ")} and ${more} more` : list.join(", ");
 }
 
+/** What the Cached bar says at each step of a live screen over a cached one. */
+const LIVE_TEXT: readonly (readonly [LiveSessionStep, string])[] = [
+  ["waiting", "Input stays locked until the session redraws its whole screen and goes quiet."],
+  ["scrolled", "Scroll to the live screen to take input."],
+  [
+    "ready",
+    "The screen above is the session's live output, read only. The session redrew it down to the last row and has been quiet since. Take input once it shows what you expect.",
+  ],
+];
+
 /**
  * A cached screen and its supervised host state (spec 4.6-R6, 4.6-R7): the
  * time it was last known, and input locked until the host reconnects and
@@ -448,26 +458,43 @@ function CachedPane({
       </div>
     );
   }
-  if (liveSession === "waiting" || liveSession === "ready") {
+  if (liveSession === "waiting" || liveSession === "scrolled" || liveSession === "ready") {
+    // Every step's text and button take the same cell, the others hidden,
+    // so the bar keeps one height through the steps. A taller or shorter
+    // bar resizes the terminal, the session redraws for it, and that output
+    // would take the offer back again.
+    const shown = (step: LiveSessionStep) =>
+      `col-start-1 row-start-1 ${step === liveSession ? "" : "invisible"}`;
     return (
       <div
         data-testid="cached-terminal"
         className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-1 px-3 py-1 text-xs"
       >
-        <output className="min-w-0 flex-1">
-          {liveSession === "ready"
-            ? "The screen above is the session's live output, read only. Nothing says when it is complete: take input once it shows what you expect."
-            : "The cached screen is set aside. Input stays locked until the session draws its screen."}
-        </output>
-        {liveSession === "ready" && (
+        <div className="grid min-w-0 flex-1">
+          {LIVE_TEXT.map(([step, text]) => (
+            <output key={step} className={shown(step)} aria-hidden={step !== liveSession}>
+              {text}
+            </output>
+          ))}
+        </div>
+        <div className="grid">
           <button
             type="button"
-            className="btn btn-primary btn-xs"
+            className={`btn btn-primary btn-xs ${shown("ready")}`}
+            disabled={liveSession !== "ready"}
             onClick={() => controller.takeInput()}
           >
             Take input
           </button>
-        )}
+          <button
+            type="button"
+            className={`btn btn-primary btn-xs ${shown("scrolled")}`}
+            disabled={liveSession !== "scrolled"}
+            onClick={() => controller.scrollToLive()}
+          >
+            Scroll to live screen
+          </button>
+        </div>
         {controller.openFresh && (
           <button type="button" className="btn btn-ghost btn-xs" onClick={controller.openFresh}>
             New terminal
