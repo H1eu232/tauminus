@@ -104,7 +104,6 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         runtime_sessions::runtime_detach,
         runtime_sessions::runtime_rename::<tauri::Wry>,
         runtime_sessions::runtime_end::<tauri::Wry>,
-        runtime_sessions::runtime_screen::<tauri::Wry>,
         runtime_sessions::runtime_herdr_start::<tauri::Wry>,
         zmodem::zmodem_listen,
         zmodem::zmodem_receive,

@@ -212,64 +212,6 @@ impl TmuxSessions {
         }
     }
 
-    /// What the Herdr terminal `key` names shows now, read on a channel of
-    /// its own through the attach's socket gate, which starts no core
-    /// ([`RuntimeScreen`], `from_end`). Reads only: an attach over a cached
-    /// screen compares its own screen with it. The core that answers must be
-    /// the key's.
-    ///
-    /// # Errors
-    /// [`HerdrError::Changed`] with [`HerdrChange::Reset`] when another core
-    /// answers, and the read's and the connection's own.
-    pub async fn herdr_screen(
-        &self,
-        dial: DialPermit<'_>,
-        login: &Login,
-        key: &SessionKey,
-        prompter: Arc<dyn Prompter>,
-        access: &SshHosts,
-    ) -> Result<RuntimeScreen, HerdrError> {
-        if key.host != HostRef::Saved(login.host.clone()) {
-            return Err(HerdrError::WrongHost);
-        }
-        if key.instance.kind() != RuntimeKind::Herdr {
-            return Err(HerdrError::CheckFailed(
-                "The session identity is not a Herdr one.".into(),
-            ));
-        }
-        let revoked = dial.revoked();
-        let connection = dial
-            .connect(login, prompter, Arc::clone(&login.credentials), false)
-            .await?;
-        let read = async {
-            let (socket, listening) = access.herdr_socket(&login.host, &connection).await?;
-            if !listening {
-                return Err(HerdrError::CheckFailed(
-                    "No Herdr core listens at its socket.".into(),
-                ));
-            }
-            let action = HerdrAction::Read(key.runtime_id.clone());
-            let HerdrReply::Screen { status, text } = access
-                .run_herdr(&login.host, &connection, &action, Some(&socket))
-                .await?
-            else {
-                return Err(HerdrError::CheckFailed(
-                    "The reply of the Herdr command could not be read.".into(),
-                ));
-            };
-            if status.instance != key.instance {
-                return Err(HerdrError::Changed(HerdrChange::Reset));
-            }
-            Ok(herdr_rows(&text))
-        };
-        tokio::select! {
-            biased;
-            () = revoked => Err(ConnectError::HostDisabled.into()),
-            () = login.sign_in_changed() => Err(ConnectError::LoginChanged.into()),
-            result = read => result,
-        }
-    }
-
     async fn attach_herdr_on(
         &self,
         connection: &Arc<dyn SshConnection>,
@@ -359,24 +301,6 @@ impl TmuxSessions {
             // A Herdr client says nowhere where its first screen ends.
             first_screen_mark: false,
         })
-    }
-}
-
-/// The rows of a Herdr `read`, right-trimmed: none for an empty text.
-fn herdr_rows(text: &str) -> RuntimeScreen {
-    let rows = if text.is_empty() {
-        Vec::new()
-    } else {
-        text.split('\n')
-            .map(|row| row.trim_end().to_owned())
-            .collect()
-    };
-    RuntimeScreen {
-        rows,
-        left: 0,
-        top: 0,
-        width: 0,
-        from_end: true,
     }
 }
 
@@ -603,7 +527,7 @@ fn judge_status(
 ) -> Result<(), HerdrError> {
     let status = match reply {
         Ok(HerdrReply::Status(status)) => status,
-        Ok(HerdrReply::Rescan(_) | HerdrReply::Screen { .. }) => {
+        Ok(HerdrReply::Rescan(_)) => {
             return Err(HerdrError::AttachFailed {
                 step: 3,
                 cause: "The reply of the Herdr command could not be read.".into(),

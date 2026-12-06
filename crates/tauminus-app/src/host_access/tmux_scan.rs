@@ -17,7 +17,7 @@ use crate::ports::{
     AdmissionFence, AgentRuntimeError, AgentTmux, AgentTmuxCreated, AgentTmuxStart, BoxFuture,
     CancelKey, ProcessCheck, ProcessTarget, ProcessVerdict,
 };
-use crate::tmux::{Change, RuntimeScreen, TmuxError, interruptible};
+use crate::tmux::{Change, TmuxError, interruptible};
 
 use super::{
     Arc, AtomicBool, ExecError, ExecOutput, ExecRequest, Future, HostId, OpenClass, OsFamily,
@@ -31,12 +31,6 @@ const MAX_SESSIONS: usize = 20_000;
 const IDENTITY_FORMAT: &str = "#{pid} #{start_time} #{session_id} #{session_created}";
 /// A probe reads a handful of lines: 1 000 windows at 32 bytes is the bound.
 const PROBE_OUTPUT: usize = 64 * 1024;
-/// A screen read: the pane's text, a few hundred rows of a few hundred cells.
-const SCREEN_OUTPUT: usize = 1024 * 1024;
-/// Where the active pane is drawn in its client: the pane's place in the
-/// window, and the status lines and where they are.
-const FORMAT_SCREEN: &str =
-    "SCREEN #{pane_left} #{pane_top} #{pane_width} #{pane_height} #{status} #{status-position}";
 const FORMAT_PROBE_SERVER: &str = "P #{pid} #{start_time} #{session_id} #{session_created}";
 const FORMAT_PROBE_VERSION: &str = "V #{version}";
 const FORMAT_PROBE_WINDOWS: &str = "W #{window_id} #{window_panes}";
@@ -594,29 +588,6 @@ impl SshHosts {
         } else {
             read_action(output.code, text)
         })
-    }
-
-    /// What the verified session's active pane holds now, read in the server
-    /// that the identity names: its rows, and where tmux's own client draws
-    /// them. Reads only; it changes nothing on the host.
-    ///
-    /// # Errors
-    /// [`TmuxError::Changed`] with [`Change::Mismatch`] when the guard failed,
-    /// and [`TmuxError::CheckFailed`] when the answer cannot be read.
-    pub(crate) async fn read_tmux_screen(
-        &self,
-        host: &HostId,
-        connection: &Arc<dyn SshConnection>,
-        identity: &TmuxSessionIdentity,
-    ) -> Result<RuntimeScreen, TmuxError> {
-        let command = screen_command(identity)?;
-        let output = self
-            .exec_tmux_capped(host, connection, &command, SCREEN_OUTPUT)
-            .await?;
-        if output.truncated {
-            return Err(unreadable_screen());
-        }
-        read_screen(output.code, &String::from_utf8_lossy(&output.stdout))
     }
 
     /// As [`exec_tmux`](Self::exec_tmux) for a command that changes something
@@ -1631,97 +1602,6 @@ pub(crate) fn guarded_command(
         "display-message -p MISMATCH",
     ])
     .map_err(|e| exec_failure(&e))
-}
-
-/// The one tmux invocation that reads the session's active pane where the
-/// guard holds: [`FORMAT_SCREEN`] on the first line, then the pane's rows as
-/// `capture-pane -p` prints them, one line each. `MISMATCH` alone when the
-/// guard failed.
-pub(crate) fn screen_command(identity: &TmuxSessionIdentity) -> Result<String, TmuxError> {
-    let (id, guard) = identity_guard(identity)
-        .ok_or_else(|| TmuxError::CheckFailed("The session identity is not a tmux one.".into()))?;
-    let target = format!("{id}:");
-    let then = format!(
-        "display-message -p -t '{target}' '{FORMAT_SCREEN}' ; capture-pane -p -t '{target}'"
-    );
-    default_tmux_command([
-        "if-shell",
-        "-F",
-        "-t",
-        &target,
-        &guard,
-        &then,
-        "display-message -p MISMATCH",
-    ])
-    .map_err(|e| exec_failure(&e))
-}
-
-fn unreadable_screen() -> TmuxError {
-    TmuxError::CheckFailed("The session's screen could not be read.".into())
-}
-
-/// Reads the reply of [`screen_command`]. The pane's rows follow the first
-/// line, as many as the pane is high; the client draws them below the status
-/// lines when those are at the top. O(output).
-pub(crate) fn read_screen(code: Option<i32>, text: &str) -> Result<RuntimeScreen, TmuxError> {
-    let mut lines = text.split('\n');
-    let first = lines.next().unwrap_or_default();
-    if first.trim_end() == "MISMATCH" {
-        return Err(TmuxError::Changed(Change::Mismatch));
-    }
-    if code != Some(0) {
-        return Err(unreadable_screen());
-    }
-    let mut words = first.trim_end().split(' ');
-    let (
-        Some("SCREEN"),
-        Some(left),
-        Some(top),
-        Some(width),
-        Some(height),
-        Some(status),
-        Some(position),
-        None,
-    ) = (
-        words.next(),
-        words.next(),
-        words.next(),
-        words.next(),
-        words.next(),
-        words.next(),
-        words.next(),
-        words.next(),
-    )
-    else {
-        return Err(unreadable_screen());
-    };
-    let number = |word: &str| word.parse::<u16>().map_err(|_| unreadable_screen());
-    let (left, top, width, height) = (number(left)?, number(top)?, number(width)?, number(height)?);
-    let status_lines = match status {
-        "off" => 0,
-        "on" => 1,
-        lines => number(lines)?,
-    };
-    let top = match position {
-        "top" => top
-            .checked_add(status_lines)
-            .ok_or_else(unreadable_screen)?,
-        "bottom" => top,
-        _ => return Err(unreadable_screen()),
-    };
-    let mut rows: Vec<String> = lines.map(|line| line.trim_end().to_owned()).collect();
-    // Every row ends with a newline, the last one too: an empty piece after
-    // it, and exactly as many rows as the pane is high before it.
-    if rows.pop().is_none_or(|last| !last.is_empty()) || rows.len() != usize::from(height) {
-        return Err(unreadable_screen());
-    }
-    Ok(RuntimeScreen {
-        rows,
-        left,
-        top,
-        width,
-        from_end: false,
-    })
 }
 
 /// The tmux command that lists the panes of a session, one line each:
@@ -5704,82 +5584,5 @@ mod tests {
         let mut cut = reply("12 123 $0 456\n", Some(0));
         cut.truncated = true;
         assert!(parse(&host, &cut).is_err());
-    }
-
-    fn identity() -> TmuxSessionIdentity {
-        TmuxSessionIdentity {
-            key: SessionKey::new(
-                HostRef::Saved(HostId::parse("web").unwrap()),
-                RuntimeInstance::parse("tmux:4242:1700000000").unwrap(),
-                RuntimeId::parse("$3").unwrap(),
-            ),
-            created_seconds: 1_700_000_100,
-        }
-    }
-
-    #[test]
-    fn a_screen_read_runs_only_where_the_guard_holds_and_reads_the_active_pane() {
-        let command = screen_command(&identity()).unwrap();
-        assert!(command.contains("if-shell"), "{command}");
-        assert!(command.contains("#{==:#{pid},4242}"), "{command}");
-        assert!(
-            command.contains("#{==:#{session_created},1700000100}"),
-            "{command}"
-        );
-        assert!(command.contains("'$3:'"), "{command}");
-        assert!(command.contains(" ; capture-pane -p -t "), "{command}");
-        assert!(command.contains(FORMAT_SCREEN), "{command}");
-        assert!(command.contains("display-message -p MISMATCH"), "{command}");
-        // It reads: nothing in it writes to the session.
-        for verb in [
-            "send-keys",
-            "kill-",
-            "rename-",
-            "set-option",
-            "refresh-client",
-        ] {
-            assert!(!command.contains(verb), "{verb} in {command}");
-        }
-    }
-
-    #[test]
-    fn a_screen_reply_gives_the_rows_where_the_client_draws_them() {
-        let screen = read_screen(Some(0), "SCREEN 0 0 80 3 on bottom\n$ ls   \na b\n\n").unwrap();
-        assert_eq!(
-            screen,
-            RuntimeScreen {
-                rows: vec!["$ ls".into(), "a b".into(), String::new()],
-                left: 0,
-                top: 0,
-                width: 80,
-                from_end: false,
-            }
-        );
-        // Status lines at the top push the pane down; a split puts it aside.
-        let screen = read_screen(Some(0), "SCREEN 41 2 39 1 2 top\nright\n").unwrap();
-        assert_eq!((screen.left, screen.top, screen.width), (41, 4, 39));
-        let screen = read_screen(Some(0), "SCREEN 0 0 80 1 off top\n\n").unwrap();
-        assert_eq!((screen.top, screen.rows.len()), (0, 1));
-    }
-
-    #[test]
-    fn a_failed_guard_or_an_unreadable_screen_reply_gives_no_screen() {
-        assert!(matches!(
-            read_screen(Some(0), "MISMATCH\n"),
-            Err(TmuxError::Changed(Change::Mismatch))
-        ));
-        for text in [
-            "",
-            "SCREEN 0 0 80 2 on bottom\nonly one row\n",
-            "SCREEN 0 0 80 1 on bottom\none\ntwo\n",
-            "SCREEN 0 0 80 1 on middle\nrow\n",
-            "SCREEN 0 0 80 1 maybe bottom\nrow\n",
-            "SCREEN x 0 80 1 on bottom\nrow\n",
-            "SCREEN 0 0 80 1 on bottom extra\nrow\n",
-            "$ ls\nSCREEN 0 0 80 1 on bottom\n",
-        ] {
-            assert!(read_screen(Some(0), text).is_err(), "{text:?}");
-        }
-        assert!(read_screen(Some(1), "SCREEN 0 0 80 1 on bottom\nrow\n").is_err());
     }
 }

@@ -133,27 +133,6 @@ impl CreateProgress {
     }
 }
 
-/// What a runtime holds on a session's screen now, read on the host apart
-/// from the attach's own stream: rows of text, right-trimmed, and where in
-/// the attach's terminal the client draws them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RuntimeScreen {
-    /// The rows, top to bottom.
-    pub rows: Vec<String>,
-    /// The first column the rows are drawn at.
-    pub left: u16,
-    /// The first row they are drawn at.
-    pub top: u16,
-    /// How many columns of each row are the session's: past them the client
-    /// draws something else (a border, another pane). `0`: the whole width.
-    pub width: u16,
-    /// The rows are the last lines of the session's history and screen, its
-    /// blank rows at the end left out (Herdr's `read`): they end at the
-    /// screen's last row that holds anything, and where they start on the
-    /// screen is not given. `false`: they are the screen's rows from `top`.
-    pub from_end: bool,
-}
-
 /// What an End did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndOutcome {
@@ -458,42 +437,6 @@ impl TmuxSessions {
             Acted::NoServer => Ok(EndOutcome::AlreadyGone),
             Acted::Mismatch => Err(TmuxError::Changed(Change::Mismatch)),
             Acted::Unclear => Err(TmuxError::Unconfirmed),
-        }
-    }
-
-    /// What the verified session's active pane holds now, read on a channel
-    /// of its own in the server the key names ([`RuntimeScreen`]). Reads
-    /// only: an attach over a cached screen compares its own screen with it.
-    ///
-    /// # Errors
-    /// [`TmuxError::Changed`] with [`Change::Mismatch`] when the guard failed,
-    /// [`TmuxError::CheckFailed`] when the answer cannot be read, and the
-    /// connection's own.
-    pub async fn tmux_screen(
-        &self,
-        dial: DialPermit<'_>,
-        login: &Login,
-        key: &SessionKey,
-        witness: u64,
-        prompter: Arc<dyn Prompter>,
-        access: &SshHosts,
-    ) -> Result<RuntimeScreen, TmuxError> {
-        if key.host != HostRef::Saved(login.host.clone()) {
-            return Err(TmuxError::WrongHost);
-        }
-        let revoked = dial.revoked();
-        let connection = dial
-            .connect(login, prompter, Arc::clone(&login.credentials), false)
-            .await?;
-        let identity = TmuxSessionIdentity {
-            key: key.clone(),
-            created_seconds: witness,
-        };
-        tokio::select! {
-            biased;
-            () = revoked => Err(ConnectError::HostDisabled.into()),
-            () = login.sign_in_changed() => Err(ConnectError::LoginChanged.into()),
-            result = access.read_tmux_screen(&login.host, &connection, &identity) => result,
         }
     }
 

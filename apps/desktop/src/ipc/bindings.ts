@@ -142,13 +142,6 @@ export const commands = {
 	 */
 	runtimeEnd: (id: string, key: SessionKeyView, witness: number | null, onPrompt: Channel<PromptRequest>) => typedError<EndView, CommandError>(__TAURI_INVOKE("runtime_end", { id, key, witness, onPrompt })),
 	/**
-	 *  Reads what the session `key` names on saved host `id` shows now: tmux's
-	 *  active pane where the server and `witness` still match, or the Herdr
-	 *  terminal through the attach's socket gate, which starts no core. Changes
-	 *  nothing on the host.
-	 */
-	runtimeScreen: (id: string, key: SessionKeyView, witness: number | null, onPrompt: Channel<PromptRequest>) => typedError<RuntimeScreenView, CommandError>(__TAURI_INVOKE("runtime_screen", { id, key, witness, onPrompt })),
-	/**
 	 *  Start core: runs `hc server start` on saved host `id` (ADR 0044). A core
 	 *  that runs already stays as it is. Only the person's click sends it: Herdr
 	 *  tabs restored on launch, reconnect or wake run no Herdr command.
@@ -2744,27 +2737,6 @@ export type RuntimeCreateRequest = {
 	name: string | null,
 	folder: string | null,
 	token: string | null,
-};
-
-/**
- *  What a session's runtime holds on its screen now, read on the host apart
- *  from the attach's stream: an attach over a cached screen compares its own
- *  screen with it before it takes input.
- */
-export type RuntimeScreenView = {
-	/**  The rows, top to bottom, right-trimmed. */
-	rows: string[],
-	/**  The first column and row the client draws them at. */
-	left: number,
-	top: number,
-	/**  How many columns of a row are the session's; `0`: the whole width. */
-	width: number,
-	/**
-	 *  The rows are the last lines of the session's history and screen, its
-	 *  blank rows at the end left out (Herdr): they end at the screen's last
-	 *  row that holds anything, and where they start on it is not given.
-	 */
-	fromEnd: boolean,
 };
 
 export type RuntimeView = RuntimeView_Serialize | RuntimeView_Deserialize;

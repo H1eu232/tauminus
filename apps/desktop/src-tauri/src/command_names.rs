@@ -40,7 +40,6 @@ const COMMANDS: &[&str] = &[
     "runtime_detach",
     "runtime_rename",
     "runtime_end",
-    "runtime_screen",
     "runtime_herdr_start",
     "zmodem_listen",
     "zmodem_receive",

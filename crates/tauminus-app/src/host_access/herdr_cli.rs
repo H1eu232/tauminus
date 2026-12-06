@@ -6,10 +6,7 @@
 //! an attach, and the attach itself in a PTY.
 //!
 //! Unlike the background snapshot ([`super::herdr_scan`]), every command here
-//! can start a stopped core on Unix: only a person's click sends one. The
-//! one exception is the screen read of an attach over a cached screen, which
-//! the app sends by itself: like the attach's gate it refuses, starting no
-//! core, unless a socket that is not a symlink is at the pinned path.
+//! can start a stopped core on Unix: only a person's click sends one.
 //!
 //! One exec call runs [`SCRIPT`], a fixed script with no host-derived text.
 //! It finds the binary as the ADR says: `herdr-core` first, which the
@@ -51,20 +48,14 @@ use crate::ports::{BoxFuture, EntryKind, RemoteMetadata};
 
 /// The fixed script. `$1` is the action: `rescan` (status, then `get` of the
 /// terminal `$2`, in one call, so the core id and the terminal come from the
-/// same core), `status`, `start`, or `read` (status, then `read` of the
-/// terminal `$2`). A read is sent by the app, not by a click, so like the
-/// attach's gate it refuses at once, starting no core, unless a socket that
-/// is not a symlink is at the pinned `HC_SOCKET`. The locale is C, so `${#o}`
-/// counts bytes.
+/// same core), `status` or `start`. The locale is C, so `${#o}` counts bytes.
 pub(crate) const SCRIPT: &str = concat!(
     r#"c=; if command -v herdr-core >/dev/null 2>&1; then c=herdr-core; "#,
     r#"elif command -v hc >/dev/null 2>&1; then case $(hc --version 2>/dev/null) in "hc "[0-9]*.[0-9]*.[0-9]*) c=hc;; esac; fi; "#,
     r#"if [ -z "$c" ]; then printf '#absent\n'; exit 0; fi; "#,
     r#"printf '#client %s\n' "$c"; "#,
     r#"run() { o=$("$c" --json "$@" 2>&1); s=$?; printf '#out %s %s\n%s\n' "$s" "${#o}" "$o"; return $s; }; "#,
-    r#"case $1 in rescan) run server status && run get "$2";; status) run server status;; start) run server start;; "#,
-    r#"read) k=${HC_SOCKET-}; { [ -n "$k" ] && [ -S "$k" ] && [ ! -L "$k" ]; } || exit 3; run server status && run read "$2";; "#,
-    r#"*) exit 2;; esac; "#,
+    r#"case $1 in rescan) run server status && run get "$2";; status) run server status;; start) run server start;; *) exit 2;; esac; "#,
     r#"exit 0"#,
 );
 
@@ -127,10 +118,6 @@ pub(crate) enum HerdrAction {
     Status,
     /// `server start`: Start core.
     Start,
-    /// `server status`, then `read` of this terminal's screen, through the
-    /// socket gate: what an attach over a cached screen compares its own
-    /// screen with.
-    Read(RuntimeId),
 }
 
 impl HerdrAction {
@@ -140,7 +127,6 @@ impl HerdrAction {
             Self::Rescan(id) => vec!["rescan".into(), id.as_str().to_owned()],
             Self::Status => vec!["status".into()],
             Self::Start => vec!["start".into()],
-            Self::Read(id) => vec!["read".into(), id.as_str().to_owned()],
         }
     }
 }
@@ -202,12 +188,6 @@ struct TerminalJson {
     name: Option<String>,
     #[serde(default)]
     labels: BTreeMap<String, String>,
-}
-
-/// The field of `terminal.read`'s `ReadResult` the comparison reads.
-#[derive(Deserialize)]
-struct ReadJson {
-    text: String,
 }
 
 #[derive(Deserialize)]
@@ -500,13 +480,6 @@ fn ls_entry(line: &str) -> Option<RemoteMetadata> {
 pub(crate) enum HerdrReply {
     Status(HerdrStatus),
     Rescan(HerdrRescan),
-    /// The core that answered, and the text `read` gave: the terminal's
-    /// history and screen, its blank rows at the end left out, at most as
-    /// many lines as the screen is high.
-    Screen {
-        status: HerdrStatus,
-        text: String,
-    },
 }
 
 /// The exec command of `action`. A Rescan's terminal is `t` and digits,
@@ -515,7 +488,7 @@ pub(crate) fn herdr_command(
     action: &HerdrAction,
     socket: Option<&str>,
 ) -> Result<String, ExecError> {
-    if let HerdrAction::Rescan(id) | HerdrAction::Read(id) = action
+    if let HerdrAction::Rescan(id) = action
         && !terminal_id(id.as_str())
     {
         return Err(ExecError::Spawn("not a Herdr terminal address".into()));
@@ -656,20 +629,6 @@ pub(crate) fn parse(action: &HerdrAction, output: &ExecOutput) -> Result<HerdrRe
                 None => None,
             };
             Ok(HerdrReply::Rescan(HerdrRescan { status, terminal }))
-        }
-        HerdrAction::Read(_) => {
-            let body = match block(&mut rest)? {
-                Block::Answer(body) => body,
-                Block::Failed { message, .. } => return Err(HerdrError::Refused(message)),
-            };
-            if !rest.is_empty() {
-                return Err(unreadable());
-            }
-            let json: ReadJson = serde_json::from_slice(body).map_err(|_| unreadable())?;
-            Ok(HerdrReply::Screen {
-                status,
-                text: json.text,
-            })
         }
     }
 }

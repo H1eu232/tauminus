@@ -21,7 +21,6 @@ import {
   type SshTargetSpec,
   type SerialSpec,
   type RuntimeAttachedView,
-  type RuntimeScreenView,
   type SessionKeyView,
   type TabWindowView,
   type TopologyView,
@@ -37,7 +36,6 @@ export type {
   LocalShellView,
   PromptKind,
   RouteSpec,
-  RuntimeScreenView,
   SessionKeyView,
   SshTargetSpec,
   TabWindowView,
@@ -610,18 +608,6 @@ export interface RuntimeClient {
    * person's click calls it. Absent where the backend has no Herdr client.
    */
   startHerdr?(hostId: string, onPrompt?: PromptHandler): Promise<void>;
-  /**
-   * What the session `key` on `hostId` shows now, read on the host apart
-   * from any attach: tmux's active pane where its server and `witness` still
-   * match, or the Herdr terminal through the attach's socket gate. Changes
-   * nothing on the host.
-   */
-  screen?(
-    hostId: string,
-    key: SessionKeyView,
-    witness: number,
-    onPrompt?: PromptHandler,
-  ): Promise<RuntimeScreenView>;
 }
 
 export const tauriRuntime: RuntimeClient = {
@@ -634,6 +620,4 @@ export const tauriRuntime: RuntimeClient = {
     unwrap(commands.runtimeEnd(hostId, key, witness, promptChannel(onPrompt))),
   startHerdr: (hostId, onPrompt) =>
     done(commands.runtimeHerdrStart(hostId, promptChannel(onPrompt))),
-  screen: (hostId, key, witness, onPrompt) =>
-    unwrap(commands.runtimeScreen(hostId, key, witness, promptChannel(onPrompt))),
 };
