@@ -300,6 +300,9 @@ impl TmuxSessions {
             origin: Some(origin),
             // A Herdr client says nowhere where its first screen ends.
             first_screen_mark: false,
+            // Nor can it be asked to: herdr-core 0.1.22 has no request that
+            // writes to a viewer after its paint.
+            screen_check: false,
         })
     }
 }

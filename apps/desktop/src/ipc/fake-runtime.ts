@@ -859,7 +859,15 @@ export const fakeRuntime = {
         if (live) end();
         await close();
       };
-      events.runtime?.attached({ path: "pty", ...info, firstScreenMark: true });
+      events.runtime?.attached({
+        path: "pty",
+        ...info,
+        firstScreenMark: true,
+        // tmux draws the screen again, then marks it.
+        checkScreen: async () => {
+          if (live) events.onOutput(new Uint8Array(0));
+        },
+      });
       return shell;
     }
     const control = nextControl;

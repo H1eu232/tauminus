@@ -152,9 +152,18 @@ export type RuntimeAttached = {
       herdr?: { session: string; space?: string };
       /**
        * The stream marks where its first screen is complete. Not for tmux
-       * before 3.2 or a Herdr client, which say nowhere where it ends.
+       * before 3.2, a client whose terminal-overrides took `Sync` away, or a
+       * Herdr client, which say nowhere where it ends.
        */
       firstScreenMark: boolean;
+      /**
+       * Asks tmux to draw this client's whole screen again and to mark the
+       * stream once it has: the empty chunk on `onOutput`, after every byte
+       * of that redraw. It resolves when tmux took the request; a mark that
+       * never comes is a check to ask again. Only for tmux's own client
+       * whose terminal the backend knows, never for Herdr.
+       */
+      checkScreen?: () => Promise<void>;
     }
   | {
       path: "control";
@@ -506,6 +515,9 @@ async function openRuntime(
       key: view.key,
       witness: view.witness ?? 0,
       firstScreenMark: view.firstScreenMark,
+      ...(view.screenCheck
+        ? { checkScreen: () => done(commands.runtimeScreenCheck(spec.hostId, view.session)) }
+        : {}),
       ...(herdr
         ? {
             herdr: {

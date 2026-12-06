@@ -136,6 +136,15 @@ export const commands = {
 	 */
 	runtimeRename: (id: string, key: SessionKeyView, witness: number | null, name: string, onPrompt: Channel<PromptRequest>) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_rename", { id, key, witness, name, onPrompt })),
 	/**
+	 *  Asks tmux to draw the whole screen of `session`, tmux's own client of a
+	 *  session on saved host `id`, again, and to mark it on the stream once
+	 *  drawn: the empty chunk on `on_output`. Runs on the host's live connection
+	 *  only, and never asks the person anything: with no live connection the
+	 *  check fails as `unavailable`, and the view asks again later. A check whose
+	 *  mark never comes leaves the pane as it was.
+	 */
+	runtimeScreenCheck: (id: string, session: SessionHandle) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_screen_check", { id, session })),
+	/**
 	 *  Ends the session in the server that holds it, bound to the verified key
 	 *  and witness. An answer that is not one of the documented ones is
 	 *  `unconfirmed`: the call is not repeated, and a scan decides.
@@ -2716,7 +2725,13 @@ herdr: HerdrOriginView | null;
  *  input only on the chunk, or when the person takes it over the
  *  client's own screen, its cached screen moved to the scrollback.
  */
-firstScreenMark: boolean };
+firstScreenMark: boolean; 
+/**
+ *  `runtime_screen_check` can ask tmux to draw this client's whole
+ *  screen again: the stream then sends the empty chunk after that
+ *  redraw. Not for a Herdr client.
+ */
+screenCheck: boolean };
 
 /**
  *  A failed create. When the host had made the session already, `created`

@@ -28,6 +28,9 @@ const commands = vi.hoisted(() => ({
     .fn<typeof wireCommands.runtimeDetach>()
     .mockResolvedValue({ status: "ok", data: null }),
   runtimeEnd: vi.fn<typeof wireCommands.runtimeEnd>(),
+  runtimeScreenCheck: vi
+    .fn<typeof wireCommands.runtimeScreenCheck>()
+    .mockResolvedValue({ status: "ok", data: null }),
   sessionClose: vi
     .fn<typeof wireCommands.sessionClose>()
     .mockResolvedValue({ status: "ok", data: null }),
@@ -290,6 +293,7 @@ describe("opening a saved host", () => {
         session: 61,
         herdr: null,
         firstScreenMark: true,
+        screenCheck: false,
       }),
     );
     const { opened, tmux } = savedOpen(TMUX);
@@ -303,6 +307,32 @@ describe("opening a saved host", () => {
     expect(commands.runtimePaneAttach).not.toHaveBeenCalled();
   });
 
+  it("passes on a screen check that asks the attached client's tmux", async () => {
+    commands.hostOpenBegin.mockResolvedValueOnce(ok(24));
+    commands.runtimeAttach.mockResolvedValueOnce(
+      ok({
+        path: "pty",
+        key: KEY,
+        witness: 1700000005,
+        session: 65,
+        herdr: null,
+        firstScreenMark: false,
+        screenCheck: true,
+      }),
+    );
+    const { opened, tmux } = savedOpen(TMUX);
+    await opened;
+    const info = tmux.attached.mock.calls[0]?.[0];
+    if (info?.path !== "pty" || !info.checkScreen) throw new Error("no screen check");
+    await info.checkScreen();
+    expect(commands.runtimeScreenCheck).toHaveBeenCalledWith("db", 65);
+    commands.runtimeScreenCheck.mockResolvedValueOnce({
+      status: "error",
+      error: { code: "unavailable", message: "The host is not connected." },
+    });
+    await expect(info.checkScreen()).rejects.toThrow("The host is not connected.");
+  });
+
   it("passes on the name and space a Herdr attach verified", async () => {
     commands.hostOpenBegin.mockResolvedValueOnce(ok(23));
     commands.runtimeAttach.mockResolvedValueOnce(
@@ -313,6 +343,7 @@ describe("opening a saved host", () => {
         session: 64,
         herdr: { session: "train", space: null },
         firstScreenMark: false,
+        screenCheck: false,
       }),
     );
     const { opened, tmux } = savedOpen(TMUX);
@@ -336,6 +367,7 @@ describe("opening a saved host", () => {
         session: 62,
         herdr: null,
         firstScreenMark: true,
+        screenCheck: false,
       }),
     );
     await savedOpen(TMUX).opened;
@@ -361,6 +393,7 @@ describe("opening a saved host", () => {
         session: 63,
         herdr: null,
         firstScreenMark: true,
+        screenCheck: false,
       },
     });
     const { opened } = savedOpen({

@@ -2067,7 +2067,10 @@ describe("a cached runtime pane on a host link", () => {
     { kind: "live", atMs: 1 },
   );
 
-  async function cachedPane(screen?: string, timing: { markWaitMs?: number } = {}) {
+  async function cachedPane(
+    screen?: string,
+    timing: { markWaitMs?: number; checkRetryMs?: number } = {},
+  ) {
     const links = linked();
     const { sessions, controller } = setup({
       spec: VERIFIED,
@@ -2138,13 +2141,22 @@ describe("a cached runtime pane on a host link", () => {
     }
   });
 
-  /** The attach answers, its client marking a first screen or not. */
-  const attachedAs = (sessions: FakeSessions, at: number, firstScreenMark: boolean) =>
+  /**
+   * The attach answers, its client marking a first screen or not, and tmux
+   * taking screen checks for it or not.
+   */
+  const attachedAs = (
+    sessions: FakeSessions,
+    at: number,
+    firstScreenMark: boolean,
+    checkScreen?: () => Promise<void>,
+  ) =>
     sessions.opened[at]?.events.runtime?.attached({
       key: VERIFIED.key,
       witness: VERIFIED.witness,
       path: "pty",
       firstScreenMark,
+      ...(checkScreen ? { checkScreen } : {}),
     });
 
   /** A pane cached over "cached top", attached again by a client that marks no first screen. */
@@ -2537,6 +2549,148 @@ describe("a cached runtime pane on a host link", () => {
     expect(sessions.opened).toHaveLength(3);
     await userEvent.keyboard("q");
     await expect.poll(() => sent(sessions)).toBe("q");
+  });
+
+  it("asks tmux to check a split redraw whose mark is overdue, keeps a partial one locked, and opens the same pane on the check's mark", async () => {
+    const pane = await cachedPane("cached top\r\n", { markWaitMs: 300, checkRetryMs: 60_000 });
+    const { links, sessions, controller, view } = pane;
+    const check = vi.fn<() => Promise<void>>(async () => {});
+    links.publish(FRESH);
+    attachedAs(sessions, 1, true, check);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.canShowLive).toBe(true));
+    // tmux's terminal-overrides took `Sync` away: no mark comes, and past
+    // the bound tmux is asked to draw the screen again and mark it.
+    expect(check).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(check).toHaveBeenCalledOnce(), { timeout: 3000 });
+    expect(controller.getLiveSession()).toBe("checking");
+    await expect.element(view.getByText(/once it confirms the redraw is complete/u)).toBeVisible();
+    await settledSize(controller);
+    // A window split in two panes: the redraw comes held after the line
+    // feed into its last row, the status line still to come.
+    const full = `\u001b[?1049h${redraw(controller, ["left$  \u2502 right$", "       \u2502"], "[0] 0:sh*")}`;
+    const held = full.lastIndexOf("\r\n") + 2;
+    sessions.events.onOutput(bytesOf(full.slice(0, held)));
+    await vi.waitFor(() => expect(viewportText(controller)).toContain("right$"));
+    // The check's token has not come: Ctrl+C and keys reach nothing.
+    await view.getByTestId("terminal-host").click();
+    await userEvent.keyboard("{Control>}c{/Control}a");
+    await parsed();
+    expect(sent(sessions)).toBe("");
+    expect(controller.status.kind).toBe("cached");
+    expect(controller.terminal.options.disableStdin).toBe(true);
+    // The redraw tmux was asked for, every row and the status line, still
+    // without its mark: still locked.
+    sessions.events.onOutput(bytesOf(full.slice(held)));
+    sessions.events.onOutput(bytesOf(full));
+    await vi.waitFor(() => expect(viewportText(controller)).toContain("[0] 0:sh*"));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await userEvent.keyboard("{Control>}c{/Control}b");
+    await parsed();
+    expect(sent(sessions)).toBe("");
+    expect(controller.status.kind).toBe("cached");
+    // The host found the token after the redraw and marks it: the same pane
+    // opens, on the same session, and a key reaches it.
+    sessions.events.onOutput(DRAWN);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(controller.terminal.options.disableStdin).toBe(false);
+    expect(sessions.opened).toHaveLength(2);
+    expect(viewportText(controller)).not.toContain("cached top");
+    await userEvent.keyboard("q");
+    await expect.poll(() => sent(sessions)).toBe("q");
+    expect(check).toHaveBeenCalledOnce();
+  });
+
+  it("asks a client that marks no first screen for a check at once, and a token-like string the pane printed opens nothing", async () => {
+    const pane = await cachedPane("cached top\r\n", { checkRetryMs: 60_000 });
+    const { links, sessions, controller, view } = pane;
+    // What the pane printed before the check was asked for, the check's
+    // token among it: the host only strips the token it made for a request,
+    // after that request, so these bytes stay output.
+    const before =
+      "\u001b]777;tauminus-start;0f1e2d3c4b5a69788796a5b4\u0007 3c4b5a69788796a5b4c3d2e1";
+    const check = vi.fn<() => Promise<void>>(async () => {});
+    links.publish(FRESH);
+    sessions.events.onOutput(bytesOf(before));
+    // tmux before 3.2: nothing marks its first screen, and tmux is asked
+    // for a check as soon as the attach answers.
+    attachedAs(sessions, 1, false, check);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(check).toHaveBeenCalledOnce());
+    expect(controller.canShowLiveSession).toBe(false);
+    expect(controller.getLiveSession()).toBe("checking");
+    await expect.element(view.getByText(/once it confirms the redraw is complete/u)).toBeVisible();
+    // The pane's output came before the request, and stays on the screen.
+    await vi.waitFor(() => expect(viewportText(controller)).toContain("3c4b5a69788796a5b4c3d2e1"));
+    sessions.events.onOutput(
+      bytesOf(redraw(controller, ["$ vim", "3c4b5a69788796a5b4c3d2e1"], "[0]")),
+    );
+    await vi.waitFor(() => expect(viewportText(controller)).toContain("$ vim"));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await view.getByTestId("terminal-host").click();
+    await userEvent.keyboard("{Control>}c{/Control}a");
+    await parsed();
+    expect(sent(sessions)).toBe("");
+    expect(controller.status.kind).toBe("cached");
+    expect(controller.terminal.options.disableStdin).toBe(true);
+    // Only the host's mark after the redraw opens input.
+    sessions.events.onOutput(DRAWN);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(sessions.opened).toHaveLength(2);
+    await userEvent.keyboard("q");
+    await expect.poll(() => sent(sessions)).toBe("q");
+  });
+
+  it("asks again when a check's mark does not come, and stops once the screen is fresh", async () => {
+    const pane = await cachedPane("cached top\r\n", { checkRetryMs: 50 });
+    const { links, sessions, controller } = pane;
+    let calls = 0;
+    const check = vi.fn<() => Promise<void>>(async () => {
+      calls += 1;
+      // The first request finds no live link; the next ones are taken, and
+      // their marks are lost.
+      if (calls === 1) throw new Error("The host is not connected.");
+    });
+    links.publish(FRESH);
+    attachedAs(sessions, 1, false, check);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(check.mock.calls.length).toBeGreaterThanOrEqual(3));
+    expect(controller.status.kind).toBe("cached");
+    sessions.events.onOutput(bytesOf("$ "));
+    sessions.events.onOutput(DRAWN);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    const asked = check.mock.calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(check).toHaveBeenCalledTimes(asked);
+  });
+
+  it("asks for a check of the live screen only after the cached screen is aside", async () => {
+    const pane = await cachedPane("cached top\r\n", { markWaitMs: 200, checkRetryMs: 60_000 });
+    const { links, sessions, controller, view } = pane;
+    const screens: string[] = [];
+    const check = vi.fn<() => Promise<void>>(async () => {
+      screens.push(viewportText(controller));
+    });
+    links.publish(FRESH);
+    attachedAs(sessions, 1, true);
+    sessions.resolveOpen();
+    await view.getByRole("button", { name: "Show live screen" }).click();
+    await vi.waitFor(() => expect(sessions.opened).toHaveLength(3));
+    attachedAs(sessions, 2, true, check);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(check).toHaveBeenCalledOnce(), { timeout: 3000 });
+    expect(screens[0]).not.toContain("cached top");
+    expect(scrollbackText(controller)).toContain("cached top");
+    expect(controller.getLiveSession()).toBe("checking");
+    sessions.events.onOutput(bytesOf("live$ "));
+    await parsed();
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
+    sessions.events.onOutput(DRAWN);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(sessions.opened).toHaveLength(3);
+    await userEvent.keyboard("b");
+    await expect.poll(() => sent(sessions)).toBe("b");
   });
 
   it("keeps the live screen read only after Show live screen while its mark is awaited", async () => {

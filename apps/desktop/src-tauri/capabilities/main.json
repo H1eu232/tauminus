@@ -37,6 +37,7 @@
     "allow-runtime-window-resolve",
     "allow-runtime-detach",
     "allow-runtime-rename",
+    "allow-runtime-screen-check",
     "allow-runtime-end",
     "allow-runtime-herdr-start",
     "allow-zmodem-listen",

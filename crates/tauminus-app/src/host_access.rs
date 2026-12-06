@@ -2953,7 +2953,7 @@ pub(crate) use herdr_cli::{
 pub(crate) use tmux_scan::{AgentLink, AgentMarks};
 pub(crate) use tmux_scan::{
     Attach, Guarded, attach_acknowledgement, attach_refusal, attach_start, check_create_request,
-    verified_tmux_attach,
+    client_tty_ok, verified_tmux_attach,
 };
 #[cfg(test)]
 pub(crate) use tmux_scan::{FORMAT_PROCESS, LAUNCH_WRAPPER, agent_error};

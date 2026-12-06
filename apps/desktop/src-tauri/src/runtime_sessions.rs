@@ -325,9 +325,12 @@ pub(crate) enum RuntimeAttachedView {
         /// complete. Without it (tmux before 3.2, a Herdr client) nothing
         /// says so. With it the chunk may still never come (tmux set not to
         /// write synchronized output). A pane waiting for a fresh screen opens
-        /// input only on the chunk, or when the person takes it over the
-        /// client's own screen, its cached screen moved to the scrollback.
+        /// input only on the chunk, the first screen's or a screen check's.
         first_screen_mark: bool,
+        /// `runtime_screen_check` can ask tmux to draw this client's whole
+        /// screen again: the stream then sends the empty chunk after that
+        /// redraw. Not for a Herdr client.
+        screen_check: bool,
     },
 }
 
@@ -446,6 +449,7 @@ fn attached_view(attached: tauminus_app::Attached) -> Result<RuntimeAttachedView
                 space: origin.space,
             }),
             first_screen_mark: attached.first_screen_mark,
+            screen_check: attached.screen_check,
         },
     })
 }
@@ -863,6 +867,37 @@ pub(crate) async fn runtime_detach(
     control: u32,
 ) -> Result<(), CommandError> {
     Ok(tmux.detach(control_id(control))?)
+}
+
+/// Asks tmux to draw the whole screen of `session`, tmux's own client of a
+/// session on saved host `id`, again, and to mark it on the stream once
+/// drawn: the empty chunk on `on_output`. Runs on the host's live connection
+/// only, and never asks the person anything: with no live connection the
+/// check fails as `unavailable`, and the view asks again later. A check whose
+/// mark never comes leaves the pane as it was.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn runtime_screen_check<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    id: String,
+    session: SessionHandle,
+) -> Result<(), CommandError> {
+    use tauri::Manager as _;
+    let host = parse_host(&id)?;
+    check_saved_host(&app.state::<crate::hosts::Hosts>(), &host).await?;
+    let connections = app.state::<Arc<tauminus_app::Connections>>();
+    let tmux = app.state::<Arc<TmuxSessions>>();
+    let hosts = app.state::<crate::hosts::Hosts>();
+    let vault = app.state::<Arc<tauminus_app::vault::Vault>>();
+    let gate = app.state::<crate::sync::Gate>();
+    let login = login(&hosts, &vault, &gate, &id).await?;
+    let connection = connections
+        .live(&login)
+        .ok_or_else(|| CommandError::new(ErrorCode::Unavailable, "The host is not connected."))?;
+    let access = ssh_hosts(&app)?;
+    Ok(tmux
+        .check_screen(&connection, &login, session.into(), &access)
+        .await?)
 }
 
 /// Renames the session in the server that holds it, which checks the key and

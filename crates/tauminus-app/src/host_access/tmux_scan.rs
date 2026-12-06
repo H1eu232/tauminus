@@ -1629,6 +1629,28 @@ pub(crate) fn guarded_command(
             format!("rename-session -t '{id}' '{}'", name.as_str()),
         ),
         Guarded::End => (format!("{id}:"), guard, format!("kill-session -t '{id}'")),
+        Guarded::ScreenCheck {
+            tty,
+            token,
+            display_ms,
+        } => {
+            if !client_tty_ok(tty)
+                || token.is_empty()
+                || !token.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(TmuxError::Refused(
+                    "the screen check names no client".into(),
+                ));
+            }
+            let duration = display_ms.map_or_else(String::new, |ms| format!("-d {ms} "));
+            (
+                format!("{id}:"),
+                guard,
+                format!(
+                    "refresh-client -t '{tty}' ; display-message -c '{tty}' {duration}'{token}'"
+                ),
+            )
+        }
         Guarded::SendKey { key, pane, launch } => {
             if !token_ok(launch) {
                 return Err(TmuxError::Refused("the agent key is not 128 bits".into()));
@@ -2057,6 +2079,32 @@ pub(crate) enum Guarded {
         /// the pid: `<launch key>:<pid>`, as the launch wrapper wrote it.
         launch: String,
     },
+    /// Asks this app's own tmux client, the one on terminal `tty`, to draw its
+    /// whole screen again, then shows `token` on its status line. tmux draws a
+    /// client's panes before its status line in one pass, and a redraw it
+    /// defers carries the message with it, so the token reaches the client's
+    /// terminal after every byte of the redraw. `display_ms` is how long the
+    /// message stays (`-d`, tmux 3.2 and later); `None` leaves tmux's
+    /// `display-time`.
+    ScreenCheck {
+        tty: String,
+        token: String,
+        display_ms: Option<u32>,
+    },
+}
+
+/// A client terminal's path as `tty` prints it: `/dev/` and at most 64 bytes
+/// of a path's plain characters, so it goes into a tmux command between
+/// single quotes as is.
+pub(crate) fn client_tty_ok(tty: &str) -> bool {
+    tty.len() <= 64
+        && tty.strip_prefix("/dev/").is_some_and(|rest| {
+            !rest.is_empty()
+                && !rest.contains("..")
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'.' | b'-'))
+        })
 }
 
 fn unreadable() -> TmuxError {
@@ -2289,9 +2337,11 @@ pub(crate) fn attach_acknowledgement(nonce: &str) -> Vec<u8> {
 /// Where tmux's own client begins on this attempt's terminal: the outer
 /// shell writes it right before it runs tmux, so what comes before is the
 /// login's (a banner, a shell's startup output) and what follows is tmux's.
-/// Made of the attempt's nonce, as the acknowledgement.
+/// Made of the attempt's nonce, as the acknowledgement. This is the marker's
+/// start: the shell ends it with `;`, the client's terminal as `tty` prints
+/// it, and BEL, so a screen check can name this client to tmux.
 pub(crate) fn attach_start(nonce: &str) -> Vec<u8> {
-    format!("\u{1b}]777;tauminus-start;{nonce}\u{7}").into_bytes()
+    format!("\u{1b}]777;tauminus-start;{nonce}").into_bytes()
 }
 
 /// What this attempt prints when the guard failed and nothing attached.
@@ -2382,7 +2432,9 @@ pub(crate) fn verified_tmux_attach(
         }
         *script = script.replacen(
             "exec tmux",
-            &format!("printf '\\033]777;tauminus-start;%s%s\\007' {first} {second}; exec tmux"),
+            &format!(
+                "printf '\\033]777;tauminus-start;%s%s;%s\\007' {first} {second} \"$T\"; exec tmux"
+            ),
             1,
         );
     }
@@ -5044,6 +5096,214 @@ mod tests {
             std::fs::read_to_string(&agent_out).unwrap(),
             "AUTH=[] PID=[]"
         );
+    }
+
+    #[test]
+    fn a_screen_check_names_only_a_terminal_device_and_a_hex_token() {
+        for tty in ["/dev/pts/7", "/dev/ttys004", "/dev/tty1"] {
+            assert!(client_tty_ok(tty), "{tty}");
+        }
+        for tty in [
+            "",
+            "pts/7",
+            "/dev/",
+            "/dev/pts/7'; kill-server; '",
+            "/dev/pts/7 ",
+            "/dev/../etc/passwd",
+            "/dev/pts/$T",
+            &format!("/dev/{}", "p".repeat(64)),
+        ] {
+            assert!(!client_tty_ok(tty), "{tty:?}");
+        }
+        let identity = TmuxSessionIdentity {
+            key: SessionKey::new(
+                HostRef::Saved(HostId::parse("web").unwrap()),
+                RuntimeInstance::tmux(4000, 1_700_000_000),
+                RuntimeId::parse("$3").unwrap(),
+            ),
+            created_seconds: 1_700_000_101,
+        };
+        let check = |tty: &str, token: &str, display_ms| {
+            guarded_command(
+                &identity,
+                &Guarded::ScreenCheck {
+                    tty: tty.to_owned(),
+                    token: token.to_owned(),
+                    display_ms,
+                },
+            )
+        };
+        // The command line quotes each word for `sh`: a quote inside one
+        // reads as `'"'"'`.
+        let quoted = |then: &str| then.replace('\'', r#"'"'"'"#);
+        let command = check("/dev/pts/7", "0a1b2c3d4e5f", Some(250)).unwrap();
+        assert!(
+            command.contains(&quoted(
+                "refresh-client -t '/dev/pts/7' ; display-message -c '/dev/pts/7' -d 250 '0a1b2c3d4e5f"
+            )),
+            "{command}"
+        );
+        let command = check("/dev/pts/7", "0a1b2c3d4e5f", None).unwrap();
+        assert!(
+            command.contains(&quoted("display-message -c '/dev/pts/7' '0a1b2c3d4e5f")),
+            "{command}"
+        );
+        for (tty, token) in [
+            ("/dev/pts/7'", "0a1b"),
+            ("/dev/pts/7", ""),
+            ("/dev/pts/7", "0a1b'; kill-server"),
+            ("/dev/pts/7", "#{pane_id}"),
+        ] {
+            assert!(
+                matches!(check(tty, token, None), Err(TmuxError::Refused(_))),
+                "{tty:?} {token:?}"
+            );
+        }
+    }
+
+    /// The screen check on a real tmux, against the client the app's own
+    /// attach command starts on a PTY: the start marker names the client's
+    /// terminal, and the token tmux shows for the check comes after the
+    /// whole redraw it asked for, the status line included.
+    #[tokio::test]
+    #[cfg(unix)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one attach, one check, and what the client was sent, in order"
+    )]
+    async fn a_real_tmux_shows_a_screen_check_s_token_after_the_redraw_it_asked_for() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncReadExt as _;
+        if tokio::process::Command::new("script")
+            .arg("--version")
+            .output()
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let Some(real) = RealTmux::new("screencheck").await else {
+            return;
+        };
+        let name = SessionName::parse("check").unwrap();
+        let args = new_session_args(&name, "0123456789abcdef0123456789abcdef", None, None);
+        let command = created_tmux_command(args.iter().map(String::as_str)).unwrap();
+        let identity = real.identity(&name, real.sh(&command, &[]).await);
+        let nonce = "fedcba9876543210fedcba9876543210";
+        let attach = verified_tmux_attach(
+            &identity,
+            Attach::Pty {
+                utf8: true,
+                nonce,
+                sync: true,
+                agent: false,
+            },
+        )
+        .unwrap();
+        std::fs::write(real.dir.join("attach.sh"), attach).unwrap();
+        let mut client = tokio::process::Command::new("script")
+            .args([
+                "-qfec",
+                "stty rows 24 cols 80; exec sh ./attach.sh",
+                "/dev/null",
+            ])
+            .current_dir(&real.dir)
+            .env("TMUX_TMPDIR", &real.dir)
+            .env("TERM", "xterm-256color")
+            .env_remove("TMUX")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let mut stdout = client.stdout.take().unwrap();
+        let reader = tokio::spawn({
+            let seen = Arc::clone(&seen);
+            async move {
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = stdout.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    seen.lock().unwrap().extend_from_slice(&chunk[..n]);
+                }
+            }
+        });
+        let bytes = || seen.lock().unwrap().clone();
+        let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
+        let ack = format!("\u{1b}]777;tauminus-ack;{nonce}\u{7}").into_bytes();
+        for _ in 0..100 {
+            if find(&bytes(), &ack).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let first = bytes();
+        assert!(
+            find(&first, &ack).is_some(),
+            "no acknowledgement: {first:?}"
+        );
+        // The marker the outer shell printed names the client's terminal.
+        let start = attach_start(nonce);
+        let at =
+            find(&first, &start).unwrap_or_else(|| panic!("no start: {first:?}")) + start.len();
+        let end = at + first[at..].iter().position(|&b| b == 7).unwrap();
+        let tty = std::str::from_utf8(&first[at..end])
+            .unwrap()
+            .strip_prefix(';')
+            .unwrap()
+            .to_owned();
+        assert!(client_tty_ok(&tty), "{tty:?}");
+        let listed = real.tmux(&["list-clients", "-F", "#{client_tty}"]).1;
+        assert!(listed.lines().any(|line| line == tty), "{listed:?} {tty}");
+        // Quiet first: the attach's own redraw is over.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let token = "a1b2c3d4e5f6a7b8c9d0e1f2";
+        let asked = bytes().len();
+        let command = guarded_command(
+            &identity,
+            &Guarded::ScreenCheck {
+                tty: tty.clone(),
+                token: token.to_owned(),
+                display_ms: Some(1000),
+            },
+        )
+        .unwrap();
+        let reply = real.sh(&command, &[]).await;
+        assert_eq!(read_action(reply.0, &reply.1), Acted::Done, "{reply:?}");
+        let mut shown = None;
+        for _ in 0..100 {
+            shown = find(&bytes()[asked..], token.as_bytes());
+            if shown.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let after = bytes()[asked..].to_vec();
+        let shown = shown.unwrap_or_else(|| panic!("no token: {after:?}"));
+        // The whole redraw came first: from the top left, the pane's prompt
+        // (which may wrap onto a second row of the 80 columns) and every row
+        // under it, down to the status row on row 24, where the message
+        // with the token is.
+        let redraw = &after[..shown];
+        let home = find(redraw, b"\x1b[H").unwrap_or_else(|| panic!("{redraw:?}")) + 3;
+        let prompt = &redraw[home..home + find(&redraw[home..], b"\x1b[K").unwrap()];
+        assert!(find(prompt, b"screencheck$").is_some(), "{redraw:?}");
+        let prompt_rows = prompt.len().div_ceil(80);
+        let row_moves = redraw[home..].windows(2).filter(|w| *w == b"\r\n").count();
+        assert_eq!(prompt_rows + row_moves, 24, "{redraw:?}");
+        assert_eq!(
+            after
+                .windows(token.len())
+                .filter(|w| *w == token.as_bytes())
+                .count(),
+            1
+        );
+        let _ = client.kill().await;
+        reader.abort();
     }
 
     #[test]

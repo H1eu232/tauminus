@@ -12,6 +12,7 @@
 //! both open a client, and a key whose client ended is free again without
 //! anyone telling the table. Each claim and lookup is O(1).
 
+use super::screen_check::{Piece, Scan, ScreenCheck, Sentinel};
 use super::*;
 use crate::host_access::AgentMarks;
 use crate::ports::SshConnection;
@@ -91,11 +92,16 @@ pub struct Attached {
     /// may never come: tmux writes no synchronized-output marks to a client
     /// whose terminal-overrides take `Sync` away, and nothing on the stream
     /// tells that apart from a slow redraw. A pane waiting for a fresh screen
-    /// keeps its lock until the mark, the only signal that verifies its
-    /// first screen is complete. Without a mark, or while it does not come,
-    /// the person may show the live screen, read only, and input stays
-    /// locked in that pane.
+    /// keeps its lock until the mark, or until a screen check's
+    /// (`screen_check`): either verifies that a whole screen is in. A client
+    /// with neither stays read only in that pane.
     pub first_screen_mark: bool,
+    /// tmux's own client on a PTY that a screen check can ask for a complete
+    /// screen ([`TmuxSessions::check_screen`]): the stream then marks it
+    /// ([`TerminalEvent::Drawn`]) when tmux's token comes. Not for a control
+    /// client, a Herdr client (its core has no request that writes to a
+    /// viewer after a paint), or a client whose shell named no terminal.
+    pub screen_check: bool,
 }
 
 /// A Herdr terminal's name and the space its label names, as its verified
@@ -567,7 +573,7 @@ impl TmuxSessions {
             created_seconds: probe.created,
         };
         let utf8 = login.target.session.encoding == Encoding::Utf8;
-        let attached = |how, first_screen_mark| Attached {
+        let attached = |how, first_screen_mark, screen_check| Attached {
             key: request.key.clone(),
             witness: probe.created,
             how,
@@ -590,6 +596,7 @@ impl TmuxSessions {
                 .collect(),
             origin: None,
             first_screen_mark,
+            screen_check,
         };
         // Control mode when the session allows it, an agent's session too: each pane
         // a control client shows is a stream of its own, bound to that pane, so
@@ -617,7 +624,7 @@ impl TmuxSessions {
             {
                 Ok(opened) => {
                     self.set_server(opened.control, request.key.clone());
-                    return Ok(attached(AttachedHow::Control(opened), true));
+                    return Ok(attached(AttachedHow::Control(opened), true, false));
                 }
                 // A window was split, or tmux changed its mind about the
                 // version, between the probe and the attach: the session
@@ -640,16 +647,8 @@ impl TmuxSessions {
         )
         .ok_or_else(|| TmuxError::CheckFailed("The session identity is not a tmux one.".into()))?;
         let slot = self.sessions.reserve()?;
-        let mut options = if request.agent {
-            crate::ssh::agent_options(&login.target.session)
-        } else {
-            login.target.session.clone()
-        };
-        options.command = Some(command);
-        let stream = tokio::time::timeout(ANSWER, connection.open_shell(request.size, &options))
-            .await
-            .map_err(|_| TmuxError::CheckFailed("The host did not answer.".into()))??;
-        let (stream, marked) = confirm_client(
+        let stream = open_client_shell(connection, login, &request, command).await?;
+        let confirmed = confirm_client(
             stream,
             &attach_acknowledgement(&nonce),
             &attach_refusal(&nonce),
@@ -659,7 +658,7 @@ impl TmuxSessions {
         .await?;
         let session = self.sessions.attach(
             slot,
-            stream,
+            confirmed.stream,
             sink,
             SessionMeta {
                 kind: SessionKind::Ssh,
@@ -671,7 +670,81 @@ impl TmuxSessions {
                 tmux_client: true,
             },
         );
-        Ok(attached(AttachedHow::Pty(session), marked))
+        let checked = self.keep_check(session, identity, confirmed.client, sync);
+        Ok(attached(
+            AttachedHow::Pty(session),
+            confirmed.marked,
+            checked,
+        ))
+    }
+
+    /// Keeps the screen check of a PTY client whose start marker named its
+    /// terminal, and forgets those whose stream ended. Whether `session` has
+    /// one. O(n) in the clients open.
+    fn keep_check(
+        &self,
+        session: SessionId,
+        identity: TmuxSessionIdentity,
+        client: Option<(String, Arc<Sentinel>)>,
+        timed: bool,
+    ) -> bool {
+        let Some((tty, sentinel)) = client else {
+            return false;
+        };
+        let mut checks = lock(&self.checks);
+        checks.retain(|_, check| !check.ended());
+        checks.insert(
+            session,
+            Arc::new(ScreenCheck::new(identity, tty, timed, sentinel)),
+        );
+        true
+    }
+
+    /// Asks tmux to draw the whole screen of `session`'s client again and to
+    /// show a new token after it ([`screen_check`](super::screen_check)). The
+    /// stream marks the screen drawn when the token comes; a token that
+    /// never comes marks nothing, and the caller asks again. Only the latest
+    /// check's token counts. Runs on `connection`, the live one of the
+    /// session's host, in one invocation that carries the server's and the
+    /// session's identity.
+    ///
+    /// # Errors
+    /// [`TmuxError::Refused`] when `session` is no PTY client with a check,
+    /// [`TmuxError::Changed`] when the server or the session is not the one
+    /// attached, [`TmuxError::CheckFailed`] when the host could not be asked.
+    pub async fn check_screen(
+        &self,
+        connection: &Arc<dyn SshConnection>,
+        login: &Login,
+        session: SessionId,
+        access: &SshHosts,
+    ) -> Result<(), TmuxError> {
+        let check = {
+            let checks = lock(&self.checks);
+            checks
+                .get(&session)
+                .filter(|check| !check.ended())
+                .cloned()
+                .ok_or_else(|| TmuxError::Refused("this terminal has no screen check".into()))?
+        };
+        if check.identity.key.host != HostRef::Saved(login.host.clone()) {
+            return Err(TmuxError::WrongHost);
+        }
+        let (token, display_ms) = check.arm();
+        let action = Guarded::ScreenCheck {
+            tty: check.tty.clone(),
+            token,
+            display_ms,
+        };
+        let sent = Arc::new(AtomicBool::new(false));
+        match access
+            .run_guarded_tmux(&login.host, connection, &check.identity, &action, &sent)
+            .await?
+        {
+            Acted::Done | Acted::Unclear => Ok(()),
+            Acted::Mismatch => Err(TmuxError::Changed(Change::Mismatch)),
+            Acted::NoServer => Err(TmuxError::Changed(Change::NotRunning)),
+        }
     }
 }
 
@@ -754,7 +827,7 @@ pub(super) async fn confirm_client(
     refusal: &[u8],
     start: Option<&[u8]>,
     sync: bool,
-) -> Result<(TerminalStream, bool), TmuxError> {
+) -> Result<Confirmed, TmuxError> {
     let TerminalStream {
         input,
         mut events,
@@ -819,40 +892,161 @@ pub(super) async fn confirm_client(
     // at the start marker: what the login printed before it is not shown,
     // nor the marker, and only from there on is a redraw's end looked for.
     let after = greeting_end + marker.len();
-    let started =
-        start.and_then(|start| find(&held[..greeting_end], start).map(|at| at + start.len()));
-    let mut shown = match started {
-        Some(end) => held[end..greeting_end].to_vec(),
+    let started = start.and_then(|start| started_client(&held[..greeting_end], start));
+    let mut shown = match &started {
+        Some((end, _)) => held[*end..greeting_end].to_vec(),
         None => held[..greeting_end].to_vec(),
     };
     shown.extend_from_slice(&held[after..]);
     let scoped = sync && started.is_some();
+    let tty = started.and_then(|(_, tty)| tty);
+    let sentinel = Arc::new(Sentinel::default());
     let mut guard = guard;
     let terminator = guard.0.take();
     let (forward, relayed) = mpsc::channel(64);
-    tokio::spawn(async move {
-        let mut redraw = scoped.then(RedrawEnd::default);
-        if !shown.is_empty() && !relay(&forward, &mut redraw, shown).await {
-            return;
-        }
-        while let Some(event) = events.recv().await {
-            let sent = match event {
-                TerminalEvent::Output(bytes) => relay(&forward, &mut redraw, bytes).await,
-                other => forward.send(other).await.is_ok(),
-            };
-            if !sent {
-                return;
-            }
-        }
-    });
-    Ok((
-        TerminalStream {
+    tokio::spawn(relay_client(
+        events,
+        forward,
+        shown,
+        scoped,
+        Arc::clone(&sentinel),
+    ));
+    Ok(Confirmed {
+        stream: TerminalStream {
             input,
             events: relayed,
             terminator: terminator.unwrap_or_else(|| Box::new(NoTerminator)),
         },
-        scoped,
-    ))
+        marked: scoped,
+        client: tty.map(|tty| (tty, sentinel)),
+    })
+}
+
+/// Opens the shell that runs tmux's own client, `command`: with the login's
+/// session options, and with no forwarded agent for an agent's session.
+async fn open_client_shell(
+    connection: &Arc<dyn SshConnection>,
+    login: &Login,
+    request: &AttachRequest,
+    command: String,
+) -> Result<TerminalStream, TmuxError> {
+    let mut options = if request.agent {
+        crate::ssh::agent_options(&login.target.session)
+    } else {
+        login.target.session.clone()
+    };
+    options.command = Some(command);
+    Ok(
+        tokio::time::timeout(ANSWER, connection.open_shell(request.size, &options))
+            .await
+            .map_err(|_| TmuxError::CheckFailed("The host did not answer.".into()))??,
+    )
+}
+
+/// Passes a confirmed client's stream on to the view: `shown` first, then
+/// what follows, with the first screen's end marked when `scoped`, and a
+/// screen check's token, once found, replaced by the mark.
+async fn relay_client(
+    mut events: mpsc::Receiver<TerminalEvent>,
+    forward: mpsc::Sender<TerminalEvent>,
+    shown: Vec<u8>,
+    scoped: bool,
+    sentinel: Arc<Sentinel>,
+) {
+    let mut redraw = scoped.then(RedrawEnd::default);
+    let mut scan = Scan::default();
+    let _ended = Ended(&sentinel);
+    if !shown.is_empty() && !pass(&forward, &mut redraw, &mut scan, &sentinel, shown).await {
+        return;
+    }
+    loop {
+        // Bytes held back as the start of a token go on if nothing follows
+        // them soon: a pause in the output is no token.
+        let event = if scan.holding() {
+            if let Ok(event) = tokio::time::timeout(TOKEN_PAUSE, events.recv()).await {
+                event
+            } else {
+                let held = scan.flush().unwrap_or_default();
+                if !relay(&forward, &mut redraw, held).await {
+                    return;
+                }
+                continue;
+            }
+        } else {
+            events.recv().await
+        };
+        let Some(event) = event else { return };
+        let sent = match event {
+            TerminalEvent::Output(bytes) => {
+                pass(&forward, &mut redraw, &mut scan, &sentinel, bytes).await
+            }
+            other => {
+                let held = scan.flush().unwrap_or_default();
+                relay(&forward, &mut redraw, held).await && forward.send(other).await.is_ok()
+            }
+        };
+        if !sent {
+            return;
+        }
+    }
+}
+
+/// A client confirmed on its PTY.
+pub(super) struct Confirmed {
+    pub(super) stream: TerminalStream,
+    /// The stream marks its first screen ([`TerminalEvent::Drawn`]).
+    pub(super) marked: bool,
+    /// The client's terminal, as its shell named it in the start marker, and
+    /// the sentinel its stream's reader checks: a screen check can ask for a
+    /// complete screen. `None` when no start marker named a terminal.
+    pub(super) client: Option<(String, Arc<Sentinel>)>,
+}
+
+/// How long bytes held back as a token's possible start wait for the rest.
+const TOKEN_PAUSE: Duration = Duration::from_millis(50);
+
+/// Marks the sentinel ended when its reader stops, however it stops.
+struct Ended<'a>(&'a Sentinel);
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+/// Where tmux's output begins after the start marker (`start`, then `;`,
+/// the client's terminal and BEL), and that terminal when it is a plain
+/// device path. A marker with no terminal ends at BEL right after `start`.
+fn started_client(held: &[u8], start: &[u8]) -> Option<(usize, Option<String>)> {
+    let at = find(held, start)? + start.len();
+    let rest = &held[at..];
+    let bell = rest.iter().take(128).position(|&b| b == 0x07)?;
+    let tty = rest[..bell]
+        .strip_prefix(b";")
+        .and_then(|tty| std::str::from_utf8(tty).ok())
+        .filter(|tty| crate::host_access::client_tty_ok(tty))
+        .map(str::to_owned);
+    Some((at + bell + 1, tty))
+}
+
+/// Passes `bytes` on through the screen check's scan, then the redraw's.
+async fn pass(
+    forward: &mpsc::Sender<TerminalEvent>,
+    redraw: &mut Option<RedrawEnd>,
+    scan: &mut Scan,
+    sentinel: &Sentinel,
+    bytes: Vec<u8>,
+) -> bool {
+    for piece in scan.feed(sentinel, bytes) {
+        let sent = match piece {
+            Piece::Output(bytes) => relay(forward, redraw, bytes).await,
+            Piece::Drawn => forward.send(TerminalEvent::Drawn).await.is_ok(),
+        };
+        if !sent {
+            return false;
+        }
+    }
+    true
 }
 
 /// Where `needle` first occurs in `haystack`. O(n m).
@@ -920,6 +1114,9 @@ async fn relay(
     redraw: &mut Option<RedrawEnd>,
     bytes: Vec<u8>,
 ) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
     let Some(end) = redraw.as_mut().and_then(|r| r.feed(&bytes)) else {
         return forward.send(TerminalEvent::Output(bytes)).await.is_ok();
     };

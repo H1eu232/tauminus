@@ -429,9 +429,10 @@ function CachedPane({
         className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-1 px-3 py-1 text-xs"
       >
         <output className="min-w-0 flex-1">
-          Attached again. This session&apos;s client never says when its screen is complete, so the
-          cached screen stays and input is locked. Show the live session to discard the cached
-          screen and its scrollback and watch the session, read only.
+          Attached again. This session&apos;s client never says when its screen is complete and
+          cannot be asked to confirm a redraw, so the cached screen stays and input is locked. Show
+          the live session to discard the cached screen and its scrollback and watch the session,
+          read only.
         </output>
         <button
           type="button"
@@ -456,8 +457,27 @@ function CachedPane({
       >
         <output className="min-w-0 flex-1">
           The screen above is the session&apos;s live output, read only. Its client does not say
-          when its screen is complete, so this pane cannot verify a fresh screen and input stays
-          locked.{controller.openFresh && " Open a new terminal to type."}
+          when its screen is complete and cannot be asked to confirm a redraw, so this pane cannot
+          verify a fresh screen and input stays locked.
+          {controller.openFresh && " Open a new terminal to type."}
+        </output>
+        {controller.openFresh && (
+          <button type="button" className="btn btn-ghost btn-xs" onClick={controller.openFresh}>
+            New terminal
+          </button>
+        )}
+      </div>
+    );
+  }
+  if (liveSession === "checking") {
+    return (
+      <div
+        data-testid="cached-terminal"
+        className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-1 px-3 py-1 text-xs"
+      >
+        <output className="min-w-0 flex-1">
+          Attached again. tmux was asked to draw the whole screen again, and input opens here once
+          it confirms the redraw is complete.
         </output>
         {controller.openFresh && (
           <button type="button" className="btn btn-ghost btn-xs" onClick={controller.openFresh}>

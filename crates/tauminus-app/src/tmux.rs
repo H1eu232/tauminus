@@ -300,6 +300,8 @@ pub struct TmuxSessions {
     /// The keys open now, each held by one client: [`attach::Slot`].
     open: StdMutex<HashMap<SessionKey, attach::Slot>>,
     claims: AtomicU64,
+    /// The screen check of each PTY client that has one, by its session.
+    checks: StdMutex<HashMap<SessionId, Arc<screen_check::ScreenCheck>>>,
     #[cfg(test)]
     handoff_hook: StdMutex<Option<HandoffHook>>,
 }
@@ -700,6 +702,7 @@ impl TmuxSessions {
             next: AtomicU64::new(1),
             open: StdMutex::default(),
             claims: AtomicU64::new(1),
+            checks: StdMutex::default(),
             #[cfg(test)]
             handoff_hook: StdMutex::default(),
         }
@@ -2641,6 +2644,7 @@ mod attach;
 pub(crate) mod herdr;
 pub(crate) use attach::interruptible;
 mod pane_life;
+mod screen_check;
 
 pub use attach::{AttachRequest, Attached, AttachedHow, CreateProgress, EndOutcome, HerdrOrigin};
 

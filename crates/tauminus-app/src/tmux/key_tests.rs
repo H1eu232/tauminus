@@ -884,7 +884,7 @@ fn write_start(to_app: &mpsc::Sender<TerminalEvent>, options: &SessionOptions, a
         let nonce = nonce_of(args).expect("a pty attach carries its nonce");
         to_app
             .try_send(TerminalEvent::Output(
-                format!("\x1b]777;tauminus-start;{nonce}\x07").into_bytes(),
+                format!("\x1b]777;tauminus-start;{nonce};/dev/pts/7\x07").into_bytes(),
             ))
             .unwrap();
     }
@@ -2108,11 +2108,15 @@ async fn an_acknowledgement_cut_across_two_chunks_is_found() {
             events,
             terminator: Box::new(Ended),
         };
-        let (mut confirmed, scoped) =
-            attach::confirm_client(stream, &marker, b"MISMATCH x", None, false)
-                .await
-                .unwrap();
+        let attach::Confirmed {
+            stream: mut confirmed,
+            marked: scoped,
+            client,
+        } = attach::confirm_client(stream, &marker, b"MISMATCH x", None, false)
+            .await
+            .unwrap();
         assert!(!scoped);
+        assert!(client.is_none());
         let mut all = Vec::new();
         while let Ok(Some(TerminalEvent::Output(bytes))) =
             tokio::time::timeout(Duration::from_millis(50), confirmed.events.recv()).await
@@ -2121,6 +2125,130 @@ async fn an_acknowledgement_cut_across_two_chunks_is_found() {
         }
         assert_eq!(all, b"greeting\r\ndrawn", "cut at {cut}");
     }
+}
+
+/// A PTY client whose start marker named its terminal: a screen check's
+/// token, found after the redraw, becomes the mark that the screen is drawn
+/// and never reaches the view. Output before the check, a token-like string
+/// in it, and a partial redraw mark nothing.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one client's stream, chunk by chunk, and what the view gets of each"
+)]
+async fn a_screen_check_s_token_after_the_redraw_marks_it_drawn_and_is_never_shown() {
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let ack = format!("\x1b]777;tauminus-ack;{nonce}\x07").into_bytes();
+    let start = attach_start(nonce);
+    let (events_tx, events) = mpsc::channel(16);
+    let (input, _input_rx) = mpsc::channel(1);
+    let first = [
+        &b"Last login: today\r\n"[..],
+        &start,
+        b";/dev/pts/7\x07\x1b[?1049h",
+        &ack,
+    ]
+    .concat();
+    events_tx.send(TerminalEvent::Output(first)).await.unwrap();
+    let stream = TerminalStream {
+        input,
+        events,
+        terminator: Box::new(Ended),
+    };
+    let attach::Confirmed {
+        stream: mut confirmed,
+        marked,
+        client,
+    } = attach::confirm_client(stream, &ack, b"MISMATCH x", Some(&start), false)
+        .await
+        .unwrap();
+    assert!(!marked, "tmux before 3.2 marks no first screen");
+    let (tty, sentinel) = client.expect("the start marker named the terminal");
+    assert_eq!(tty, "/dev/pts/7");
+    let check = screen_check::ScreenCheck::new(
+        TmuxSessionIdentity {
+            key: SessionKey::new(
+                HostRef::Saved(tauminus_domain::HostId::parse("web").unwrap()),
+                RuntimeInstance::tmux(4000, 1_700_000_000),
+                RuntimeId::parse("$3").unwrap(),
+            ),
+            created_seconds: 1_700_000_101,
+        },
+        tty,
+        false,
+        Arc::clone(&sentinel),
+    );
+    let mut next = async || {
+        tokio::time::timeout(Duration::from_millis(200), confirmed.events.recv())
+            .await
+            .ok()
+            .flatten()
+    };
+    let output = |event: Option<TerminalEvent>| match event {
+        Some(TerminalEvent::Output(bytes)) => bytes,
+        other => panic!("not output: {other:?}"),
+    };
+    assert_eq!(output(next().await), b"\x1b[?1049h");
+
+    // What the pane printed before the check, a token from an earlier
+    // check among it: shown as it is, and nothing is marked.
+    let (earlier, _) = check.arm();
+    let (token, display) = check.arm();
+    assert_eq!(display, None, "tmux before 3.2 has no -d");
+    assert_ne!(earlier, token);
+    let pane = format!("$ echo {earlier}\r\n");
+    events_tx
+        .send(TerminalEvent::Output(pane.clone().into_bytes()))
+        .await
+        .unwrap();
+    assert_eq!(output(next().await), pane.as_bytes());
+
+    // The redraw tmux was asked for, cut before its last row: no mark.
+    events_tx
+        .send(TerminalEvent::Output(b"\x1b[H$ vim\x1b[K\r\n".to_vec()))
+        .await
+        .unwrap();
+    assert_eq!(output(next().await), b"\x1b[H$ vim\x1b[K\r\n");
+    assert!(next().await.is_none(), "a partial redraw marks nothing");
+
+    // Its last row, then the message with the token, cut in two.
+    let (head, tail) = token.as_bytes().split_at(9);
+    events_tx
+        .send(TerminalEvent::Output(
+            [&b"\x1b[K\x1b[30m\x1b[43m\r\n"[..], head].concat(),
+        ))
+        .await
+        .unwrap();
+    events_tx
+        .send(TerminalEvent::Output([tail, &b"\x1b[m"[..]].concat()))
+        .await
+        .unwrap();
+    let mut shown = Vec::new();
+    loop {
+        match next().await {
+            Some(TerminalEvent::Output(bytes)) => shown.extend(bytes),
+            Some(TerminalEvent::Drawn) => break,
+            other => panic!("no mark: {other:?} after {shown:?}"),
+        }
+    }
+    assert_eq!(
+        shown,
+        [&b"\x1b[K\x1b[30m\x1b[43m\r\n"[..], &[b' '; 24]].concat()
+    );
+    assert_eq!(output(next().await), b"\x1b[m");
+    // Found once: the same token again is output.
+    events_tx
+        .send(TerminalEvent::Output(token.clone().into_bytes()))
+        .await
+        .unwrap();
+    let mut again = Vec::new();
+    while let Some(event) = next().await {
+        again.extend(output(Some(event)));
+    }
+    assert_eq!(again, token.as_bytes());
+    drop(events_tx);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(check.ended(), "the stream ended, and the check with it");
 }
 
 #[tokio::test]

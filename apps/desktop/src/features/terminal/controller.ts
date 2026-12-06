@@ -134,13 +134,20 @@ import { type FiredBatch, type TriggerSource, TriggerWatcher } from "./trigger-w
 /** Delay before retrying an acknowledgement whose IPC call failed. */
 const ACK_RETRY_MS = 100;
 /**
- * How long a live screen shown over a marked attach waits for its first
+ * How long a marked attach over a cached screen waits for its first
  * screen's mark, in ms. tmux writes none to a client whose
- * terminal-overrides take `Sync` away; past this, the bar says the mark may
- * never come, and the pane stays read only as for a client that marks
- * nothing.
+ * terminal-overrides take `Sync` away; past this, the pane asks tmux to
+ * draw the screen again and mark it (`checkScreen`). A client that cannot
+ * be asked stays read only, and the bar says the mark may never come.
  */
 const MARK_WAIT_MS = 2000;
+/**
+ * The first wait for a screen check's mark before asking again, in ms. It
+ * doubles on each attempt up to `CHECK_MAX_MS`: a mark lost to a slow
+ * terminal is asked for again with a longer message time on the host.
+ */
+const CHECK_RETRY_MS = 1500;
+const CHECK_MAX_MS = 12_000;
 
 /**
  * What happened in a pane while no one looked at it, most urgent last:
@@ -183,12 +190,14 @@ export type TerminalStatus =
 
 /**
  * A reattach over a cached screen, as the Cached bar shows it: `offered`
- * (a client that marks no first screen: Show live session), `marking` (the
- * live screen of a marked attach, waiting for its mark), `unmarked` (the
- * live screen of a client that marks no first screen, or whose mark is
- * overdue: read only, since nothing verifies that its screen is complete).
+ * (a client that marks no first screen and cannot be asked to: Show live
+ * session), `marking` (the live screen of a marked attach, waiting for its
+ * mark), `checking` (tmux was asked to draw the screen again and mark it:
+ * input opens on that mark), `unmarked` (the live screen of a client that
+ * marks no first screen and cannot be asked to, or whose mark is overdue:
+ * read only, since nothing verifies that its screen is complete).
  */
-export type LiveSessionStep = "offered" | "marking" | "unmarked";
+export type LiveSessionStep = "offered" | "marking" | "checking" | "unmarked";
 
 /** An inaccessible project folder prevents starting a restored pane in another directory. */
 export class RestoreFolderError extends Error {}
@@ -348,13 +357,25 @@ export class TerminalController {
   #screenDrawn = false;
   /**
    * The current attach is a client on a PTY (tmux's own, or Herdr's). One
-   * that cannot mark its first screen (`#unmarked`: tmux before 3.2, a Herdr
-   * client) gives no boundary to wait for, so the cached screen is not kept
-   * on show for it: it goes to the scrollback before the attach's output,
-   * and the pane opens on the live screen alone.
+   * that cannot mark its first screen and cannot be asked to (`#unmarked`: a
+   * Herdr client) gives no boundary to wait for: its output is held, the
+   * cached screen stays, and the person may show the live session, read
+   * only.
    */
   #ptyAttach = false;
   #unmarked = false;
+  /** The current attach's client marks no first screen (tmux before 3.2). */
+  #markless = false;
+  /**
+   * Asks tmux to draw the current attach's whole screen again and mark the
+   * stream after it: the same empty chunk as a first screen's mark. Only for
+   * tmux's own client on a PTY; a Herdr client cannot be asked.
+   */
+  #checkScreen: (() => Promise<void>) | undefined;
+  /** Screen checks run for the current attach, until its screen is fresh. */
+  #checking = false;
+  #checkTimer: ReturnType<typeof setTimeout> | undefined;
+  readonly #checkRetryMs: number;
   /**
    * The output of an attach that opens over a cached screen, held until the
    * attach resolves and says whether it marks its first screen: only then is
@@ -583,12 +604,15 @@ export class TerminalController {
       clipboardGate?: ClipboardGateClient;
       /** How long a marked live screen waits for its mark; `MARK_WAIT_MS` by default. */
       markWaitMs?: number;
+      /** The first wait for a screen check's mark; `CHECK_RETRY_MS` by default. */
+      checkRetryMs?: number;
       /** Called after a per-host clipboard allow persists updated host settings. */
       onClipboardHostAllowed?: (hostId: string, settings: readonly SettingView[]) => void;
     } = {},
   ) {
     this.#sessions = sessions;
     this.#markWaitMs = options.markWaitMs ?? MARK_WAIT_MS;
+    this.#checkRetryMs = options.checkRetryMs ?? CHECK_RETRY_MS;
     this.#zmodem = options.zmodem;
     this.#stopZmodem = options.zmodem?.subscribe(() => this.#notify());
     this.#spec = options.spec ?? LOCAL;
@@ -989,8 +1013,9 @@ export class TerminalController {
   }
 
   /**
-   * Attached again by a client that marks no first screen (tmux before 3.2
-   * on a PTY, a Herdr client). Nothing says when its screen is complete, so
+   * Attached again by a client that marks no first screen and cannot be
+   * asked to (a Herdr client, or a tmux client whose terminal the backend
+   * could not name). Nothing says when its screen is complete, so
    * the cached screen stays, input stays locked and the attach's output is
    * held, unparsed and unacknowledged, so the backend's flow control bounds
    * it. The person may discard the cached screen and show the session.
@@ -1039,19 +1064,54 @@ export class TerminalController {
   }
 
   /**
-   * The live screen of a marked attach starts waiting for its mark. Past the
-   * bound the bar says the mark may never come (a `Sync` that
-   * terminal-overrides took away). Input stays locked, and the mark still
+   * A marked attach starts waiting for its mark. Past the bound the mark may
+   * never come (a `Sync` that terminal-overrides took away): the pane asks
+   * tmux for a screen check, or, for a client that cannot be asked, the bar
+   * says the mark may never come. Input stays locked, and the mark still
    * opens it if it comes.
    */
   #waitForMark(): void {
     clearTimeout(this.#markTimer);
+    const epoch = this.#openEpoch;
     this.#markTimer = setTimeout(() => {
       this.#markTimer = undefined;
-      if (this.#disposed || !this.#staleScreen) return;
+      if (this.#disposed || !this.#staleScreen || epoch !== this.#openEpoch) return;
       this.#markOverdue = true;
+      this.#startChecks();
       this.#notify();
     }, this.#markWaitMs);
+  }
+
+  /**
+   * Asks tmux to draw the attach's whole screen again and to mark the stream
+   * after it, and asks again until the screen is fresh. The host makes a new
+   * token for each request, after this attach's output so far, and strips
+   * it from the stream: the mark that comes is the redraw's end, and nothing
+   * the pane printed before the request can stand for it. A request that
+   * fails, or whose mark is lost to a slow terminal, is asked again later,
+   * the wait doubling up to `CHECK_MAX_MS`.
+   */
+  #startChecks(): void {
+    const check = this.#checkScreen;
+    if (!check || this.#checking) return;
+    this.#checking = true;
+    const epoch = this.#openEpoch;
+    let wait = this.#checkRetryMs;
+    const ask = () => {
+      this.#checkTimer = undefined;
+      if (this.#disposed || epoch !== this.#openEpoch || !this.#staleScreen) return;
+      if (this.#screenDrawn) return;
+      void check()
+        .catch(() => {
+          // No live link, or the client went: the next attempt asks again.
+        })
+        .finally(() => {
+          if (this.#disposed || epoch !== this.#openEpoch || !this.#staleScreen) return;
+          this.#checkTimer = setTimeout(ask, wait);
+          wait = Math.min(wait * 2, CHECK_MAX_MS);
+        });
+    };
+    ask();
   }
 
   /**
@@ -1126,6 +1186,8 @@ export class TerminalController {
     this.#staleScreen = false;
     clearTimeout(this.#markTimer);
     this.#markTimer = undefined;
+    clearTimeout(this.#checkTimer);
+    this.#checkTimer = undefined;
     if (this.#status.kind === "cached") {
       this.#setStatus({ kind: "running" });
     } else {
@@ -1212,7 +1274,11 @@ export class TerminalController {
     if (this.#disposed) return;
     this.#controlPane = info.path === "control";
     this.#ptyAttach = info.path === "pty";
-    this.#unmarked = info.path === "pty" && !info.firstScreenMark;
+    this.#checkScreen = info.path === "pty" ? info.checkScreen : undefined;
+    // A client tmux can be asked to mark a redraw of is never unmarked: the
+    // screen check marks what its first screen does not.
+    this.#unmarked = info.path === "pty" && !info.firstScreenMark && !info.checkScreen;
+    this.#markless = info.path === "pty" && !info.firstScreenMark;
     const spec = this.#spec;
     if (spec.kind === "runtime-new") {
       this.#setSpec({
@@ -2162,6 +2228,7 @@ export class TerminalController {
   getLiveSession = (): LiveSessionStep | undefined => {
     if (this.canShowLiveSession) return "offered";
     if (this.liveSessionReadOnly) return "unmarked";
+    if (this.#checking && this.#staleScreen && this.#session && !this.#opening) return "checking";
     if (!this.liveReadOnly) return undefined;
     return this.#markOverdue ? "unmarked" : "marking";
   };
@@ -2444,6 +2511,7 @@ export class TerminalController {
     }
     this.#disposed = true;
     clearTimeout(this.#markTimer);
+    clearTimeout(this.#checkTimer);
     this.#stopSuggestions?.();
     this.#clearGhost();
     this.#suggestCache = undefined;
@@ -2553,6 +2621,11 @@ export class TerminalController {
     this.#screenDrawn = false;
     this.#ptyAttach = false;
     this.#unmarked = false;
+    this.#markless = false;
+    this.#checkScreen = undefined;
+    this.#checking = false;
+    clearTimeout(this.#checkTimer);
+    this.#checkTimer = undefined;
     this.#cacheAside = false;
     this.#asidePending = undefined;
     this.#asideShown = false;
@@ -2651,8 +2724,8 @@ export class TerminalController {
           this.#afterLoss = false;
         }
         if (this.#staleScreen && this.#ptyAttach && this.#unmarked) {
-          // Attached again by a client that marks no first screen: nothing
-          // says when its screen is complete. The cached screen stays, input
+          // Attached again by a client that marks no first screen and
+          // cannot be asked to: nothing says when its screen is complete. The cached screen stays, input
           // stays locked and the output stays held until the person shows
           // the live session (`showLiveSession`), which stays read only.
           this.#held = held;
@@ -2688,6 +2761,12 @@ export class TerminalController {
           if (this.#status.kind !== "cached") this.#setStatus({ kind: "running" });
           else this.#showCached();
           this.#maybeFresh();
+          if (this.#staleScreen && this.#ptyAttach) {
+            // A client that marks no first screen is asked at once; a marked
+            // one only once its mark is overdue.
+            if (this.#markless) this.#startChecks();
+            else this.#waitForMark();
+          }
         } else {
           this.#setStatus({ kind: "running" });
         }
