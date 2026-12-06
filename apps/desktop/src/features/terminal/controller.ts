@@ -340,6 +340,20 @@ export class TerminalController {
    * what a login printed before the client ran).
    */
   #cacheAside = false;
+  /**
+   * Moves the cached screen aside once xterm has parsed every byte of the
+   * streams before this attach. Old output may still wait in the output
+   * lane: a reset written before it would leave that output on the screen
+   * the person takes input over.
+   */
+  #asidePending: (() => void) | undefined;
+  /**
+   * After the cached screen went aside, this attach's output erased part of
+   * the screen (`CSI J` other than the scrollback's `CSI 3 J`, or `CSI K`):
+   * a client's redraw, even of an empty screen, does; an acknowledgement or
+   * a mode switch does not.
+   */
+  #clientErased = false;
   /** The Cached bar was drawn again for Take input, for this attach. */
   #askShown = false;
   /** When the screen was cached, for the Cached bar. */
@@ -600,6 +614,7 @@ export class TerminalController {
           first.bytes -= bytes;
           if (!first.bytes) this.#outputEpochs.shift();
         }
+        if (this.#asidePending && this.#onlyCurrentOutput()) this.#asidePending();
         this.#parsedBytes += bytes;
         const ready = this.#acks.add(bytes);
         if (ready > 0) {
@@ -719,6 +734,21 @@ export class TerminalController {
         void this.#refreshGhost();
       });
     }
+    // An erase parsed from the current attach's output once the cached
+    // screen went aside: its client is drawing (see `#clientErased`).
+    const erased = () => {
+      if (
+        this.#cacheAside &&
+        this.#outputEpochs[0]?.epoch === this.#openEpoch &&
+        this.#sessionParsed < this.#sessionWritten
+      )
+        this.#clientErased = true;
+      return false;
+    };
+    this.terminal.parser.registerCsiHandler({ final: "J" }, (params) =>
+      params[0] === 3 ? false : erased(),
+    );
+    this.terminal.parser.registerCsiHandler({ final: "K" }, erased);
     // iTerm2 shell integration identifies itself separately from its OSC 133
     // prompt marks. Remember only a bounded shell name for this session.
     this.terminal.parser.registerOscHandler(1337, (data) => {
@@ -933,8 +963,13 @@ export class TerminalController {
       !this.#opening &&
       this.#sessionWritten > 0 &&
       this.#sessionParsed >= this.#sessionWritten &&
-      this.#screenShowsSomething()
+      (this.#clientErased || this.#screenShowsSomething())
     );
+  }
+
+  /** Every byte xterm still has to parse is the current attach's. */
+  #onlyCurrentOutput(): boolean {
+    return this.#outputEpochs.every((queued) => queued.epoch === this.#openEpoch);
   }
 
   /** The person saw the session's own screen, and takes input. */
@@ -2424,6 +2459,8 @@ export class TerminalController {
     this.#ptyAttach = false;
     this.#unmarked = false;
     this.#cacheAside = false;
+    this.#asidePending = undefined;
+    this.#clientErased = false;
     this.#askShown = false;
     // Over a cached screen, this attach's output waits for its answer.
     this.#held = this.#staleScreen ? [] : undefined;
@@ -2519,13 +2556,22 @@ export class TerminalController {
           // the person set the cached screen aside: it goes to the
           // scrollback, and the screen shows the session's own output alone.
           // Input stays locked until the mark, or until the person takes it
-          // over what the session drew.
-          this.#setCacheAside();
+          // over what the session drew. The output stays held until the
+          // streams before this one are parsed, so none of theirs lands
+          // after the cached screen went.
           this.#cacheAside = true;
-          for (const data of held) this.#write(data);
+          this.#held = held;
+          this.#asidePending = () => {
+            this.#asidePending = undefined;
+            if (!current()) return;
+            const waiting = this.#held ?? [];
+            this.#held = undefined;
+            this.#setCacheAside();
+            for (const data of waiting) this.#write(data);
+            this.#checkAskable();
+          };
           this.#showCached();
-          this.#maybeFresh();
-          this.#checkAskable();
+          if (this.#onlyCurrentOutput()) this.#asidePending();
         } else if (this.#staleScreen) {
           // Attached again: the Cached bar and the lock stay until the
           // session's own screen is in.

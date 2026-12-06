@@ -2139,6 +2139,80 @@ describe("a cached runtime pane on a host link", () => {
     await expect.poll(() => sent(sessions)).toBe("b");
   });
 
+  it("offers Take input over a blank redraw of an attach that marks no first screen, never over a mode alone", async () => {
+    const { links, sessions, controller, view } = await cachedPane("cached top\r\n");
+    links.publish(FRESH);
+    // tmux 3.1c with its status line off, over a program that waits for a key.
+    sessions.opened[1]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: false,
+    });
+    sessions.resolveOpen();
+    sessions.events.onOutput(bytesOf("\u001b[?1049h\u001b[?25l\u001b[?1h\u001b="));
+    await parsed();
+    expect(controller.canTakeInput).toBe(false);
+    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
+    // Its redraw of an empty screen: an erase, and nothing printed.
+    sessions.events.onOutput(bytesOf("\u001b[H\u001b[2J\u001b[K"));
+    await parsed();
+    expect(viewportText(controller).trim()).toBe("");
+    await view.getByRole("button", { name: "Take input" }).click();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    await userEvent.keyboard("b");
+    await expect.poll(() => sent(sessions)).toBe("b");
+  });
+
+  it("sets the cached screen aside only after the old stream's queued output", async () => {
+    // A lane whose turns run only when the test lets them.
+    const tasks: (() => void)[] = [];
+    const output = new OutputScheduler({
+      slice: 1024,
+      direct: 1,
+      turnMs: 1000,
+      stallMs: 60_000,
+      post: (task) => tasks.push(task),
+      hidden: () => false,
+    });
+    const drain = async () => {
+      for (let turn = 0; turn < 6; turn += 1) {
+        while (tasks.length > 0) tasks.shift()?.();
+        // oxlint-disable-next-line no-await-in-loop -- each turn waits for xterm
+        await parsed();
+      }
+    };
+    const links = linked();
+    const { sessions, controller } = setup({ spec: VERIFIED, hostLinks: links.hostLinks, output });
+    const view = await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    // The old stream's last output still waits in the lane when it is lost.
+    sessions.events.onOutput(bytesOf("old text\r\n"));
+    sessions.events.onExit(null, true);
+    await expect.element(view.getByTestId("cached-terminal")).toBeVisible();
+    await view.getByTestId("terminal-host").click();
+    links.publish(FRESH);
+    sessions.opened[1]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: false,
+    });
+    sessions.resolveOpen();
+    // The attach answers while the old output still waits in the lane.
+    await parsed();
+    // The new attach's acknowledgement only switches a mode.
+    sessions.events.onOutput(bytesOf("\u001b[?25l"));
+    await drain();
+    // The old output went with the cached screen, after it was parsed.
+    expect(scrollbackText(controller)).toContain("old text");
+    expect(viewportText(controller)).not.toContain("old text");
+    expect(controller.canTakeInput).toBe(false);
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
+  });
+
   it("keeps the lock through a scrollback clear and a bare screen clear, until the redraw's mark", async () => {
     const { links, sessions, controller } = await cachedPane("cached top\r\n");
     links.publish(FRESH);
