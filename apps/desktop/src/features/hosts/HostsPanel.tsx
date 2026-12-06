@@ -269,6 +269,8 @@ export function HostsPanel({
   const [adding, setAdding] = useState(false);
   // A saved host Add host checks: its fields filled, its ProxyCommand read-only.
   const [checking, setChecking] = useState<HostView>();
+  // A host whose changed key is verified: its Check dialog connects at once.
+  const [verifying, setVerifying] = useState<HostView>();
   useEffect(() => {
     if (!addingHost || addFromRail.current || !aside.current?.isConnected) return;
     addFromRail.current = true;
@@ -925,6 +927,7 @@ export function HostsPanel({
           name={fixing.host.label}
           status={fixingStatus}
           onReconnect={() => hostReconnect.reconnect(fixing.host.id)}
+          onVerifyIdentity={() => setVerifying(fixing.host)}
           onEditHost={() => setEditing({ kind: "host", host: fixing.host })}
           onClose={() => setFixing(undefined)}
         />
@@ -1013,6 +1016,15 @@ export function HostsPanel({
           identities={identities}
           host={checking}
           onClose={() => setChecking(undefined)}
+        />
+      )}
+      {verifying && (
+        <AddHostDialog
+          shell={shell}
+          identities={identities}
+          host={verifying}
+          verifyNow
+          onClose={() => setVerifying(undefined)}
         />
       )}
     </aside>

@@ -100,10 +100,22 @@ export interface AddHostDialogProps {
    * fields start filled, and an imported ProxyCommand shows read-only.
    */
   host?: HostView;
+  /**
+   * Connects the saved host as the dialog opens, for its Verify identity
+   * step: a changed host key shows the saved and presented keys to compare,
+   * and is replaced only on the person's decision.
+   */
+  verifyNow?: boolean;
   onClose: () => void;
 }
 
-export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialogProps) {
+export function AddHostDialog({
+  shell,
+  identities,
+  host,
+  verifyNow = false,
+  onClose,
+}: AddHostDialogProps) {
   // A saved host's form as it opened: a save writes only what changed from it.
   const [saved] = useState(() => (host ? savedForm(host, identities) : undefined));
   // A new host's empty User name takes the chosen identity's user, which
@@ -326,6 +338,14 @@ export function AddHostDialog({ shell, identities, host, onClose }: AddHostDialo
       }
     }
   };
+
+  // Verify identity from a host's review: the try starts as the dialog
+  // opens. A try left behind by a remount is not the latest, and stops.
+  const verifyOnOpen = useRef(verifyNow);
+  useEffect(() => {
+    if (verifyOnOpen.current) void connect();
+    // oxlint-disable-next-line react-hooks-js/exhaustive-deps, react/exhaustive-effect-dependencies -- once, as it opens
+  }, []);
 
   const saveOnly = async (): Promise<void> => {
     if (busy !== undefined) return;

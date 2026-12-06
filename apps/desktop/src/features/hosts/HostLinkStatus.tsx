@@ -251,19 +251,24 @@ const HEADINGS = {
  * A host's connection details and the fix for its failure (spec 2.4-R1,
  * 2.4-R2, 4.3-R1): connection with attempt, next try and reason, runtime,
  * freshness and survival, with the class's action and Reconnect. A changed
- * host key opens this review, never a toast; the Verify identity step of
- * Add host replaces the key review when it lands.
+ * host key opens this review, never a toast, and goes on only to Verify
+ * identity, which compares the saved key with the one presented and replaces
+ * it only on the person's decision: an ordinary reconnect would only meet
+ * the same changed key again.
  */
 export function HostFixDialog({
   name,
   status,
   onReconnect,
+  onVerifyIdentity,
   onEditHost,
   onClose,
 }: {
   name: string;
   status: HostStatusView;
   onReconnect: () => Promise<void>;
+  /** Opens the host's Verify identity step, which connects as it opens. */
+  onVerifyIdentity: () => void;
   onEditHost: () => void;
   onClose: () => void;
 }) {
@@ -296,6 +301,7 @@ export function HostFixDialog({
   };
   const reviews =
     action === "reviewSignIn" || action === "reviewHostKey" || action === "reviewPermission";
+  const verifies = action === "reviewHostKey";
   // Reconnect stays wherever the link is not up, beside a class's own fix.
   const canReconnect =
     !reviews && connection.kind !== "connected" && connection.kind !== "disabled";
@@ -317,7 +323,18 @@ export function HostFixDialog({
               Edit host
             </Button>
           )}
-          {reviews && (
+          {verifies && (
+            <Button
+              variant="primary"
+              onClick={() => {
+                onVerifyIdentity();
+                onClose();
+              }}
+            >
+              Verify identity
+            </Button>
+          )}
+          {reviews && !verifies && (
             <Button variant="primary" busy={busy} onClick={reconnect}>
               Review and connect
             </Button>

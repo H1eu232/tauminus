@@ -419,8 +419,9 @@ function CachedPane({
         className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-1 px-3 py-1 text-xs"
       >
         <output className="min-w-0 flex-1">
-          Attached again. This session&apos;s client does not say when its screen is complete, so
-          input stays locked: check that the screen above is current, then take input.
+          {controller.marksFirstScreen
+            ? "Attached again. Input opens once the session says its screen is complete. If the screen above is current and that does not come, take input."
+            : "Attached again. This session's client does not say when its screen is complete, so input stays locked: check that the screen above is current, then take input."}
         </output>
         <button
           type="button"

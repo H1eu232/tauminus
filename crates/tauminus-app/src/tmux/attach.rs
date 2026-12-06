@@ -53,10 +53,14 @@ pub struct Attached {
     /// For a Herdr terminal: its name and space, from the record the check
     /// verified. None for a tmux session.
     pub origin: Option<HerdrOrigin>,
-    /// The session marks where its first screen is complete
+    /// The session may mark where its first screen is complete
     /// ([`TerminalEvent::Drawn`]). A client that cannot say it (tmux before
-    /// 3.2 on a PTY, a Herdr client) marks nothing: a pane that waits for a
-    /// fresh screen then needs the person to take input.
+    /// 3.2 on a PTY, a Herdr client) marks nothing. Even when true the mark
+    /// may never come: tmux writes no synchronized-output marks to a client
+    /// whose terminal-overrides take `Sync` away, and nothing on the stream
+    /// tells that apart from a slow redraw. A pane waiting for a fresh screen
+    /// therefore offers the person to take input once the attach's own
+    /// output is shown, and a mark that comes opens it by itself.
     pub first_screen_mark: bool,
 }
 

@@ -2089,7 +2089,15 @@ describe("a cached runtime pane on a host link", () => {
       path: "pty",
       firstScreenMark: false,
     });
+    // The acknowledgement came before the redraw: nothing this attach drew
+    // is on the screen yet, so the cached screen offers no Take input.
     sessions.resolveOpen();
+    await parsed();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("cached"));
+    expect(controller.canTakeInput).toBe(false);
+    controller.takeInput();
+    expect(controller.status.kind).toBe("cached");
+    await expect.element(view.getByRole("button", { name: "Take input" })).not.toBeInTheDocument();
     sessions.events.onOutput(bytesOf("\u001b[H\u001b[2J$ "));
     await parsed();
     // However long it waits, nothing opens by itself.
@@ -2105,7 +2113,7 @@ describe("a cached runtime pane on a host link", () => {
     await expect.poll(() => sent(sessions)).toBe("b");
   });
 
-  it("offers no Take input to an attach that marks its first screen", async () => {
+  it("offers no Take input before an attach that marks its first screen drew", async () => {
     const { links, sessions, controller } = await cachedPane();
     links.publish(FRESH);
     sessions.opened[1]?.events.runtime?.attached({
@@ -2121,6 +2129,52 @@ describe("a cached runtime pane on a host link", () => {
     expect(controller.status.kind).toBe("cached");
     sessions.events.onOutput(DRAWN);
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+  });
+
+  it("keeps Take input for a marked attach whose mark never comes", async () => {
+    const { links, sessions, controller, view } = await cachedPane();
+    links.publish(FRESH);
+    sessions.opened[1]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: true,
+    });
+    sessions.resolveOpen();
+    await parsed();
+    expect(controller.canTakeInput).toBe(false);
+    // tmux 3.2 or later set not to write synchronized output: the redraw
+    // comes without its end, and nothing opens by itself.
+    sessions.events.onOutput(bytesOf("\u001b[H\u001b[2J$ "));
+    await parsed();
+    expect(controller.status.kind).toBe("cached");
+    await userEvent.keyboard("a");
+    expect(sent(sessions)).toBe("");
+    await expect.element(view.getByText(/If the screen above is current/u)).toBeVisible();
+    expect(controller.canTakeInput).toBe(true);
+    await view.getByRole("button", { name: "Take input" }).click();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    await userEvent.keyboard("b");
+    await expect.poll(() => sent(sessions)).toBe("b");
+  });
+
+  it("opens a marked attach by its mark, once more output came after Take input showed", async () => {
+    const { links, sessions, controller } = await cachedPane();
+    links.publish(FRESH);
+    sessions.opened[1]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: true,
+    });
+    sessions.resolveOpen();
+    sessions.events.onOutput(bytesOf("\u001b[H\u001b[2J"));
+    await parsed();
+    expect(controller.canTakeInput).toBe(true);
+    sessions.events.onOutput(bytesOf("$ "));
+    sessions.events.onOutput(DRAWN);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(controller.canTakeInput).toBe(false);
   });
 
   it("takes keys only after the attach resolves, when the screen came first", async () => {
@@ -2255,7 +2309,10 @@ describe("a Herdr session whose link comes back", () => {
     });
     sessions.resolveOpen();
     await vi.waitFor(() => expect(controller.status.kind).toBe("cached"));
-    expect(controller.canTakeInput).toBe(true);
+    expect(controller.canTakeInput).toBe(false);
+    sessions.events.onOutput(bytesOf("\u001b[H\u001b[2Jherdr> "));
+    await vi.waitFor(() => expect(controller.canTakeInput).toBe(true));
+    expect(controller.status.kind).toBe("cached");
     expect(controller.terminal.options.disableStdin).toBe(true);
     controller.takeInput();
     expect(controller.status.kind).toBe("running");

@@ -50,7 +50,15 @@ function fakeClient(initial: Record<string, LinkView>) {
 
 const ignore = () => {};
 
-function Row({ client, onEditHost = ignore }: { client: HostLinkClient; onEditHost?: () => void }) {
+function Row({
+  client,
+  onEditHost = ignore,
+  onVerifyIdentity = ignore,
+}: {
+  client: HostLinkClient;
+  onEditHost?: () => void;
+  onVerifyIdentity?: () => void;
+}) {
   const [fixing, setFixing] = useState<HostStatusView>();
   const reconnect = vi.fn<() => void>();
   return (
@@ -68,6 +76,7 @@ function Row({ client, onEditHost = ignore }: { client: HostLinkClient; onEditHo
           name="db"
           status={fixing}
           onReconnect={() => client.reconnect("db", async () => ({ kind: "cancel" }))}
+          onVerifyIdentity={onVerifyIdentity}
           onEditHost={onEditHost}
           onClose={() => setFixing(undefined)}
         />
@@ -86,7 +95,8 @@ describe("HostLinkStatus", () => {
         class: "hostKey",
       }),
     });
-    const view = await render(<Row client={client} />);
+    const onVerifyIdentity = vi.fn<() => void>();
+    const view = await render(<Row client={client} onVerifyIdentity={onVerifyIdentity} />);
     await view.getByRole("button", { name: /^db: Needs attention/ }).click();
     const dialog = view.getByRole("dialog", { name: "Review host key: db" });
     await expect.element(dialog).toBeVisible();
@@ -94,8 +104,16 @@ describe("HostLinkStatus", () => {
       .element(dialog.getByText("The host key does not match the one on record."))
       .toBeVisible();
     await expect.element(dialog.getByText("the host key for db:22 has changed")).toBeVisible();
-    await dialog.getByRole("button", { name: "Review and connect" }).click();
-    expect(reconnect).toHaveBeenCalledWith("db", expect.any(Function));
+    // A reconnect would only meet the same changed key: the review goes on
+    // to Verify identity, which compares the keys, and to nothing else.
+    await expect
+      .element(dialog.getByRole("button", { name: "Review and connect" }))
+      .not.toBeInTheDocument();
+    await expect.element(dialog.getByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
+    await dialog.getByRole("button", { name: "Verify identity" }).click();
+    expect(onVerifyIdentity).toHaveBeenCalledOnce();
+    expect(reconnect).not.toHaveBeenCalled();
+    await expect.element(dialog).not.toBeInTheDocument();
   });
 
   it("names its status by text and shape, and offers Reconnect when unreachable", async () => {
@@ -163,6 +181,7 @@ describe("HostFixDialog", () => {
         name="db"
         status={reconnecting}
         onReconnect={async () => {}}
+        onVerifyIdentity={() => {}}
         onEditHost={() => {}}
         onClose={() => {}}
       />,

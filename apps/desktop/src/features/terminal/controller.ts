@@ -318,10 +318,16 @@ export class TerminalController {
   /** xterm has applied the current session's first screen. */
   #screenDrawn = false;
   /**
-   * The current attach marks no first screen (tmux before 3.2 on a PTY, a
-   * Herdr client): a stale screen opens only when the person takes input.
+   * The current attach is a client on a PTY (tmux's own, or Herdr's), whose
+   * first screen's mark may never come: tmux may be set not to write the
+   * synchronized-output marks, and an older tmux or a Herdr client writes
+   * none (`#unmarked`). Its stale screen keeps a way for the person to take
+   * input, once this attach's own output is on the screen.
    */
+  #ptyAttach = false;
   #unmarked = false;
+  /** The Cached bar was drawn again for Take input, for this attach. */
+  #askShown = false;
   /** When the screen was cached, for the Cached bar. */
   #cachedSince: number | undefined;
   /** Set while a pointer event is being handled, so its keys stay here. */
@@ -574,6 +580,7 @@ export class TerminalController {
         if (first?.epoch === this.#openEpoch) {
           this.#sessionParsed += bytes;
           this.#checkDrawn();
+          this.#checkAskable();
         }
         if (first) {
           first.bytes -= bytes;
@@ -881,24 +888,44 @@ export class TerminalController {
   }
 
   /**
-   * The attach is live and marks no first screen: input opens when the
-   * person, who sees the screen, takes it.
+   * The attach is live on a PTY, and xterm applied all the output this
+   * attach sent, of which there is some: input opens when the person, who
+   * sees that screen, takes it. Never before the attach drew anything: the
+   * cached screen is not this attach's. A first screen's mark still opens
+   * input by itself when it comes.
    */
   get canTakeInput(): boolean {
     return (
       !this.#disposed &&
       this.#staleScreen &&
-      this.#unmarked &&
+      this.#ptyAttach &&
       this.#session !== undefined &&
-      !this.#opening
+      !this.#opening &&
+      this.#sessionWritten > 0 &&
+      this.#sessionParsed >= this.#sessionWritten
     );
   }
 
-  /** The person saw the screen of an attach that marks none, and takes input. */
+  /**
+   * Whether this attach will say when its first screen is complete: false
+   * for tmux before 3.2 on a PTY and for a Herdr client.
+   */
+  get marksFirstScreen(): boolean {
+    return !this.#unmarked;
+  }
+
+  /** The person saw the screen this attach drew, and takes input. */
   takeInput(): void {
     if (!this.canTakeInput) return;
     this.#screenFresh();
     this.focus();
+  }
+
+  /** Draws the Cached bar again once Take input is there, the first time. */
+  #checkAskable(): void {
+    if (this.#askShown || !this.canTakeInput) return;
+    this.#askShown = true;
+    this.#showCached();
   }
 
   /** Shows the Cached bar again over the stale screen, or brings it up to date. */
@@ -1004,6 +1031,7 @@ export class TerminalController {
   #attached(info: RuntimeAttached): void {
     if (this.#disposed) return;
     this.#controlPane = info.path === "control";
+    this.#ptyAttach = info.path === "pty";
     this.#unmarked = info.path === "pty" && !info.firstScreenMark;
     const spec = this.#spec;
     if (spec.kind === "runtime-new") {
@@ -2330,7 +2358,9 @@ export class TerminalController {
     this.#sessionParsed = 0;
     this.#drawnAt = undefined;
     this.#screenDrawn = false;
+    this.#ptyAttach = false;
     this.#unmarked = false;
+    this.#askShown = false;
     // A pane that took the place of another waits for that one's session to
     // close first, so the two never hold the session limit at once.
     const gate = this.#openGate;
@@ -2416,13 +2446,15 @@ export class TerminalController {
         }
         if (this.#staleScreen && this.#unmarked) {
           // Attached again, by a client that marks no first screen: the
-          // Cached bar stays and asks the person, who sees the screen.
+          // Cached bar stays, and asks the person once this attach drew.
           this.#showCached();
+          this.#checkAskable();
         } else if (this.#staleScreen) {
           // Attached again: the Cached bar and the lock stay until the
           // session's own screen is in.
           if (this.#status.kind !== "cached") this.#setStatus({ kind: "running" });
           this.#maybeFresh();
+          this.#checkAskable();
         } else {
           this.#setStatus({ kind: "running" });
         }

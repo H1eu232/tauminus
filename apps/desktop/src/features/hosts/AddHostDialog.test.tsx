@@ -92,13 +92,14 @@ async function setup(
 
 function open(
   made: Setup,
-  options: { identities?: readonly IdentityView[]; host?: HostView } = {},
+  options: { identities?: readonly IdentityView[]; host?: HostView; verifyNow?: boolean } = {},
 ) {
   return render(
     <AddHostDialog
       shell={made.app}
       identities={options.identities ?? []}
       {...(options.host && { host: options.host })}
+      {...(options.verifyNow && { verifyNow: true })}
       onClose={() => made.closed.push("closed")}
     />,
   );
@@ -1111,6 +1112,29 @@ describe("Add host, Verify identity", () => {
     await expect.poll(() => made.closed).toEqual(["closed"]);
     expect(made.tried).toHaveLength(2);
     expect(savedHosts(made).map((h) => h.label)).toEqual(["changed"]);
+  });
+
+  it("verifies a saved host's changed key as it opens from the review, and replaces it only when asked", async () => {
+    const made = await setup({
+      saved: { label: "changed", address: "changed.test", tags: [], settings: { user: "vinh" } },
+    });
+    const [host] = savedHosts(made);
+    if (!host) throw new Error("no host");
+    await open(made, { host, verifyNow: true });
+    // No Connect click: the review asked to verify, so the try runs at once
+    // and shows both keys to compare.
+    await expect.element(page.getByText("Host key changed for changed.test")).toBeVisible();
+    await expect
+      .element(page.getByTestId("saved-host-key"))
+      .toHaveTextContent(`ssh-ed25519 ${FAKE_FINGERPRINT}`);
+    await expect
+      .element(page.getByTestId("presented-host-key"))
+      .toHaveTextContent(`ssh-ed25519 ${FAKE_NEW_FINGERPRINT}`);
+    expect(made.tried).toHaveLength(1);
+    await expect.element(button("Cancel")).toHaveFocus();
+    await button("Replace saved key and continue").click();
+    await expect.poll(() => made.closed).toEqual(["closed"]);
+    expect(made.tried).toHaveLength(2);
   });
 
   it("never replaces a key saved outside Tauminus, and says how to remove it", async () => {

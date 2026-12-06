@@ -321,9 +321,11 @@ pub(crate) enum RuntimeAttachedView {
         session: SessionHandle,
         /// A Herdr terminal's name and space, from the record its check read.
         herdr: Option<HerdrOriginView>,
-        /// The stream sends an empty chunk where its first screen is
+        /// The stream may send an empty chunk where its first screen is
         /// complete. Without it (tmux before 3.2, a Herdr client) nothing
-        /// says so, and a pane waiting for a fresh screen asks the person.
+        /// says so. With it the chunk may still never come (tmux set not to
+        /// write synchronized output), so a pane waiting for a fresh screen
+        /// also asks the person once this attach's output is shown.
         first_screen_mark: bool,
     },
 }
