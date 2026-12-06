@@ -196,6 +196,67 @@ fn the_nearest_setting_wins_and_defaults_fill_the_rest() {
 }
 
 #[test]
+fn only_a_host_s_own_vault_key_under_identities_only_keeps_default_files_out() {
+    let ops = || Some(IdentityId::parse("ops").unwrap());
+    let mut root = group("root", None);
+    root.settings.identity = Some(IdentityId::parse("deploy").unwrap());
+    let mut strict = group("strict", None);
+    strict.settings.identities_only = Some(true);
+    // Imported with IdentitiesOnly and a default IdentityFile, which import
+    // drops: its identity comes from the group.
+    let mut imported = host("imported", Some("root"));
+    imported.settings.identities_only = Some(true);
+    // What Add host saves for a vault key.
+    let mut chosen = host("chosen", Some("root"));
+    chosen.settings.identity = ops();
+    chosen.settings.identities_only = Some(true);
+    chosen.settings.identity_files = Some(vec![]);
+    // Its own identity with a file listed: the file is tried, as before.
+    let mut listed = host("listed", None);
+    listed.settings.identity = ops();
+    listed.settings.identities_only = Some(true);
+    listed.settings.identity_files = Some(vec!["~/.ssh/ops".into()]);
+    // Its own identity, IdentitiesOnly from its group.
+    let mut grouped = host("grouped", Some("strict"));
+    grouped.settings.identity = ops();
+    // Imported with IdentitiesOnly, then given its own vault identity: its
+    // file list is unset, not chosen empty, so the default file still
+    // stands in when the vault key is refused.
+    let mut adopted = host("adopted", None);
+    adopted.settings.identity = ops();
+    adopted.settings.identities_only = Some(true);
+    // An empty list from a group is not the host's own choice either.
+    let mut empty = group("empty", None);
+    empty.settings.identity_files = Some(vec![]);
+    let mut beneath = host("beneath", Some("empty"));
+    beneath.settings.identity = ops();
+    beneath.settings.identities_only = Some(true);
+    let inventory = Inventory::new(
+        vec![root, strict, empty],
+        vec![imported, chosen, listed, grouped, adopted, beneath],
+    )
+    .unwrap();
+    let only = |id: &str| {
+        let auth = inventory.resolve(&hid(id), &user("me")).unwrap().auth;
+        (auth.identities_only, auth.vault_key_only)
+    };
+    assert_eq!(only("chosen"), (true, true));
+    assert_eq!(
+        only("imported"),
+        (true, false),
+        "an inherited vault key leaves the default files to be tried"
+    );
+    assert_eq!(only("listed"), (true, false));
+    assert_eq!(only("grouped"), (true, false));
+    assert_eq!(
+        only("adopted"),
+        (true, false),
+        "an unset file list is not a choice of the vault key alone"
+    );
+    assert_eq!(only("beneath"), (true, false));
+}
+
+#[test]
 fn the_identity_agent_comes_from_the_nearest_level() {
     let mut root = group("root", None);
     root.settings.identity_agent = Some(IdentityAgent::Path("~/secretive.ssh".into()));

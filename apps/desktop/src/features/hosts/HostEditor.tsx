@@ -23,8 +23,9 @@ import { HostStatusDetails } from "./HostLinkStatus.tsx";
 import type { HostStatusView } from "./host-status.ts";
 import { type HostsStore, messageOf } from "./hosts-store.ts";
 
+/** A saved host to edit, or a group, new or saved. Hosts are added by Add host. */
 export type Editing =
-  | { kind: "host"; host: HostView | undefined }
+  | { kind: "host"; host: HostView }
   | { kind: "group"; group: GroupView | undefined };
 
 const FIELD = "field";
@@ -47,7 +48,8 @@ function port(text: string): number | null | undefined {
 /**
  * The form's fields over `base`, keeping settings the form does not edit,
  * such as a route or auth methods. `direct` means no jump hosts, even if a
- * group has some.
+ * group has some. A blank file list inherits, except over one `base` set
+ * empty: that is Add host's choice of the vault key alone, kept as it is.
  */
 export function withEdits(
   base: SettingsSpec,
@@ -65,7 +67,8 @@ export function withEdits(
   settings.port = port(fields.port) ?? null;
   settings.jumps = fields.direct ? [] : (list(fields.jumps) ?? null);
   if (fields.identityFiles !== undefined)
-    settings.identityFiles = list(fields.identityFiles) ?? null;
+    settings.identityFiles =
+      list(fields.identityFiles) ?? (base.identityFiles?.length === 0 ? [] : null);
   if (fields.identityAgent !== undefined)
     settings.identityAgent = fields.identityAgent.trim() || null;
   return settings;
@@ -290,7 +293,7 @@ function HostForm({
   onDone,
 }: {
   store: HostsStore;
-  host: HostView | undefined;
+  host: HostView;
   identities: readonly IdentityView[];
   snippets: readonly SnippetView[] | undefined;
   highlightSets: readonly TriggerSetView[] | undefined;
@@ -298,26 +301,24 @@ function HostForm({
   titleId: string;
   onDone: () => void;
 }) {
-  const [identity, setIdentity] = useState(host?.settings.identity ?? "");
-  const [triggers, setTriggers] = useState<readonly string[]>(() => host?.settings.triggers ?? []);
+  const [identity, setIdentity] = useState(host.settings.identity ?? "");
+  const [triggers, setTriggers] = useState<readonly string[]>(() => host.settings.triggers ?? []);
   const { view } = store.getSnapshot();
-  const [label, setLabel] = useState(host?.label ?? "");
-  const [address, setAddress] = useState(host?.address ?? "");
-  const [protocol, setProtocol] = useState<ProtocolSpec>(host?.protocol ?? "ssh");
-  const [user, setUser] = useState(host?.settings.user ?? "");
-  const [portText, setPortText] = useState(host?.settings.port?.toString() ?? "");
-  const [group, setGroup] = useState(host?.group ?? "");
-  const [tags, setTags] = useState(host?.tags.join(", ") ?? "");
-  const [jumps, setJumps] = useState(host?.settings.jumps?.join(", ") ?? "");
-  const [direct, setDirect] = useState(host?.settings.jumps?.length === 0);
-  const [identityFiles, setIdentityFiles] = useState(
-    host?.settings.identityFiles?.join(", ") ?? "",
-  );
-  const [identityAgent, setIdentityAgent] = useState(host?.settings.identityAgent ?? "");
-  const [guard, setGuard] = useState(() => guardFields(host?.settings.guard));
-  const [session, setSession] = useState(() => sessionFields(host?.settings));
-  const [rules, setRules] = useState(() => (host?.forwards ?? []).map(ruleRow));
-  const [startup, setStartup] = useState<readonly string[]>(() => host?.startup ?? []);
+  const [label, setLabel] = useState(host.label ?? "");
+  const [address, setAddress] = useState(host.address ?? "");
+  const [protocol, setProtocol] = useState<ProtocolSpec>(host.protocol ?? "ssh");
+  const [user, setUser] = useState(host.settings.user ?? "");
+  const [portText, setPortText] = useState(host.settings.port?.toString() ?? "");
+  const [group, setGroup] = useState(host.group ?? "");
+  const [tags, setTags] = useState(host.tags.join(", ") ?? "");
+  const [jumps, setJumps] = useState(host.settings.jumps?.join(", ") ?? "");
+  const [direct, setDirect] = useState(host.settings.jumps?.length === 0);
+  const [identityFiles, setIdentityFiles] = useState(host.settings.identityFiles?.join(", ") ?? "");
+  const [identityAgent, setIdentityAgent] = useState(host.settings.identityAgent ?? "");
+  const [guard, setGuard] = useState(() => guardFields(host.settings.guard));
+  const [session, setSession] = useState(() => sessionFields(host.settings));
+  const [rules, setRules] = useState(() => host.forwards.map(ruleRow));
+  const [startup, setStartup] = useState<readonly string[]>(() => host.startup);
   const [error, setError] = useState<string | undefined>();
   const [saving, setSaving] = useState(false);
 
@@ -332,7 +333,7 @@ function HostForm({
       setError(forwards);
       return;
     }
-    const withOptions = withSession({ ...host?.settings, identity: identity || null }, session);
+    const withOptions = withSession({ ...host.settings, identity: identity || null }, session);
     if (typeof withOptions === "string") {
       setError(withOptions);
       return;
@@ -340,7 +341,7 @@ function HostForm({
     setSaving(true);
     try {
       await store.saveHost({
-        id: host?.id ?? null,
+        id: host.id,
         label,
         address,
         protocol,
@@ -373,7 +374,7 @@ function HostForm({
 
   return (
     <Form
-      title={host ? `Edit ${host.label}` : "New host"}
+      title={`Edit ${host.label}`}
       titleId={titleId}
       error={error}
       saving={saving}
@@ -381,7 +382,7 @@ function HostForm({
         void submit(event);
       }}
       onCancel={onDone}
-      onDelete={host ? () => store.deleteHost(host.id).then(onDone) : undefined}
+      onDelete={() => store.deleteHost(host.id).then(onDone)}
     >
       {host && status && (
         <div className="mb-3 rounded border border-line p-2">
@@ -488,7 +489,7 @@ function HostForm({
         <input type="checkbox" checked={direct} onChange={(e) => setDirect(e.target.checked)} />
         <span>Connect directly, without the group's jump hosts</span>
       </label>
-      {host?.settings.route && host.settings.route.kind !== "direct" && (
+      {host.settings.route && host.settings.route.kind !== "direct" && (
         <p className="mb-3 text-xs opacity-70">
           Connects through {describeRoute(host.settings.route)}. It came from ~/.ssh/config and is
           kept as it is.
@@ -516,7 +517,7 @@ function HostForm({
       <SessionFields
         value={session}
         onChange={setSession}
-        inherited={host?.forwardsAgent ?? false}
+        inherited={host.forwardsAgent ?? false}
       />
       <GuardFields value={guard} onChange={setGuard} inherited="Inherit (on when tagged prod)" />
       {highlightSets && (

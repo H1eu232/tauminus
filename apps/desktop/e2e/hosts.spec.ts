@@ -18,17 +18,22 @@ async function importConfig(page: Page) {
   await expect(sidebar(page).getByRole("status")).toHaveText(/Imported 3 hosts/);
 }
 
+/**
+ * Saves a host through Add host, then sets its group and tags in Edit host.
+ * A host in a group with no user of its own inherits the group's.
+ */
 async function newHost(
   page: Page,
   fields: { name: string; address: string; user?: string; group?: string; tags?: string },
 ) {
-  await frame(page).addHostButton.click();
-  const dialog = dialogs(page).named("New host");
-  await dialog.getByLabel("Name").fill(fields.name);
-  await dialog.getByLabel("Address").fill(fields.address);
-  if (fields.user) await dialog.getByLabel("User (blank inherits)").fill(fields.user);
-  if (fields.group)
+  const { name, address, user } = fields;
+  await frame(page).addHost({ name, address, ...(user && { user }) });
+  if (!fields.group && !fields.tags) return;
+  const dialog = await frame(page).editHost(name);
+  if (fields.group) {
     await dialog.getByRole("combobox", { name: "Group" }).selectOption({ label: fields.group });
+    if (!user) await dialog.getByLabel("User (blank inherits)").fill("");
+  }
   if (fields.tags) await dialog.getByLabel("Tags (comma-separated)").fill(fields.tags);
   await dialog.getByRole("button", { name: "Save" }).click();
   await expect(dialog).toHaveCount(0);
@@ -334,11 +339,12 @@ test.describe("saved hosts", () => {
   test("keeps the editor's buttons in reach in a short window", async ({ page }) => {
     await page.setViewportSize({ width: 1200, height: 560 });
     await frame(page).addHostButton.click();
-    const editor = dialogs(page).named("New host");
-    const save = editor.getByRole("button", { name: "Save" });
+    const editor = frame(page).addHostDialog;
+    const save = editor.getByRole("button", { name: "Save host" });
     await expect(save).toBeInViewport();
-    await editor.getByLabel("Name").fill("web");
-    await editor.getByLabel("Address").fill("web.test");
+    await editor.getByRole("textbox", { name: "Host name or IP", exact: true }).fill("web.test");
+    await editor.getByRole("textbox", { name: "User name", exact: true }).fill("me");
+    await editor.getByRole("textbox", { name: "Name", exact: true }).fill("web");
     await save.click();
     await expect(editor).toHaveCount(0);
     await expect(frame(page).host("web")).toBeVisible();

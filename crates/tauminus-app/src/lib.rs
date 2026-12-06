@@ -52,7 +52,7 @@ pub mod vault;
 pub mod workspaces;
 
 pub use connections::{
-    AuthorizedTarget, Connections, DialPermit, LiveKey, Login, LoginError, LoginGate,
+    AuthorizedTarget, Connections, DialPermit, Draft, LiveKey, Login, LoginError, LoginGate,
 };
 pub use files::{
     Direction, Files, FilesError, MAX_QUEUED, MAX_SESSIONS, TransferEffect, TransferState,

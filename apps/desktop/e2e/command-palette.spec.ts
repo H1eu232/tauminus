@@ -77,10 +77,11 @@ test("saves a host from the palette with the sidebar collapsed", async ({ page }
   await expect(workArea.sidebar).toHaveCount(0);
 
   await palette(page).runFromHeader("add host");
-  const editor = dialogs(page).named("New host");
-  await editor.getByLabel("Name", { exact: true }).fill("from-palette");
-  await editor.getByLabel("Address").fill("prompt.test");
-  await editor.getByRole("button", { name: "Save" }).click();
+  const editor = workArea.addHostDialog;
+  await editor.getByRole("textbox", { name: "Host name or IP", exact: true }).fill("prompt.test");
+  await editor.getByRole("textbox", { name: "User name", exact: true }).fill("me");
+  await editor.getByRole("textbox", { name: "Name", exact: true }).fill("from-palette");
+  await editor.getByRole("button", { name: "Save host" }).click();
   await expect(editor).toHaveCount(0);
   await expect(workArea.sidebar).toHaveCount(0);
 

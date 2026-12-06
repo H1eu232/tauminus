@@ -7,7 +7,7 @@
 // bar), and answers an attach only for the key and witness it holds.
 
 import { type Locator, type Page, expect, test } from "@playwright/test";
-import { dialogs, frame, palette as palettePage } from "./pages/index.ts";
+import { frame, palette as palettePage } from "./pages/index.ts";
 
 declare global {
   interface Window {
@@ -20,12 +20,7 @@ const panes = (page: Page) => page.locator("section[data-pane-id]");
 
 /** A saved host with a terminal open on it, which brings its link up and scans it. */
 async function connected(page: Page): Promise<void> {
-  await frame(page).addHostButton.click();
-  const editor = dialogs(page).named("New host");
-  await editor.getByLabel("Name").fill("work box");
-  await editor.getByLabel("Address").fill("reconnect.test");
-  await editor.getByRole("button", { name: "Save" }).click();
-  await expect(editor).toHaveCount(0);
+  await frame(page).addHost({ name: "work box", address: "reconnect.test" });
   await frame(page).connectHost("work box");
   await expect(frame(page).focusedScreen).toContainText("Welcome to reconnect.test");
 }

@@ -166,9 +166,11 @@ describe("buildSessionInfo", () => {
     expect(info.panes[0]?.cwd).toBe("/home/me/work");
   });
 
-  it("builds plain SSH info with connection lifecycle and typed-in origin", () => {
+  it("builds plain SSH info with connection lifecycle and saved-host origin", () => {
     const sshSpec: SessionSpec = {
-      kind: "ssh",
+      kind: "host",
+      hostId: "box",
+      label: "me@box.test",
       target: { destination: { user: "me", host: "box.test", port: 22 }, route: DIRECT },
     };
     const info = buildSessionInfo({

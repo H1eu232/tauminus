@@ -10,8 +10,8 @@
 //    PR #259 removed the palette theme command, and it is not re-added.
 //  - The theme is the `light` class on the root element (`applyTheme` in
 //    src/app/theme.ts); there is no `data-theme` attribute.
-// The palette has no command named Hosts. The legacy dialog for saved hosts
-// is Connect to SSH host, which the legacy bridge opens until M9-12.
+// The palette has no command named Hosts. Saved hosts are added through
+// Add host, which the palette opens (Connect to SSH host went with M3-06).
 // A restart is a reload of the page: the fakes keep their settings in the
 // page's storage, as the backend keeps them in `settings.json`.
 
@@ -55,11 +55,11 @@ test.describe("M1 demo", () => {
     await expect(page.locator("html")).toHaveClass(/light/);
   });
 
-  test("the palette opens the legacy hosts dialog", async ({ page }) => {
+  test("the palette opens Add host", async ({ page }) => {
     await bootScenario(page, "first-launch");
     await frame(page).ready();
-    await palette(page).run("Connect to SSH host", { focused: true });
-    await expect(dialogs(page).connect).toBeVisible();
+    await palette(page).run("Add host", { focused: true });
+    await expect(frame(page).addHostDialog).toBeVisible();
   });
 
   test("the palette lists no AI command and no external editor command", async ({ page }) => {

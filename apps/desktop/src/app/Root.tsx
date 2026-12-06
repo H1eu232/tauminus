@@ -635,7 +635,7 @@ function EmptyState({
   chord,
 }: {
   shell: AppShell;
-  chord: (action: "tab.new" | "ssh.connect" | "palette.open") => string;
+  chord: (action: "tab.new" | "hosts.add" | "palette.open") => string;
 }) {
   const rows = [
     {
@@ -645,10 +645,10 @@ function EmptyState({
       run: "tab.new",
     },
     {
-      label: "Connect to host",
-      icon: "plug",
-      hint: chord("ssh.connect"),
-      run: "ssh.connect",
+      label: "Add host",
+      icon: "server",
+      hint: chord("hosts.add"),
+      run: "hosts.add",
     },
     {
       label: "All commands",

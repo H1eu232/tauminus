@@ -75,6 +75,15 @@ pub struct Skipped {
     pub reason: &'static str,
 }
 
+/// A plain key on record for a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedKey<'a> {
+    pub location: &'a Location,
+    pub key: &'a PublicKey,
+    /// The line names this host alone, so removing it touches no other.
+    pub only_this_host: bool,
+}
+
 /// The outcome of checking a server's key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -170,6 +179,19 @@ impl KnownHosts {
         }
     }
 
+    /// The plain keys recorded for `host` on `port`, in file order, each
+    /// with its line and whether that line names this host alone. O(n).
+    pub fn saved_keys(&self, host: &str, port: u16) -> Vec<SavedKey<'_>> {
+        let name = host_name(host, port);
+        self.matching(&name, |m| m == Marker::None)
+            .map(|(entry, key)| SavedKey {
+                location: &entry.location,
+                key,
+                only_this_host: entry.names_only(&name),
+            })
+            .collect()
+    }
+
     /// Certificate authorities trusted to sign host keys for `host`.
     pub fn authorities_for(&self, host: &str, port: u16) -> Vec<&PublicKey> {
         let name = host_name(host, port);
@@ -229,6 +251,17 @@ impl Entry {
                 key
             })
             .as_ref()
+    }
+
+    /// The line is for `name` and nothing else: hashed from it, or one
+    /// pattern without wildcards that is the name.
+    fn names_only(&self, name: &str) -> bool {
+        match &self.hosts {
+            Hosts::Patterns(patterns) => {
+                matches!(&patterns[..], [(false, pattern)] if pattern == name)
+            }
+            Hosts::Hashed { .. } => self.matches(name),
+        }
     }
 
     fn matches(&self, name: &str) -> bool {
@@ -366,6 +399,76 @@ fn hmac_sha1(key: &[u8], message: &[u8]) -> Hmac<Sha1> {
         <Hmac<Sha1> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(message);
     mac
+}
+
+/// `contents` of a `known_hosts` file without the plain lines that record a
+/// key for `host` on `port` alone. Comments, markers, lines for other hosts
+/// and lines that do not parse stay as they were. O(n).
+pub fn without_host(contents: &[u8], host: &str, port: u16) -> Vec<u8> {
+    let name = host_name(host, port);
+    let mut kept = Vec::with_capacity(contents.len());
+    for line in contents.split_inclusive(|&b| b == b'\n') {
+        // A line that is not UTF-8 is one the reader skips: it stays, byte
+        // for byte, as do all lines but the host's own.
+        let drop = std::str::from_utf8(line).is_ok_and(|text| {
+            let location = Location {
+                file: PathBuf::new(),
+                line: 0,
+            };
+            matches!(
+                parse_line(text, location),
+                Ok(Some(entry)) if entry.marker == Marker::None && entry.names_only(&name)
+            )
+        });
+        if !drop {
+            kept.extend_from_slice(line);
+        }
+    }
+    kept
+}
+
+/// Whether `ssh-keygen -R` for `host` on `port` would take out a line of
+/// `contents` that pins another host too: one whose host field matches by a
+/// pattern, or among other names. Like OpenSSH it reads only each line's
+/// host field, as bytes, so a comment that is not UTF-8 or a key that does
+/// not decode hides no such line. Comments and marker lines stay, as
+/// `ssh-keygen -R` keeps them. A hashed name, `|1|…`, matches no name as a
+/// pattern, and is one host's alone anyway. O(n).
+pub fn removal_unpins_others(contents: &[u8], host: &str, port: u16) -> bool {
+    let name = host_name(host, port);
+    let name = name.as_bytes();
+    contents.split(|&b| b == b'\n').any(|line| {
+        let field = line
+            .trim_ascii_start()
+            .split(|&b| b == b' ' || b == b'\t')
+            .next()
+            .unwrap_or_default();
+        if matches!(field.first(), None | Some(b'#' | b'@')) {
+            return false;
+        }
+        let patterns: Vec<(bool, Vec<u8>)> = field
+            .split(|&b| b == b',')
+            .filter(|p| !p.is_empty())
+            .map(|p| match p.strip_prefix(b"!") {
+                Some(negated) => (true, negated.to_ascii_lowercase()),
+                None => (false, p.to_ascii_lowercase()),
+            })
+            .collect();
+        // OpenSSH ignores a line with a pattern this long, as the reader does.
+        if patterns.iter().any(|(_, p)| p.len() >= MAX_PATTERN) {
+            return false;
+        }
+        let mut matched = false;
+        for (negated, pattern) in &patterns {
+            if wildcard(pattern, name) {
+                if *negated {
+                    return false;
+                }
+                matched = true;
+            }
+        }
+        matched && !matches!(&patterns[..], [(false, only)] if only == name)
+    })
 }
 
 /// A new line recording `key` for `host`, with the host name hashed so a

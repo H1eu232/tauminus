@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
+import { Dialog } from "./Dialog.tsx";
 import { Sheet } from "./Sheet.tsx";
 import { resetTheme, setTheme } from "./test-support.tsx";
 
@@ -57,5 +58,41 @@ describe("a layer's Escape", () => {
     );
     await userEvent.keyboard("{Escape}");
     expect(onClose).toHaveBeenCalledOnce();
+  });
+});
+
+/** A sheet opened from Opener, and a dialog over it; `sheet` false closes only the sheet. */
+function Stack({ open, sheet }: { open: boolean; sheet: boolean }) {
+  return (
+    <>
+      <button type="button">Opener</button>
+      {open && sheet && (
+        <Sheet label="Sidebar" onClose={() => undefined}>
+          <button type="button">In the sheet</button>
+        </Sheet>
+      )}
+      {open && (
+        <Dialog title="On top" onClose={() => undefined}>
+          <input aria-label="First" />
+          <input aria-label="Second" />
+        </Dialog>
+      )}
+    </>
+  );
+}
+
+describe("a layer that closes", () => {
+  it("under another layer leaves focus where the top layer has it", async () => {
+    setTheme("light");
+    const view = await render(<Stack open={false} sheet />);
+    await userEvent.click(view.getByRole("button", { name: "Opener" }));
+    await view.rerender(<Stack open sheet />);
+    const second = view.getByRole("textbox", { name: "Second" });
+    await userEvent.click(second);
+    await expect.element(second).toHaveFocus();
+    // The sheet would give focus back to Opener, and the dialog pull it to First.
+    await view.rerender(<Stack open sheet={false} />);
+    await expect.element(view.getByRole("dialog", { name: "On top" })).toBeVisible();
+    expect(document.activeElement).toBe(second.element());
   });
 });

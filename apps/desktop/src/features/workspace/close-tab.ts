@@ -84,7 +84,6 @@ function effectOf(pane: ClosingPane, what: Closing): PaneEffect | undefined {
         line: `This is a local shell. Closing the ${what} ends its process.`,
         ends: true,
       };
-    case "ssh":
     case "host":
       return {
         kind: "other",

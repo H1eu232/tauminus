@@ -11,7 +11,8 @@ use thiserror::Error;
 
 use crate::connections::{DialPermit, Login};
 use crate::ports::{
-    ConnectError, Credentials, OutputSink, Prompter, ScriptOutcome, SshConnector, TerminalStream,
+    ConnectError, Credentials, KeyReplacement, OutputSink, Prompter, ScriptOutcome, SshConnector,
+    TerminalStream,
 };
 use crate::session::{SessionError, SessionManager};
 
@@ -44,18 +45,33 @@ impl SshSessions {
         }
     }
 
-    /// Connects, authenticates, and starts a shell, then streams its output to
-    /// `sink`. A slot is reserved before any network work, so a full session
-    /// table fails fast and never leaves a half-open connection.
-    pub async fn open(
+    /// Signs in to `login` once and closes the connection: the test of a
+    /// host before it is saved. `replace` is the changed host key the user
+    /// chose to replace, as [`SshConnector::probe`] takes it.
+    ///
+    /// # Errors
+    /// Why the sign-in failed.
+    pub async fn probe(
         &self,
-        target: &SshTarget,
-        size: TerminalSize,
-        sink: impl OutputSink,
+        login: &Login,
         prompter: Arc<dyn Prompter>,
-    ) -> Result<SessionId, SshOpenError> {
-        self.open_with(target, size, sink, prompter, Arc::default())
-            .await
+        replace: Option<&KeyReplacement>,
+    ) -> Result<(), ConnectError> {
+        let probe = self.connector.probe(
+            &login.target,
+            prompter,
+            Arc::clone(&login.credentials),
+            replace,
+        );
+        let mut probe = std::pin::pin!(probe);
+        tokio::select! {
+            biased;
+            () = login.sign_in_changed() => Err(ConnectError::LoginChanged),
+            result = std::future::poll_fn(|cx| {
+                let _authorized = login.sign_in_guards()?;
+                probe.as_mut().poll(cx)
+            }) => result,
+        }
     }
 
     /// Runs a one-off script on `target`, such as adding a key to
@@ -72,30 +88,14 @@ impl SshSessions {
             .await
     }
 
-    /// As [`SshSessions::open`], with a vault identity's credentials.
-    pub async fn open_with(
-        &self,
-        target: &SshTarget,
-        size: TerminalSize,
-        sink: impl OutputSink,
-        prompter: Arc<dyn Prompter>,
-        credentials: Arc<Credentials>,
-    ) -> Result<SessionId, SshOpenError> {
-        self.open_for(
-            target,
-            sink,
-            None,
-            self.connector
-                .connect_with(target, size, prompter, credentials),
-        )
-        .await
-    }
-
+    /// Reserves a slot before any network work, so a full session table
+    /// fails fast and never leaves a half-open connection, then streams the
+    /// shell's output to `sink`.
     async fn open_for(
         &self,
         target: &SshTarget,
         sink: impl OutputSink,
-        host: Option<SavedHost>,
+        host: SavedHost,
         connect: impl Future<Output = Result<TerminalStream, ConnectError>>,
     ) -> Result<SessionId, SshOpenError> {
         let slot = self.sessions.reserve()?;
@@ -106,7 +106,7 @@ impl SshSessions {
             sink,
             SessionMeta {
                 kind: SessionKind::Ssh,
-                host,
+                host: Some(host),
                 transfers: target.session.encoding == Encoding::Utf8,
             },
         ))
@@ -123,7 +123,7 @@ impl SshSessions {
         prompter: Arc<dyn Prompter>,
     ) -> Result<SessionId, SshOpenError> {
         let target = &login.target;
-        self.open_for(target, sink, Some(login.saved()), async {
+        self.open_for(target, sink, login.saved(), async {
             let connection = dial
                 .connect(
                     login,
@@ -174,12 +174,27 @@ mod tests {
     impl SshConnector for Shells {
         fn connection<'a>(
             &'a self,
-            _target: &'a SshTarget,
-            _prompter: Arc<dyn Prompter>,
-            _credentials: Arc<Credentials>,
+            target: &'a SshTarget,
+            prompter: Arc<dyn Prompter>,
+            credentials: Arc<Credentials>,
             _forward_agent: bool,
         ) -> BoxFuture<'a, Result<Arc<dyn SshConnection>, ConnectError>> {
             Box::pin(async move {
+                if credentials.password.is_some() {
+                    let question = crate::ports::Prompt::UnknownHostKey {
+                        host: target.destination.host.to_string(),
+                        port: target.destination.port,
+                        algorithm: "ssh-ed25519".into(),
+                        fingerprint: "test fingerprint".into(),
+                        certificate_expected: false,
+                    };
+                    if !matches!(
+                        prompter.ask(question).await,
+                        crate::ports::Answer::TrustHostKey { .. }
+                    ) {
+                        return Err(ConnectError::Cancelled);
+                    }
+                }
                 if let Some(started) = &self.0 {
                     let (finish, result) = tokio::sync::oneshot::channel();
                     started.send(finish).unwrap();
@@ -249,7 +264,99 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_saved_host_s_session_records_its_login_and_an_ad_hoc_one_none() {
+    async fn vault_lock_retires_a_draft_probe_waiting_for_confirmation() {
+        use crate::connections::Draft;
+        use crate::vault::{
+            IdentityInput,
+            tests::{secret, vault},
+        };
+        let (_, vault) = vault();
+        vault.create(secret("test passphrase")).await.unwrap();
+        let id = vault
+            .save_identity(IdentityInput {
+                name: "Test identity".into(),
+                password: Some(secret("test credential")),
+                ..IdentityInput::default()
+            })
+            .await
+            .unwrap();
+        let base = login("db", "db.example");
+        let draft = Draft {
+            host: base.host,
+            target: base.target,
+            identity: Some(tauminus_domain::IdentityId::parse(&id).unwrap()),
+        };
+        let saved = Login::for_draft(draft.clone(), &vault).await.unwrap();
+        let without_identity = Login::for_draft(
+            Draft {
+                identity: None,
+                ..draft
+            },
+            &vault,
+        )
+        .await
+        .unwrap();
+        struct Confirm(mpsc::UnboundedSender<tokio::sync::oneshot::Sender<crate::ports::Answer>>);
+        impl Prompter for Confirm {
+            fn ask(&self, question: crate::ports::Prompt) -> BoxFuture<'_, crate::ports::Answer> {
+                assert!(matches!(
+                    question,
+                    crate::ports::Prompt::UnknownHostKey { .. }
+                ));
+                let (respond, answer) = tokio::sync::oneshot::channel();
+                self.0.send(respond).unwrap();
+                Box::pin(async { answer.await.unwrap_or(crate::ports::Answer::Cancel) })
+            }
+        }
+        let (asking, mut prompts) = mpsc::unbounded_channel();
+        let (started, mut authentication_attempts) = mpsc::unbounded_channel();
+        let ssh = SshSessions::new(
+            Arc::new(Shells(Some(started))),
+            Arc::new(SessionManager::new(SessionConfig::default())),
+        );
+        let probe = ssh.probe(&saved, Arc::new(Confirm(asking)), None);
+        tokio::pin!(probe);
+        let confirmation = tokio::select! {
+            result = &mut probe => panic!("probe ended before confirmation: {result:?}"),
+            pending = prompts.recv() => pending.unwrap(),
+        };
+        vault.lock().await;
+        confirmation
+            .send(crate::ports::Answer::TrustHostKey { remember: true })
+            .unwrap();
+        assert!(matches!(probe.await, Err(ConnectError::LoginChanged)));
+        assert!(authentication_attempts.try_recv().is_err());
+        assert!(without_identity.sign_in_guards().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_probe_waiting_for_sign_in_stops_if_approval_changes() {
+        let (started, mut attempts) = mpsc::unbounded_channel();
+        let ssh = SshSessions::new(
+            Arc::new(Shells(Some(started))),
+            Arc::new(SessionManager::new(SessionConfig::default())),
+        );
+        let (revision, current) = tokio::sync::watch::channel(0);
+        let saved = login("db", "db.example").with_sign_in_sources([current]);
+        let probe = ssh.probe(&saved, prompter(), None);
+        tokio::pin!(probe);
+        let finish = tokio::select! {
+            result = &mut probe => panic!("probe completed before approval changed: {result:?}"),
+            seen = attempts.recv() => seen.unwrap(),
+        };
+        revision.send(1).unwrap();
+        assert!(matches!(probe.await, Err(ConnectError::LoginChanged)));
+        assert!(finish.send(Ok(())).is_err());
+        let unstable = login("db", "db.example").with_sign_in_sources([revision.subscribe()]);
+        assert!(matches!(
+            ssh.probe(&unstable, prompter(), None).await,
+            Err(ConnectError::LoginChanged)
+        ));
+        assert!(attempts.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_saved_host_s_session_records_its_login() {
         let manager = Arc::new(SessionManager::new(SessionConfig::default()));
         let ssh = SshSessions::new(Arc::new(Shells(None)), Arc::clone(&manager));
         let connections = Connections::new(Arc::new(Shells(None)));
@@ -265,11 +372,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(manager.meta(id).unwrap().host, Some(saved.saved()));
-        let ad_hoc = ssh
-            .open(&saved.target, TerminalSize::default(), Quiet, prompter())
-            .await
-            .unwrap();
-        assert_eq!(manager.meta(ad_hoc).unwrap().host, None);
     }
 
     #[tokio::test]

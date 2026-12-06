@@ -19,6 +19,7 @@ import {
 } from "react";
 
 import { Button, IconButton } from "@/design/Button.tsx";
+import { focusFellBack } from "@/design/focus.ts";
 import {
   Close,
   CollapseAll,
@@ -52,6 +53,7 @@ import type {
 } from "@/ipc/index.ts";
 import type { AppShell } from "@/app/shell.ts";
 
+import { AddHostDialog } from "./AddHostDialog.tsx";
 import { CloudImportDialog } from "./CloudImportDialog.tsx";
 import { type Editing, EditorDialog } from "./HostEditor.tsx";
 import { THIS_COMPUTER, hostNodes, useTabRefs } from "./host-nodes.ts";
@@ -261,13 +263,16 @@ export function HostsPanel({
   }, [matches, deferredQuery, saved, tabRefs, hostLabels, state.status, state.error, inventory]);
 
   // Add host chosen on the rail: the frame docks this tree (or opens its
-  // sheet), then the editor opens here, where its dialog is in the page.
+  // sheet), then Add host opens here, where its dialog is in the page.
   const aside = useRef<HTMLElement>(null);
   const addFromRail = useRef(false);
+  const [adding, setAdding] = useState(false);
+  // A saved host Add host checks: its fields filled, its ProxyCommand read-only.
+  const [checking, setChecking] = useState<HostView>();
   useEffect(() => {
     if (!addingHost || addFromRail.current || !aside.current?.isConnected) return;
     addFromRail.current = true;
-    setEditing({ kind: "host", host: undefined });
+    setAdding(true);
   }, [addingHost]);
   // Open in Host tools in Settings: the shown tree opens the host's editor. A
   // sheet that has just opened is not in the page yet, so the panel looks for
@@ -298,11 +303,18 @@ export function HostsPanel({
     focusSeen.current = treeFocus;
     if (search.current?.isConnected) search.current.focus();
   }, [treeFocus]);
-  const closeEditor = () => {
-    setEditing(undefined);
+  const closeAdd = () => {
+    setAdding(false);
     if (addFromRail.current) {
       addFromRail.current = false;
       shell.addHostDone();
+      // The dialog gives focus back to what opened it: a row, or the pane the
+      // palette focused before it ran Add host. When that is gone, focus
+      // falls to the page: it goes to the pane, or the view over it, as
+      // after a Host tools dialog.
+      requestAnimationFrame(() => {
+        if (focusFellBack()) shell.focusActivePane();
+      });
     }
   };
   // A pane's session kind never changes, so the set follows the tabs. O(panes).
@@ -595,6 +607,14 @@ export function HostsPanel({
     if (onFiles && view.protocol !== "telnet") {
       entries.push({ label: "Files", run: () => onFiles(view) });
     }
+    if (view.protocol !== "telnet") {
+      entries.push({
+        label: "Check environment…",
+        ...(connectionOf(link)?.kind === "disabled"
+          ? { reason: "This host is disabled" }
+          : { run: () => setChecking(view) }),
+      });
+    }
     entries.push({
       label: "Edit host",
       run: () => setEditing({ kind: "host", host: view }),
@@ -871,12 +891,7 @@ export function HostsPanel({
         {footer}
         <span className="flex-1" />
         <div className="flex shrink-0 items-center gap-0.5">
-          <IconButton
-            size="sm"
-            label="Add host"
-            icon={<Plus />}
-            onClick={() => setEditing({ kind: "host", host: undefined })}
-          />
+          <IconButton size="sm" label="Add host" icon={<Plus />} onClick={() => setAdding(true)} />
           <ImportMenu
             onImport={(kind) => {
               if (kind === "cloud") {
@@ -988,7 +1003,16 @@ export function HostsPanel({
           {...(snippets ? { snippets } : {})}
           {...(highlightSets ? { highlightSets } : {})}
           status={editingLink?.kind === "status" ? editingLink : undefined}
-          onClose={closeEditor}
+          onClose={() => setEditing(undefined)}
+        />
+      )}
+      {adding && <AddHostDialog shell={shell} identities={identities} onClose={closeAdd} />}
+      {checking && (
+        <AddHostDialog
+          shell={shell}
+          identities={identities}
+          host={checking}
+          onClose={() => setChecking(undefined)}
         />
       )}
     </aside>

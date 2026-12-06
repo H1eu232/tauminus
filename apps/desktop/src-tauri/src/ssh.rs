@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauminus_app::host_links::error_class;
-use tauminus_app::ports::{Answer, BoxFuture, ConnectError, Credentials, Prompt, Prompter};
+use tauminus_app::ports::{Answer, BoxFuture, ConnectError, Prompt, Prompter};
 use tauminus_app::{
     Connections, Forwards, Login, LoginError, SessionManager, SshOpenError, SshSessions,
 };
@@ -529,33 +529,6 @@ pub(crate) fn connect_failed(error: &ConnectError) -> CommandError {
     CommandError::new(code, error.to_string()).with_class(error_class(error))
 }
 
-/// Connects to an SSH host and opens a shell. Questions for the user arrive
-/// on `on_prompt`; answer each with `ssh_prompt_reply`.
-///
-/// A `ProxyCommand` is refused here: the shell would run it, and it must not
-/// come from the webview. Saved hosts imported from `~/.ssh/config` connect
-/// through `host_connect` instead, which reads theirs from the store.
-#[tauri::command]
-#[specta::specta]
-pub(crate) async fn ssh_open(
-    ssh: State<'_, SshSessions>,
-    broker: State<'_, Arc<PromptBroker>>,
-    target: SshTargetSpec,
-    size: GridSize,
-    on_output: Channel<OutputChunk>,
-    on_exit: Channel<SessionExit>,
-    on_prompt: Channel<PromptRequest>,
-) -> Result<SessionHandle, CommandError> {
-    if matches!(target.route, RouteSpec::ProxyCommand { .. }) {
-        return Err(CommandError::new(
-            ErrorCode::InvalidArgument,
-            "a ProxyCommand can only come from a saved host",
-        ));
-    }
-    let target = SshTarget::try_from(target)?;
-    open_target(&ssh, &broker, &target, size, on_output, on_exit, on_prompt).await
-}
-
 /// The working directory a restored pane must enter on its own shell channel.
 #[derive(Deserialize, Type)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -831,54 +804,6 @@ fn server_said(output: &str) -> String {
         text.push('…');
     }
     text
-}
-
-/// A session's three channels to the view.
-struct Channels {
-    output: Channel<OutputChunk>,
-    exit: Channel<SessionExit>,
-    prompt: Channel<PromptRequest>,
-}
-
-async fn open_target(
-    ssh: &SshSessions,
-    broker: &Arc<PromptBroker>,
-    target: &SshTarget,
-    size: GridSize,
-    on_output: Channel<OutputChunk>,
-    on_exit: Channel<SessionExit>,
-    on_prompt: Channel<PromptRequest>,
-) -> Result<SessionHandle, CommandError> {
-    let channels = Channels {
-        output: on_output,
-        exit: on_exit,
-        prompt: on_prompt,
-    };
-    open_target_with(ssh, broker, target, size, channels, Arc::default()).await
-}
-
-async fn open_target_with(
-    ssh: &SshSessions,
-    broker: &Arc<PromptBroker>,
-    target: &SshTarget,
-    size: GridSize,
-    channels: Channels,
-    credentials: Arc<Credentials>,
-) -> Result<SessionHandle, CommandError> {
-    let size = size.try_into()?;
-    let prompter = Arc::new(ChannelPrompter {
-        broker: Arc::clone(broker),
-        channel: channels.prompt,
-        timeout: PROMPT_TIMEOUT,
-    });
-    let sink = ChannelSink {
-        output: channels.output,
-        exit: channels.exit,
-    };
-    let id = ssh
-        .open_with(target, size, sink, prompter, credentials)
-        .await?;
-    SessionHandle::try_from(id)
 }
 
 /// Answers a prompt. Returns false when the prompt is no longer waiting.

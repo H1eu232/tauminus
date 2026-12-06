@@ -832,6 +832,256 @@ pub(crate) async fn host_save(
     Ok(view(&inventory))
 }
 
+/// Limits typed in Add host's Advanced, for one try. An absent one is the
+/// Connections setting's.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LinkLimitsSpec {
+    /// Seconds a connect may take, 5 to 120.
+    #[serde(default)]
+    pub(crate) timeout: Option<u32>,
+    /// Seconds between keepalives, 0 to 300; 0 turns them off.
+    #[serde(default)]
+    pub(crate) keepalive: Option<u32>,
+}
+
+/// The changed host key the user chose to replace, as `host_test` named it.
+#[derive(Debug, Clone, Deserialize, Type)]
+pub(crate) struct KeyReplacementSpec {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    /// `SHA256:…`, the presented key the user saw.
+    pub(crate) fingerprint: String,
+}
+
+/// How a try of a host went, when it reached the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum HostTestView {
+    /// Signed in, and closed again.
+    Connected,
+    /// The host presented another key than the one saved for it, so the try
+    /// stopped before signing in. `replaceable` is false when a saved line
+    /// is in `~/.ssh` or names other hosts too: Tauminus never edits those.
+    HostKeyChanged {
+        host: String,
+        port: u16,
+        algorithm: String,
+        fingerprint: String,
+        saved_algorithm: String,
+        saved_fingerprint: String,
+        /// The saved line, as `file:line`.
+        recorded: String,
+        replaceable: bool,
+        /// A line for the host in that file also names other hosts, or is a
+        /// pattern, so removing the host's lines there would unpin them.
+        shared: bool,
+    },
+}
+
+/// The Connections settings' ranges, which a try's limits keep to.
+const TIMEOUT_SECONDS: std::ops::RangeInclusive<u32> = 5..=120;
+const KEEPALIVE_SECONDS: std::ops::RangeInclusive<u32> = 0..=300;
+
+fn apply_limits(
+    limits: LinkLimitsSpec,
+    tuning: &mut tauminus_domain::LinkTuning,
+) -> Result<(), CommandError> {
+    use std::time::Duration;
+    if let Some(seconds) = limits.timeout {
+        if !TIMEOUT_SECONDS.contains(&seconds) {
+            return Err(invalid("the connect timeout must be 5 to 120 seconds"));
+        }
+        tuning.connect_timeout = Duration::from_secs(seconds.into());
+    }
+    if let Some(seconds) = limits.keepalive {
+        if !KEEPALIVE_SECONDS.contains(&seconds) {
+            return Err(invalid("the keepalive must be 0 to 300 seconds"));
+        }
+        tuning.keepalive = (seconds > 0).then(|| Duration::from_secs(seconds.into()));
+    }
+    Ok(())
+}
+
+/// Tries `host` before it is saved (spec 4.1-R5): signs in once, as the
+/// host would once saved with its group's settings, and closes the
+/// connection. Nothing is saved. Questions for the user arrive on
+/// `on_prompt`, as for `host_connect`.
+///
+/// A `ProxyCommand` is refused, as `host_save` refuses one, unless it is
+/// the saved host's own (ADR 0005). With `replace`, a changed host key that
+/// is the one named there replaces the saved key, when only Tauminus's own
+/// file holds it (ADR 0004).
+#[tauri::command]
+#[specta::specta]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri passes each IPC argument separately"
+)]
+pub(crate) async fn host_test(
+    hosts: State<'_, Hosts>,
+    vault: State<'_, Arc<tauminus_app::vault::Vault>>,
+    gate: State<'_, crate::sync::Gate>,
+    ssh: State<'_, tauminus_app::SshSessions>,
+    broker: State<'_, Arc<crate::ssh::PromptBroker>>,
+    host: HostInput,
+    limits: Option<LinkLimitsSpec>,
+    replace: Option<KeyReplacementSpec>,
+    on_prompt: tauri::ipc::Channel<crate::ssh::PromptRequest>,
+) -> Result<HostTestView, CommandError> {
+    let book = hosts.book()?;
+    let host = parse_host(book, host)?;
+    if host.protocol == Protocol::Telnet {
+        return Err(invalid("a Telnet host has no SSH sign-in to try"));
+    }
+    let mut draft = draft_of(book, host).await?;
+    apply_limits(limits.unwrap_or_default(), &mut draft.target.tuning)?;
+    // Before the credentials are read or anything is dialled, as every login
+    // does: a saved host that waits for a review, or an identity that does,
+    // reads nothing of the vault and reaches nothing. A host not saved yet
+    // has nothing noted.
+    gate.check_with(book, &draft.host, draft.identity.as_ref())
+        .await?;
+    let login = tauminus_app::Login::for_draft(draft, &vault)
+        .await
+        .map_err(|error| match error {
+            tauminus_app::LoginError::Vault(error) => error.into(),
+            other => invalid(other),
+        })?;
+    let revisions = gate.sign_in_changes(&login.host, login.identity.as_ref());
+    let login = login.with_sign_in_sources(revisions);
+    gate.check_with(book, &login.host, login.identity.as_ref())
+        .await?;
+    let replace = replace.map(|r| tauminus_app::ports::KeyReplacement {
+        host: r.host,
+        port: r.port,
+        fingerprint: r.fingerprint,
+    });
+    let prompter = crate::ssh::prompter(&broker, on_prompt);
+    match ssh.probe(&login, prompter, replace.as_ref()).await {
+        Ok(()) => Ok(HostTestView::Connected),
+        Err(tauminus_app::ports::ConnectError::HostKeyChanged {
+            host,
+            port,
+            fingerprint,
+            recorded,
+            detail,
+        }) => Ok(HostTestView::HostKeyChanged {
+            host,
+            port,
+            algorithm: detail.algorithm,
+            fingerprint,
+            saved_algorithm: detail.saved_algorithm,
+            saved_fingerprint: detail.saved_fingerprint,
+            recorded,
+            replaceable: detail.replaceable,
+            shared: detail.shared,
+        }),
+        Err(error) => Err(crate::ssh::connect_failed(&error)),
+    }
+}
+
+/// `host` resolved as `host_save` would store it, in a copy of the saved
+/// list, so its groups and the Connections settings apply. Nothing is saved.
+async fn draft_of(book: &HostBook, host: Host) -> Result<tauminus_app::Draft, CommandError> {
+    let me = UserName::parse(&local_user()?).map_err(invalid)?;
+    tauminus_app::Login::draft(book, &me, |inventory| {
+        let id = host.id.clone();
+        let keep = Keep {
+            forwards: true,
+            startup: true,
+        };
+        put_host(inventory, host, keep)?;
+        Ok(id)
+    })
+    .await
+    .map_err(invalid)
+}
+
+/// Who a host signs in as, before it is tried or saved.
+#[derive(Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostLoginView {
+    /// The user from the host, its groups or the Connections settings. A
+    /// vault identity that names a user signs in as that one instead
+    /// (ADR 0007).
+    user: String,
+    /// The port, the host's own or the one it inherits.
+    port: u16,
+    /// The methods a try offers, in order: the host's own, or those it
+    /// inherits. A vault key is offered only when one of them takes keys.
+    methods: Vec<AuthMethodSpec>,
+    /// The vault identity the host signs in with, if any.
+    identity: Option<LoginIdentityView>,
+}
+
+/// The vault identity a host signs in with, as far as it can be read now.
+#[derive(Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LoginIdentityView {
+    id: String,
+    /// From a group or the Connections settings, not the host's own.
+    inherited: bool,
+    /// Its name and user. Absent while the vault is locked, or when no
+    /// identity has the id.
+    name: Option<String>,
+    user: Option<String>,
+    /// The vault is locked, so what the identity holds is not known yet.
+    locked: bool,
+}
+
+/// Resolves `host` as `host_test` would try it, without connecting, and
+/// says who it signs in as: the user and port, and the vault identity that
+/// applies, read without counting as use of the vault. Nothing is saved.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn host_login(
+    hosts: State<'_, Hosts>,
+    vault: State<'_, Arc<tauminus_app::vault::Vault>>,
+    host: HostInput,
+) -> Result<HostLoginView, CommandError> {
+    let book = hosts.book()?;
+    let host = parse_host(book, host)?;
+    let own = host.settings.identity.is_some();
+    let draft = draft_of(book, host).await?;
+    let destination = &draft.target.destination;
+    let identity = match draft.identity {
+        None => None,
+        Some(id) => {
+            let (summary, locked) = match vault.peek(id.as_str()).await {
+                Ok(summary) => (summary, false),
+                Err(tauminus_app::vault::VaultError::Locked) => (None, true),
+                // No vault, or one that cannot be read: nothing to show.
+                Err(_) => (None, false),
+            };
+            Some(LoginIdentityView {
+                id: id.as_str().to_owned(),
+                inherited: !own,
+                name: summary.as_ref().map(|s| s.name.clone()),
+                user: summary.and_then(|s| s.user),
+                locked,
+            })
+        }
+    };
+    Ok(HostLoginView {
+        user: destination.user.as_str().to_owned(),
+        port: destination.port,
+        methods: draft
+            .target
+            .auth
+            .methods
+            .iter()
+            .copied()
+            .map(AuthMethodSpec::from)
+            .collect(),
+        identity,
+    })
+}
+
 /// Copies an existing saved record without trusting settings from the view.
 #[tauri::command]
 #[specta::specta]

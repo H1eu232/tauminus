@@ -39,15 +39,6 @@ describe("originOf", () => {
   it("names where a session runs when the project does not say it", () => {
     expect(originOf(tmux, null)).toEqual({ kind: "tmux", label: "tmux session on jobs" });
     expect(originOf(serial, null)).toEqual({ kind: "serial", label: "Serial port /dev/ttyUSB0" });
-    expect(
-      originOf(
-        {
-          kind: "ssh",
-          target: { destination: { user: "me", host: "box.test", port: 22 }, route: DIRECT },
-        },
-        null,
-      ),
-    ).toMatchObject({ kind: "remote", label: expect.stringMatching(/^SSH to .*box\.test/u) });
     expect(originOf({ kind: "telnet", hostId: "h", label: "router" }, null)).toEqual({
       kind: "remote",
       label: "Telnet to router",

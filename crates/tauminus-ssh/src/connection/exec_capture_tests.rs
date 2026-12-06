@@ -287,7 +287,13 @@ async fn connected_fixture(fixture: Arc<Fixture>) -> Arc<Connection> {
     );
     let connector = RusshConnector::new(keys, None, AgentSource::None);
     connector
-        .connect(&target, Arc::new(TrustTestHost), Arc::default(), false)
+        .connect(
+            &target,
+            Arc::new(TrustTestHost),
+            Arc::default(),
+            false,
+            None,
+        )
         .await
         .unwrap()
 }

@@ -331,3 +331,92 @@ fn host_matching_agrees_with_ssh_keygen() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn without_host_drops_only_lines_for_that_host_alone() {
+    let hashed = hashed_line("db", 22, &key(ED1)).unwrap();
+    let contents = format!(
+        "# comment\ndb {ED1}\n{hashed}\nDB {EC1}\n[db]:2222 {ED1}\n\
+         db,web {ED1}\nd* {ED1}\n@revoked db {ED2}\n@cert-authority db {CA1}\nweb {ED1}\nnot a line\n"
+    );
+    assert_eq!(
+        without_host(contents.as_bytes(), "db", 22),
+        format!(
+            "# comment\n[db]:2222 {ED1}\ndb,web {ED1}\nd* {ED1}\n@revoked db {ED2}\n\
+             @cert-authority db {CA1}\nweb {ED1}\nnot a line\n"
+        )
+        .into_bytes()
+    );
+    assert_eq!(
+        without_host(format!("[db]:2222 {ED1}").as_bytes(), "db", 2222),
+        b"",
+        "the last line needs no newline"
+    );
+}
+
+#[test]
+fn without_host_keeps_a_line_that_is_not_utf8_byte_for_byte() {
+    // A record for db itself, but with a comment that is not UTF-8: the
+    // reader skips it, so a rewrite must neither drop nor mend it.
+    let mut own = format!("db {ED1} ").into_bytes();
+    own.extend_from_slice(b"\xff\xfe\n");
+    let mut other = format!("web {ED2} ").into_bytes();
+    other.extend_from_slice(b"\xc3\x28 comment\n");
+    let mut contents = [own.as_slice(), other.as_slice()].concat();
+    contents.extend_from_slice(format!("db {ED2}\n").as_bytes());
+
+    let kept = without_host(&contents, "db", 22);
+
+    assert_eq!(kept, [own, other].concat());
+}
+
+#[test]
+fn saved_keys_say_which_lines_name_the_host_alone() {
+    let hashed = hashed_line("db", 22, &key(ED1)).unwrap();
+    let hosts = known(&format!(
+        "db {ED1}\n{hashed}\ndb,web {EC1}\n@revoked db {ED2}\n"
+    ));
+    let saved: Vec<(usize, bool)> = hosts
+        .saved_keys("db", 22)
+        .iter()
+        .map(|s| (s.location.line, s.only_this_host))
+        .collect();
+    assert_eq!(saved, [(1, true), (2, true), (3, false)]);
+}
+
+#[test]
+fn removal_reads_each_host_field_as_ssh_keygen_does_whatever_follows_it() {
+    let unpins = |lines: &[u8], host: &str, port: u16| removal_unpins_others(lines, host, port);
+    let line = |hosts: &str, rest: &[u8]| [hosts.as_bytes(), b" ", rest, b"\n"].concat();
+    let not_utf8 = [ED1.as_bytes(), b" \xff\xfe old comment"].concat();
+    let bad_key = b"ssh-ed25519 AAAA-not-a-key".as_slice();
+
+    // The reader skips both of these lines; `ssh-keygen -R db` still drops them.
+    assert!(unpins(&line("db,web", &not_utf8), "db", 22));
+    assert!(unpins(&line("db,web", bad_key), "db", 22));
+    // A pattern pins every host it matches, in any case.
+    assert!(unpins(&line("d*", ED1.as_bytes()), "db", 22));
+    assert!(unpins(&line("DB,Web", ED1.as_bytes()), "db", 22));
+    assert!(unpins(&line("[db]:2222,web", ED1.as_bytes()), "db", 2222));
+
+    // The host's own line, whatever follows its name, pins no other.
+    assert!(!unpins(&line("db", &not_utf8), "db", 22));
+    assert!(!unpins(&line("  db", ED1.as_bytes()), "db", 22));
+    // Lines `ssh-keygen -R db` leaves: markers, other hosts, a negated
+    // match, another port, a hashed name, comments, an ignored pattern.
+    let kept = [
+        line("@cert-authority db,web", CA1.as_bytes()),
+        line("@revoked db,web", ED1.as_bytes()),
+        line("web,mail", &not_utf8),
+        line("!db,*", ED1.as_bytes()),
+        line("[db]:2222,web", ED1.as_bytes()),
+        line(OPENSSH_HASHED, ED1.as_bytes()),
+        b"# db,web are behind the gateway \xff\n".to_vec(),
+        line("#web,db", ED1.as_bytes()),
+        line("@later,db", ED1.as_bytes()),
+        line(&format!("db,{}", "a".repeat(MAX_PATTERN)), ED1.as_bytes()),
+    ]
+    .concat();
+    assert!(!unpins(&kept, "db", 22));
+    assert!(!unpins(b"", "db", 22));
+}

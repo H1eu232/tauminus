@@ -5,18 +5,16 @@
 // without SSH's prompts, against the in-memory backend.
 
 import { type Page, expect, test } from "@playwright/test";
-import { dialogs, frame } from "./pages/index.ts";
+import { frame } from "./pages/index.ts";
 
-const sidebar = (page: Page) => frame(page).sidebar;
 const focusedScreen = (page: Page) => frame(page).focusedScreen;
 
 test("a Telnet host opens without SSH prompts and has no files", async ({ page }) => {
   await page.goto("/");
   await expect(focusedScreen(page)).toContainText("$");
-  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
-  const editor = dialogs(page).named("New host");
-  await editor.getByLabel("Name").fill("router");
-  await editor.getByLabel("Address").fill("10.0.0.1");
+  // Add host is SSH; the protocol changes in Edit host.
+  await frame(page).addHost({ name: "router", address: "10.0.0.1" });
+  const editor = await frame(page).editHost("router");
   await editor.getByLabel("Protocol").selectOption("telnet");
   await expect(editor).toContainText("clear text");
   await editor.getByRole("button", { name: "Save" }).click();

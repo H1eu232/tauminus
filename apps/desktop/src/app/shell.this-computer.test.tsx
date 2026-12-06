@@ -164,7 +164,9 @@ describe("This computer and the Home project", () => {
     app.workspace.newTab(
       { host: "web", project: "site", kind: "terminal" },
       {
-        kind: "ssh",
+        kind: "host",
+        hostId: "web",
+        label: "web",
         target: {
           destination: { user: "me", host: "web.test", port: 22 },
           route: { kind: "direct" },

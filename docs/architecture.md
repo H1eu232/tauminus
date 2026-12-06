@@ -194,9 +194,9 @@ files.
 
 Terminal output uses a `Channel<OutputChunk>` that delivers raw `ArrayBuffer`
 bytes ([ADR 0003](adr/0003-workspace-layout.md#typed-ipc-with-tauri-specta)).
-The bindings hold no `ai_*`, `sftp_edit`, `edit_done` or `edits_status`
-command. `ssh_open`, `session_probe` and the four `tmux_*` commands still
-exist and are removed in M3 and M4.
+The bindings hold no `ai_*`, `sftp_edit`, `edit_done`, `edits_status`,
+`session_probe` or ad hoc SSH command. The four `tmux_*` commands still exist
+and are removed in M4.
 
 ## State storage
 
@@ -557,9 +557,10 @@ checks it against `ssh -G`. Reading is capped at 256 files and 8 MiB; each
 `ssh -G` at 5 s, the whole import at 30 s.
 
 A ProxyCommand reaches a shell, so only the store and the importer write
-one. `ssh_open` refuses one from the view, and saving a host may keep a
-stored ProxyCommand but not add or change it; saved hosts connect through
-`host_connect`, which reads the target from the store.
+one. `host_test`, which tries a host before it is saved, refuses one from the
+view, and saving a host may keep a stored ProxyCommand but not add or change
+it; saved hosts connect through `host_connect`, which reads the target from
+the store.
 
 ### Prod guard
 
@@ -622,8 +623,8 @@ The old dialogs open through `app/legacy-bridge.ts` until M9-12 deletes it.
 |---|---|
 | `terminal` | `TerminalController`, `TerminalView`, input queue, ack batching, output scheduler, WebGL budget, command guard, zmodem and trigger watchers |
 | `workspace` | tabs, split-pane layout tree, `PaneTree`, `TabBar`, broadcast, saved workspaces |
-| `hosts` | saved hosts sidebar, search, host and group editors, cloud and file import menus |
-| `ssh` | quick connect, destination parsing, host key and secret prompts |
+| `hosts` | saved hosts sidebar, search, Add host, host and group editors, cloud and file import menus |
+| `ssh` | destination parsing, host key and secret prompts |
 | `keymap` | shortcut parsing, defaults per platform, user overrides |
 | `vault`, `history`, `recording`, `snippets`, `triggers`, `complete` | their dialogs and stores |
 | `files`, `forwards`, `sync`, `updates`, `serial` | SFTP view, forwards, sync, update banner, serial dialog |

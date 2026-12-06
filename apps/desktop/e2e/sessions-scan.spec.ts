@@ -3,7 +3,7 @@
 
 import { type Page, expect, test } from "@playwright/test";
 import { GROUPS, HOSTS } from "./fixtures/index.ts";
-import { dialogs, frame } from "./pages/index.ts";
+import { frame } from "./pages/index.ts";
 
 const scanning = (page: Page) =>
   frame(page).hostTree.getByRole("treeitem", { name: "Scanning sessions" });
@@ -19,11 +19,7 @@ async function connected(page: Page, name: string, address: string): Promise<voi
   );
   await page.goto("/");
   await expect(ui.focusedScreen).toContainText("$");
-  await ui.addHostButton.click();
-  const editor = dialogs(page).named("New host");
-  await editor.getByLabel("Name").fill(name);
-  await editor.getByLabel("Address").fill(address);
-  await editor.getByRole("button", { name: "Save" }).click();
+  await ui.addHost({ name, address });
   await ui.connectHost(name);
   await expect(ui.focusedScreen).toContainText(`Welcome to ${address}`);
   await expect(ui.host(name).locator("[data-status=connected]")).toBeVisible();

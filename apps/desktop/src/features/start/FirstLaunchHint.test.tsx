@@ -214,7 +214,9 @@ describe("first-launch hint", () => {
     const view = await render(<Root shell={app} />);
     await expect.element(view.getByRole("region", { name: "Getting started" })).toBeVisible();
     app.workspace.newTab(HOME_TERMINAL, {
-      kind: "ssh",
+      kind: "host",
+      hostId: "web",
+      label: "web",
       target: {
         destination: { user: "me", host: "web.test", port: 22 },
         route: { kind: "direct" },

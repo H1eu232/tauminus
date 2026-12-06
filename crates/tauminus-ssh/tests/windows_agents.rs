@@ -148,6 +148,7 @@ async fn log_in(scratch: &Scratch, port: u16, agent: AgentSource) -> Option<u32>
         methods: vec![AuthMethod::Agent],
         identity_files: vec![],
         identities_only: false,
+        vault_key_only: false,
         identity_agent: None,
     };
     let target = SshTarget::new(destination, vec![], Route::Direct, auth).unwrap();

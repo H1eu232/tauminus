@@ -238,8 +238,16 @@ pub struct AuthOptions {
     /// Explicit key files. Empty means the default `~/.ssh/id_*` names.
     pub identity_files: Vec<PathBuf>,
     /// Offer only the key files, never other keys the agent holds, like
-    /// OpenSSH `IdentitiesOnly`. With none listed, the default names.
+    /// OpenSSH `IdentitiesOnly`. With none listed, the default names, unless
+    /// [`AuthOptions::vault_key_only`].
     pub identities_only: bool,
+    /// The host itself chose its vault identity, under `IdentitiesOnly`
+    /// with a file list it set empty, as Add host saves it: a key that
+    /// identity holds is the only key, and no default file stands in for
+    /// it. Otherwise, as for an imported host whose identity comes from a
+    /// group or the Connections settings, or whose file list is unset, the
+    /// default files are still tried after the vault key, as before.
+    pub vault_key_only: bool,
     /// The agent to sign with and to forward, like OpenSSH `IdentityAgent`;
     /// `None` is the app's default (`SSH_AUTH_SOCK`, or the Windows agents).
     pub identity_agent: Option<IdentityAgent>,
@@ -341,6 +349,7 @@ impl Default for AuthOptions {
             ],
             identity_files: Vec::new(),
             identities_only: false,
+            vault_key_only: false,
             identity_agent: None,
         }
     }

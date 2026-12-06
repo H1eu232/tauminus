@@ -17,7 +17,6 @@ import {
   type HistorySuggestionSource,
 } from "@/features/complete/history-suggestion.ts";
 import { environmentSummary } from "./preflight-summary.ts";
-import { formatEndpoint } from "@/features/ssh/destination.ts";
 import type { RendererPreference } from "@/features/terminal/renderer.ts";
 import { Broadcast, typedByUser } from "@/features/workspace/broadcast.ts";
 import { WorkspaceSaver, templateOf, workspaceSpecOf } from "@/features/workspace/persist.ts";
@@ -4004,10 +4003,17 @@ export class AppShell {
 
   focusActivePane(): void {
     // Wait a frame: a split or new tab mounts its view first.
-    requestAnimationFrame(() => {
-      if (this.#cover?.()) return;
-      this.activeController()?.focus();
-    });
+    requestAnimationFrame(() => this.focusShownPane());
+  }
+
+  /**
+   * Focuses the active pane, or the view over it such as the editor, now:
+   * for a view already in the page, as the palette's before it runs a
+   * command, so a dialog that command opens has that view as its opener.
+   */
+  focusShownPane(): void {
+    if (this.#cover?.()) return;
+    this.activeController()?.focus();
   }
 
   #cover: (() => boolean) | undefined;
@@ -4084,9 +4090,7 @@ export class AppShell {
       spec?.kind === "runtime" ||
       spec?.kind === "runtime-new"
         ? spec.label
-        : spec?.kind === "ssh"
-          ? formatEndpoint(spec.target.destination)
-          : "Local";
+        : "Local";
     return (entry) => {
       this.#history
         ?.record({

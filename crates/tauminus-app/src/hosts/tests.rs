@@ -226,6 +226,54 @@ fn sample(book: &HostBook, label: &str) -> Host {
 }
 
 #[tokio::test]
+async fn a_draft_resolves_with_its_groups_settings_and_saves_nothing() {
+    let (store, book) = book().await;
+    let group = Group {
+        id: book.new_group_id().unwrap(),
+        name: Label::parse("Prod").unwrap(),
+        parent: None,
+        settings: Settings {
+            user: Some(UserName::parse("deploy").unwrap()),
+            port: Some(2222),
+            ..Settings::default()
+        },
+    };
+    let group_id = group.id.clone();
+    book.edit(|i| i.put_group(group)).await.unwrap();
+    let saved = store.saved.lock().unwrap().clone();
+    let mut draft = sample(&book, "new");
+    draft.group = Some(group_id);
+    let me = UserName::parse("me").unwrap();
+
+    let resolved = crate::Login::draft(&book, &me, |inventory| {
+        let id = draft.id.clone();
+        inventory.put_host(draft)?;
+        Ok(id)
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(resolved.target.destination.user.as_str(), "deploy");
+    assert_eq!(resolved.target.destination.port, 2222);
+    assert_eq!(resolved.identity, None);
+    assert!(book.snapshot().await.host(&resolved.host).is_none());
+    assert_eq!(*store.saved.lock().unwrap(), saved, "nothing was written");
+}
+
+#[tokio::test]
+async fn a_draft_the_placement_refuses_resolves_to_that_error() {
+    let (_, book) = book().await;
+    let me = UserName::parse("me").unwrap();
+    let result = crate::Login::draft(&book, &me, |_| {
+        Err(HostsError::Target(
+            "a ProxyCommand can only come from importing".into(),
+        ))
+    })
+    .await;
+    assert!(matches!(result, Err(HostsError::Target(_))), "{result:?}");
+}
+
+#[tokio::test]
 async fn an_unchanged_host_move_does_not_write_or_advance_the_revision() {
     let (store, book) = book().await;
     let host = sample(&book, "Alpha");

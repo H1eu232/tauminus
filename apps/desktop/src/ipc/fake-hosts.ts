@@ -12,13 +12,23 @@ import type {
   GroupInput,
   GroupView,
   HostInput,
+  HostLoginView,
   HostMoveTarget,
   HostView,
   HostsClient,
   HostsView,
 } from "./hosts.ts";
+import { fakeHostTest } from "./fake-host-test.ts";
 import { readSeed } from "./fake-seed.ts";
 import { SessionCommandError } from "./sessions.ts";
+
+/** The methods a host tries when neither it nor a group sets any. */
+export const DEFAULT_LOGIN_METHODS: HostLoginView["methods"] = [
+  "agent",
+  "publicKey",
+  "keyboardInteractive",
+  "password",
+];
 import { applyOrder, fallbackCompareHosts, reorder } from "@/features/hosts/reorder.ts";
 
 const ME = "me";
@@ -68,7 +78,7 @@ export function fakeHosts(storage?: Storage): HostsClient {
     }
   };
 
-  const nearest = <K extends "user" | "port">(
+  const nearest = <K extends "user" | "port" | "identity" | "methods">(
     start: string | null,
     own: HostView["settings"][K],
     key: K,
@@ -177,6 +187,36 @@ export function fakeHosts(storage?: Storage): HostsClient {
     saveHost: async (input) => {
       saveHost(input, true);
       return view();
+    },
+    test: fakeHostTest,
+    // As the backend resolves it; the fake vault is not read, so the
+    // identity's name and user are left to the identities the view has.
+    login: async (input) => {
+      const own = input.settings?.identity ?? null;
+      const group = input.group ?? null;
+      const identity = own ?? nearest(group, null, "identity") ?? null;
+      const methods =
+        nearest(group, input.settings?.methods ?? null, "methods") ?? DEFAULT_LOGIN_METHODS;
+      if (identity === null) {
+        return {
+          user: nearest(group, input.settings?.user ?? null, "user") ?? ME,
+          port: nearest(group, input.settings?.port ?? null, "port") ?? 22,
+          methods,
+          identity: null,
+        };
+      }
+      return {
+        user: nearest(group, input.settings?.user ?? null, "user") ?? ME,
+        port: nearest(group, input.settings?.port ?? null, "port") ?? 22,
+        methods,
+        identity: {
+          id: identity,
+          inherited: own === null,
+          name: null,
+          user: null,
+          locked: false,
+        },
+      };
     },
     duplicateHost: async (sourceId) => {
       const host = hosts.find((h) => h.id === sourceId);

@@ -120,7 +120,7 @@ SSH
 - [x] SOCKS5 and HTTP CONNECT proxy, without proxy authentication
 - [x] `known_hosts` parser: hashed entries, wildcards, `!` negation, `@cert-authority`, `@revoked`; first-connect prompt; changed-key block screen
 - [x] Readable errors with a next step for: auth failure per method, host key changed, DNS failure, connection refused, timeout
-- [x] Quick connect (`Ctrl+Shift+O`, `Cmd+Shift+O` on macOS) with `ssh -J` style jump hosts; splitting an SSH pane opens the same host (M3 turns quick connect into a prefill of the Add host form and removes `ssh_open`, plan decision D50)
+- [x] Quick connect (`Ctrl+Shift+O`, `Cmd+Shift+O` on macOS) with `ssh -J` style jump hosts; splitting an SSH pane opens the same host (M3-06 turned quick connect into the prefill of the Add host form and removed ad hoc connections, plan decision D50)
 
 Hosts
 

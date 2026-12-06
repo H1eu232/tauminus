@@ -73,7 +73,7 @@ test("unsaved text survives Host tools and a switch to another project", async (
   await expect(editor(page, "draft.txt").getByText("Unsaved", { exact: true })).toBeVisible();
 
   // A Host tools dialog over everything; closing it comes back to the text.
-  await palette(page).runFromHeader("Connect to SSH host");
+  await palette(page).runFromHeader("Add host");
   const connect = page.getByRole("dialog");
   await expect(connect).toBeVisible();
   await page.keyboard.press("Escape");

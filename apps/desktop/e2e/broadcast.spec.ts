@@ -9,20 +9,13 @@ import { dialogs, frame, palette as palettePage } from "./pages/index.ts";
 
 const panes = (page: Page) => frame(page).panes;
 const screenOf = (page: Page, index: number) => panes(page).nth(index).locator(".xterm-rows");
-const sidebar = (page: Page) => frame(page).sidebar;
 
 async function palette(page: Page, command: string) {
   await palettePage(page).run(command);
 }
 
 async function newHost(page: Page, name: string) {
-  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
-  const editor = dialogs(page).named("New host");
-  await editor.getByLabel("Name").fill(name);
-  await editor.getByLabel("Address").fill("prompt.test");
-  await editor.getByLabel("User (blank inherits)").fill(name);
-  await editor.getByRole("button", { name: "Save" }).click();
-  await expect(editor).toHaveCount(0);
+  await frame(page).addHost({ name, address: "prompt.test", user: name });
 }
 
 async function logIn(page: Page, user: string) {

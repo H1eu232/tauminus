@@ -29,6 +29,20 @@ describe("withEdits", () => {
     expect(edited).toMatchObject({ ...base, user: "deploy", port: 2222, jumps: null });
   });
 
+  it("keeps a file list set empty, Add host's vault key alone, through an edit", () => {
+    const fields = { user: "", port: "", jumps: "" };
+    const chosen = { identity: "ops", identitiesOnly: true, identityFiles: [] };
+    expect(withEdits(chosen, { ...fields, identityFiles: " " })).toMatchObject(chosen);
+    // A list with files that the user empties inherits, as before.
+    expect(
+      withEdits({ identityFiles: ["~/.ssh/a"] }, { ...fields, identityFiles: "" }).identityFiles,
+    ).toBeNull();
+    expect(withEdits({}, { ...fields, identityFiles: "" }).identityFiles).toBeNull();
+    expect(withEdits(chosen, { ...fields, identityFiles: "~/.ssh/b" }).identityFiles).toEqual([
+      "~/.ssh/b",
+    ]);
+  });
+
   it("maps blank fields to inherit and the direct box to no jump hosts", () => {
     expect(withEdits({ user: "old" }, { user: " ", port: "", jumps: "a, b" })).toMatchObject({
       user: null,

@@ -169,15 +169,6 @@ export const commands = {
 	/**  Reports bytes the terminal view has finished parsing, for flow control. */
 	sessionAcknowledge: (id: SessionHandle, bytes: number) => typedError<null, CommandError>(__TAURI_INVOKE("session_acknowledge", { id, bytes })),
 	sessionClose: (id: SessionHandle) => typedError<null, CommandError>(__TAURI_INVOKE("session_close", { id })),
-	/**
-	 *  Connects to an SSH host and opens a shell. Questions for the user arrive
-	 *  on `on_prompt`; answer each with `ssh_prompt_reply`.
-	 * 
-	 *  A `ProxyCommand` is refused here: the shell would run it, and it must not
-	 *  come from the webview. Saved hosts imported from `~/.ssh/config` connect
-	 *  through `host_connect` instead, which reads theirs from the store.
-	 */
-	sshOpen: (target: SshTargetSpec, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>, onPrompt: Channel<PromptRequest>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("ssh_open", { target, size, onOutput, onExit, onPrompt })),
 	/**  Answers a prompt. Returns false when the prompt is no longer waiting. */
 	sshPromptReply: (id: number, answer: AnswerSpec) => __TAURI_INVOKE<boolean>("ssh_prompt_reply", { id, answer }),
 	hostOpenBegin: (hostId: string, kind: HostOpenKind) => typedError<number, CommandError>(__TAURI_INVOKE("host_open_begin", { hostId, kind })),
@@ -191,6 +182,34 @@ export const commands = {
 	linkWake: () => __TAURI_INVOKE<void>("link_wake"),
 	/**  Adds a host, or replaces the one with the same id. */
 	hostSave: (host: HostInput) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_save", { host })),
+	/**
+	 *  Tries `host` before it is saved (spec 4.1-R5): signs in once, as the
+	 *  host would once saved with its group's settings, and closes the
+	 *  connection. Nothing is saved. Questions for the user arrive on
+	 *  `on_prompt`, as for `host_connect`.
+	 * 
+	 *  A `ProxyCommand` is refused, as `host_save` refuses one, unless it is
+	 *  the saved host's own (ADR 0005). With `replace`, a changed host key that
+	 *  is the one named there replaces the saved key, when only Tauminus's own
+	 *  file holds it (ADR 0004).
+	 */
+	hostTest: (host: HostInput, limits: {
+	/**  Seconds a connect may take, 5 to 120. */
+	timeout?: number | null,
+	/**  Seconds between keepalives, 0 to 300; 0 turns them off. */
+	keepalive?: number | null,
+} | null, replace: {
+	host: string,
+	port: number,
+	/**  `SHA256:…`, the presented key the user saw. */
+	fingerprint: string,
+} | null, onPrompt: Channel<PromptRequest>) => typedError<HostTestView, CommandError>(__TAURI_INVOKE("host_test", { host, limits, replace, onPrompt })),
+	/**
+	 *  Resolves `host` as `host_test` would try it, without connecting, and
+	 *  says who it signs in as: the user and port, and the vault identity that
+	 *  applies, read without counting as use of the vault. Nothing is saved.
+	 */
+	hostLogin: (host: HostInput) => typedError<HostLoginView, CommandError>(__TAURI_INVOKE("host_login", { host })),
 	/**  Copies an existing saved record without trusting settings from the view. */
 	hostDuplicate: (id: string) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_duplicate", { id })),
 	/**  Moves a saved host relative to another row or by one step in the sidebar. */
@@ -1744,6 +1763,25 @@ export type HostInput = {
 	protocol?: ProtocolSpec,
 };
 
+/**  Who a host signs in as, before it is tried or saved. */
+export type HostLoginView = {
+	/**
+	 *  The user from the host, its groups or the Connections settings. A
+	 *  vault identity that names a user signs in as that one instead
+	 *  (ADR 0007).
+	 */
+	user: string,
+	/**  The port, the host's own or the one it inherits. */
+	port: number,
+	/**
+	 *  The methods a try offers, in order: the host's own, or those it
+	 *  inherits. A vault key is offered only when one of them takes keys.
+	 */
+	methods: AuthMethodSpec[],
+	/**  The vault identity the host signs in with, if any. */
+	identity: LoginIdentityView | null,
+};
+
 export type HostMoveResult = {
 	moved: boolean,
 	view: HostsView,
@@ -1764,6 +1802,24 @@ export type HostRuntimeView = { kind: "unchecked" } | { kind: "running"; version
 { kind: "notInstalled"; reason: string } | { kind: "needsUpdate"; version: string | null; 
 /**  Which runtime, and the range Tauminus supports, when known. */
 reason: string | null } | { kind: "checkFailed"; reason: string };
+
+/**  How a try of a host went, when it reached the host. */
+export type HostTestView = 
+/**  Signed in, and closed again. */
+{ kind: "connected" } | 
+/**
+ *  The host presented another key than the one saved for it, so the try
+ *  stopped before signing in. `replaceable` is false when a saved line
+ *  is in `~/.ssh` or names other hosts too: Tauminus never edits those.
+ */
+{ kind: "hostKeyChanged"; host: string; port: number; algorithm: string; fingerprint: string; savedAlgorithm: string; savedFingerprint: string; 
+/**  The saved line, as `file:line`. */
+recorded: string; replaceable: boolean; 
+/**
+ *  A line for the host in that file also names other hosts, or is a
+ *  pattern, so removing the host's lines there would unpin them.
+ */
+shared: boolean };
 
 export type HostView = {
 	id: string,
@@ -1950,6 +2006,14 @@ export type InventoryView = {
 /**  A key Tauminus generates for an identity. */
 export type KeyKindSpec = "ed25519" | "ecdsa-p256" | "ecdsa-p384" | "ecdsa-p521" | "rsa3072" | "rsa4096";
 
+/**  The changed host key the user chose to replace, as `host_test` named it. */
+export type KeyReplacementSpec = {
+	host: string,
+	port: number,
+	/**  `SHA256:…`, the presented key the user saw. */
+	fingerprint: string,
+};
+
 export type KeychainSpec = { kind: "unavailable"; reason: string } | { kind: "off" } | 
 /**
  *  With `presence`, the OS confirms the user is present before the
@@ -2032,6 +2096,17 @@ export type LifecycleStatus = {
 
 export type LineEndingSpec = "lf" | "crlf" | "cr";
 
+/**
+ *  Limits typed in Add host's Advanced, for one try. An absent one is the
+ *  Connections setting's.
+ */
+export type LinkLimitsSpec = {
+	/**  Seconds a connect may take, 5 to 120. */
+	timeout?: number | null,
+	/**  Seconds between keepalives, 0 to 300; 0 turns them off. */
+	keepalive?: number | null,
+};
+
 export type LinkTargetView = {
 	path: string,
 	directory: boolean,
@@ -2080,6 +2155,21 @@ export type LocalShellView = {
 	name: string,
 	/**  The shell a terminal starts when none is picked. */
 	default: boolean,
+};
+
+/**  The vault identity a host signs in with, as far as it can be read now. */
+export type LoginIdentityView = {
+	id: string,
+	/**  From a group or the Connections settings, not the host's own. */
+	inherited: boolean,
+	/**
+	 *  Its name and user. Absent while the vault is locked, or when no
+	 *  identity has the id.
+	 */
+	name: string | null,
+	user: string | null,
+	/**  The vault is locked, so what the identity holds is not known yet. */
+	locked: boolean,
 };
 
 export type MetadataReasonSpec = "tooLarge" | "binary" | "privateKey" | "notRegularFile";

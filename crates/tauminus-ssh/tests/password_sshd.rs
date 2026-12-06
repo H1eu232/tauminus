@@ -64,6 +64,7 @@ fn target(server: &Server, methods: Vec<AuthMethod>) -> SshTarget {
         methods,
         identity_files: vec![],
         identities_only: true,
+        vault_key_only: false,
         identity_agent: None,
     };
     SshTarget::new(destination, vec![], Route::Direct, auth).unwrap()

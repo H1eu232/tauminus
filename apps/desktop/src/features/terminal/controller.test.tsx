@@ -82,7 +82,9 @@ function deferred() {
 
 const bytes = (length: number) => new Uint8Array(length).fill(0x61);
 const sshTo = (host: string): SessionSpec => ({
-  kind: "ssh",
+  kind: "host",
+  hostId: host,
+  label: host,
   target: { destination: { user: "ops", host, port: 22 }, route: { kind: "direct" } },
 });
 const offline = () =>
@@ -100,9 +102,15 @@ async function mount(controller: TerminalController) {
   return render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
 }
 
-/** An SSH pane to `host`, connected. */
-async function running(host: string) {
-  const { sessions, controller } = setup({ spec: sshTo(host) });
+/**
+ * A pane to `host`, connected: over SSH, or over Telnet, the one kind a lost
+ * connection leaves failed until the user retries (a saved SSH host's pane
+ * keeps its screen cached instead).
+ */
+async function running(host: string, over: "ssh" | "telnet" = "ssh") {
+  const spec: SessionSpec =
+    over === "ssh" ? sshTo(host) : { kind: "telnet", hostId: host, label: host };
+  const { sessions, controller } = setup({ spec });
   await mount(controller);
   sessions.resolveOpen();
   await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
@@ -644,7 +652,7 @@ describe("TerminalController with TerminalView", () => {
     afterEach(() => vi.useRealTimers());
 
     it("waits for an explicit retry through focus, network recovery and time passing", async () => {
-      const { sessions, controller } = await running("a1");
+      const { sessions, controller } = await running("a1", "telnet");
       sessions.events.onExit(null, true);
       expect(controller.status).toMatchObject({ kind: "failed", afterLoss: true });
       globalThis.dispatchEvent(new Event("focus"));
@@ -695,7 +703,7 @@ describe("TerminalController with TerminalView", () => {
     });
 
     it("keeps the screen and drops keys typed before an explicit retry is running", async () => {
-      const { sessions, controller } = await running("a5");
+      const { sessions, controller } = await running("a5", "telnet");
       sessions.events.onExit(null, true);
       expect(controller.terminal.options.disableStdin).toBe(true);
       controller.type("ls\r");
@@ -711,7 +719,7 @@ describe("TerminalController with TerminalView", () => {
     });
 
     it("stays failed when the loss beats the retry's reply", async () => {
-      const { sessions, controller } = await running("a3");
+      const { sessions, controller } = await running("a3", "telnet");
       sessions.events.onExit(null, true);
       controller.retry();
       sessions.events.onExit(null, true);
@@ -722,7 +730,7 @@ describe("TerminalController with TerminalView", () => {
     });
 
     it("withdraws a question and closes a session that opens after tab close", async () => {
-      const { sessions, controller } = await running("b4");
+      const { sessions, controller } = await running("b4", "telnet");
       sessions.events.onExit(null, true);
       controller.retry();
       const answer = sessions.events.onPrompt?.({ kind: "password", endpoint: "ops@b4" });
@@ -953,12 +961,14 @@ describe("TerminalController with TerminalView", () => {
   it("opens what it was created with", async () => {
     const sessions = new FakeSessions();
     const spec: SessionSpec = {
-      kind: "ssh",
+      kind: "host",
+      hostId: "h1",
+      label: "db",
       target: { destination: { user: "a", host: "db", port: 2222 }, route: { kind: "direct" } },
     };
     const controller = new TerminalController(sessions, { spec });
     controllers.push(controller);
-    expect(controller.defaultTitle).toBe("a@db:2222");
+    expect(controller.defaultTitle).toBe("db");
     await mount(controller);
     expect(sessions.opened[0]?.spec).toBe(spec);
   });
@@ -1052,7 +1062,9 @@ describe("TerminalController with TerminalView", () => {
     const sessions = new FakeSessions();
     const controller = new TerminalController(sessions, {
       spec: {
-        kind: "ssh",
+        kind: "host",
+        hostId: "h1",
+        label: "db",
         target: { destination: { user: "a", host: "db", port: 22 }, route: { kind: "direct" } },
       },
     });
@@ -1087,7 +1099,9 @@ describe("TerminalController with TerminalView", () => {
     const sessions = new FakeSessions();
     const controller = new TerminalController(sessions, {
       spec: {
-        kind: "ssh",
+        kind: "host",
+        hostId: "h1",
+        label: "db",
         target: { destination: { user: "a", host: "db", port: 22 }, route: { kind: "direct" } },
       },
     });
@@ -1097,7 +1111,7 @@ describe("TerminalController with TerminalView", () => {
       new SessionCommandError({ code: "host_key_changed", message: "recorded at kh:3" }),
     );
     await expect
-      .element(screen.getByRole("heading", { name: "Warning: the host key for a@db has changed" }))
+      .element(screen.getByRole("heading", { name: "Warning: the host key for db has changed" }))
       .toBeVisible();
     await expect.element(screen.getByText("recorded at kh:3")).toBeVisible();
     expect(screen.getByRole("button", { name: "Try again" }).query()).toBeNull();
@@ -1107,7 +1121,9 @@ describe("TerminalController with TerminalView", () => {
     const sessions = new FakeSessions();
     const controller = new TerminalController(sessions, {
       spec: {
-        kind: "ssh",
+        kind: "host",
+        hostId: "h1",
+        label: "db",
         target: { destination: { user: "a", host: "db", port: 22 }, route: { kind: "direct" } },
       },
     });
@@ -1121,7 +1137,7 @@ describe("TerminalController with TerminalView", () => {
       }),
     );
     await expect
-      .element(screen.getByRole("heading", { name: "Could not reach a@db through its jump host" }))
+      .element(screen.getByRole("heading", { name: "Could not reach db through its jump host" }))
       .toBeVisible();
     await expect.element(screen.getByRole("alert")).toHaveAttribute("data-class", "proxyOrJump");
     await expect.element(screen.getByRole("button", { name: "Try again" })).toBeVisible();

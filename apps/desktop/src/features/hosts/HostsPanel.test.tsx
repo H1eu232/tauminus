@@ -3,7 +3,7 @@
 
 import "@/app/styles.css";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
@@ -137,6 +137,14 @@ async function show(app: AppShell, connected: HostView[] = []) {
       <HostsPanel shell={app} onConnect={(host) => connected.push(host)} />
     </div>,
   );
+}
+
+/** Waits `count` animation frames. */
+async function frames(count: number): Promise<void> {
+  for (let left = count; left > 0; left -= 1) {
+    // oxlint-disable-next-line no-await-in-loop -- one frame after another
+    await new Promise((done) => requestAnimationFrame(done));
+  }
 }
 
 const isWaiting = (name: string | null) =>
@@ -426,6 +434,63 @@ describe("HostsPanel", () => {
     await page.getByRole("menuitem", { name: "Edit host" }).click();
     await expect.element(page.getByRole("textbox", { name: "Name" })).toHaveValue("web");
   });
+  it("gives focus back to what opened Add host, and to the pane only once that is gone", async () => {
+    const { app } = await setup();
+    await show(app);
+    const focusPane = vi.spyOn(app, "focusActivePane");
+    const dialog = page.getByRole("dialog", { name: "Add host" });
+    // Its shortcut over a focused row of the docked tree: focus comes back to the row.
+    const web = item("web");
+    web.element().focus();
+    await expect.element(web).toHaveFocus();
+    app.addHost();
+    await expect.element(dialog).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(dialog).not.toBeInTheDocument();
+    await frames(2);
+    await expect.element(web).toHaveFocus();
+    expect(focusPane).not.toHaveBeenCalled();
+    // From the palette, whose input is gone once Add host shows: the pane takes it.
+    const palette = document.createElement("input");
+    document.body.append(palette);
+    palette.focus();
+    app.addHost();
+    await expect.element(dialog).toBeVisible();
+    palette.remove();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(dialog).not.toBeInTheDocument();
+    await expect.poll(() => focusPane.mock.calls.length).toBe(1);
+  });
+
+  it("checks a saved host's environment in Add host, its imported ProxyCommand read-only", async () => {
+    const { app } = await setup();
+    const command = "cloudflared access ssh --hostname %h";
+    await app.hosts.saveHost({
+      label: "edge",
+      address: "edge.test",
+      tags: [],
+      settings: { user: "ops", route: { kind: "proxyCommand", command } },
+    });
+    await show(app);
+    await page.getByRole("button", { name: "More actions for edge" }).click();
+    await page.getByRole("menuitem", { name: "Check environment…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Check edge" });
+    await expect.element(dialog).toBeVisible();
+    await expect
+      .element(dialog.getByRole("textbox", { name: "Host name or IP" }))
+      .toHaveValue("edge.test");
+    await expect.element(dialog.getByRole("textbox", { name: "User name" })).toHaveValue("ops");
+    // Advanced starts open, as the host has a route of its own.
+    await expect
+      .element(dialog.getByRole("button", { name: "Advanced" }))
+      .toHaveAttribute("aria-expanded", "true");
+    const proxy = dialog.getByRole("textbox", { name: "Proxy command" });
+    await expect.element(proxy).toHaveValue(command);
+    await expect.element(proxy).toHaveAttribute("readonly");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect.element(dialog).not.toBeInTheDocument();
+  });
+
   it("removes a remote project without running commands on the host", async () => {
     const { app, projects, api } = await setup();
     const home = app.workspace.activeTab?.id;

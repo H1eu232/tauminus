@@ -44,7 +44,8 @@ use std::time::Duration;
 use russh::client::{self, Handle};
 use russh::keys::{Algorithm, PrivateKey, PublicKeyOrCertificate};
 use tauminus_app::ports::{
-    BoxFuture, ConnectError, Credentials, Prompter, ScriptOutcome, SshConnection, SshConnector,
+    BoxFuture, ConnectError, Credentials, KeyReplacement, Prompter, ScriptOutcome, SshConnection,
+    SshConnector,
 };
 use tauminus_domain::{Endpoint, KeyKind, SshTarget};
 use tokio::sync::{Notify, watch};
@@ -140,6 +141,7 @@ impl RusshConnector {
         prompter: Arc<dyn Prompter>,
         credentials: Arc<Credentials>,
         forward_agent: bool,
+        replace: Option<&KeyReplacement>,
     ) -> Result<Arc<Connection>, ConnectError> {
         let none = Credentials::default();
         let limit = self
@@ -209,6 +211,7 @@ impl RusshConnector {
                 port: hop.port,
                 known,
                 host_keys: self.host_keys.clone(),
+                replace: replace.cloned(),
                 prompter: Arc::clone(&prompter),
                 reached: Arc::clone(&reached),
                 alive: alive.clone(),
@@ -272,7 +275,9 @@ impl RusshConnector {
         /// A script that has not finished by then never will; a server that
         /// keeps the channel open must not hold the caller forever.
         const SCRIPT_TIMEOUT: Duration = Duration::from_mins(1);
-        let connection = self.connect(target, prompter, credentials, false).await?;
+        let connection = self
+            .connect(target, prompter, credentials, false, None)
+            .await?;
         let last = connection.last();
         // One bound over everything after sign-in: a live server can stall
         // the channel open, the exec, or the output, and keepalives would
@@ -363,9 +368,24 @@ impl SshConnector for RusshConnector {
     ) -> BoxFuture<'a, Result<Arc<dyn SshConnection>, ConnectError>> {
         Box::pin(async move {
             let connection = self
-                .connect(target, prompter, credentials, forward_agent)
+                .connect(target, prompter, credentials, forward_agent, None)
                 .await?;
             Ok(connection as Arc<dyn SshConnection>)
+        })
+    }
+
+    fn probe<'a>(
+        &'a self,
+        target: &'a SshTarget,
+        prompter: Arc<dyn Prompter>,
+        credentials: Arc<Credentials>,
+        replace: Option<&'a KeyReplacement>,
+    ) -> BoxFuture<'a, Result<(), ConnectError>> {
+        Box::pin(async move {
+            // Dropping the connection closes it.
+            self.connect(target, prompter, credentials, false, replace)
+                .await
+                .map(drop)
         })
     }
 
@@ -539,6 +559,8 @@ pub(crate) struct Client {
     port: u16,
     known: Arc<KnownHosts>,
     host_keys: HostKeyStore,
+    /// The changed key the user chose to replace, if any.
+    replace: Option<KeyReplacement>,
     prompter: Arc<dyn Prompter>,
     /// Signalled when the host key check starts.
     reached: Arc<Notify>,
@@ -654,6 +676,7 @@ impl client::Handler for Client {
             self.port,
             &presented,
             &self.prompter,
+            self.replace.as_ref(),
         );
         tokio::select! {
             result = check => result.map(|()| true).map_err(HandlerError::HostKey),

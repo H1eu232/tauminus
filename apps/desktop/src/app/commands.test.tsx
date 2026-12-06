@@ -181,7 +181,6 @@ describe("the shell's commands", () => {
       .map((c) => c.id);
     expect(hostTools).toEqual(
       expect.arrayContaining([
-        "ssh.connect",
         "vault.open",
         "sync.open",
         "history.open",

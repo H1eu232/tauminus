@@ -1494,7 +1494,7 @@ describe("AppShell restore outcome", () => {
 });
 
 describe("AppShell workspaces", () => {
-  it("restores the tabs it saved, and keeps no typed-in endpoint", async () => {
+  it("restores the tabs it saved", async () => {
     const hosts = fakeHosts();
     await hosts.saveHost({ label: "db", address: "prompt.test" });
     const store = fakeWorkspace();
@@ -1509,17 +1509,7 @@ describe("AppShell workspaces", () => {
       label: db.label,
       target: db.target!,
     });
-    app.workspace.split("row", {
-      kind: "ssh",
-      target: {
-        destination: { user: "me", host: "inner", port: 22 },
-        route: { kind: "proxyCommand", command: "nc %h %p" },
-      },
-    });
     await settle();
-    const saved = JSON.stringify(store.saved);
-    expect(saved).not.toContain("nc %h");
-    expect(saved).not.toContain("inner");
 
     const fresh = shell(hosts);
     await fresh.restoreWorkspace(store);
@@ -1527,16 +1517,8 @@ describe("AppShell workspaces", () => {
     expect(tabs).toHaveLength(2);
     expect(activeTabId).toBe(tabs[1]!.id);
     expect(fresh.workspace.templates()[1]).toMatchObject({
-      kind: "split",
-      children: [
-        { spec: { kind: "host", hostId: db.id } },
-        {
-          spec: {
-            kind: "unavailable",
-            saved: { kind: "unavailable", reason: "connectionNotSaved" },
-          },
-        },
-      ],
+      kind: "pane",
+      spec: { kind: "host", hostId: db.id },
     });
   });
 

@@ -178,6 +178,44 @@ async fn what_is_saved_loads_back_the_same() {
 }
 
 #[tokio::test]
+async fn a_file_list_set_empty_loads_back_apart_from_one_left_unset() {
+    // Add host's choice of a vault key alone sets the list empty; an
+    // imported host given an identity later leaves it unset. Resolving
+    // tells them apart, so the store must too.
+    let dir = Dir::new();
+    let store = dir.store();
+    let host = |id: &str, files: Option<Vec<PathBuf>>| {
+        let mut host = Host::new(
+            HostId::parse(id).unwrap(),
+            Label::parse(id).unwrap(),
+            HostName::parse("db.internal").unwrap(),
+        );
+        host.settings.identity = Some(tauminus_domain::IdentityId::parse("ops").unwrap());
+        host.settings.identities_only = Some(true);
+        host.settings.identity_files = files;
+        host
+    };
+    let inventory = Inventory::new(
+        vec![],
+        vec![host("chosen", Some(vec![])), host("adopted", None)],
+    )
+    .unwrap();
+    store.save(&inventory).await.unwrap();
+    let loaded = store.load().await.unwrap();
+    assert_eq!(loaded, inventory);
+    let files = |id: &str| {
+        loaded
+            .host(&HostId::parse(id).unwrap())
+            .unwrap()
+            .settings
+            .identity_files
+            .clone()
+    };
+    assert_eq!(files("chosen"), Some(vec![]));
+    assert_eq!(files("adopted"), None);
+}
+
+#[tokio::test]
 async fn forwarding_rules_load_back_and_the_file_is_written_at_the_current_version() {
     use tauminus_domain::{Bind, BindAddress, Destination, Forward, ForwardId, ForwardRule};
     let dir = Dir::new();

@@ -7,7 +7,6 @@
 import { type Page, expect, test } from "@playwright/test";
 import { dialogs, frame, palette as palettePage } from "./pages/index.ts";
 
-const sidebar = (page: Page) => frame(page).sidebar;
 const focusedScreen = (page: Page) => frame(page).focusedScreen;
 
 async function palette(page: Page, command: string) {
@@ -17,10 +16,8 @@ async function palette(page: Page, command: string) {
 test.beforeEach(async ({ page }) => {
   await page.goto("/");
   await expect(focusedScreen(page)).toContainText("$");
-  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
-  const dialog = dialogs(page).named("New host");
-  await dialog.getByLabel("Name").fill("db");
-  await dialog.getByLabel("Address").fill("db.internal");
+  await frame(page).addHost({ name: "db", address: "db.internal" });
+  const dialog = await frame(page).editHost("db");
   await dialog.getByText("Port forwarding").click();
   await dialog.getByRole("button", { name: "Add Local (-L)" }).click();
   // Named "New rule" until it has a name, then by it.

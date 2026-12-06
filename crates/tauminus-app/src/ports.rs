@@ -283,8 +283,12 @@ pub enum ConnectError {
     HostKeyChanged {
         host: String,
         port: u16,
+        /// The presented key's SHA256 fingerprint.
         fingerprint: String,
+        /// The saved line it does not match, as `file:line`.
         recorded: String,
+        /// What the user compares before deciding.
+        detail: Box<ChangedKey>,
     },
     #[error("the host key for {host}:{port} is revoked ({recorded})")]
     HostKeyRevoked {
@@ -801,6 +805,29 @@ pub trait SshConnector: Send + Sync + 'static {
         script: &'a str,
     ) -> BoxFuture<'a, Result<ScriptOutcome, ConnectError>>;
 
+    /// Signs in once and closes the connection, for a host the user is
+    /// adding (spec 4.1-R5). A changed host key fails as in any connect,
+    /// unless `replace` names that host and the exact key presented: then
+    /// the saved key is replaced, when it is
+    /// [`replaceable`](ConnectError::HostKeyChanged), and the sign-in goes on.
+    /// A connector that cannot replace keys refuses a `replace`.
+    fn probe<'a>(
+        &'a self,
+        target: &'a SshTarget,
+        prompter: Arc<dyn Prompter>,
+        credentials: Arc<Credentials>,
+        replace: Option<&'a KeyReplacement>,
+    ) -> BoxFuture<'a, Result<(), ConnectError>> {
+        Box::pin(async move {
+            if replace.is_some() {
+                return Err(ConnectError::Cancelled);
+            }
+            self.connection(target, prompter, credentials, false)
+                .await
+                .map(drop)
+        })
+    }
+
     /// Connects with no identity.
     fn connect<'a>(
         &'a self,
@@ -810,6 +837,35 @@ pub trait SshConnector: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>> {
         self.connect_with(target, size, prompter, Arc::default())
     }
+}
+
+/// The two keys of a changed host key, for the user to compare (spec
+/// 4.2-R5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangedKey {
+    /// The presented key's type.
+    pub algorithm: String,
+    /// The saved key's type and SHA256 fingerprint.
+    pub saved_algorithm: String,
+    pub saved_fingerprint: String,
+    /// Every saved line for the host is one Tauminus wrote for it alone, so
+    /// [`SshConnector::probe`] may replace them. A line in `~/.ssh`, or one
+    /// shared with other hosts, is never edited (ADR 0004).
+    pub replaceable: bool,
+    /// A line for the host in the file that holds the saved key also names
+    /// other hosts, or is a pattern: removing the host's lines there, as
+    /// `ssh-keygen -R` does, would unpin those hosts too.
+    pub shared: bool,
+}
+
+/// The user's choice, after comparing the saved and the presented host key,
+/// to replace the saved one: it holds only for this key on this host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyReplacement {
+    pub host: String,
+    pub port: u16,
+    /// The SHA256 fingerprint the user was shown, as `SHA256:…`.
+    pub fingerprint: String,
 }
 
 /// Why a saved file (hosts, snippets, settings) could not be read or written.

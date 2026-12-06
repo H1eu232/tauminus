@@ -149,7 +149,7 @@ describe.each([".dark", ".light"])("%s", (selector) => {
   });
 
   test("the rendered primary button uses the pair that is tested", () => {
-    // .btn-primary in styles.css is what the New host Save button paints with.
+    // .btn-primary in styles.css is what the host editor's Save button paints with.
     const rest = rule(".btn-primary");
     const hover = rule(".btn-primary:hover:not(:disabled)");
     const text = color(rest.get("color") ?? "missing color");

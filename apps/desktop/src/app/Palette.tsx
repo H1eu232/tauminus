@@ -116,7 +116,7 @@ function PaletteDialog({
         noteRecent(command.id);
         close();
       });
-      shell.activeController()?.focus();
+      shell.focusShownPane();
     });
     if (result.status === "unavailable") setReason(result.reason);
   };

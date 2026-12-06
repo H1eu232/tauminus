@@ -554,25 +554,125 @@ fn the_webview_cannot_add_a_proxy_command() {
 }
 
 #[test]
-fn ssh_open_refuses_a_proxy_command_before_connecting() {
-    let (app, _dir) = app("open");
-    // The channels are not reached: the route is checked first.
-    let refused = call(
-        &app,
-        "ssh_open",
-        json!({
-            "target": {
-                "destination": {"user": "me", "host": "db", "port": 22},
-                "route": {"kind": "proxyCommand", "command": "id"}
-            },
-            "size": {"cols": 80, "rows": 24},
-            "onOutput": "__CHANNEL__:1",
-            "onExit": "__CHANNEL__:2",
-            "onPrompt": "__CHANNEL__:3"
-        }),
+fn host_login_says_who_a_host_signs_in_as_before_it_is_saved() {
+    let (app, _dir) = app("host-login");
+    let login = |host: Value| call(&app, "host_login", json!({"host": host})).unwrap();
+    let plain = login(
+        json!({"label": "db", "address": "db.internal", "settings": {"user": "bob", "port": 2200}}),
     );
-    let error = refused.unwrap_err();
-    assert_eq!(error["code"], "invalid_argument", "{error}");
+    let defaults = json!(["agent", "publicKey", "keyboardInteractive", "password"]);
+    assert_eq!(
+        plain,
+        json!({"user": "bob", "port": 2200, "methods": defaults, "identity": null})
+    );
+
+    call(
+        &app,
+        "vault_create",
+        json!({"password": "vault password 1"}),
+    )
+    .unwrap();
+    let id = call(
+        &app,
+        "identity_save",
+        json!({"identity": {"name": "deploy", "user": "alice", "generate": "ed25519", "sync": false}}),
+    )
+    .unwrap();
+    let id = id.as_str().unwrap().to_owned();
+    // The Connections setting gives it to a host that sets none, as Agent does.
+    call(
+        &app,
+        "settings_set",
+        json!({"id": "connections.identity", "value": {"text": id}}),
+    )
+    .unwrap();
+    let agent = json!({"label": "db", "address": "db.internal", "settings": {"user": "bob", "methods": ["agent"]}});
+    assert_eq!(
+        login(agent.clone())["identity"],
+        json!({"id": id, "inherited": true, "name": "deploy", "user": "alice", "locked": false})
+    );
+    assert_eq!(login(agent.clone())["methods"], json!(["agent"]));
+    // Methods its group sets: a password alone offers no key, so the
+    // inherited identity's key is not tried (the caller reads the methods).
+    let group = call(
+        &app,
+        "group_save",
+        json!({"group": {"name": "pw", "settings": {"methods": ["password"]}}}),
+    )
+    .unwrap();
+    let group_id = group["groups"][0]["id"].as_str().unwrap().to_owned();
+    let grouped = login(json!({"label": "db", "address": "db.internal", "group": group_id}));
+    assert_eq!(grouped["methods"], json!(["password"]));
+    assert_eq!(grouped["identity"]["inherited"], true);
+    // Its own: what Add host saves for a vault key, which the key signs in with alone.
+    let own = json!({"label": "db", "address": "db.internal", "settings": {
+        "user": "alice", "identity": id, "identityFiles": [], "identitiesOnly": true,
+        "methods": ["publicKey", "keyboardInteractive"]
+    }});
+    assert_eq!(login(own.clone())["identity"]["inherited"], false);
+    let saved = call(&app, "host_save", json!({"host": own})).unwrap();
+    let target = &saved["hosts"][0]["target"];
+    assert_eq!(
+        target["methods"],
+        json!(["publicKey", "keyboardInteractive"]),
+        "{target}"
+    );
+    assert_eq!(target["identitiesOnly"], true, "{target}");
+    assert!(
+        target["identityFiles"].as_array().is_none_or(Vec::is_empty),
+        "{target}"
+    );
+
+    // Locked, the identity is named, and what it holds is not known.
+    call(&app, "vault_lock", json!({})).unwrap();
+    assert_eq!(
+        login(agent)["identity"],
+        json!({"id": id, "inherited": true, "name": null, "user": null, "locked": true})
+    );
+}
+
+#[test]
+fn host_test_refuses_what_it_cannot_try_before_connecting_and_saves_nothing() {
+    let (app, _dir) = app("host-test");
+    let host = |extra: Value| {
+        let mut host = json!({"label": "db", "address": "db.internal"});
+        host.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        host
+    };
+    let cases = [
+        (
+            host(json!({"settings": {"route": {"kind": "proxyCommand", "command": "id"}}})),
+            json!(null),
+        ),
+        (host(json!({"protocol": "telnet"})), json!(null)),
+        (host(json!({})), json!({"timeout": 4})),
+        (host(json!({})), json!({"timeout": 121})),
+        (host(json!({})), json!({"keepalive": 301})),
+    ];
+    for (host, limits) in cases {
+        // The channel is not reached: each is refused before a dial.
+        let refused = call(
+            &app,
+            "host_test",
+            json!({
+                "host": host,
+                "limits": limits,
+                "replace": null,
+                "onPrompt": "__CHANNEL__:1"
+            }),
+        );
+        let error = refused.unwrap_err();
+        assert_eq!(
+            error["code"], "invalid_argument",
+            "{host} {limits}: {error}"
+        );
+    }
+    assert_eq!(
+        call(&app, "hosts_list", json!({})),
+        Ok(json!({"groups": [], "hosts": [], "order": []}))
+    );
 }
 
 #[test]
@@ -882,6 +982,23 @@ fn held_until_reviewed(b: &App<tauri::test::MockRuntime>, host: &str) {
     assert_eq!(recorded, json!("dropped"));
 }
 
+/// Check environment on a saved host waiting for review: refused before a
+/// credential is read or a connection is tried.
+fn check_environment_refused_until_reviewed(b: &App<tauri::test::MockRuntime>, host: &str) {
+    let checked = call(
+        b,
+        "host_test",
+        json!({
+            "host": {"id": host, "label": "db", "address": "db.internal"},
+            "limits": null,
+            "replace": null,
+            "onPrompt": "__CHANNEL__:1"
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(checked["code"], "needs_review", "{checked}");
+}
+
 /// A project command on a host waiting for review: refused when it logs in
 /// to look at the folder, before any connection is made.
 fn project_refused_until_reviewed(b: &App<tauri::test::MockRuntime>, host: &str) {
@@ -946,6 +1063,7 @@ fn a_startup_snippet_synced_from_another_device_waits_for_review() {
     )
     .unwrap_err();
     assert_eq!(login["code"], "needs_review", "{login}");
+    check_environment_refused_until_reviewed(&b, &host);
     project_refused_until_reviewed(&b, &host);
     held_until_reviewed(&b, &host);
     let page = call(&b, "sync_reviews", json!({})).unwrap();

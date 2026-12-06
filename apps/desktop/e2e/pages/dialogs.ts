@@ -22,9 +22,6 @@ export class DialogsPage {
     return this.page.locator("dialog[open], [role=dialog]");
   }
 
-  get hostEditor(): Locator {
-    return this.named("New host");
-  }
   get vault(): Locator {
     return this.named("Vault");
   }
@@ -42,9 +39,6 @@ export class DialogsPage {
   }
   get history(): Locator {
     return this.named("Command history");
-  }
-  get connect(): Locator {
-    return this.named("Connect to SSH host");
   }
   /** The host key prompt's buttons. */
   get trustOnce(): Locator {

@@ -280,6 +280,7 @@ pub(crate) fn key_auth(files: &[PathBuf]) -> AuthOptions {
         methods: vec![AuthMethod::PublicKey],
         identity_files: files.to_vec(),
         identities_only: true,
+        vault_key_only: false,
         identity_agent: None,
     }
 }

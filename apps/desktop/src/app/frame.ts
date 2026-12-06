@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { KEY_STEP } from "@/features/sidebar/sidebar-layout.ts";
-import { formatEndpoint } from "@/features/ssh/destination.ts";
 import type { SessionSpec } from "@/ipc/index.ts";
 
 /** The narrowest work area the frame keeps beside its panels, in CSS px. */
@@ -89,9 +88,6 @@ export function statusText(host: StatusHost): string {
  */
 export function statusHostOf(spec: SessionSpec | undefined): StatusHost {
   if (!spec || spec.kind === "local") return { kind: "local" };
-  if (spec.kind === "ssh") {
-    return { kind: "remote", name: formatEndpoint(spec.target.destination) };
-  }
   if (spec.kind === "serial") return { kind: "remote", name: `Serial ${spec.port.path}` };
   return { kind: "remote", name: spec.label };
 }

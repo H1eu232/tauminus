@@ -7,7 +7,6 @@
 // shell of the tab's own host has no origin mark; a saved SSH session of
 // another host has one.
 
-import { formatEndpoint } from "@/features/ssh/destination.ts";
 import type { SessionSpec } from "@/ipc/index.ts";
 
 /** The shape of an origin mark. */
@@ -54,8 +53,6 @@ export function originOf(
       return { kind: "tmux", label: `tmux session on ${spec.label}` };
     case "serial":
       return { kind: "serial", label: `Serial port ${spec.port.path}` };
-    case "ssh":
-      return { kind: "remote", label: `SSH to ${formatEndpoint(spec.target.destination)}` };
     case "telnet":
       return { kind: "remote", label: `Telnet to ${spec.label}` };
     case "mosh":
@@ -100,7 +97,6 @@ export function lifecycleOf(spec: SessionSpec | undefined): Lifecycle | undefine
     case undefined:
     case "local":
       return "process";
-    case "ssh":
     case "host":
     case "mosh":
     case "telnet":

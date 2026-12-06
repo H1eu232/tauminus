@@ -7,16 +7,13 @@
 import { type Page, expect, test } from "@playwright/test";
 import { dialogs, frame } from "./pages/index.ts";
 
-const sidebar = (page: Page) => frame(page).sidebar;
 const screen = (page: Page) => frame(page).focusedScreen;
 
 test("a Mosh host opens over Mosh and keeps its files", async ({ page }) => {
   await page.goto("/");
   await expect(screen(page)).toContainText("$");
-  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
-  const editor = dialogs(page).named("New host");
-  await editor.getByLabel("Name").fill("laptop-db");
-  await editor.getByLabel("Address").fill("db.internal");
+  await frame(page).addHost({ name: "laptop-db", address: "db.internal" });
+  const editor = await frame(page).editHost("laptop-db");
   await editor.getByLabel("Protocol").selectOption("mosh");
   await expect(editor).toContainText("UDP ports 60000 to 61000");
   await editor.getByRole("button", { name: "Save" }).click();

@@ -166,6 +166,7 @@ fn target(scratch: &Scratch, port: u16, then: AuthMethod) -> SshTarget {
         methods: vec![AuthMethod::PublicKey, then],
         identity_files: vec![scratch.path("client")],
         identities_only: true,
+        vault_key_only: false,
         identity_agent: None,
     };
     SshTarget::new(destination, vec![], Route::Direct, auth).unwrap()

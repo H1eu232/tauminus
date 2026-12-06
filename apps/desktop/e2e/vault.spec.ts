@@ -6,7 +6,6 @@
 import { type Page, expect, test } from "@playwright/test";
 import { dialogs, frame } from "./pages/index.ts";
 
-const sidebar = (page: Page) => frame(page).sidebar;
 const vault = (page: Page) => dialogs(page).named("Vault");
 
 async function createVault(page: Page) {
@@ -68,10 +67,9 @@ test("a host picks an identity, and keeps it while the vault is locked", async (
   await vault(page).getByRole("button", { name: "Save" }).click();
   await vault(page).getByRole("button", { name: "Close" }).click();
 
-  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
-  const editor = dialogs(page).named("New host");
-  await editor.getByLabel("Name").fill("web");
-  await editor.getByLabel("Address").fill("web.test");
+  // Deploy holds no key, so Add host does not offer it; Edit host takes any identity.
+  await frame(page).addHost({ name: "web", address: "web.test" });
+  const editor = await frame(page).editHost("web");
   await editor.getByLabel("Identity from the vault").selectOption({ label: "Deploy" });
   await editor.getByRole("button", { name: "Save" }).click();
   await expect(editor).toHaveCount(0);
@@ -89,11 +87,7 @@ test("a host that needs the vault unlocks it and connects", async ({ page }) => 
   await createVault(page);
   await vault(page).getByRole("button", { name: "Lock now" }).click();
   await vault(page).getByRole("button", { name: "Close" }).click();
-  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
-  const editor = dialogs(page).named("New host");
-  await editor.getByLabel("Name").fill("vaulted");
-  await editor.getByLabel("Address").fill("vault.test");
-  await editor.getByRole("button", { name: "Save" }).click();
+  await frame(page).addHost({ name: "vaulted", address: "vault.test" });
   await frame(page).connectHost("vaulted");
   const pane = frame(page).focusedPane;
   await expect(pane.getByRole("alert")).toContainText("Unlock the vault to sign in to vaulted");
@@ -140,11 +134,7 @@ test("a password change clears the error of a failed one", async ({ page }) => {
 });
 
 test("generates a key, shows its public half, and installs it on a host", async ({ page }) => {
-  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
-  const editor = dialogs(page).named("New host");
-  await editor.getByLabel("Name").fill("web");
-  await editor.getByLabel("Address").fill("web.test");
-  await editor.getByRole("button", { name: "Save" }).click();
+  await frame(page).addHost({ name: "web", address: "web.test" });
   await createVault(page);
   await vault(page).getByRole("button", { name: "New identity" }).click();
   const form = vault(page).getByRole("form", { name: "New identity" });

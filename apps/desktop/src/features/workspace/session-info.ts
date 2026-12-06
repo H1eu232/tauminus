@@ -201,7 +201,6 @@ function runtimeClassification(
     case "local":
       return { runtime: "Plain local terminal", survivalKind: "plain-local" };
     case "host":
-    case "ssh":
       return { runtime: "Plain SSH", survivalKind: "plain-ssh" };
     case "telnet":
       return { runtime: "Telnet", survivalKind: "plain-ssh" };

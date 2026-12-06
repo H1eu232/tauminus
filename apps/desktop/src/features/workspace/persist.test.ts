@@ -7,7 +7,6 @@ import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
 import type { LegacyImportView, WorkspacesClient } from "@/ipc/index.ts";
 
 import {
-  NOT_SAVED_LABEL,
   importLegacyWorkspaces,
   launchOf,
   legacyNotice,
@@ -49,22 +48,6 @@ const THREE = JSON.stringify([
 ]);
 
 describe("launchOf", () => {
-  it("keeps a typed-in connection as a placeholder with no endpoint", () => {
-    const launch = launchOf({
-      kind: "ssh",
-      target: {
-        destination: { user: "me", host: "db", port: 22 },
-        jumps: [{ user: "", host: "bastion", port: 22 }],
-        route: { kind: "proxyCommand", command: "nc %h %p" },
-      },
-    });
-    expect(launch).toEqual({
-      kind: "unavailable",
-      label: NOT_SAVED_LABEL,
-      reason: "connectionNotSaved",
-    });
-  });
-
   it("keeps a saved host by id with its transport", () => {
     expect(launchOf({ kind: "mosh", hostId: "web", label: "web" })).toEqual({
       kind: "host",

@@ -99,7 +99,7 @@ impl Login {
         self
     }
 
-    fn sign_in_guards(&self) -> Result<Vec<watch::Ref<'_, u64>>, ConnectError> {
+    pub(crate) fn sign_in_guards(&self) -> Result<Vec<watch::Ref<'_, u64>>, ConnectError> {
         sign_in_guards(&self.sign_in_sources)
     }
 
@@ -220,28 +220,43 @@ impl Login {
         .await
     }
 
-    async fn resolve_with(
+    /// Resolves a host that is not saved, as Add host tries one (spec
+    /// 4.1-R5): `put` places it in a copy of the saved list, so its groups'
+    /// settings and the Connections defaults apply as they would once it is
+    /// saved. Nothing is saved and no vault secret is read; see
+    /// [`for_draft`](Self::for_draft). O(H) for the copy.
+    ///
+    /// # Errors
+    /// What `put` refuses, or [`HostsError`] when the host does not resolve.
+    pub async fn draft(
         book: &HostBook,
-        vault: &Vault,
-        host: &HostId,
-        gate: Option<&dyn LoginGate>,
-        resolve: impl FnOnce(
-            &HostBook,
-            &Inventory,
-        ) -> Result<(SshTarget, watch::Receiver<u64>), HostsError>,
-    ) -> Result<Self, LoginError> {
-        let (mut target, identity, hosts) = {
-            let inventory = book.reading().await;
-            let (target, changes) = resolve(book, &inventory)?;
-            (target, book.identity_in(&inventory, host)?, changes)
-        };
-        // Before the credentials are read, never after: a host that waits for
-        // a review, or an identity that does, reads nothing of the vault.
-        if let Some(gate) = gate {
-            gate.allow(book, host, identity.as_ref())
-                .await
-                .map_err(LoginError::Refused)?;
-        }
+        local_user: &UserName,
+        put: impl FnOnce(&mut Inventory) -> Result<HostId, HostsError>,
+    ) -> Result<Draft, HostsError> {
+        let mut inventory = book.reading().await.clone();
+        let host = put(&mut inventory)?;
+        let mut target = inventory.resolve(&host, local_user)?;
+        book.tune(&inventory, &mut target, &host, local_user)?;
+        let identity = book.identity_in(&inventory, &host)?;
+        Ok(Draft {
+            host,
+            target,
+            identity,
+        })
+    }
+
+    /// The login for `draft`, with its identity's credentials read from
+    /// `vault`. The caller asks whether that identity may be used first.
+    ///
+    /// # Errors
+    /// [`LoginError::Vault`] when the identity cannot be read, and
+    /// [`LoginError::Name`] for a user name in it that is not valid.
+    pub async fn for_draft(draft: Draft, vault: &Vault) -> Result<Self, LoginError> {
+        let Draft {
+            host,
+            mut target,
+            identity,
+        } = draft;
         let vault_revision = identity.is_some().then(|| vault.sign_in_changes());
         let credentials = match &identity {
             Some(identity) => vault.credentials(identity.as_str()).await?,
@@ -255,13 +270,58 @@ impl Login {
                 destination.port,
             )?;
         }
-        let mut login = Self::new(host.clone(), target, identity, Arc::new(credentials));
+        Ok(Self::new(host, target, identity, Arc::new(credentials))
+            .with_sign_in_sources(vault_revision))
+    }
+
+    async fn resolve_with(
+        book: &HostBook,
+        vault: &Vault,
+        host: &HostId,
+        gate: Option<&dyn LoginGate>,
+        resolve: impl FnOnce(
+            &HostBook,
+            &Inventory,
+        ) -> Result<(SshTarget, watch::Receiver<u64>), HostsError>,
+    ) -> Result<Self, LoginError> {
+        let (target, identity, hosts) = {
+            let inventory = book.reading().await;
+            let (target, changes) = resolve(book, &inventory)?;
+            (target, book.identity_in(&inventory, host)?, changes)
+        };
+        // Before the credentials are read, never after: a host that waits for
+        // a review, or an identity that does, reads nothing of the vault.
+        if let Some(gate) = gate {
+            gate.allow(book, host, identity.as_ref())
+                .await
+                .map_err(LoginError::Refused)?;
+        }
+        let mut login = Self::for_draft(
+            Draft {
+                host: host.clone(),
+                target,
+                identity,
+            },
+            vault,
+        )
+        .await?;
         login.sign_in_sources.push(SignInSource {
             changes: hosts,
             stable: true,
         });
-        Ok(login.with_sign_in_sources(vault_revision))
+        Ok(login)
     }
+}
+
+/// A host that is not saved, resolved for one try ([`Login::draft`]).
+#[derive(Debug, Clone)]
+pub struct Draft {
+    pub host: HostId,
+    /// Its target, which the caller may still tune, as with the limits
+    /// typed in Add host.
+    pub target: SshTarget,
+    /// The vault identity it would sign in with.
+    pub identity: Option<IdentityId>,
 }
 
 /// Finds an open shared connection without resolving vault credentials.

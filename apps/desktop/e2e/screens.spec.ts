@@ -27,9 +27,11 @@ async function showSidebar(page: Page): Promise<void> {
   await expect(frame(page).sidebar).toBeVisible();
 }
 
-async function connectDialog(page: Page): Promise<void> {
-  await palette(page).runPersistently("connect to ssh host");
-  await expect(dialogs(page).connect).toBeVisible();
+/** Opens Add host from the sidebar's bottom bar. */
+async function addHost(page: Page): Promise<void> {
+  await showSidebar(page);
+  await frame(page).addHostButton.click();
+  await expect(frame(page).addHostDialog).toBeVisible();
 }
 
 interface Screen {
@@ -58,13 +60,15 @@ export const SCREENS: readonly Screen[] = [
       await expect(page.getByTestId("completion")).toBeVisible();
     },
   },
+  { name: "add-host", scenario: "ten-hosts", open: addHost },
   {
-    name: "host-editor",
-    scenario: "ten-hosts",
+    name: "add-host-verify",
+    scenario: "first-launch",
     open: async (page) => {
-      await showSidebar(page);
-      await frame(page).sidebar.getByRole("button", { name: "Add host", exact: true }).click();
-      await expect(dialogs(page).hostEditor).toBeVisible();
+      await addHost(page);
+      await page.keyboard.type("alice@prompt.test");
+      await page.keyboard.press("Enter");
+      await expect(frame(page).addHostDialog.getByTestId("host-key-fingerprint")).toBeVisible();
     },
   },
   {
@@ -74,14 +78,14 @@ export const SCREENS: readonly Screen[] = [
       await palette(page).open();
     },
   },
-  { name: "connect", scenario: "first-launch", open: connectDialog },
   {
     name: "host-key",
     scenario: "first-launch",
     open: async (page) => {
-      await connectDialog(page);
-      await dialogs(page).connect.getByLabel("Destination").fill("alice@prompt.test");
-      await dialogs(page).connect.getByRole("button", { name: "Connect" }).click();
+      await showSidebar(page);
+      await frame(page).addHost({ name: "prompt", address: "prompt.test", user: "alice" });
+      await showSidebar(page);
+      await frame(page).connectHost("prompt");
       await expect(dialogs(page).trustOnce).toBeVisible();
     },
   },

@@ -8,7 +8,6 @@
 import { type Page, expect, test } from "@playwright/test";
 import { dialogs, frame } from "./pages/index.ts";
 
-const sidebar = (page: Page) => frame(page).sidebar;
 const vault = (page: Page) => dialogs(page).named("Vault");
 const pane = (page: Page) => frame(page).focusedPane;
 const screen = (page: Page) => pane(page).locator(".xterm-rows");
@@ -26,11 +25,7 @@ async function connected(page: Page) {
   await vault(page).getByLabel("Repeat it").fill("correct horse");
   await vault(page).getByRole("button", { name: "Create vault" }).click();
   await vault(page).getByRole("button", { name: "Close" }).click();
-  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
-  const editor = dialogs(page).named("New host");
-  await editor.getByLabel("Name").fill("vaulted");
-  await editor.getByLabel("Address").fill("vault.test");
-  await editor.getByRole("button", { name: "Save" }).click();
+  await frame(page).addHost({ name: "vaulted", address: "vault.test" });
   await frame(page).connectHost("vaulted");
   await expect(screen(page)).toContainText("signed in from the vault");
 }

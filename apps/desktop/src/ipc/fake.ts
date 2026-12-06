@@ -368,7 +368,8 @@ let nextId = 1;
 export const FAKE_PASSWORD = "secret";
 /** The fake vault identity's password, which `fillPassword` types. */
 export const FAKE_IDENTITY_PASSWORD = "hunter2";
-const FAKE_FINGERPRINT = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU";
+/** The host key every fake SSH host presents on first contact. */
+export const FAKE_FINGERPRINT = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU";
 
 function fail(code: CommandError["code"], message: string): SessionCommandError {
   return new SessionCommandError({ code, message });
@@ -501,9 +502,7 @@ export const fakeSessions: SessionClient = {
     const id = nextId;
     nextId += 1;
     const shell = new FakeShell(id, size, events, banner);
-    shell.vaultHost =
-      (spec.kind === "host" || spec.kind === "ssh") &&
-      spec.target.destination.host === "vault.test";
+    shell.vaultHost = spec.kind === "host" && spec.target.destination.host === "vault.test";
     return shell;
   },
 };

@@ -59,7 +59,6 @@ describe("the status bar text", () => {
     expect(statusText(statusHostOf({ kind: "telnet", hostId: "h2", label: "router" }))).toBe(
       "router",
     );
-    expect(statusText(statusHostOf({ kind: "ssh", target }))).toBe("me@10.0.0.2");
   });
 });
 

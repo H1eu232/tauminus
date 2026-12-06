@@ -79,7 +79,7 @@ after 5 s; the whole import stops after 30 s.
 ### ProxyCommand stays out of the view's reach
 
 A ProxyCommand is run by a shell. Only the importer, reading a file the
-user wrote, may create one. `ssh_open` refuses one, saving a host may keep
+user wrote, may create one. `host_test` refuses one, saving a host may keep
 an existing ProxyCommand unchanged but not add or alter it, and saved hosts
 connect by id through `host_connect`, which reads the target from the store.
 

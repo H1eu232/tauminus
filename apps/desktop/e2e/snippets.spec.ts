@@ -8,7 +8,6 @@
 import { type Page, expect, test } from "@playwright/test";
 import { dialogs, frame, palette as palettePage } from "./pages/index.ts";
 
-const sidebar = (page: Page) => frame(page).sidebar;
 const focusedScreen = (page: Page) => frame(page).focusedScreen;
 
 async function palette(page: Page, command: string) {
@@ -77,11 +76,8 @@ test("one without placeholders runs at once, and edits and deletes stick", async
 
 test("a host types its startup snippets into each new shell", async ({ page }) => {
   await newSnippet(page, "hello", "echo started on {{where:prompt}}");
-  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
-  const editor = dialogs(page).named("New host");
-  await editor.getByLabel("Name").fill("db");
-  await editor.getByLabel("Address").fill("prompt.test");
-  await editor.getByLabel("User (blank inherits)").fill("ops");
+  await frame(page).addHost({ name: "db", address: "prompt.test", user: "ops" });
+  const editor = await frame(page).editHost("db");
   await editor.getByRole("combobox", { name: "Add" }).selectOption({ label: "hello" });
   await expect(editor.getByRole("list", { name: "Startup snippets" })).toContainText("hello");
   await editor.getByRole("button", { name: "Save" }).click();

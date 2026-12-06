@@ -347,6 +347,7 @@ fn connect_errors_map_to_stable_codes() {
                 port: 22,
                 fingerprint: "f".into(),
                 recorded: "r".into(),
+                detail: Box::default(),
             },
             ErrorCode::HostKeyChanged,
         ),

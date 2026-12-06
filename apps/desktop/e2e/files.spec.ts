@@ -7,7 +7,6 @@
 import { type Page, expect, test } from "@playwright/test";
 import { dialogs, frame } from "./pages/index.ts";
 
-const sidebar = (page: Page) => frame(page).sidebar;
 const focusedScreen = (page: Page) => frame(page).focusedScreen;
 const view = (page: Page) => dialogs(page).named("Files on db");
 const remote = (page: Page) => view(page).getByRole("list", { name: "db entries" });
@@ -16,11 +15,7 @@ const local = (page: Page) => view(page).getByRole("list", { name: "This compute
 test.beforeEach(async ({ page }) => {
   await page.goto("/");
   await expect(focusedScreen(page)).toContainText("$");
-  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
-  const dialog = dialogs(page).named("New host");
-  await dialog.getByLabel("Name").fill("db");
-  await dialog.getByLabel("Address").fill("db.internal");
-  await dialog.getByRole("button", { name: "Save" }).click();
+  await frame(page).addHost({ name: "db", address: "db.internal" });
   await frame(page).hostAction("db", "Files");
   await expect(remote(page)).toContainText("app.log");
   await expect(local(page)).toContainText("notes.txt");

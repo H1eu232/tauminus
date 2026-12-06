@@ -36,7 +36,7 @@ export type Action =
   | "terminal.paste"
   | "terminal.clear"
   | "app.settings"
-  | "ssh.connect"
+  | "hosts.add"
   | "hosts.toggle"
   | "hosts.import"
   | "hosts.importPutty"
@@ -88,7 +88,7 @@ export const ACTIONS: readonly Action[] = [
   "terminal.paste",
   "terminal.clear",
   "app.settings",
-  "ssh.connect",
+  "hosts.add",
   "hosts.toggle",
   "hosts.import",
   "hosts.importPutty",
@@ -146,7 +146,8 @@ const OTHER: Bindings = {
   "terminal.paste": ["ctrl+shift+v"],
   "terminal.clear": ["ctrl+shift+k"],
   "app.settings": ["ctrl+comma"],
-  "ssh.connect": ["ctrl+shift+o"],
+  // Quick connect (ADR 0040): Add host opens with it focused.
+  "hosts.add": ["ctrl+shift+o"],
   "hosts.toggle": ["ctrl+shift+h"],
   "hosts.import": [],
   "hosts.importPutty": [],
@@ -201,7 +202,7 @@ const MAC: Bindings = {
   "terminal.paste": ["meta+v"],
   "terminal.clear": ["meta+k"],
   "app.settings": ["meta+comma"],
-  "ssh.connect": ["meta+shift+o"],
+  "hosts.add": ["meta+shift+o"],
   "hosts.toggle": ["meta+shift+h"],
   "hosts.import": [],
   "hosts.importPutty": [],

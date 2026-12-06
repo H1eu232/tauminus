@@ -282,31 +282,29 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
   const plainSshCounts = new Map<string, { hostName: string; count: number }>();
   const hostsWithPersistentPanes = new Set<string>();
 
-  function countSession(spec: SessionSpec, tab: Tab): void {
+  function countSession(spec: SessionSpec): void {
     if (spec.kind === "runtime" || spec.kind === "runtime-new") {
       hostsWithPersistentPanes.add(spec.hostId);
       return;
     }
-    if (spec.kind !== "host" && spec.kind !== "ssh") return;
-    const id = spec.kind === "host" ? spec.hostId : tab.host;
-    const fallback = spec.kind === "host" ? spec.label : spec.target.destination.host;
-    const key = id ?? `adhoc:${fallback}`;
+    if (spec.kind !== "host") return;
+    const key = spec.hostId;
+    const fallback = spec.label;
     const entry = plainSshCounts.get(key);
     if (entry) entry.count++;
-    else
-      plainSshCounts.set(key, { hostName: (id && hostById.get(id)?.label) || fallback, count: 1 });
+    else plainSshCounts.set(key, { hostName: hostById.get(key)?.label ?? fallback, count: 1 });
   }
 
   for (const tab of input.tabs) {
     if (tab.host === null && (tab.kind === "terminal" || tab.kind === "agent")) localTabs.add(tab);
     for (const paneId of paneIds(tab.root)) {
       const spec = input.specOf(paneId);
-      if (spec) countSession(spec, tab);
+      if (spec) countSession(spec);
     }
   }
   for (const { tab, terminal } of input.retained ?? []) {
     if (terminal.spec.kind === "local" || terminal.spec.kind === "serial") localTabs.add(tab);
-    countSession(terminal.spec, tab);
+    countSession(terminal.spec);
   }
 
   const plainSshByHost: PlainSshHostImpact[] = Array.from(plainSshCounts, ([hostId, entry]) => ({

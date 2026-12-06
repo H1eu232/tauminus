@@ -120,7 +120,7 @@ test.describe("on a phone", () => {
     await importConfig(page);
 
     await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
-    const editor = dialogs(page).named("New host");
+    const editor = frame(page).addHostDialog;
     await expect(editor).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(editor).toHaveCount(0);
@@ -142,8 +142,8 @@ test.describe("on a phone", () => {
 
   test("shows dialogs as sheets along the bottom edge", async ({ page }) => {
     await hostsButton(page).click();
-    await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
-    const editor = dialogs(page).named("New host");
+    await importConfig(page);
+    const editor = await frame(page).editHost("prompt");
     // Measure the resting sheet, not its opening animation.
     await page.waitForFunction(() => document.getAnimations().length === 0);
     const box = await editor.boundingBox();
@@ -501,20 +501,23 @@ test.describe("frame modes", () => {
     await page.goto("/");
     await frame(page).ready();
     await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
-    const editor = dialogs(page).hostEditor;
-    await editor.getByLabel("Name").fill("draft-host");
-    await editor.getByLabel("Address").fill("draft.test");
+    const editor = frame(page).addHostDialog;
+    const name = editor.getByRole("textbox", { name: "Name", exact: true });
+    const address = editor.getByRole("textbox", { name: "Host name or IP", exact: true });
+    await name.fill("draft-host");
+    await address.fill("draft.test");
+    await editor.getByRole("textbox", { name: "User name", exact: true }).fill("me");
     for (const width of [900, 500, 900, 1300]) {
       // oxlint-disable-next-line no-await-in-loop -- one window size at a time
       await page.setViewportSize({ width, height: 760 });
       // oxlint-disable-next-line no-await-in-loop -- one window size at a time
       await expect(editor).toBeVisible();
       // oxlint-disable-next-line no-await-in-loop -- one window size at a time
-      await expect(editor.getByLabel("Name")).toHaveValue("draft-host");
+      await expect(name).toHaveValue("draft-host");
       // oxlint-disable-next-line no-await-in-loop -- one window size at a time
-      await expect(editor.getByLabel("Address")).toHaveValue("draft.test");
+      await expect(address).toHaveValue("draft.test");
     }
-    await editor.getByRole("button", { name: "Save" }).click();
+    await editor.getByRole("button", { name: "Save host" }).click();
     await expect(editor).toHaveCount(0);
     await expect(frame(page).host("draft-host")).toBeVisible();
   });
@@ -525,9 +528,9 @@ test.describe("frame modes", () => {
     await frame(page).ready();
     await hostsButton(page).click();
     await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
-    await expect(dialogs(page).hostEditor).toBeVisible();
+    await expect(frame(page).addHostDialog).toBeVisible();
     await page.keyboard.press("Escape");
-    await expect(dialogs(page).hostEditor).toHaveCount(0);
+    await expect(frame(page).addHostDialog).toHaveCount(0);
     // The sheet stays: Escape closed the editor only.
     await expect(frame(page).sidebarSheet).toBeVisible();
   });

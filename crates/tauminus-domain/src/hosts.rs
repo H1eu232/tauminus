@@ -330,6 +330,10 @@ pub struct Settings {
     pub jumps: Option<Vec<Hop>>,
     pub route: Option<Route>,
     pub methods: Option<Vec<AuthMethod>>,
+    /// `None` inherits; `Some(vec![])` is the default `~/.ssh/id_*` names.
+    /// On a host with its own vault identity under `IdentitiesOnly`, an
+    /// explicit empty list is the choice Add host saves: that key alone
+    /// ([`AuthOptions::vault_key_only`]).
     pub identity_files: Option<Vec<PathBuf>>,
     pub identities_only: Option<bool>,
     /// `IdentityAgent`; `None` inherits, and the root default is the app's.
@@ -945,14 +949,25 @@ impl Inventory {
             .collect::<Result<Vec<_>, _>>()?;
         let route = path.and_then(|s| s.route.clone()).unwrap_or(Route::Direct);
         let defaults = AuthOptions::default();
+        let identity_files = nearest!(identity_files)
+            .cloned()
+            .unwrap_or(defaults.identity_files);
+        // Only the host's own explicit choice keeps the default files out:
+        // its vault identity, IdentitiesOnly and an empty file list it sets
+        // itself, as Add host saves them. An identity it inherits, or a file
+        // list it leaves unset, as an imported host does, leaves the default
+        // files to be tried after the vault key.
+        let own = &host.settings;
+        let vault_key_only = own.identity.is_some()
+            && own.identities_only == Some(true)
+            && own.identity_files.as_ref().is_some_and(Vec::is_empty);
         let auth = AuthOptions {
             methods: nearest!(methods).cloned().unwrap_or(defaults.methods),
-            identity_files: nearest!(identity_files)
-                .cloned()
-                .unwrap_or(defaults.identity_files),
+            identity_files,
             identities_only: nearest!(identities_only)
                 .copied()
                 .unwrap_or(defaults.identities_only),
+            vault_key_only,
             identity_agent: nearest!(identity_agent).cloned(),
         };
         SshTarget::new(destination, jumps, route, auth).map_err(|e| invalid(&e))

@@ -89,6 +89,38 @@ export class FramePage {
   get addHostButton(): Locator {
     return this.sidebar.getByRole("button", { name: "Add host", exact: true });
   }
+  /** The Add host dialog. */
+  get addHostDialog(): Locator {
+    return this.page.getByRole("dialog", { name: "Add host" });
+  }
+  /**
+   * Saves a host through Add host without connecting, and waits for the
+   * dialog to close. The user is `me` unless given, as the fake hosts sign
+   * in a blank one. Protocol, forwards and the rest are set in Edit host.
+   */
+  async addHost(fields: {
+    name: string;
+    address: string;
+    user?: string;
+    port?: number;
+  }): Promise<void> {
+    await this.addHostButton.click();
+    const dialog = this.addHostDialog;
+    const field = (name: string) => dialog.getByRole("textbox", { name, exact: true });
+    await field("Host name or IP").fill(fields.address);
+    if (fields.port !== undefined) await field("Port").fill(String(fields.port));
+    await field("User name").fill(fields.user ?? "me");
+    await field("Name").fill(fields.name);
+    await dialog.getByRole("button", { name: "Save host", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+  }
+  /** Opens a saved host's editor from its menu, and returns it. */
+  async editHost(name: string): Promise<Locator> {
+    await this.hostAction(name, "Edit host");
+    const editor = this.page.getByRole("dialog", { name: `Edit ${name}` });
+    await expect(editor).toBeVisible();
+    return editor;
+  }
   /** The menu of a host's row, opened from its More actions button. */
   async openHostMenu(name: string): Promise<Locator> {
     await this.host(name)
@@ -98,7 +130,7 @@ export class FramePage {
     await expect(menu).toBeVisible();
     return menu;
   }
-  /** Runs an entry of a host's menu: Connect, Files, Edit host, Edit group. */
+  /** Runs an entry of a host's menu: Connect, Files, Check environment…, Edit host, Edit group. */
   async hostAction(name: string, action: string): Promise<void> {
     const menu = await this.openHostMenu(name);
     await menu.getByRole("menuitem", { name: action, exact: true }).click();

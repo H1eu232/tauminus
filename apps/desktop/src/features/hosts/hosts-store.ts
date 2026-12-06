@@ -7,12 +7,17 @@ import type {
   CloudPreview,
   GroupInput,
   HostInput,
+  HostLoginView,
   HostMoveTarget,
+  HostTestView,
   HostView,
   HostsClient,
   HostsView,
   ImportKind,
   ImportResult,
+  KeyReplacementSpec,
+  LinkLimitsSpec,
+  PromptHandler,
 } from "@/ipc/index.ts";
 
 import { type MoveOutcome, orderHosts } from "./reorder.ts";
@@ -155,8 +160,34 @@ export class HostsStore {
   groupName = (host: HostView): string =>
     host.group ? (this.#groupNames.get(host.group) ?? "") : "";
 
-  async saveHost(host: HostInput): Promise<void> {
-    this.#setView(await this.#client.saveHost(host));
+  /**
+   * Saves `host` and returns its id: the one it had, or for a new host the
+   * one the saved list gave it, found as the host with its name and address
+   * that was not listed before.
+   */
+  async saveHost(host: HostInput): Promise<string | undefined> {
+    const before = new Set(this.#hosts.keys());
+    const view = await this.#client.saveHost(host);
+    this.#setView(view);
+    if (host.id) return host.id;
+    return view.hosts.find(
+      (h) => !before.has(h.id) && h.label === host.label && h.address === host.address,
+    )?.id;
+  }
+
+  /** Tries `host` before it is saved; see {@link HostsClient.test}. */
+  test(
+    host: HostInput,
+    limits: LinkLimitsSpec | null,
+    replace: KeyReplacementSpec | null,
+    ask: PromptHandler,
+  ): Promise<HostTestView> {
+    return this.#client.test(host, limits, replace, ask);
+  }
+
+  /** Who `host` signs in as; see {@link HostsClient.login}. */
+  login(host: HostInput): Promise<HostLoginView> {
+    return this.#client.login(host);
   }
 
   async duplicateHost(id: string): Promise<void> {

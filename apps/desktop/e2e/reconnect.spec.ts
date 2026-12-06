@@ -3,7 +3,7 @@
 
 import { type Page, expect, test } from "@playwright/test";
 import { GROUPS, HOSTS } from "./fixtures/index.ts";
-import { dialogs, frame } from "./pages/index.ts";
+import { frame } from "./pages/index.ts";
 
 const sidebar = (page: Page) => frame(page).sidebar;
 const screen = (page: Page) => frame(page).focusedScreen;
@@ -11,12 +11,11 @@ const screen = (page: Page) => frame(page).focusedScreen;
 test("a dropped Telnet connection waits for an explicit retry", async ({ page }) => {
   await page.goto("/");
   await expect(screen(page)).toContainText("$");
-  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
-  const editor = dialogs(page).named("New host");
-  await editor.getByLabel("Name").fill("router");
-  await editor.getByLabel("Address").fill("10.0.0.1");
+  await frame(page).addHost({ name: "router", address: "10.0.0.1" });
+  const editor = await frame(page).editHost("router");
   await editor.getByLabel("Protocol").selectOption("telnet");
   await editor.getByRole("button", { name: "Save" }).click();
+  await expect(editor).toHaveCount(0);
   await frame(page).connectHost("router");
   await expect(screen(page)).toContainText("Connected to router over Telnet");
   await page.keyboard.type("echo before");
@@ -50,11 +49,7 @@ test("a saved SSH pane stays selected and cached after the host link returns", a
   );
   await page.goto("/");
   await expect(screen(page)).toContainText("$");
-  await window.addHostButton.click();
-  const editor = dialogs(page).named("New host");
-  await editor.getByLabel("Name").fill("build box");
-  await editor.getByLabel("Address").fill("reconnect.test");
-  await editor.getByRole("button", { name: "Save" }).click();
+  await window.addHost({ name: "build box", address: "reconnect.test" });
   await window.connectHost("build box");
   await expect(screen(page)).toContainText("Welcome to reconnect.test");
 

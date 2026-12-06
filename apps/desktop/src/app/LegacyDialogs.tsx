@@ -14,7 +14,6 @@ import { SerialDialog } from "@/features/serial/SerialDialog.tsx";
 import { SnippetForm } from "@/features/snippets/SnippetForm.tsx";
 import { SnippetHosts } from "@/features/snippets/SnippetHosts.tsx";
 import { SnippetsDialog } from "@/features/snippets/SnippetsDialog.tsx";
-import { ConnectDialog } from "@/features/ssh/ConnectDialog.tsx";
 import { SyncDialog } from "@/features/sync/SyncDialog.tsx";
 import { CapturesDialog } from "@/features/triggers/CapturesDialog.tsx";
 import { TriggersDialog } from "@/features/triggers/TriggersDialog.tsx";
@@ -39,8 +38,6 @@ export function LegacyDialogs({ shell }: { shell: AppShell }) {
 
   return (
     <>
-      {/* Mounted up front so the first keystroke after opening reaches its input. */}
-      <ConnectDialog shell={shell} />
       {open.has("history") && shell.history && (
         <HistoryDialog
           client={shell.history}

@@ -9,7 +9,6 @@ import type { HostView, SnippetView } from "@/ipc/index.ts";
 
 /** The old dialogs that open by a flag. The files view and the two snippet forms carry data, so they have their own fields. */
 export type LegacyDialog =
-  | "connect"
   | "vault"
   | "sync"
   | "history"

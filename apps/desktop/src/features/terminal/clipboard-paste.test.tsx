@@ -250,11 +250,9 @@ describe("OSC 52 clipboard policy", () => {
     });
     const gate = vi.spyOn(backend.client, "osc52Write");
     const controller = new TerminalController(sessions, {
-      spec: {
-        kind: "ssh",
-
-        target: { destination: { user: "ops", host: "test", port: 22 }, route: { kind: "direct" } },
-      },
+      // A remote session whose lost connection waits for Retry: a saved SSH
+      // host's reconnects through its link instead.
+      spec: { kind: "telnet", hostId: "h-1", label: "test" },
       clipboardGate: backend.client,
       output,
     });

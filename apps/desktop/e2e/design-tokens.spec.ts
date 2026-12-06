@@ -5,15 +5,12 @@
 // a real engine, so a selector that matches nothing cannot pass.
 
 import { type Page, expect, test } from "@playwright/test";
-import { dialogs, frame } from "./pages/index.ts";
+import { frame } from "./pages/index.ts";
 
-const sidebar = (page: Page) => frame(page).sidebar;
-
+/** The host editor, a dialog drawn with the panel and field styles. */
 async function openDialog(page: Page) {
-  await sidebar(page).getByRole("button", { name: "Add host", exact: true }).click();
-  const dialog = dialogs(page).named("New host");
-  await expect(dialog).toBeVisible();
-  return dialog;
+  await frame(page).addHost({ name: "tokens", address: "tokens.test" });
+  return frame(page).editHost("tokens");
 }
 
 test("reduced motion shortens the dialog animation and the field transition", async ({ page }) => {
