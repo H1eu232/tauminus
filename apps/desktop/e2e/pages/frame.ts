@@ -77,15 +77,35 @@ export class FramePage {
       .getByRole("treeitem", { name, exact: true })
       .and(this.page.locator('[aria-level="2"]'));
   }
-  /** Imports ~/.ssh/config from the bottom bar's Import hosts menu. */
+  /**
+   * Imports every alias of ~/.ssh/config that is not added yet, in Add
+   * host's Import from SSH config, and waits for the dialog to close.
+   */
   async importSshConfig(): Promise<void> {
-    await this.sidebar.getByRole("button", { name: "Import hosts" }).click();
-    await this.sidebar
-      .getByRole("menu", { name: "Import hosts" })
-      .getByRole("menuitem", { name: "From ~/.ssh/config" })
+    await this.addHostButton.click();
+    await this.addHostDialog
+      .getByRole("tab", { name: "Import from SSH config", exact: true })
       .click();
+    await this.importListedSshConfig();
   }
-  /** The bottom bar's button that opens the new host editor. */
+  /**
+   * In Add host's Import from SSH config, reads ~/.ssh/config, imports
+   * every alias not added yet, and waits for the dialog to close.
+   */
+  async importListedSshConfig(): Promise<void> {
+    const dialog = this.addHostDialog;
+    await dialog.getByRole("button", { name: "Read ~/.ssh/config", exact: true }).click();
+    const list = dialog.getByRole("list", { name: "Hosts in ~/.ssh/config" });
+    await expect(list).toBeVisible();
+    const open = list.getByRole("checkbox").and(this.page.locator(':not([aria-disabled="true"])'));
+    for (const box of await open.all()) {
+      // oxlint-disable-next-line no-await-in-loop -- one row after another, as a person ticks them
+      await box.check();
+    }
+    await dialog.getByRole("button", { name: /^Import selected/u }).click();
+    await expect(dialog).toHaveCount(0);
+  }
+  /** The bottom bar's button that opens Add host. */
   get addHostButton(): Locator {
     return this.sidebar.getByRole("button", { name: "Add host", exact: true });
   }

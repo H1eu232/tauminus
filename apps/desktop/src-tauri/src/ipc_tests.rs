@@ -253,8 +253,15 @@ fn hosts_commands_run_against_the_managed_state() {
     assert_eq!(host["target"]["destination"]["user"], "ops");
     let host_id = host["id"].as_str().unwrap().to_owned();
 
-    let imported = call(&app, "hosts_import_ssh_config", json!({})).unwrap();
-    assert_eq!(imported["added"], 0);
+    let shown = call(&app, "ssh_config_preview", json!({})).unwrap();
+    assert_eq!(shown["total"], 0);
+    let imported = call(
+        &app,
+        "hosts_import_ssh_config_chosen",
+        json!({"token": shown["token"], "chosen": [], "onSettled": "__CHANNEL__:9"}),
+    )
+    .unwrap();
+    assert_eq!(imported["result"]["added"], 0);
     assert!(
         call(
             &app,

@@ -15,7 +15,7 @@ const focusedScreen = (page: Page) => frame(page).focusedScreen;
 
 async function importConfig(page: Page) {
   await frame(page).importSshConfig();
-  await expect(sidebar(page).getByRole("status")).toHaveText(/Imported 3 hosts/);
+  await expect(page.getByText("Imported 3 hosts. Connect to run preflight.")).toBeVisible();
 }
 
 /**
@@ -70,7 +70,12 @@ test.describe("saved hosts", () => {
   test("the first-launch hint imports ~/.ssh/config", async ({ page }) => {
     const hint = page.getByRole("region", { name: "Getting started" });
     await hint.getByRole("button", { name: "Import from ~/.ssh/config" }).click();
-    await expect(sidebar(page).getByRole("status")).toHaveText(/Imported 3 hosts/);
+    // Add host opens on the list of ~/.ssh/config, where the hosts are chosen.
+    await expect(
+      frame(page).addHostDialog.getByRole("tab", { name: "Import from SSH config" }),
+    ).toHaveAttribute("aria-selected", "true");
+    await frame(page).importListedSshConfig();
+    await expect(page.getByText("Imported 3 hosts. Connect to run preflight.")).toBeVisible();
     await Promise.all(
       ["prompt", "kbd", "changed"].map((name) => expect(frame(page).host(name)).toBeVisible()),
     );
@@ -80,14 +85,16 @@ test.describe("saved hosts", () => {
     await expect(prompt).toHaveAccessibleDescription("Connecting");
   });
 
-  test("imports another client's sessions from the menu and the palette", async ({ page }) => {
-    await sidebar(page).getByRole("button", { name: "Import hosts" }).click();
-    const menu = sidebar(page).getByRole("menu", { name: "Import hosts" });
-    await menu.getByRole("menuitem", { name: /MobaXterm/ }).click();
-    await expect(menu).toHaveCount(0);
-    await expect(sidebar(page).getByRole("status")).toHaveText(
-      "Imported 1 host from MobaXterm; skipped 1: desk (a RDP session, not SSH)",
-    );
+  test("imports another client's sessions in Add host and from the palette", async ({ page }) => {
+    await frame(page).addHostButton.click();
+    const dialog = frame(page).addHostDialog;
+    await dialog.getByRole("tab", { name: "File or cloud" }).click();
+    await dialog.getByRole("button", { name: "MobaXterm (.ini, .mxtsessions)…" }).click();
+    const report = "Imported 1 host from MobaXterm; skipped 1: desk (a RDP session, not SSH)";
+    await expect(dialog.getByRole("alert")).toHaveText(report);
+    await expect(sidebar(page).getByRole("status")).toHaveText(report);
+    await dialog.getByRole("button", { name: "Done", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
     await expect(frame(page).host("moba-web")).toBeVisible();
 
     // Again from the palette: the host is already saved.
@@ -101,15 +108,16 @@ test.describe("saved hosts", () => {
   });
 
   test("imports a cloud account after showing what would change", async ({ page }) => {
-    await sidebar(page).getByRole("button", { name: "Import hosts" }).click();
-    await sidebar(page).getByRole("menuitem", { name: "From a cloud account…" }).click();
-    const dialog = dialogs(page).named("Import from a cloud account");
-    await dialog.getByLabel("Provider").selectOption("digitalOcean");
+    await frame(page).addHostButton.click();
+    const dialog = frame(page).addHostDialog;
+    await dialog.getByRole("tab", { name: "File or cloud" }).click();
+    await dialog.getByRole("button", { name: "Provider" }).click();
+    await page.getByRole("option", { name: "DigitalOcean (doctl)" }).click();
     await dialog.getByRole("button", { name: "List" }).click();
     await expect(dialog.getByText("web-1 203.0.113.7 (nyc3)")).toBeVisible();
     // Listing saves nothing.
     await expect(frame(page).host("web-1")).toHaveCount(0);
-    await dialog.getByRole("button", { name: "Import" }).click();
+    await dialog.getByRole("button", { name: "Import", exact: true }).click();
     await expect(dialog).toHaveCount(0);
     await expect(sidebar(page).getByRole("status")).toHaveText(
       /^Imported 2 hosts from DigitalOcean; skipped 1: meta/,

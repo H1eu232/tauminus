@@ -81,7 +81,7 @@ async fn a_saved_host_lists_with_its_resolved_target() {
     db.tags = vec!["Prod".into(), "db".into()];
     db.settings.port = Some(2200);
     let host = parse_host(&book, db).unwrap();
-    let listed = view(&book.edit(|i| i.put_host(host)).await.unwrap());
+    let listed = view(&book.edit(|i| i.put_host(host)).await.unwrap(), 0);
 
     let db = &listed.hosts[0];
     assert_eq!(db.address, "db.internal");
@@ -249,7 +249,7 @@ async fn prod_hosts_are_guarded_and_their_commands_checked() {
         })
         .await
         .unwrap();
-    let guarded: Vec<_> = view(&inventory)
+    let guarded: Vec<_> = view(&inventory, 0)
         .hosts
         .iter()
         .map(|h| (h.id.clone(), h.guarded))
@@ -526,6 +526,7 @@ async fn forwarding_rules_save_list_and_survive_an_edit_that_omits_them() {
             })
             .await
             .unwrap(),
+        0,
     );
     let rules = &listed.hosts[0].forwards;
     assert_eq!(rules.len(), 1);
@@ -551,6 +552,7 @@ async fn forwarding_rules_save_list_and_survive_an_edit_that_omits_them() {
             })
             .await
             .unwrap(),
+        0,
     );
     assert_eq!(listed.hosts[0].label, "DB primary");
     assert_eq!(listed.hosts[0].forwards.len(), 1);
@@ -574,6 +576,7 @@ async fn forwarding_rules_save_list_and_survive_an_edit_that_omits_them() {
             })
             .await
             .unwrap(),
+        0,
     );
     assert_eq!(listed.hosts[0].forwards.len(), 0);
 }
@@ -589,13 +592,19 @@ async fn startup_snippets_save_and_survive_an_edit_that_omits_them() {
         forwards: true,
         startup,
     };
-    let listed = view(&book.edit(|i| put_host(i, host, keep(false))).await.unwrap());
+    let listed = view(
+        &book.edit(|i| put_host(i, host, keep(false))).await.unwrap(),
+        0,
+    );
     assert_eq!(listed.hosts[0].startup, ["tmux", "env"]);
 
     let mut renamed = input("DB primary", "db.internal");
     renamed.id = Some(id.clone());
     let host = parse_host(&book, renamed).unwrap();
-    let listed = view(&book.edit(|i| put_host(i, host, keep(true))).await.unwrap());
+    let listed = view(
+        &book.edit(|i| put_host(i, host, keep(true))).await.unwrap(),
+        0,
+    );
     assert_eq!(listed.hosts[0].startup, ["tmux", "env"]);
 
     let mut twice = input("DB", "db.internal");
@@ -680,7 +689,7 @@ async fn a_telnet_host_lists_as_one_and_connects_on_23() {
         forwards: true,
         startup: true,
     };
-    let listed = view(&book.edit(|i| put_host(i, host, keep)).await.unwrap());
+    let listed = view(&book.edit(|i| put_host(i, host, keep)).await.unwrap(), 0);
     assert_eq!(listed.hosts[0].protocol, ProtocolSpec::Telnet);
     let target = book.telnet_target(&id).await.unwrap();
     assert_eq!(target.port, tauminus_domain::TELNET_PORT);
@@ -695,7 +704,7 @@ async fn a_mosh_host_behind_a_proxy_cannot_open_but_keeps_its_files() {
     db.protocol = Protocol::Mosh;
     db.settings.route = Some(Route::ProxyCommand("nc %h %p".into()));
     let inventory = book.edit(|i| i.put_host(db)).await.unwrap();
-    let view = view(&inventory);
+    let view = view(&inventory, 0);
     let host = &view.hosts[0];
     assert!(host.target.is_some(), "files and forwards still reach it");
     assert!(
@@ -729,4 +738,23 @@ async fn an_edit_from_the_view_keeps_where_the_host_came_from() {
         saved.origin.map(|o| o.to_string()).as_deref(),
         Some("do:123456")
     );
+}
+
+/// Each reply that carries the list shows it at a revision, so the view
+/// can drop a reply that arrives after a newer one.
+#[tokio::test]
+async fn each_list_reply_carries_a_later_revision_than_the_list_before() {
+    let book = book().await;
+    let empty = listed(&book);
+    let host = parse_host(&book, input("web", "web.internal")).unwrap();
+    let id = host.id.clone();
+    book.edit(|i| i.put_host(host)).await.unwrap();
+    let saved = listed(&book);
+    book.edit(|i| i.remove_host(&id).map(drop)).await.unwrap();
+    let deleted = listed(&book);
+
+    assert!(empty.revision < saved.revision, "{empty:?} {saved:?}");
+    assert!(saved.revision < deleted.revision, "{saved:?} {deleted:?}");
+    assert_eq!(saved.hosts.len(), 1);
+    assert!(deleted.hosts.is_empty(), "{deleted:?}");
 }

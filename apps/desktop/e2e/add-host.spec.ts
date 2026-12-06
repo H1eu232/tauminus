@@ -8,7 +8,7 @@
 // Any other host cannot be resolved.
 
 import { type Page, expect, test } from "@playwright/test";
-import { frame } from "./pages/index.ts";
+import { frame, palette } from "./pages/index.ts";
 
 const dialog = (page: Page) => frame(page).addHostDialog;
 const field = (page: Page, name: string) =>
@@ -111,4 +111,48 @@ test("a saved host's environment is checked from its menu, with its entries fill
   await check.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(check).toHaveCount(0);
   await expect(frame(page).host("build")).toBeVisible();
+});
+
+test("Import from SSH config marks a host already added and imports the chosen ones without connecting", async ({
+  page,
+}) => {
+  // Saved first, at prompt's address, under another name and user.
+  await frame(page).addHost({ name: "prompt-box", address: "prompt.test", user: "carol" });
+  await frame(page).addHostButton.click();
+  await dialog(page).getByRole("tab", { name: "Import from SSH config" }).click();
+  await button(page, "Read ~/.ssh/config").click();
+  await expect(dialog(page).getByText("4 hosts in ~/.ssh/config on This computer")).toBeVisible();
+  const list = dialog(page).getByRole("list", { name: "Hosts in ~/.ssh/config" });
+  const row = (target: string) =>
+    list.getByRole("listitem").filter({ hasText: target }).getByRole("checkbox");
+  await expect(row("prompt → alice@prompt.test:22")).toHaveAttribute("aria-disabled", "true");
+  await expect(list.getByText("Already added as prompt-box")).toBeVisible();
+  await expect(list.getByText("IdentityFile ~/.ssh/kbd_ed25519 and 1 more")).toBeVisible();
+  await row("kbd → bob@kbd.test:22").check();
+  await row("changed → me@changed.test:22").check();
+  await button(page, "Import selected (2)").click();
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(page.getByText("Imported 2 hosts. Connect to run preflight.")).toBeVisible();
+  await expect(frame(page).host("kbd")).toBeVisible();
+  await expect(frame(page).host("changed")).toBeVisible();
+  // Saved, not connected: no tab opened for them.
+  await expect(frame(page).tab({ name: /^kbd/ })).toHaveCount(0);
+});
+
+test("the palette's Import hosts from ~/.ssh/config opens Add host on its mode, read on request", async ({
+  page,
+}) => {
+  await page.keyboard.press("Control+Shift+P");
+  const input = palette(page).input;
+  await input.fill("Import hosts from ~/.ssh/config");
+  await input.press("Enter");
+  await expect(dialog(page).getByRole("tab", { name: "Import from SSH config" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  const list = dialog(page).getByRole("list", { name: "Hosts in ~/.ssh/config" });
+  // Nothing runs before the warning about Match exec was shown.
+  await expect(list).toHaveCount(0);
+  await button(page, "Read ~/.ssh/config").click();
+  await expect(list).toBeVisible();
 });

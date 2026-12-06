@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { Channel } from "@tauri-apps/api/core";
+
 import {
   type CloudAsk,
   type CloudPreview,
@@ -23,10 +25,15 @@ import {
   type HostsView,
   type ImportKind,
   type ImportResult,
+  type ImportSettlement,
   type KeyReplacementSpec,
   type LinkLimitsSpec,
   type LoginIdentityView,
   type SettingsSpec,
+  type SshConfigHost,
+  type SshConfigImported,
+  type SshConfigPreview,
+  type SshConfigState,
   commands,
 } from "./bindings.ts";
 import { type PromptHandler, SessionCommandError, promptChannel } from "./sessions.ts";
@@ -57,6 +64,10 @@ export type {
   KeyReplacementSpec,
   LinkLimitsSpec,
   SettingsSpec,
+  SshConfigHost,
+  SshConfigImported,
+  SshConfigPreview,
+  SshConfigState,
 };
 
 /** Saved hosts. Every change returns the whole list. */
@@ -92,7 +103,20 @@ export interface HostsClient {
   deleteGroup(id: string): Promise<HostsView>;
   /** How many hosts `~/.ssh/config` names. */
   configAliases(): Promise<number>;
-  importConfig(): Promise<ImportResult>;
+  /**
+   * Reads `~/.ssh/config` and says what importing each alias would do;
+   * nothing is saved.
+   */
+  sshConfigPreview(): Promise<SshConfigPreview>;
+  /**
+   * Imports the aliases at `chosen`, positions in the preview `token`
+   * showed; one a saved host now repeats is skipped and reported.
+   */
+  importSshConfig(
+    token: number,
+    chosen: readonly number[],
+    onFinalizing?: () => void,
+  ): Promise<SshConfigImported>;
   /**
    * Hosts from another client: from the file or folder the user picks in
    * the system's dialog, or PuTTY's own sessions. `null` when nothing was
@@ -137,7 +161,22 @@ export const tauriHosts: HostsClient = {
   saveGroup: (group) => unwrap(commands.groupSave(group)),
   deleteGroup: (id) => unwrap(commands.groupDelete(id)),
   configAliases: () => unwrap(commands.sshConfigAliases()),
-  importConfig: () => unwrap(commands.hostsImportSshConfig()),
+  sshConfigPreview: () => unwrap(commands.sshConfigPreview()),
+  importSshConfig: async (token, chosen, onFinalizing) => {
+    const channel = new Channel<ImportSettlement>();
+    // Completion can arrive on the channel before the initial IPC response.
+    const settlement = new Promise<ImportSettlement>((resolve) => {
+      channel.onmessage = resolve;
+    });
+    const immediate = await unwrap(
+      commands.hostsImportSshConfigChosen(token, [...chosen], channel),
+    );
+    if (immediate) return immediate;
+    onFinalizing?.();
+    const outcome = await settlement;
+    if (outcome.kind === "failed") throw new Error(outcome.error.message);
+    return outcome.done;
+  },
   importFrom: (kind) => unwrap(commands.hostsImportFrom(kind)),
   cloudPreview: (ask) => unwrap(commands.cloudPreview(ask)),
   cloudImport: (token) => unwrap(commands.cloudImport(token)),

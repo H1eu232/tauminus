@@ -23,6 +23,8 @@ export interface DialogProps {
   label?: string;
   /** Unsaved input: Escape, the scrim and Close ask Keep editing or Discard, in place. */
   dirty?: boolean;
+  /** A dispatched save must finish before the user can dismiss its result. */
+  dismissBlocked?: string | undefined;
   /**
    * Filled with `leave(then)`, the one way out of a dirty dialog: it runs `then`
    * at once when nothing is unsaved, and otherwise asks Keep editing or Discard
@@ -58,6 +60,7 @@ export function Dialog({
   children,
   label,
   dirty = false,
+  dismissBlocked,
   leaveRef,
   bare = false,
   destructive = false,
@@ -84,12 +87,14 @@ export function Dialog({
     setAsking(true);
   };
   const leave = (then: () => void) => {
-    if (dirty && !asking) {
-      setAfter(() => then);
-      ask();
-    } else {
+    if (!dirty) {
       then();
+      return;
     }
+    // A question already open waits for its answer, and Discard leaves this
+    // way instead: an exit never skips the question.
+    setAfter(() => then);
+    if (!asking) ask();
   };
   // The newest `leave` for whoever holds the ref; set after the render, not in it.
   useEffect(() => {
@@ -99,7 +104,9 @@ export function Dialog({
       leaveRef.current = null;
     };
   });
-  const tryClose = () => leave(onClose);
+  const tryClose = () => {
+    if (dirty || !dismissBlocked) leave(onClose);
+  };
   const keepEditing = () => {
     setAfter(undefined);
     setAsking(false);
@@ -170,7 +177,12 @@ export function Dialog({
                 <Button data-autofocus onClick={keepEditing}>
                   Keep editing
                 </Button>
-                <Button variant="danger" onClick={discard}>
+                <Button
+                  variant="danger"
+                  disabled={Boolean(dismissBlocked)}
+                  {...(dismissBlocked && { reason: dismissBlocked })}
+                  onClick={discard}
+                >
                   Discard
                 </Button>
               </div>
@@ -184,7 +196,13 @@ export function Dialog({
                 <h2 id={titleId}>{title}</h2>
                 {description ? <p id={descId}>{description}</p> : null}
               </div>
-              <IconButton label="Close" icon={<Close />} onClick={tryClose} />
+              <IconButton
+                label="Close"
+                icon={<Close />}
+                disabled={!dirty && Boolean(dismissBlocked)}
+                {...(dismissBlocked && { reason: dismissBlocked })}
+                onClick={tryClose}
+              />
             </div>
           )}
           <div className="tm-dialog-body">{children}</div>

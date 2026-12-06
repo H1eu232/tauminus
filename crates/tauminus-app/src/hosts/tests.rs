@@ -8,17 +8,34 @@ use crate::ports::BoxFuture;
 
 use super::*;
 
+#[derive(Clone, Copy)]
+enum ImportFault {
+    RenameNotApplied,
+    LostRenameReply,
+    DirectoryFlush,
+}
+
+type ConcurrentEdit = Box<dyn FnOnce(&mut Inventory) + Send>;
+
 #[derive(Default)]
 struct MemoryStore {
+    import_fault: StdMutex<Option<ImportFault>>,
+    after_publish: StdMutex<Option<ConcurrentEdit>>,
+    fail_read: AtomicBool,
     saved: StdMutex<Option<Inventory>>,
     fail: AtomicBool,
     /// The next save reports that another window changed the list.
     conflict: AtomicBool,
     next: AtomicUsize,
+    /// How long each save takes, in milliseconds: a slow disk.
+    slow: std::sync::atomic::AtomicU64,
 }
 
 impl HostStore for MemoryStore {
     fn load(&self) -> BoxFuture<'_, Result<(Inventory, StoreVersion), StoreError>> {
+        if self.fail_read.load(Ordering::Relaxed) {
+            return Box::pin(async { Err(std::io::Error::other("reread failed").into()) });
+        }
         let inventory = self.saved.lock().unwrap().clone().unwrap_or_default();
         Box::pin(async move { Ok((inventory, StoreVersion(None))) })
     }
@@ -29,13 +46,43 @@ impl HostStore for MemoryStore {
         _read: StoreVersion,
     ) -> BoxFuture<'a, Result<StoreVersion, StoreError>> {
         Box::pin(async move {
+            let slow = self.slow.load(Ordering::Relaxed);
+            if slow > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(slow)).await;
+            }
             if self.fail.load(Ordering::Relaxed) {
                 return Err(StoreError::Io(std::io::Error::other("disk full")));
             }
             if self.conflict.swap(false, Ordering::Relaxed) {
                 return Err(StoreError::Conflict);
             }
-            *self.saved.lock().unwrap() = Some(inventory.clone());
+            let fault = self.import_fault.lock().unwrap().take();
+            if matches!(fault, Some(ImportFault::RenameNotApplied)) {
+                return Err(
+                    ImportPublicationUncertain::error(std::io::ErrorKind::TimedOut.into()).into(),
+                );
+            }
+            let mut published = inventory.clone();
+            if let Some(edit) = self.after_publish.lock().unwrap().take() {
+                edit(&mut published);
+            }
+            *self.saved.lock().unwrap() = Some(published);
+            match fault {
+                Some(ImportFault::DirectoryFlush) => {
+                    return Err(ImportPublicationUncertain::after_rename(
+                        std::io::Error::other("directory flush failed"),
+                        StoreVersion(Some(42)),
+                    )
+                    .into());
+                }
+                Some(ImportFault::LostRenameReply) => {
+                    return Err(ImportPublicationUncertain::error(std::io::Error::other(
+                        "rename reply lost",
+                    ))
+                    .into());
+                }
+                _ => {}
+            }
             Ok(StoreVersion(None))
         })
     }
@@ -76,6 +123,8 @@ struct Window {
     /// Loads and saves to let through before the one that fails.
     load_fails_after: StdMutex<Option<usize>>,
     save_fails_after: StdMutex<Option<usize>>,
+    /// How long a save waits for the writer before its rename, when set.
+    stall: StdMutex<Option<std::time::Duration>>,
 }
 
 impl Window {
@@ -84,7 +133,31 @@ impl Window {
             file: Arc::clone(file),
             load_fails_after: StdMutex::new(None),
             save_fails_after: StdMutex::new(None),
+            stall: StdMutex::new(None),
         }
+    }
+
+    /// Makes each later save wait `wait` before its rename, as a disk or
+    /// another process holding the writer lock does. An untimed save goes
+    /// on in the background when its caller stops waiting, as the store's
+    /// blocking writer does; a timed one is renamed only before its
+    /// deadline (`save_by`).
+    fn stall_saves(&self, wait: std::time::Duration) {
+        *self.stall.lock().unwrap() = Some(wait);
+    }
+
+    /// Writes `inventory` if the file is still at `read`.
+    fn commit(
+        file: &SharedFile,
+        inventory: Inventory,
+        read: StoreVersion,
+    ) -> Result<StoreVersion, StoreError> {
+        let mut file = file.file.lock().unwrap();
+        if read != StoreVersion(Some(file.0)) {
+            return Err(StoreError::Conflict);
+        }
+        *file = (file.0 + 1, Some(inventory));
+        Ok(StoreVersion(Some(file.0)))
     }
 
     /// Fails the load after the next `n`, once, as a file that does not
@@ -151,12 +224,41 @@ impl HostStore for Window {
             if Self::fails(&self.save_fails_after) {
                 return Err(StoreError::Io(std::io::Error::other("disk full")));
             }
-            let mut file = self.file.file.lock().unwrap();
-            if read != StoreVersion(Some(file.0)) {
+            let stall = *self.stall.lock().unwrap();
+            let Some(wait) = stall else {
+                return Self::commit(&self.file, inventory.clone(), read);
+            };
+            let file = Arc::clone(&self.file);
+            let inventory = inventory.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                Self::commit(&file, inventory, read)
+            })
+            .await
+            .unwrap()
+        })
+    }
+
+    fn save_by<'a>(
+        &'a self,
+        inventory: &'a Inventory,
+        read: StoreVersion,
+        deadline: ImportDeadline,
+    ) -> BoxFuture<'a, Result<StoreVersion, StoreError>> {
+        Box::pin(async move {
+            if read != StoreVersion(Some(self.file.file.lock().unwrap().0)) {
                 return Err(StoreError::Conflict);
             }
-            *file = (file.0 + 1, Some(inventory.clone()));
-            Ok(StoreVersion(Some(file.0)))
+            let stall = *self.stall.lock().unwrap();
+            if let Some(wait) = stall {
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    () = tokio::time::sleep_until(deadline.at) => {
+                        return Err(ImportExpired::error().into());
+                    }
+                }
+            }
+            Self::commit(&self.file, inventory.clone(), read)
         })
     }
 
@@ -1233,6 +1335,150 @@ fn older_writer(file: &SharedFile, id: &HostId) {
     });
 }
 
+/// A window whose list holds revision 3 of a guarded host, and an older
+/// writer's file at revision 2 for it: taking the file in needs a repair.
+async fn behind_an_older_writer() -> (Arc<SharedFile>, Arc<Window>, HostBook, HostId) {
+    let (file, [(window, a), _]) = two_windows().await;
+    let (id, _) = guarded_host(&a).await;
+    set_deny(&a, &id, "a1").await.unwrap();
+    set_deny(&a, &id, "a2").await.unwrap();
+    assert_eq!(revision(&a, &id).await, 3);
+    older_writer(&file, &id);
+    (file, window, a, id)
+}
+
+/// A preview reads the file and writes nothing, even when taking the
+/// file in would need a repair save (ADR 0032). The book keeps its list,
+/// and the next edit reloads and repairs as after a conflict.
+#[tokio::test]
+async fn a_preview_of_a_file_that_needs_a_repair_saves_nothing() {
+    let (file, _window, a, id) = behind_an_older_writer().await;
+    let saves = file.file.lock().unwrap().0;
+    let on_disk = file.saved();
+    let held = a.snapshot().await;
+
+    let states = a
+        .config_states(&[reached("db", "vinh", "db.example.com", 22)])
+        .await
+        .unwrap();
+
+    assert_eq!(states, [ConfigState::Added("db".into())]);
+    assert_eq!(file.file.lock().unwrap().0, saves, "no save");
+    assert_eq!(file.saved(), on_disk);
+    assert_eq!(
+        a.snapshot().await,
+        held,
+        "the repaired list is not taken in"
+    );
+    let retried = relabel(&a, &id, "mine").await;
+    assert!(
+        matches!(retried, Err(HostBookError::Store(StoreError::Conflict))),
+        "{retried:?}"
+    );
+    assert_eq!(saved_deny(&file, &id), ["b"]);
+    assert_eq!(file.saved().policy_revision(&id).unwrap().get(), 4);
+}
+
+/// An import past its deadline saves nothing, its repair save included:
+/// one that would rename after the deadline is refused, and the import
+/// fails with "nothing was saved". Both the import with nothing to add
+/// (its read finds the file changed) and the one whose save conflicts
+/// reload and need the repair.
+#[tokio::test(start_paused = true)]
+async fn a_timed_import_never_renames_a_repair_after_its_deadline() {
+    for entry in [
+        reached("db", "vinh", "db.example.com", 22),
+        reached("web", "vinh", "web.internal", 22),
+    ] {
+        let (file, window, a, id) = behind_an_older_writer().await;
+        let saves = file.file.lock().unwrap().0;
+        let on_disk = file.saved();
+        let held = a.snapshot().await;
+        let wait = std::time::Duration::from_secs(5);
+        window.stall_saves(wait);
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+
+        let result = a
+            .import_entries_by(IMPORT_GROUP, vec![entry.clone()], until)
+            .await;
+
+        assert!(
+            matches!(result, Err(HostBookError::TimedOut)),
+            "{}: {result:?}",
+            entry.alias
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("nothing was saved")
+        );
+        tokio::time::sleep(wait * 2).await;
+        assert_eq!(file.file.lock().unwrap().0, saves, "{}", entry.alias);
+        assert_eq!(file.saved(), on_disk);
+        assert_eq!(a.snapshot().await, held);
+        assert_eq!(revision(&a, &id).await, 3);
+    }
+}
+
+/// A cloud import's save is bounded as a file import's: one that stalls
+/// past its deadline fails with nothing saved, and its stalled save never
+/// lands after. Within the deadline the same import saves its hosts.
+#[tokio::test(start_paused = true)]
+async fn a_timed_cloud_import_saves_nothing_after_its_deadline() {
+    let file = Arc::new(SharedFile::default());
+    let window = Arc::new(Window::new(&file));
+    let book = HostBook::open(Arc::clone(&window) as Arc<dyn HostStore>)
+        .await
+        .unwrap();
+    let listing = crate::cloud::Listing {
+        provider: "AWS EC2".into(),
+        account: "111122223333".into(),
+        instances: vec![crate::cloud::Instance {
+            origin: tauminus_domain::Origin::parse("aws-ec2:111122223333:eu-west-1:i-1").unwrap(),
+            name: "web".into(),
+            public: Some("203.0.113.7".into()),
+            private: None,
+            user: None,
+            tags: Vec::new(),
+            region: "eu-west-1".into(),
+        }],
+        whole: vec!["aws-ec2:111122223333".into()],
+        unreadable: 0,
+        failed: Vec::new(),
+    };
+    let saves = file.file.lock().unwrap().0;
+    let wait = std::time::Duration::from_secs(5);
+    window.stall_saves(wait);
+    let limit = std::time::Duration::from_secs(1);
+
+    let result = book
+        .import_cloud_by(
+            &listing,
+            crate::cloud::Address::Public,
+            tokio::time::Instant::now() + limit,
+        )
+        .await;
+
+    assert!(matches!(result, Err(HostBookError::TimedOut)), "{result:?}");
+    tokio::time::sleep(wait * 2).await;
+    assert_eq!(file.file.lock().unwrap().0, saves);
+    assert_eq!(book.snapshot().await.hosts().count(), 0);
+
+    *window.stall.lock().unwrap() = None;
+    let (report, inventory) = book
+        .import_cloud_by(
+            &listing,
+            crate::cloud::Address::Public,
+            tokio::time::Instant::now() + limit,
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.added.len(), 1);
+    assert_eq!(report.durability_warning, None);
+    assert_eq!(file.saved(), inventory);
+}
+
 /// A repair save that fails after a conflict leaves the book on its old
 /// list: the next edit must reload and repair again before it saves, or
 /// it would put the old guard settings back over the newer ones.
@@ -1433,4 +1679,873 @@ async fn a_command_that_cannot_be_queued_at_once_is_busy_and_leaves_the_decision
     let busy = fence.enqueue(std::future::pending::<()>());
     assert_eq!(busy, Err(crate::ports::Withheld::Busy));
     assert_eq!(fence.enqueue(async {}), Ok(()));
+}
+
+/// A saved host as Add host would make it: a name, an address, a user and
+/// a port.
+fn saved(book: &HostBook, label: &str, address: &str, user: &str, port: Option<u16>) -> Host {
+    let mut host = Host::new(
+        book.new_host_id().unwrap(),
+        Label::parse(label).unwrap(),
+        HostName::parse(address).unwrap(),
+    );
+    host.settings.user = Some(UserName::parse(user).unwrap());
+    host.settings.port = port;
+    host
+}
+
+fn reached(alias: &str, user: &str, hostname: &str, port: u16) -> ConfigHost {
+    ConfigHost {
+        user: Some(user.into()),
+        port: Some(port),
+        ..entry(alias, hostname)
+    }
+}
+
+#[tokio::test]
+async fn a_config_import_past_its_deadline_saves_nothing() {
+    let (store, book) = book().await;
+    let entries = vec![reached("db", "vinh", "db.internal", 22)];
+
+    // The deadline passes once the change is made, before the save.
+    let late = book
+        .import_entries_by(IMPORT_GROUP, entries.clone(), tokio::time::Instant::now())
+        .await;
+    assert!(matches!(late, Err(HostBookError::TimedOut)), "{late:?}");
+    // Or while another edit holds the list.
+    let held = book.inventory.lock().await;
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        book.import_entries_by(
+            IMPORT_GROUP,
+            entries,
+            tokio::time::Instant::now() + std::time::Duration::from_millis(50),
+        ),
+    )
+    .await
+    .expect("the import waited past its deadline");
+    drop(held);
+    assert!(matches!(waited, Err(HostBookError::TimedOut)), "{waited:?}");
+
+    assert!(store.saved.lock().unwrap().is_none());
+    assert_eq!(book.snapshot().await, Inventory::default());
+}
+
+#[tokio::test]
+async fn import_reconciles_an_uncertain_rename_or_failed_directory_flush_with_the_actual_file() {
+    for landed in [false, true] {
+        let (store, book) = book().await;
+        *store.import_fault.lock().unwrap() = Some(if landed {
+            ImportFault::DirectoryFlush
+        } else {
+            ImportFault::RenameNotApplied
+        });
+        if landed {
+            let other = saved(&book, "other", "other.internal", "ops", None);
+            *store.after_publish.lock().unwrap() =
+                Some(Box::new(move |list| list.put_host(other).unwrap()));
+        }
+        let result = book
+            .import_entries_by(
+                IMPORT_GROUP,
+                vec![
+                    reached("db", "user", "db.internal", 22),
+                    reached("db", "ops", "different.internal", 22),
+                ],
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await;
+        if landed {
+            let (report, inventory) = result.unwrap();
+            assert_eq!(report.added.len(), 1);
+            assert!(inventory.hosts().any(|h| h.label.as_str() == "other"));
+            assert_eq!(report.skipped, [("db".into(), "already saved".into())]);
+            assert_eq!(inventory.hosts().count(), 2);
+            let warning = report
+                .durability_warning
+                .expect("a visible write is not a durable one");
+            assert!(warning.contains("may be lost after a crash"), "{warning}");
+            assert!(warning.contains("directory flush failed"), "{warning}");
+            assert_eq!(book.snapshot().await, inventory);
+            assert_eq!(store.saved.lock().unwrap().as_ref(), Some(&inventory));
+        } else {
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("reloaded"), "{message}");
+            assert!(!message.contains("nothing was saved"), "{message}");
+            assert_eq!(book.snapshot().await, Inventory::default());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_lost_rename_reply_checks_imported_records_among_concurrent_changes() {
+    #[derive(Clone, Copy)]
+    enum Change {
+        Unrelated,
+        ImportedHostDeleted,
+        ImportedGroupRenamed,
+    }
+    for change in [
+        Change::Unrelated,
+        Change::ImportedHostDeleted,
+        Change::ImportedGroupRenamed,
+    ] {
+        let (store, book) = book().await;
+        let old = saved(&book, "old", "old.internal", "ops", None);
+        let retired = old.id.clone();
+        book.edit(|list| list.put_host(old)).await.unwrap();
+        let other = saved(&book, "other", "other.internal", "ops", None);
+        *store.import_fault.lock().unwrap() = Some(ImportFault::LostRenameReply);
+        *store.after_publish.lock().unwrap() = Some(Box::new(move |list| {
+            list.remove_host(&retired).unwrap();
+            list.put_host(other).unwrap();
+            let imported = list
+                .hosts()
+                .find(|h| h.label.as_str() == "db")
+                .unwrap()
+                .clone();
+            match change {
+                Change::Unrelated => {}
+                Change::ImportedHostDeleted => {
+                    list.remove_host(&imported.id).unwrap();
+                }
+                Change::ImportedGroupRenamed => {
+                    let mut group = list
+                        .group(imported.group.as_ref().unwrap())
+                        .unwrap()
+                        .clone();
+                    group.name = Label::parse("moved").unwrap();
+                    list.put_group(group).unwrap();
+                }
+            }
+        }));
+        let result = book
+            .import_entries_by(
+                IMPORT_GROUP,
+                vec![
+                    reached("db", "user", "db.internal", 22),
+                    reached("db", "ops", "another.internal", 22),
+                ],
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await;
+        if matches!(change, Change::Unrelated) {
+            let (report, list) = result.unwrap();
+            assert_eq!(report.added.len(), 1);
+            assert_eq!(report.skipped, [("db".into(), "already saved".into())]);
+            assert!(
+                report
+                    .durability_warning
+                    .unwrap()
+                    .contains("rename reply lost")
+            );
+            assert_eq!(list.hosts().count(), 2);
+        } else {
+            assert!(result.unwrap_err().to_string().contains("does not match"));
+        }
+        assert_eq!(Some(book.snapshot().await), *store.saved.lock().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn an_all_skipped_import_detects_a_host_removed_in_another_window() {
+    let file = Arc::new(SharedFile::default());
+    let first = HostBook::open(Arc::new(Window::new(&file))).await.unwrap();
+    let entries = vec![reached("db", "ops", "db.internal", 22)];
+    let (report, _) = first
+        .import_entries(IMPORT_GROUP, entries.clone())
+        .await
+        .unwrap();
+    let other = HostBook::open(Arc::new(Window::new(&file))).await.unwrap();
+    other
+        .edit(|list| list.remove_host(&report.added[0]).map(|_| ()))
+        .await
+        .unwrap();
+    let result = first.import_entries(IMPORT_GROUP, entries.clone()).await;
+    assert!(matches!(
+        result,
+        Err(HostBookError::Store(StoreError::Conflict))
+    ));
+    assert_eq!(first.snapshot().await, file.saved());
+    let (retried, _) = first.import_entries(IMPORT_GROUP, entries).await.unwrap();
+    assert_eq!(retried.added.len(), 1);
+    assert_eq!(retried.skipped, Vec::<(String, String)>::new());
+}
+
+#[tokio::test]
+async fn failed_reread_preserves_only_a_confirmed_publication_and_its_version() {
+    for uncertain in [false, true] {
+        let (store, book) = book().await;
+        *store.import_fault.lock().unwrap() = Some(if uncertain {
+            ImportFault::LostRenameReply
+        } else {
+            ImportFault::DirectoryFlush
+        });
+        store.fail_read.store(true, Ordering::Relaxed);
+        let result = book
+            .import_entries_by(
+                IMPORT_GROUP,
+                vec![
+                    reached("db", "user", "db.internal", 22),
+                    reached("db", "ops", "other.internal", 22),
+                ],
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await;
+        if uncertain {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("could not be verified")
+            );
+            assert_eq!(book.snapshot().await, Inventory::default());
+        } else {
+            let (report, list) = result.unwrap();
+            assert_eq!(report.added.len(), 1);
+            assert_eq!(report.skipped, [("db".into(), "already saved".into())]);
+            assert!(report.durability_warning.unwrap().contains("reread failed"));
+            assert_eq!(book.snapshot().await, list);
+            assert_eq!(book.version(), StoreVersion(Some(42)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_config_import_whose_store_waits_past_the_deadline_saves_nothing() {
+    let (store, book) = book().await;
+    store.slow.store(300, Ordering::Relaxed);
+    let result = book
+        .import_entries_by(
+            IMPORT_GROUP,
+            vec![reached("db", "vinh", "db.internal", 22)],
+            tokio::time::Instant::now() + std::time::Duration::from_millis(50),
+        )
+        .await;
+    assert!(matches!(result, Err(HostBookError::TimedOut)));
+    assert!(store.saved.lock().unwrap().is_none());
+    assert_eq!(book.snapshot().await, Inventory::default());
+}
+
+#[tokio::test]
+async fn a_config_preview_marks_what_an_import_would_skip_and_saves_nothing() {
+    let (store, book) = book().await;
+    let db = saved(&book, "db", "db.internal", "vinh", Some(22));
+    book.edit(|i| i.put_host(db)).await.unwrap();
+    let ids = store.next.load(Ordering::Relaxed);
+    let mut jumped = reached("db-via-bastion", "vinh", "db.internal", 22);
+    jumped.proxy_jump = Some("bastion".into());
+    let mut refused = entry("broken", "broken.internal");
+    refused.problem = Some("ssh -G failed".into());
+    let entries = vec![
+        reached("db-alias", "vinh", "DB.internal", 22),
+        reached("db", "root", "other.internal", 22),
+        reached("db-root", "root", "db.internal", 22),
+        reached("db-2222", "vinh", "db.internal", 2222),
+        jumped,
+        reached("web", "vinh", "web.internal", 22),
+        refused,
+        entry("bad", "bad host"),
+    ];
+
+    let states = book.config_states(&entries).await.unwrap();
+
+    assert_eq!(
+        [
+            // At the address of the host saved as db, in any case.
+            ConfigState::Added("db".into()),
+            // The name is taken.
+            ConfigState::Added("db".into()),
+            // At db's address as another user, on another port, or through
+            // a jump host: the address is what counts (spec 4.4-R2).
+            ConfigState::Added("db".into()),
+            ConfigState::Added("db".into()),
+            ConfigState::Added("db".into()),
+            ConfigState::New,
+            ConfigState::Problem("ssh -G failed".into()),
+        ],
+        states[..7]
+    );
+    assert!(
+        matches!(&states[7], ConfigState::Problem(reason) if reason.contains("bad host")),
+        "{:?}",
+        states[7]
+    );
+    let saved = store.saved.lock().unwrap().clone().unwrap();
+    assert_eq!(saved.hosts().count(), 1, "a preview saves nothing");
+    assert_eq!(store.next.load(Ordering::Relaxed), ids, "nor makes an id");
+}
+
+#[tokio::test]
+async fn a_config_preview_marks_against_what_another_window_saved_since() {
+    let (file, [(_, first), (_, other)]) = two_windows().await;
+    let db = saved(&first, "db", "db.internal", "vinh", None);
+    let db_id = db.id.clone();
+    first.edit(|i| i.put_host(db)).await.unwrap();
+    other.saved_now().await.unwrap();
+    // The other window removes db and adds web; the first still holds db.
+    other
+        .edit(|i| i.remove_host(&db_id).map(|_| ()))
+        .await
+        .unwrap();
+    let web = saved(&other, "web", "web.internal", "vinh", None);
+    other.edit(|i| i.put_host(web)).await.unwrap();
+    let entries = vec![
+        reached("db", "vinh", "db.internal", 22),
+        reached("web-alias", "vinh", "web.internal", 22),
+    ];
+
+    let states = first.config_states(&entries).await.unwrap();
+
+    assert_eq!(
+        states,
+        [ConfigState::New, ConfigState::Added("web".into())],
+        "marked against the file, not the list this window loaded"
+    );
+    assert_eq!(
+        first.snapshot().await,
+        file.saved(),
+        "and the list taken in"
+    );
+    // The alias freed by the other window imports.
+    let (report, _) = first
+        .import_entries(IMPORT_GROUP, entries[..1].to_vec())
+        .await
+        .unwrap();
+    assert_eq!(report.added.len(), 1);
+    assert_eq!(report.skipped, Vec::<(String, String)>::new());
+}
+
+#[tokio::test]
+async fn a_config_preview_that_cannot_read_the_hosts_fails_and_keeps_the_list() {
+    let (_, [(window, first), (_, other)]) = two_windows().await;
+    let db = saved(&first, "db", "db.internal", "vinh", None);
+    first.edit(|i| i.put_host(db)).await.unwrap();
+    let before = first.snapshot().await;
+    other.saved_now().await.unwrap();
+    let web = saved(&other, "web", "web.internal", "vinh", None);
+    other.edit(|i| i.put_host(web)).await.unwrap();
+    window.fail_load_after(0);
+
+    let result = first
+        .config_states(&[reached("web-alias", "vinh", "web.internal", 22)])
+        .await;
+
+    assert!(
+        matches!(result, Err(HostBookError::Store(StoreError::Corrupt(_)))),
+        "never marks against a list it could not check: {result:?}"
+    );
+    assert_eq!(first.snapshot().await, before);
+    // The next reading takes the other window's host in.
+    assert_eq!(
+        first
+            .config_states(&[reached("web-alias", "vinh", "web.internal", 22)])
+            .await
+            .unwrap(),
+        [ConfigState::Added("web".into())]
+    );
+}
+
+#[tokio::test]
+async fn a_config_import_skips_an_alias_at_an_address_saved_before() {
+    let (_, book) = book().await;
+    let db = saved(&book, "db", "db.internal", "vinh", None);
+    book.edit(|i| i.put_host(db)).await.unwrap();
+    let entries = vec![
+        reached("db-alias", "vinh", "db.internal", 22),
+        reached("db-root", "root", "DB.internal", 2222),
+        // Two aliases at one address in one config are both kept.
+        reached("pair-a", "vinh", "pair.internal", 22),
+        reached("pair-b", "root", "pair.internal", 22),
+    ];
+
+    let (report, inventory) = book
+        .import_entries(IMPORT_GROUP, entries.clone())
+        .await
+        .unwrap();
+
+    let added: Vec<_> = report
+        .added
+        .iter()
+        .map(|id| inventory.host(id).unwrap().label.as_str())
+        .collect();
+    assert_eq!(added, ["pair-a", "pair-b"]);
+    assert_eq!(
+        report.skipped,
+        [
+            ("db-alias".to_owned(), "already added as db".to_owned()),
+            ("db-root".to_owned(), "already added as db".to_owned()),
+        ]
+    );
+    // What the import skipped, a preview now marks; the rest is saved.
+    let states = book.config_states(&entries).await.unwrap();
+    assert_eq!(
+        states,
+        [
+            ConfigState::Added("db".into()),
+            ConfigState::Added("db".into()),
+            ConfigState::Added("pair-a".into()),
+            ConfigState::Added("pair-b".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn another_clients_import_skips_only_a_name_saved_before() {
+    let (_, book) = book().await;
+    let db = saved(&book, "db", "db.internal", "vinh", None);
+    book.edit(|i| i.put_host(db)).await.unwrap();
+    // The same endpoint under another name, with its own key: kept, as
+    // imports from other clients always kept it (ADR 0029).
+    let mut keyed = reached("db-deploy", "vinh", "db.internal", 22);
+    keyed.identity_files = vec!["/keys/deploy".into()];
+    let putty = Putty(vec![keyed, reached("db", "root", "elsewhere.internal", 22)]);
+
+    let (report, inventory) = book.import(&putty).await.unwrap();
+
+    let added: Vec<_> = report
+        .added
+        .iter()
+        .map(|id| inventory.host(id).unwrap().label.as_str())
+        .collect();
+    assert_eq!(added, ["db-deploy"]);
+    assert_eq!(
+        report.skipped,
+        [("db".to_owned(), "already saved".to_owned())]
+    );
+}
+
+fn cloud_listing(instances: &[(&str, &str, &str)]) -> crate::cloud::Listing {
+    crate::cloud::Listing {
+        provider: "AWS EC2".into(),
+        account: "111122223333".into(),
+        instances: instances
+            .iter()
+            .map(|(id, name, address)| crate::cloud::Instance {
+                origin: tauminus_domain::Origin::parse(&format!(
+                    "aws-ec2:111122223333:eu-west-1:{id}"
+                ))
+                .unwrap(),
+                name: (*name).into(),
+                public: Some((*address).into()),
+                private: None,
+                user: None,
+                tags: Vec::new(),
+                region: "eu-west-1".into(),
+            })
+            .collect(),
+        whole: vec!["aws-ec2:111122223333".into()],
+        unreadable: 0,
+        failed: Vec::new(),
+    }
+}
+
+fn by_label<'a>(list: &'a Inventory, label: &str) -> &'a Host {
+    list.hosts().find(|h| h.label.as_str() == label).unwrap()
+}
+
+/// An import that only changes saved hosts adds no id to witness it: the
+/// reloaded list must show the change itself.
+#[tokio::test]
+async fn an_update_only_cloud_import_with_a_lost_reply_reports_the_moved_host() {
+    for fault in [ImportFault::LostRenameReply, ImportFault::RenameNotApplied] {
+        let (store, book) = book().await;
+        let first = cloud_listing(&[("i-1", "web", "203.0.113.7")]);
+        let (report, list) = book
+            .import_cloud(&first, crate::cloud::Address::Public)
+            .await
+            .unwrap();
+        assert_eq!(report.added.len(), 1);
+        let web = by_label(&list, "web").id.clone();
+        *store.import_fault.lock().unwrap() = Some(fault);
+
+        let result = book
+            .import_cloud_by(
+                &cloud_listing(&[("i-1", "web", "203.0.113.9")]),
+                crate::cloud::Address::Public,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await;
+
+        let address = |list: &Inventory| list.host(&web).unwrap().address.as_str().to_owned();
+        if matches!(fault, ImportFault::LostRenameReply) {
+            let (report, list) = result.unwrap();
+            assert_eq!(report.moved, std::slice::from_ref(&web));
+            assert_eq!(report.added, Vec::<HostId>::new());
+            assert_eq!(report.skipped, Vec::<(String, String)>::new());
+            assert!(
+                report
+                    .durability_warning
+                    .unwrap()
+                    .contains("rename reply lost")
+            );
+            assert_eq!(address(&list), "203.0.113.9");
+        } else {
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("does not match"), "{message}");
+            assert_eq!(address(&book.snapshot().await), "203.0.113.7");
+        }
+        assert_eq!(Some(book.snapshot().await), *store.saved.lock().unwrap());
+    }
+}
+
+/// A mixed import whose reply was lost while another edit changed one of
+/// its records reports what the list shows and leaves the rest out.
+#[tokio::test]
+async fn a_mixed_cloud_import_with_a_lost_reply_reports_only_the_changes_that_held() {
+    #[derive(Clone, Copy, Debug)]
+    enum Later {
+        MovedAgain,
+        AddedDeleted,
+    }
+    for later in [Later::MovedAgain, Later::AddedDeleted] {
+        let (store, book) = book().await;
+        let first = cloud_listing(&[("i-1", "web", "203.0.113.7")]);
+        let (_, list) = book
+            .import_cloud(&first, crate::cloud::Address::Public)
+            .await
+            .unwrap();
+        let web = by_label(&list, "web").id.clone();
+        *store.import_fault.lock().unwrap() = Some(ImportFault::LostRenameReply);
+        let moved_web = web.clone();
+        *store.after_publish.lock().unwrap() = Some(Box::new(move |list| match later {
+            Later::MovedAgain => {
+                let mut host = list.host(&moved_web).unwrap().clone();
+                host.address = HostName::parse("198.51.100.1").unwrap();
+                list.put_host(host).unwrap();
+            }
+            Later::AddedDeleted => {
+                let db = by_label(list, "db").id.clone();
+                list.remove_host(&db).unwrap();
+            }
+        }));
+
+        let (report, list) = book
+            .import_cloud_by(
+                &cloud_listing(&[("i-1", "web", "203.0.113.9"), ("i-2", "db", "203.0.113.8")]),
+                crate::cloud::Address::Public,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+
+        assert!(report.durability_warning.is_some(), "{later:?}");
+        match later {
+            Later::MovedAgain => {
+                assert_eq!(report.moved, Vec::<HostId>::new());
+                assert_eq!(report.added, [by_label(&list, "db").id.clone()]);
+                assert_eq!(report.skipped, [("web".into(), UNCONFIRMED.into())]);
+                assert_eq!(list.host(&web).unwrap().address.as_str(), "198.51.100.1");
+            }
+            Later::AddedDeleted => {
+                assert_eq!(report.moved, std::slice::from_ref(&web));
+                assert_eq!(report.added, Vec::<HostId>::new());
+                assert_eq!(report.skipped, [("db".into(), UNCONFIRMED.into())]);
+                assert!(list.hosts().all(|h| h.label.as_str() != "db"));
+            }
+        }
+        assert_eq!(Some(book.snapshot().await), *store.saved.lock().unwrap());
+    }
+}
+
+/// A file import whose reply was lost keeps the hosts the list shows and
+/// reports a host another edit removed as left out.
+#[tokio::test]
+async fn a_file_import_with_a_lost_reply_reports_only_the_hosts_that_held() {
+    let (store, book) = book().await;
+    *store.import_fault.lock().unwrap() = Some(ImportFault::LostRenameReply);
+    *store.after_publish.lock().unwrap() = Some(Box::new(|list| {
+        let gone = by_label(list, "cache").id.clone();
+        list.remove_host(&gone).unwrap();
+    }));
+
+    let (report, list) = book
+        .import_entries_by(
+            IMPORT_GROUP,
+            vec![
+                reached("db", "ops", "db.internal", 22),
+                reached("cache", "ops", "cache.internal", 22),
+            ],
+            tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(report.added, [by_label(&list, "db").id.clone()]);
+    assert_eq!(report.skipped, [("cache".into(), UNCONFIRMED.into())]);
+    assert!(report.durability_warning.is_some());
+}
+
+/// The list a reply shows moves with each list held, never with a save
+/// that failed, and is read while a slow save holds the list's lock.
+#[tokio::test]
+async fn the_revised_list_follows_each_held_list() {
+    let (store, book) = book().await;
+    let start = book.revised();
+    let host = sample(&book, "web");
+    let id = host.id.clone();
+    book.edit(|list| list.put_host(host)).await.unwrap();
+    let saved = book.revised();
+    assert!(saved.revision > start.revision);
+    assert!(saved.inventory.host(&id).is_some());
+
+    store.fail.store(true, Ordering::Relaxed);
+    book.edit(|list| list.remove_host(&id).map(drop))
+        .await
+        .unwrap_err();
+    assert_eq!(book.revised().revision, saved.revision);
+    store.fail.store(false, Ordering::Relaxed);
+
+    store.slow.store(300, Ordering::Relaxed);
+    let book = Arc::new(book);
+    let slow = tokio::spawn({
+        let book = Arc::clone(&book);
+        async move {
+            book.edit(|list| list.remove_host(&id).map(drop))
+                .await
+                .unwrap()
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(book.revised().revision, saved.revision);
+    slow.await.unwrap();
+    let deleted = book.revised();
+    assert!(deleted.revision > saved.revision);
+    assert_eq!(*deleted.inventory, book.snapshot().await);
+}
+
+/// Two aliases share one import group. A group another instance renamed
+/// before the reload fails both; one left alone confirms both. The verdict
+/// is per group, so the second host never reuses a half-checked chain.
+#[tokio::test]
+async fn hosts_in_one_import_group_share_its_verdict_after_an_unconfirmed_write() {
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        RenamedAfterRename,
+        RenamedWithLostReply,
+        Unchanged,
+    }
+    for case in [
+        Case::RenamedAfterRename,
+        Case::RenamedWithLostReply,
+        Case::Unchanged,
+    ] {
+        let (store, book) = book().await;
+        *store.import_fault.lock().unwrap() = Some(match case {
+            Case::RenamedAfterRename => ImportFault::DirectoryFlush,
+            Case::RenamedWithLostReply | Case::Unchanged => ImportFault::LostRenameReply,
+        });
+        if !matches!(case, Case::Unchanged) {
+            *store.after_publish.lock().unwrap() = Some(Box::new(|list| {
+                let mut group = list
+                    .groups()
+                    .find(|g| g.name.as_str() == IMPORT_GROUP)
+                    .unwrap()
+                    .clone();
+                group.name = Label::parse("renamed").unwrap();
+                list.put_group(group).unwrap();
+            }));
+        }
+
+        let result = book
+            .import_entries_by(
+                IMPORT_GROUP,
+                vec![
+                    reached("db", "ops", "db.internal", 22),
+                    reached("cache", "ops", "cache.internal", 22),
+                ],
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await;
+
+        match case {
+            Case::RenamedAfterRename => {
+                let (report, _) = result.unwrap();
+                assert_eq!(report.added, Vec::<HostId>::new(), "{case:?}");
+                assert_eq!(
+                    report.skipped,
+                    [
+                        ("db".into(), UNCONFIRMED.into()),
+                        ("cache".into(), UNCONFIRMED.into())
+                    ],
+                    "{case:?}"
+                );
+            }
+            Case::RenamedWithLostReply => {
+                let message = result.unwrap_err().to_string();
+                assert!(message.contains("does not match"), "{message}");
+            }
+            Case::Unchanged => {
+                let (report, list) = result.unwrap();
+                assert_eq!(
+                    report.added,
+                    [
+                        by_label(&list, "db").id.clone(),
+                        by_label(&list, "cache").id.clone()
+                    ]
+                );
+                assert_eq!(report.skipped, Vec::<(String, String)>::new());
+            }
+        }
+        assert_eq!(Some(book.snapshot().await), *store.saved.lock().unwrap());
+    }
+}
+
+fn add_tag(list: &mut Inventory, label: &str, tag: &str) {
+    let mut host = by_label(list, label).clone();
+    let mut tags = host.tags().to_vec();
+    tags.push(tauminus_domain::Tag::parse(tag).unwrap());
+    host.set_tags(tags).unwrap();
+    list.put_host(host).unwrap();
+}
+
+/// A cloud import that only brings a host back removes its gone tag. The
+/// witness checks that removal, not the whole tag list: a tag another
+/// instance added meanwhile is not the import's, and a gone tag it put
+/// back undoes the import's change.
+#[tokio::test]
+async fn a_back_only_cloud_import_is_witnessed_by_its_tag_change_alone() {
+    #[derive(Clone, Copy, Debug)]
+    enum Later {
+        OtherTagAdded,
+        GoneTagAddedBack,
+    }
+    for later in [Later::OtherTagAdded, Later::GoneTagAddedBack] {
+        let (store, book) = book().await;
+        let both = cloud_listing(&[("i-1", "web", "203.0.113.7"), ("i-2", "db", "203.0.113.8")]);
+        book.import_cloud(&both, crate::cloud::Address::Public)
+            .await
+            .unwrap();
+        let only_web = cloud_listing(&[("i-1", "web", "203.0.113.7")]);
+        let (report, list) = book
+            .import_cloud(&only_web, crate::cloud::Address::Public)
+            .await
+            .unwrap();
+        let db = by_label(&list, "db").id.clone();
+        assert_eq!(report.gone, std::slice::from_ref(&db));
+        // A rename that landed: the report comes from what the list shows.
+        *store.import_fault.lock().unwrap() = Some(match later {
+            Later::OtherTagAdded => ImportFault::LostRenameReply,
+            Later::GoneTagAddedBack => ImportFault::DirectoryFlush,
+        });
+        *store.after_publish.lock().unwrap() = Some(Box::new(move |list| match later {
+            Later::OtherTagAdded => add_tag(list, "db", "mine"),
+            Later::GoneTagAddedBack => add_tag(list, "db", crate::cloud::GONE_TAG),
+        }));
+
+        let (report, list) = book
+            .import_cloud_by(
+                &both,
+                crate::cloud::Address::Public,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+
+        let tags: Vec<&str> = list
+            .host(&db)
+            .unwrap()
+            .tags()
+            .iter()
+            .map(tauminus_domain::Tag::as_str)
+            .collect();
+        match later {
+            Later::OtherTagAdded => {
+                assert_eq!(report.back, std::slice::from_ref(&db));
+                assert_eq!(report.skipped, Vec::<(String, String)>::new());
+                assert_eq!(tags, ["mine"]);
+            }
+            Later::GoneTagAddedBack => {
+                assert_eq!(report.back, Vec::<HostId>::new());
+                assert_eq!(report.skipped, [("db".into(), UNCONFIRMED.into())]);
+                assert_eq!(tags, [crate::cloud::GONE_TAG]);
+            }
+        }
+        assert!(report.durability_warning.is_some(), "{later:?}");
+        assert_eq!(Some(book.snapshot().await), *store.saved.lock().unwrap());
+    }
+}
+
+/// A new cloud host's tags are a set the import wrote: a tag another
+/// instance added is not the import's, a planned tag it removed is.
+#[tokio::test]
+async fn a_new_cloud_host_is_witnessed_by_the_tags_the_import_wrote() {
+    for removed in [false, true] {
+        let (store, book) = book().await;
+        let mut listing = cloud_listing(&[("i-1", "web", "203.0.113.7")]);
+        listing.instances[0].tags = vec!["frontend".into()];
+        *store.import_fault.lock().unwrap() = Some(ImportFault::DirectoryFlush);
+        *store.after_publish.lock().unwrap() = Some(Box::new(move |list| {
+            let mut host = by_label(list, "web").clone();
+            let tags = if removed {
+                Vec::new()
+            } else {
+                let mut tags = host.tags().to_vec();
+                tags.push(tauminus_domain::Tag::parse("mine").unwrap());
+                tags
+            };
+            host.set_tags(tags).unwrap();
+            list.put_host(host).unwrap();
+        }));
+
+        let (report, _) = book
+            .import_cloud_by(
+                &listing,
+                crate::cloud::Address::Public,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+
+        if removed {
+            assert_eq!(report.added, Vec::<HostId>::new());
+            assert_eq!(report.skipped, [("web".into(), UNCONFIRMED.into())]);
+        } else {
+            assert_eq!(report.added.len(), 1, "{report:?}");
+        }
+    }
+}
+
+/// `SetEnv` values a config import wrote are members of the host's env: a
+/// variable another instance added is not the import's, a value it changed
+/// is.
+#[tokio::test]
+async fn an_imported_host_is_witnessed_by_the_env_vars_it_wrote() {
+    for changed in [false, true] {
+        let (store, book) = book().await;
+        *store.import_fault.lock().unwrap() = Some(ImportFault::DirectoryFlush);
+        *store.after_publish.lock().unwrap() = Some(Box::new(move |list| {
+            let mut host = by_label(list, "db").clone();
+            host.settings.env = if changed {
+                vec![EnvVar::parse("APP_MODE", "other").unwrap()]
+            } else {
+                vec![
+                    EnvVar::parse("APP_MODE", "test").unwrap(),
+                    EnvVar::parse("MINE", "1").unwrap(),
+                ]
+            };
+            list.put_host(host).unwrap();
+        }));
+        let entry = ConfigHost {
+            set_env: vec![("APP_MODE".into(), "test".into())],
+            ..reached("db", "ops", "db.internal", 22)
+        };
+
+        let (report, _) = book
+            .import_entries_by(
+                IMPORT_GROUP,
+                vec![entry],
+                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+
+        if changed {
+            assert_eq!(report.added, Vec::<HostId>::new());
+            assert_eq!(report.skipped, [("db".into(), UNCONFIRMED.into())]);
+        } else {
+            assert_eq!(report.added.len(), 1, "{report:?}");
+            assert_eq!(report.skipped, Vec::<(String, String)>::new());
+        }
+    }
 }

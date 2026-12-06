@@ -113,7 +113,7 @@ async fn a_host_found_again_keeps_what_the_user_set_and_follows_its_address() {
     assert_eq!(plan.moved.len(), 1);
     assert_eq!(plan.add.len(), 0);
     let (report, inventory) = book.import_cloud(&moved, Address::Public).await.unwrap();
-    assert_eq!(report.moved, 1);
+    assert_eq!(report.moved.len(), 1);
     let host = by_origin(&inventory, origin);
     assert_eq!(host.address.as_str(), "203.0.113.9");
     assert_eq!(host.label.as_str(), "my web");
@@ -146,12 +146,12 @@ async fn a_host_gone_is_tagged_only_when_its_account_listed_whole_and_untagged_w
         Vec::<HostId>::new()
     );
     let (report, inventory) = book.import_cloud(&only_web, Address::Public).await.unwrap();
-    assert_eq!(report.gone, 1);
+    assert_eq!(report.gone.len(), 1);
     let db = by_origin(&inventory, "aws-ec2:111122223333:eu-west-1:i-2");
     assert!(db.tags().iter().any(|t| t.as_str() == GONE_TAG));
     // Never deleted; and once listed again, untagged.
     let (report, inventory) = book.import_cloud(&both, Address::Public).await.unwrap();
-    assert_eq!((report.back, report.added.len()), (1, 0));
+    assert_eq!((report.back.len(), report.added.len()), (1, 0));
     let db = by_origin(&inventory, "aws-ec2:111122223333:eu-west-1:i-2");
     assert!(!db.tags().iter().any(|t| t.as_str() == GONE_TAG));
     // Another account's hosts are not this listing's to call gone.
@@ -262,7 +262,7 @@ async fn a_host_full_of_tags_is_told_gone_and_keeps_every_tag() {
         .import_cloud(&listing(Vec::new()), Address::Public)
         .await
         .unwrap();
-    assert_eq!(report.gone, 0);
+    assert_eq!(report.gone, Vec::<HostId>::new());
     assert!(
         report.skipped[0].1.contains("no room"),
         "{:?}",

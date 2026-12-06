@@ -29,7 +29,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 tauminus-app.workspace = true
 tauminus-domain.workspace = true
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
 # The command history: SQLite with FTS5, encrypted page by page with
 # SQLCipher, built from source with a vendored OpenSSL so every platform

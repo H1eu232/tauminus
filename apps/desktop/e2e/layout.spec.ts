@@ -20,7 +20,11 @@ async function noSideScroll(page: Page) {
 
 async function importConfig(page: Page) {
   await frame(page).importSshConfig();
-  await expect(sidebar(page).getByRole("status")).toHaveText(/Imported 3 hosts/);
+  // The toast says so; dismissed, it covers no button at the bottom.
+  const toast = page.getByRole("region", { name: "Notifications" }).getByRole("status");
+  await expect(toast).toHaveText(/^Imported 3 hosts\. Connect to run preflight\./u);
+  await toast.getByRole("button", { name: "Dismiss" }).click();
+  await expect(toast).toHaveCount(0);
 }
 
 test.describe("on a phone", () => {
@@ -264,6 +268,11 @@ test.describe("on a touch screen", () => {
     await page.goto("/");
     await expect(focusedScreen(page)).toContainText("$");
     await importConfig(page);
+    // An import from the palette leaves its report in the sidebar, with Dismiss.
+    await page.keyboard.press("Control+Shift+P");
+    await palettePage(page).input.fill("Import hosts from MobaXterm");
+    await palettePage(page).input.press("Enter");
+    await expect(sidebar(page).getByRole("status")).toHaveText(/^Imported 1 host from MobaXterm/u);
     const names = [
       "Collapse sidebar",
       "New tab",
@@ -274,7 +283,6 @@ test.describe("on a touch screen", () => {
       "Add project on prompt",
       "More actions for prompt",
       "Add host",
-      "Import hosts",
       "More sidebar actions",
       "Dismiss",
     ];

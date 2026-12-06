@@ -8,7 +8,16 @@
 // signed in. A try that signed in goes on to steps 3 to 5, Preflight,
 // Choose environment and Ready (AddHostEnvironment.tsx).
 
-import { type FormEvent, type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactNode,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import type { AppShell } from "@/app/shell.ts";
 import { Button } from "@/design/Button.tsx";
@@ -31,8 +40,10 @@ import type {
 } from "@/ipc/index.ts";
 
 import {
+  ADD_HOST_MODES,
   ADVANCED_FIELDS,
   AUTH_METHODS,
+  type AddHostMode,
   type Failure,
   type FieldErrors,
   type FormField,
@@ -67,7 +78,9 @@ import {
 } from "./add-host.ts";
 import { leftMessage } from "./add-host-environment.ts";
 import { type AddedHost, useEnvironmentSteps } from "./AddHostEnvironment.tsx";
+import { useFileOrCloudImport } from "./FileOrCloudImport.tsx";
 import { messageOf } from "./hosts-store.ts";
+import { useSshConfigImport } from "./SshConfigImport.tsx";
 
 const CANCEL: AnswerSpec = { kind: "cancel" };
 /** A wrong field inside Advanced shows only with Advanced open. */
@@ -111,6 +124,8 @@ export interface AddHostDialogProps {
   verifyNow?: boolean;
   /** The host connected and was saved: a changed key the person accepted is in place. */
   onVerified?: () => void;
+  /** The mode a new host's dialog opens in; Create connection when absent. */
+  mode?: AddHostMode;
   onClose: () => void;
 }
 
@@ -120,8 +135,11 @@ export function AddHostDialog({
   host,
   verifyNow = false,
   onVerified,
+  mode: opening = "create",
   onClose,
 }: AddHostDialogProps) {
+  // A saved host is only checked: the import modes are for new hosts.
+  const [mode, setMode] = useState<AddHostMode>(host ? "create" : opening);
   // A saved host's form as it opened: a save writes only what changed from it.
   const [saved] = useState(() => (host ? savedForm(host, identities) : undefined));
   // A new host's empty User name takes the chosen identity's user, which
@@ -192,6 +210,7 @@ export function AddHostDialog({
     () => form.jump !== "" || form.options !== "" || importedCommand(host) !== undefined,
   );
   const formId = useId();
+  const tabsId = useId();
 
   // The dialog focuses [data-autofocus] as it opens; each view after that
   // does the same as it shows, so Cancel takes a stray Enter on a changed key.
@@ -232,6 +251,14 @@ export function AddHostDialog({
     }
     onClose();
   };
+  // The one way out of a dirty dialog. An import mode leaves through it, by
+  // its Cancel or Done or once an import saved, so a draft in Create
+  // connection, out of sight, asks Keep editing or Discard first. Create
+  // connection's own Cancel, under the draft, discards it, as any Cancel.
+  const leave = useRef<((then: () => void) => void) | null>(null);
+  const exit = () => (leave.current ? leave.current(close) : close());
+  const sshConfig = useSshConfigImport({ shell, onClose: exit, onImported: exit });
+  const fileOrCloud = useFileOrCloudImport({ shell, onClose: exit, onImported: exit });
 
   const errors = validate(form, identities, { saved, login });
   const shown = (field: FormField) => (submitted || touched.has(field) ? errors[field] : undefined);
@@ -484,6 +511,8 @@ export function AddHostDialog({
         </Button>
       </>
     );
+  } else if (mode !== "create") {
+    ({ body, footer } = mode === "sshConfig" ? sshConfig : fileOrCloud);
   } else if (step === "verify") {
     // Trusted: signing in, with any question in the prompt dialog.
     body = (
@@ -535,14 +564,21 @@ export function AddHostDialog({
     );
   }
 
+  const dirty = !added && edited(form, initial);
+  const savingImport = sshConfig.saving || fileOrCloud.saving;
+  // The modes are offered on Connection, before anything was tried, and
+  // never for a saved host (spec 4.4: the switch shows on step 1 only).
+  const switchable =
+    environment === undefined &&
+    host === undefined &&
+    step === "connection" &&
+    failure === undefined;
   // Once saved, closing loses nothing, so it asks nothing.
   const [stepNow, stepFailed]: [Step, boolean] = environment
     ? [environment.step, environment.failed]
     : [step, failure !== undefined && step === "connection"];
   const stepsShown = environment !== undefined || step !== "connection" || failure !== undefined;
-  const dirty =
-    !added &&
-    (form.host !== initial.host || form.user !== initial.user || form.name !== initial.name);
+
   return (
     <Dialog
       size="md"
@@ -553,22 +589,111 @@ export function AddHostDialog({
           : "Connect over SSH, check the environment, then open it as a host."
       }
       dirty={dirty && !replacing}
+      dismissBlocked={savingImport ? "Waiting for the import result" : undefined}
+      leaveRef={leave}
       onClose={close}
       footer={footer}
     >
       <div ref={content} className="relative">
+        {switchable && (
+          <ModeTabs
+            id={tabsId}
+            mode={mode}
+            onMode={setMode}
+            // An import that is saving ends on the mode that started it.
+            disabled={busy !== undefined || savingImport || fileOrCloud.holdsMode === true}
+          />
+        )}
         {/* Always there, so the first step change is read out too (4.4-R5). */}
-        <output className="sr-only">
-          {stepsShown
-            ? `Step ${STEPS.indexOf(stepNow) + 1} of ${STEPS.length}: ${STEP_LABEL[stepNow]}${stepFailed ? ", stopped at a failure" : ""}`
-            : ""}
-        </output>
-        {stepsShown && <Steps now={stepNow} failed={stepFailed} />}
-        {body}
+        {mode === "create" && (
+          <output className="sr-only">
+            {stepsShown
+              ? `Step ${STEPS.indexOf(stepNow) + 1} of ${STEPS.length}: ${STEP_LABEL[stepNow]}${stepFailed ? ", stopped at a failure" : ""}`
+              : ""}
+          </output>
+        )}
+        {mode === "create" && stepsShown && <Steps now={stepNow} failed={stepFailed} />}
+        <div
+          role={switchable ? "tabpanel" : undefined}
+          aria-labelledby={switchable ? `${tabsId}-${mode}` : undefined}
+        >
+          {body}
+        </div>
         {/* Outside the form: the prompt has a form of its own. */}
         {asking && <PromptDialog prompt={asking.prompt} onAnswer={asking.answer} />}
       </div>
     </Dialog>
+  );
+}
+
+/**
+ * Create connection, Import from SSH config, File or cloud: tabs whose
+ * arrows, Home and End move the choice, as a tab list does.
+ */
+function ModeTabs({
+  id,
+  mode,
+  onMode,
+  disabled,
+}: {
+  id: string;
+  mode: AddHostMode;
+  onMode: (mode: AddHostMode) => void;
+  disabled: boolean;
+}) {
+  const list = useRef<HTMLDivElement>(null);
+  const pick = (next: AddHostMode) => {
+    if (disabled) return;
+    onMode(next);
+    list.current?.querySelector<HTMLElement>(`#${CSS.escape(`${id}-${next}`)}`)?.focus();
+  };
+  const move = (event: KeyboardEvent<HTMLButtonElement>) => {
+    const at = ADD_HOST_MODES.findIndex(([value]) => value === mode);
+    const last = ADD_HOST_MODES.length - 1;
+    const to =
+      event.key === "ArrowRight"
+        ? (at + 1) % ADD_HOST_MODES.length
+        : event.key === "ArrowLeft"
+          ? (at + last) % ADD_HOST_MODES.length
+          : event.key === "Home"
+            ? 0
+            : event.key === "End"
+              ? last
+              : undefined;
+    const next = to === undefined ? undefined : ADD_HOST_MODES[to]?.[0];
+    if (next === undefined) return;
+    event.preventDefault();
+    pick(next);
+  };
+  return (
+    <div
+      ref={list}
+      role="tablist"
+      aria-label="Add host mode"
+      className="mb-3 flex gap-0.5 rounded-md border border-line p-0.5"
+    >
+      {ADD_HOST_MODES.map(([value, label]) => (
+        <button
+          key={value}
+          id={`${id}-${value}`}
+          type="button"
+          role="tab"
+          aria-selected={mode === value}
+          aria-disabled={disabled || undefined}
+          tabIndex={mode === value ? 0 : -1}
+          className={cx(
+            "min-h-6 flex-1 rounded-sm px-2 text-xs whitespace-nowrap",
+            mode === value
+              ? "bg-select font-semibold text-foreground"
+              : "text-muted hover:bg-hover hover:text-foreground",
+          )}
+          onClick={() => pick(value)}
+          onKeyDown={move}
+        >
+          {label}
+        </button>
+      ))}
+    </div>
   );
 }
 
@@ -1182,6 +1307,12 @@ function signsHint(signs: SignsAs | undefined): string | undefined {
   const who = signs.inherited ? `${signs.name}, which this host inherits,` : signs.name;
   if (signs.locked) return `${who} is in the locked vault: a user it names signs in instead`;
   return signs.user === undefined ? undefined : `${who} signs in as ${signs.user}`;
+}
+
+/** Whether any field of the Connection form differs from how it opened. */
+function edited(form: HostForm, initial: HostForm) {
+  const was = new Map(Object.entries(initial));
+  return Object.entries(form).some(([field, value]) => was.get(field) !== value);
 }
 
 function Fieldset({ legend, children }: { legend: string; children: ReactNode }) {

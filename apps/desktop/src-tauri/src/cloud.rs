@@ -16,7 +16,7 @@ use tauminus_app::{HostBookError, ImportReport};
 use tauminus_cloud::Clis;
 use tauri::State;
 
-use crate::hosts::{Hosts, ImportResult, import_result};
+use crate::hosts::{Hosts, ImportResult, import_result, listed};
 use crate::ipc::{CommandError, ErrorCode};
 
 /// Entries each list of a preview shows; the rest are counted.
@@ -284,8 +284,10 @@ async fn list(
         .list(&request)
         .await
         .map_err(|e| CommandError::new(ErrorCode::ConnectFailed, e))?;
-    // The plan and the labels it shows from one reading of the hosts.
-    let inventory = book.snapshot().await;
+    // The plan and the labels it shows from one reading of the hosts, as
+    // saved now: another window may have changed them since this one
+    // loaded. The preview saves nothing (ADR 0032).
+    let inventory = book.saved_now().await?;
     let plan = tauminus_app::cloud::plan(&inventory, &listing, address);
     let token = cloud.next.fetch_add(1, Ordering::Relaxed);
     let shown = preview(
@@ -318,20 +320,27 @@ async fn import(
             "that list is gone: list the account again",
         ));
     };
-    let (report, inventory) = book
-        .import_cloud(&listing, address)
+    // The save is bounded as a file import is: past the limit nothing is
+    // saved, and a rename admitted before it ends with its real result.
+    let deadline = tokio::time::Instant::now() + crate::import::IMPORT_LIMIT;
+    let (report, _) = book
+        .import_cloud_by(&listing, address, deadline)
         .await
-        .map_err(|e: HostBookError| CommandError::from(e))?;
+        .map_err(|e: HostBookError| match e {
+            HostBookError::TimedOut => crate::import::timed_out(),
+            other => CommandError::from(other),
+        })?;
     Ok(CloudResult {
-        moved: count(report.moved),
-        back: count(report.back),
-        gone: count(report.gone),
+        moved: count(report.moved.len()),
+        back: count(report.back.len()),
+        gone: count(report.gone.len()),
         result: import_result(
             ImportReport {
                 added: report.added,
                 skipped: report.skipped,
+                durability_warning: report.durability_warning,
             },
-            &inventory,
+            listed(book),
         ),
     })
 }

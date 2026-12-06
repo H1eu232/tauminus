@@ -17,6 +17,8 @@ import type {
   HostView,
   HostsClient,
   HostsView,
+  SshConfigPreview,
+  SshConfigState,
 } from "./hosts.ts";
 import { fakeHostTest } from "./fake-host-test.ts";
 import { readSeed } from "./fake-seed.ts";
@@ -33,12 +35,45 @@ import { applyOrder, fallbackCompareHosts, reorder } from "@/features/hosts/reor
 
 const ME = "me";
 
-/** Hosts `importConfig` adds, named after the fake SSH hosts in `fake.ts`. */
-const CONFIG = [
-  { label: "prompt", address: "prompt.test", user: "alice" },
-  { label: "kbd", address: "kbd.test", user: "bob" },
-  { label: "changed", address: "changed.test", user: null },
+/**
+ * The aliases of the fake `~/.ssh/config`: three named after the fake SSH
+ * hosts in `fake.ts`, and one OpenSSH refused.
+ */
+const CONFIG: readonly {
+  label: string;
+  address: string;
+  user: string | null;
+  port: number;
+  identityFiles: readonly string[];
+  problem?: string;
+}[] = [
+  {
+    label: "prompt",
+    address: "prompt.test",
+    user: "alice",
+    port: 22,
+    identityFiles: ["~/.ssh/id_ed25519"],
+  },
+  {
+    label: "kbd",
+    address: "kbd.test",
+    user: "bob",
+    port: 22,
+    identityFiles: ["~/.ssh/kbd_ed25519", "~/.ssh/id_ed25519"],
+  },
+  { label: "changed", address: "changed.test", user: null, port: 22, identityFiles: [] },
+  {
+    label: "legacy",
+    address: "legacy.test",
+    user: "root",
+    port: 22,
+    identityFiles: [],
+    problem: "Bad configuration option: compresion",
+  },
 ];
+
+/** The keys OpenSSH tries when a config names none, as `ssh -G` lists them. */
+const DEFAULT_KEYS = ["~/.ssh/id_rsa", "~/.ssh/id_ecdsa", "~/.ssh/id_ed25519"];
 
 /** The address of each fake host, for the fake sessions. */
 const addresses = new Map<string, string>();
@@ -67,6 +102,7 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
   let next = 1;
   const id = () => `id${next++}`;
   let cloudToken = 0;
+  let configToken = 0;
 
   const persistOrder = () => {
     if (!storage) return;
@@ -119,7 +155,20 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
 
   const fallbackHosts = () => hosts.toSorted(fallbackCompareHosts);
 
-  const view = (): HostsView => ({
+  // Each list that differs from the one last shown gets the next revision,
+  // as the backend's does when it holds a new list.
+  let revision = 0;
+  let shown = "";
+  const view = (): HostsView => {
+    const listed = list();
+    const content = JSON.stringify(listed);
+    if (content !== shown) {
+      shown = content;
+      revision += 1;
+    }
+    return { ...listed, revision };
+  };
+  const list = (): Omit<HostsView, "revision"> => ({
     groups: structuredClone(groups),
     hosts: fallbackHosts().map((h) =>
       Object.assign(structuredClone(h), {
@@ -143,6 +192,37 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
     order: [...order],
   });
 
+  /**
+   * What importing `entry` would do, as the backend says: a saved host with
+   * its name, or at its address whatever its user or port, already has it.
+   */
+  const configState = (entry: (typeof CONFIG)[number]): SshConfigState => {
+    if (entry.problem !== undefined) return { kind: "problem", reason: entry.problem };
+    const same =
+      hosts.find((h) => h.label === entry.label) ??
+      hosts.find((h) => h.address.toLowerCase() === entry.address.toLowerCase());
+    return same ? { kind: "added", label: same.label } : { kind: "new" };
+  };
+  const configPreview = (token: number): SshConfigPreview => ({
+    token,
+    total: CONFIG.length,
+    // As ssh -G resolves them: the local user and OpenSSH's default keys
+    // when the config names none.
+    hosts: CONFIG.map((entry) => {
+      // An alias ssh -G refused resolved nothing.
+      const read = entry.problem === undefined;
+      const keys = entry.identityFiles.length > 0 || !read ? entry.identityFiles : DEFAULT_KEYS;
+      return {
+        alias: entry.label,
+        user: read ? (entry.user ?? ME) : entry.user,
+        address: entry.address,
+        port: entry.port,
+        identityFile: keys[0] ?? null,
+        moreIdentityFiles: Math.max(keys.length - 1, 0),
+        state: configState(entry),
+      };
+    }),
+  });
   const saveHost = (input: HostInput, prependNew: boolean) => {
     const existing = input.id ? hosts.find((h) => h.id === input.id) : undefined;
     const host = {
@@ -332,7 +412,13 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
         saveHost({ ...entry, group: group.id, settings: {}, forwards: [] }, false);
         added += 1;
       }
-      return { added, skipped, skippedCount: skipped.length, view: view() };
+      return {
+        added,
+        skipped,
+        skippedCount: skipped.length,
+        view: view(),
+        durabilityWarning: null,
+      };
     },
     cloudPreview: async (ask) => {
       if (ask.scope === "broken") {
@@ -386,10 +472,20 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
         moved: 0,
         back: 0,
         gone: 0,
-        result: { added, skipped, skippedCount: 1, view: view() },
+        result: { added, skipped, skippedCount: 1, view: view(), durabilityWarning: null },
       };
     },
-    importConfig: async () => {
+    sshConfigPreview: async () => {
+      configToken += 1;
+      return configPreview(configToken);
+    },
+    importSshConfig: async (token, chosen) => {
+      if (token !== configToken) {
+        throw new SessionCommandError({
+          code: "not_found",
+          message: "that list is gone: read ~/.ssh/config again",
+        });
+      }
       let group = groups.find((g) => g.name === "SSH config");
       if (!group) {
         group = { id: id(), name: "SSH config", parent: null, settings: {} };
@@ -397,9 +493,23 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
       }
       let added = 0;
       const skipped = [];
-      for (const entry of CONFIG) {
-        if (hosts.some((h) => h.label === entry.label)) {
-          skipped.push({ alias: entry.label, reason: "already saved" });
+      for (const at of [...new Set(chosen)].toSorted((a, b) => a - b)) {
+        const entry = CONFIG[at];
+        if (!entry) {
+          throw new SessionCommandError({
+            code: "invalid_argument",
+            message: `no alias ${at} in the list shown`,
+          });
+        }
+        const state = configState(entry);
+        if (state.kind !== "new") {
+          const reason =
+            state.kind === "problem"
+              ? state.reason
+              : state.label === entry.label
+                ? "already saved"
+                : `already added as ${state.label}`;
+          skipped.push({ alias: entry.label, reason });
           continue;
         }
         saveHost(
@@ -407,14 +517,28 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
             label: entry.label,
             address: entry.address,
             group: group.id,
-            settings: { user: entry.user },
+            settings: {
+              user: entry.user,
+              ...(entry.port !== 22 && { port: entry.port }),
+              ...(entry.identityFiles.length > 0 && { identityFiles: [...entry.identityFiles] }),
+            },
             forwards: [],
           },
           false,
         );
         added += 1;
       }
-      return { added, skipped, skippedCount: skipped.length, view: view() };
+      return {
+        result: {
+          added,
+          skipped,
+          skippedCount: skipped.length,
+          view: view(),
+          durabilityWarning: null,
+        },
+        preview: configPreview(token),
+        durabilityWarning: null,
+      };
     },
   };
 }

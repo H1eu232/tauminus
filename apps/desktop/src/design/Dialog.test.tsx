@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { type ReactNode, StrictMode, useState } from "react";
+import { type ReactNode, type RefObject, StrictMode, useState } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
@@ -225,6 +225,25 @@ describe("dirty Dialog", () => {
     await userEvent.keyboard("{Escape}");
     await screen.getByRole("button", { name: "Discard" }).click();
     await expect.element(screen.getByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("keeps an open question when another exit comes, and takes that exit on Discard", async () => {
+    const left: string[] = [];
+    const leave: RefObject<((then: () => void) => void) | null> = { current: null };
+    const screen = await render(
+      <Dialog title="New host" dirty leaveRef={leave} onClose={() => left.push("closed")}>
+        <TextInput aria-label="Name" defaultValue="" />
+      </Dialog>,
+    );
+    await screen.getByLabelText("Name").click();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(screen.getByRole("button", { name: "Discard" })).toBeVisible();
+    // As an import that saved while the question was open leaves.
+    leave.current?.(() => left.push("left"));
+    await expect.element(screen.getByRole("button", { name: "Discard" })).toBeVisible();
+    expect(left).toEqual([]);
+    await screen.getByRole("button", { name: "Discard" }).click();
+    expect(left).toEqual(["left"]);
   });
 
   it("closes at once when nothing changed", async () => {

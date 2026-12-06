@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::parse::{Item, Line, aliases, read, tokenize};
+use super::parse::{Item, Line, MAX_ALIASES, aliases, read, tokenize};
 use super::*;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -172,6 +172,231 @@ fn defaults_are_dropped_so_hosts_inherit_them() {
     assert_eq!(tidy.identity_files, Vec::<PathBuf>::new());
     host.identities_only = true;
     assert_eq!(config.tidy(host).identity_files, Vec::<PathBuf>::new());
+}
+
+#[test]
+fn the_user_and_keys_are_kept_as_resolved_for_showing() {
+    let config = OpenSshConfig::file("x".into(), "/home/me".into(), "me".into(), None);
+    let defaults: Vec<PathBuf> = ["id_rsa", "id_ecdsa", "id_ed25519"]
+        .iter()
+        .map(|n| PathBuf::from(format!("~/.ssh/{n}")))
+        .collect();
+    // What `ssh -G` prints for an alias that names neither.
+    let tidy = config.tidy(ConfigHost {
+        alias: "a".into(),
+        hostname: "a.test".into(),
+        user: Some("me".into()),
+        identity_files: defaults.clone(),
+        ..ConfigHost::default()
+    });
+    assert_eq!((tidy.user, tidy.identity_files.len()), (None, 0));
+    assert_eq!(tidy.resolved.user.as_deref(), Some("me"));
+    assert_eq!(tidy.resolved.identity_files, defaults);
+    // The built-in resolver leaves both out: the user is the local one, and
+    // the keys OpenSSH's.
+    let tidy = config.tidy(ConfigHost {
+        alias: "a".into(),
+        hostname: "a.test".into(),
+        ..ConfigHost::default()
+    });
+    assert_eq!(tidy.resolved.user.as_deref(), Some("me"));
+    assert_eq!(tidy.resolved.identity_files.len(), DEFAULT_IDENTITIES.len());
+    assert_eq!(
+        tidy.resolved.identity_files.first(),
+        Some(&PathBuf::from("~/.ssh/id_rsa"))
+    );
+    // A key named outright, even a default one, shows as named.
+    let tidy = config.tidy(ConfigHost {
+        alias: "a".into(),
+        hostname: "a.test".into(),
+        user: Some("ops".into()),
+        identity_files: vec![PathBuf::from("~/.ssh/id_ed25519")],
+        ..ConfigHost::default()
+    });
+    assert_eq!(tidy.resolved.user.as_deref(), Some("ops"));
+    assert_eq!(
+        tidy.resolved.identity_files,
+        [PathBuf::from("~/.ssh/id_ed25519")]
+    );
+}
+
+/// A config that names `count` hosts: `h0`, `h1` and on.
+fn hosts_named(count: usize) -> String {
+    (0..count).fold(String::new(), |mut text, n| {
+        let _ = std::fmt::Write::write_fmt(&mut text, format_args!("Host h{n}\n"));
+        text
+    })
+}
+
+#[test]
+fn every_alias_is_counted_and_the_first_ten_thousand_listed() {
+    let dir = Dir::new();
+    let text = hosts_named(MAX_ALIASES + 2);
+    let file = dir.write("config", &text);
+    let (names, total) = parse::named(&read(&file, &dir.0));
+    assert_eq!((names.len(), total), (MAX_ALIASES, MAX_ALIASES + 2));
+    assert_eq!(names.last().map(String::as_str), Some("h9999"));
+}
+
+#[tokio::test]
+async fn the_reading_lists_the_first_ten_thousand_and_counts_the_rest() {
+    let dir = Dir::new();
+    let text = hosts_named(MAX_ALIASES + 1);
+    let file = dir.write("config", &text);
+    let config = OpenSshConfig::file(file, dir.0.clone(), "me".into(), None);
+    let listing = config
+        .listing(std::time::Instant::now() + IMPORT_DEADLINE)
+        .await
+        .unwrap();
+    assert_eq!(listing.hosts.len(), MAX_ALIASES);
+    assert_eq!(listing.total, MAX_ALIASES + 1);
+    assert_eq!(config.alias_count().await, MAX_ALIASES + 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_ssh_that_hangs_is_cut_off_at_the_callers_deadline() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Dir::new();
+    let file = dir.write("config", "Host a\nHost b\n");
+    let ssh = dir.write("ssh", "#!/bin/sh\nexec sleep 30\n");
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = OpenSshConfig::file(file, dir.0.clone(), "me".into(), Some(ssh));
+    let started = std::time::Instant::now();
+    let listing = config
+        .listing(started + Duration::from_millis(300))
+        .await
+        .unwrap();
+    // Well before the 5 s each run may take, let alone the default 30 s.
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(listing.total, 2);
+    for host in &listing.hosts {
+        assert_eq!(
+            host.problem.as_deref(),
+            Some("ssh -G did not answer in the time the import allows"),
+            "{}",
+            host.alias
+        );
+    }
+}
+
+/// Whether the process `pid` still runs: a zombie, killed and waiting to
+/// be reaped, counts as gone after a moment.
+#[cfg(unix)]
+async fn alive(pid: i32) -> bool {
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if kill(Pid::from_raw(pid), None).is_err() {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    true
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_probe_cut_off_at_the_deadline_ends_what_it_started() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Dir::new();
+    // The aliases come through an Include, as a config read from a slow
+    // mount has them, and the deadline lands while ssh -G runs. It is long
+    // enough for both fake `ssh` scripts to start and write their pid on a
+    // loaded machine, and shorter than ssh -G's own 5 s.
+    let file = dir.write("config", "Include hosts\n");
+    dir.write(".ssh/hosts", "Host a\nHost b\n");
+    // As a `Match exec` line does: a command in ssh's process group that
+    // outlives ssh unless the group ends.
+    let pids = dir.0.join("pids");
+    let ssh = dir.write(
+        "ssh",
+        &format!(
+            "#!/bin/sh\nsleep 30 &\necho $! >> '{}'\nwait\n",
+            pids.display()
+        ),
+    );
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = OpenSshConfig::file(file, dir.0.clone(), "me".into(), Some(ssh));
+    let started = std::time::Instant::now();
+
+    let listing = config
+        .listing(started + Duration::from_secs(2))
+        .await
+        .unwrap();
+
+    // Cut off at the deadline, before ssh -G's own 5 s.
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(listing.hosts.len(), 2);
+    assert!(
+        listing
+            .hosts
+            .iter()
+            .all(|h| h.problem.as_deref() == Some(UNRESOLVED))
+    );
+    let started: Vec<i32> = std::fs::read_to_string(&pids)
+        .unwrap()
+        .lines()
+        .map(|line| line.trim().parse().unwrap())
+        .collect();
+    assert_eq!(started.len(), 2);
+    for pid in started {
+        let running = alive(pid).await;
+        if running {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        assert!(!running, "{pid} outlived the deadline");
+    }
+}
+
+#[tokio::test]
+async fn the_built_in_resolver_stops_at_the_deadline_and_reports_the_rest() {
+    let dir = Dir::new();
+    // Each alias is resolved over every line: 10 000 of them take seconds.
+    let text: String = (0..MAX_ALIASES).fold(String::new(), |mut text, n| {
+        let _ = std::fmt::Write::write_fmt(
+            &mut text,
+            format_args!("Host h{n}\n  HostName h{n}.internal\n  User u{n}\n"),
+        );
+        text
+    });
+    let file = dir.write("config", &text);
+    let config = OpenSshConfig::file(file, dir.0.clone(), "me".into(), None);
+    let started = std::time::Instant::now();
+
+    let listing = config
+        .listing(started + Duration::from_millis(300))
+        .await
+        .unwrap();
+
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(listing.hosts.len(), MAX_ALIASES);
+    let first = &listing.hosts[0];
+    assert_eq!(
+        (first.problem.as_deref(), first.hostname.as_str()),
+        (None, "h0.internal")
+    );
+    let last = listing.hosts.last().unwrap();
+    assert_eq!(
+        (last.alias.as_str(), last.problem.as_deref()),
+        ("h9999", Some(UNRESOLVED))
+    );
 }
 
 #[test]
@@ -411,7 +636,21 @@ mod corpus {
             .await
             .unwrap();
         assert!(output.status.success(), "ssh -G {alias} failed");
-        config.tidy(parse_ssh_g(alias, &String::from_utf8_lossy(&output.stdout)))
+        comparable(config.tidy(parse_ssh_g(alias, &String::from_utf8_lossy(&output.stdout))))
+    }
+
+    /// `host` with OpenSSH's default keys in [`ConfigHost::resolved`] as one
+    /// list: which `ssh -G` prints depends on its version.
+    fn comparable(mut host: ConfigHost) -> ConfigHost {
+        if host
+            .resolved
+            .identity_files
+            .iter()
+            .all(|f| is_default_identity(f))
+        {
+            host.resolved.identity_files.clear();
+        }
+        host
     }
 
     #[tokio::test]
@@ -428,7 +667,13 @@ mod corpus {
         for (name, text) in cases {
             let file = dir.write(&format!("{}.conf", name.replace(' ', "-")), &text);
             let built_in = OpenSshConfig::file(file.clone(), home.clone(), user.clone(), None);
-            let actual = built_in.read().await.unwrap();
+            let actual: Vec<_> = built_in
+                .read()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(comparable)
+                .collect();
             let names = aliases(&read(&file, &home));
             assert!(!names.is_empty(), "{name}: no aliases");
             let mut expected = Vec::new();
@@ -458,4 +703,48 @@ fn a_match_block_setting_forwarding_is_reported_not_guessed() {
     let host = parse::resolve(&read(&plain, &dir.0), "qm");
     assert_eq!(host.problem, None);
     assert_eq!(host.forward_agent, Some(true));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_probe_fixture() {
+    let Some(dir) = std::env::var_os("TAUMINUS_TEST_SSH_G_TREE") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    if std::env::var_os("TAUMINUS_TEST_SSH_G_DESCENDANT").is_some() {
+        std::fs::write(dir.join("running"), b"yes").unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        std::fs::write(dir.join("outlived"), b"yes").unwrap();
+    } else {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "config::tests::windows_probe_fixture"])
+            .env("TAUMINUS_TEST_SSH_G_DESCENDANT", "1")
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn cancelling_a_windows_probe_stops_its_running_descendant() {
+    let dir = Dir::new();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "config::tests::windows_probe_fixture"])
+        .env("TAUMINUS_TEST_SSH_G_TREE", &dir.0)
+        .kill_on_drop(true);
+    let task = tokio::spawn(run_ssh_g(command));
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !dir.0.join("running").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert!(!dir.0.join("outlived").exists());
 }

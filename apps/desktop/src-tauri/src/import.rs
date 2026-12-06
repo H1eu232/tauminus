@@ -9,15 +9,17 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use tauminus_app::{HostBook, HostBookError};
 use tauminus_import::securecrt::File as CrtFile;
 use tauminus_import::{Parsed, csv, decode, mobaxterm, putty, securecrt};
 use tauri::State;
 
 use crate::files::Home;
-use crate::hosts::{Hosts, ImportResult, import_result};
+use crate::hosts::{Hosts, ImportResult, import_result, listed};
 use crate::ipc::{CommandError, ErrorCode};
 use crate::zmodem::Choosing;
 
@@ -44,10 +46,15 @@ const MAX_TREE: u64 = 64 * 1024 * 1024;
 /// Most files and folder levels a session folder is read to.
 const MAX_FILES: usize = 20_000;
 const MAX_DEPTH: usize = 16;
+/// The whole import once the source is picked, the read and the save
+/// (ADR 0005, ADR 0029): past it nothing is saved. A cloud import's save,
+/// after its preview is accepted, takes the same limit.
+pub(crate) const IMPORT_LIMIT: Duration = Duration::from_secs(30);
 
 /// Imports hosts from `kind`: from the file or folder the user picks, or
 /// for [`ImportKind::Putty`] from PuTTY's own store. `None` when the user
-/// picked nothing.
+/// picked nothing. The read and the save after the pick take at most
+/// [`IMPORT_LIMIT`] (see [`import_read`]).
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn hosts_import_from<R: tauri::Runtime>(
@@ -58,17 +65,54 @@ pub(crate) async fn hosts_import_from<R: tauri::Runtime>(
     kind: ImportKind,
 ) -> Result<Option<ImportResult>, CommandError> {
     let home = home.0.clone().unwrap_or_default();
-    let parsed = if kind == ImportKind::Putty {
-        let home = home.clone();
-        blocking(move || putty_here(&home)).await??
-    } else {
-        let Some(path) = pick(app, &choosing, kind).await? else {
-            return Ok(None);
+    let reading: Box<dyn FnOnce() -> Result<Parsed, CommandError> + Send> =
+        if kind == ImportKind::Putty {
+            Box::new(move || putty_here(&home))
+        } else {
+            let Some(path) = pick(app, &choosing, kind).await? else {
+                return Ok(None);
+            };
+            Box::new(move || read(kind, &path, &home))
         };
-        blocking(move || read(kind, &path, &home)).await??
-    };
-    let (report, inventory) = hosts.book()?.import(&parsed).await?;
-    Ok(Some(import_result(report, &inventory)))
+    let deadline = tokio::time::Instant::now() + IMPORT_LIMIT;
+    import_read(hosts.book()?, reading, deadline)
+        .await
+        .map(Some)
+}
+
+/// Reads the hosts with `reading`, then imports them, both by `deadline`.
+/// A read still running then fails the import with nothing saved; its
+/// blocking thread, which cannot be stopped, finishes on its own and its
+/// result is dropped, so a file on a stalled network mount holds that
+/// thread and never the import. The save is timed as an SSH config
+/// import's is: a rename admitted before the deadline ends with its real
+/// result.
+async fn import_read(
+    book: &HostBook,
+    reading: impl FnOnce() -> Result<Parsed, CommandError> + Send + 'static,
+    deadline: tokio::time::Instant,
+) -> Result<ImportResult, CommandError> {
+    let parsed = tokio::time::timeout_at(deadline, blocking(reading))
+        .await
+        .map_err(|_| timed_out())???;
+    let (report, _) = book
+        .import_by(&parsed, deadline)
+        .await
+        .map_err(|error| match error {
+            HostBookError::TimedOut => timed_out(),
+            other => other.into(),
+        })?;
+    Ok(import_result(report, listed(book)))
+}
+
+pub(crate) fn timed_out() -> CommandError {
+    CommandError::new(
+        ErrorCode::TimedOut,
+        format!(
+            "the import took longer than {} s: nothing was saved",
+            IMPORT_LIMIT.as_secs()
+        ),
+    )
 }
 
 async fn blocking<T: Send + 'static>(

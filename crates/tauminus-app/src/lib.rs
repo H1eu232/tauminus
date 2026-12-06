@@ -71,7 +71,8 @@ pub use git_changes::{
 };
 pub use host_access::{BookLogins, HostLoginError, LoginSource, Routed, SshHosts};
 pub use hosts::{
-    Duplicated, HostBook, HostBookError, IMPORT_GROUP, ImportReport, PolicyMarks, Reading,
+    ConfigState, Duplicated, HostBook, HostBookError, IMPORT_GROUP, ImportReport, PolicyMarks,
+    Reading, config_states_in,
 };
 pub use local::{LocalShells, UnknownShell};
 pub use mosh::{MoshOpenError, MoshSessions};

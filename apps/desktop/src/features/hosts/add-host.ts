@@ -10,6 +10,8 @@ import {
   type HostInput,
   type HostLoginView,
   type HostView,
+  type ImportResult,
+  type SshConfigHost,
   type IdentityView,
   SessionCommandError,
   type SettingsSpec,
@@ -887,3 +889,51 @@ export function otherIdentities(
 
 /** Toast copy. Host names keep their exact case, so they never start a sentence. */
 export const savedMessage = (name: string) => `Saved ${name}. Connect to run preflight.`;
+
+/** How Add host adds hosts: one it connects to, or hosts it imports. */
+export type AddHostMode = "create" | "sshConfig" | "fileOrCloud";
+
+/** Each mode as its tab names it, in order. */
+export const ADD_HOST_MODES: readonly (readonly [AddHostMode, string])[] = [
+  ["create", "Create connection"],
+  ["sshConfig", "Import from SSH config"],
+  ["fileOrCloud", "File or cloud"],
+];
+
+/** `3 hosts`, `1 host`. */
+export const hostCount = (n: number) => `${n} ${n === 1 ? "host" : "hosts"}`;
+
+/** An alias as the list shows it: `dev-box → vinh@10.24.0.8:22`. */
+export function configTarget(host: SshConfigHost): string {
+  return `${host.alias} → ${host.user === null ? "" : `${host.user}@`}${host.address}:${host.port}`;
+}
+
+/** The IdentityFile line of an alias, or undefined when OpenSSH's defaults apply. */
+export function configIdentity(host: SshConfigHost): string | undefined {
+  if (host.identityFile === null) return undefined;
+  const more = host.moreIdentityFiles;
+  return `IdentityFile ${host.identityFile}${more > 0 ? ` and ${more} more` : ""}`;
+}
+
+/** Why an alias cannot be chosen, or undefined when it can. */
+export function configBlocked(host: SshConfigHost): string | undefined {
+  const { state } = host;
+  if (state.kind === "new") return undefined;
+  if (state.kind === "problem") return state.reason;
+  return state.label === host.alias ? "Already added" : `Already added as ${state.label}`;
+}
+
+/** What the toast says after an import that skipped nothing. */
+export const importedMessage = (added: number) =>
+  `Imported ${hostCount(added)}. Connect to run preflight.`;
+
+/**
+ * What an import that skipped some of the chosen hosts says: how many it
+ * saved of how many, never as a full success. O(1).
+ */
+export function partialImport(result: ImportResult, chosen: number): string {
+  const saved =
+    result.added === 0 ? "Imported no hosts" : `Imported ${result.added} of ${hostCount(chosen)}`;
+  const next = result.added === 0 ? "" : " Connect to run preflight.";
+  return `${saved}; ${result.skippedCount} skipped.${next}`;
+}

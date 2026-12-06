@@ -20,8 +20,8 @@ const MAX_FILES: usize = 256;
 const MAX_TOTAL: u64 = 8 * 1024 * 1024;
 /// Most directory entries one glob component looks at.
 const MAX_ENTRIES: usize = 1024;
-/// Most aliases imported from one config.
-pub(crate) const MAX_ALIASES: usize = 1000;
+/// Most aliases listed from one config: as many hosts as the list holds.
+pub(crate) const MAX_ALIASES: usize = tauminus_domain::MAX_HOSTS;
 
 /// One `keyword arguments` line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,11 +223,18 @@ fn flatten<'a>(items: &'a [Item], out: &mut Vec<&'a Line>) {
     }
 }
 
+/// The first [`MAX_ALIASES`] of [`named`].
+#[cfg(test)]
+pub(crate) fn aliases(items: &[Item]) -> Vec<String> {
+    named(items).0
+}
+
 /// Aliases that `Host` lines name outright: no wildcards, no negations, and
 /// no `@`, which `ssh -G` would read as `user@host`. In file order, without
-/// repeats, at most [`MAX_ALIASES`]. Included files count whatever block
-/// includes them, since the user wrote those names. O(total size).
-pub(crate) fn aliases(items: &[Item]) -> Vec<String> {
+/// repeats: the first [`MAX_ALIASES`], and how many there are in all.
+/// Included files count whatever block includes them, since the user wrote
+/// those names. O(total size), which [`read`] bounds.
+pub(crate) fn named(items: &[Item]) -> (Vec<String>, usize) {
     let mut lines = Vec::new();
     flatten(items, &mut lines);
     let mut aliases: Vec<String> = Vec::new();
@@ -235,15 +242,13 @@ pub(crate) fn aliases(items: &[Item]) -> Vec<String> {
     for line in lines.into_iter().filter(|l| l.keyword == "host") {
         for arg in &line.args {
             let concrete = !arg.starts_with('!') && !arg.contains(['*', '?', '@']);
-            if concrete && seen.insert(arg.as_str()) {
+            if concrete && seen.insert(arg.as_str()) && aliases.len() < MAX_ALIASES {
                 aliases.push(arg.clone());
-                if aliases.len() == MAX_ALIASES {
-                    return aliases;
-                }
             }
         }
     }
-    aliases
+    let total = seen.len();
+    (aliases, total)
 }
 
 /// What `ssh -G alias` would report for the keywords Tauminus imports,

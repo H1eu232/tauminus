@@ -130,12 +130,21 @@ fn putty_s_unix_sessions_read_from_its_folder() {
 #[test]
 fn a_long_skipped_list_is_cut_and_its_text_cleaned() {
     let report = tauminus_app::ImportReport {
+        durability_warning: None,
         added: vec![],
         skipped: (0..60)
             .map(|i| (format!("h{i}\u{202e}"), "x".repeat(200)))
             .collect(),
     };
-    let result = import_result(report, &tauminus_domain::Inventory::default());
+    let result = import_result(
+        report,
+        crate::hosts::HostsView {
+            groups: Vec::new(),
+            hosts: Vec::new(),
+            order: Vec::new(),
+            revision: 0,
+        },
+    );
     assert_eq!(result.skipped.len(), 50);
     assert_eq!(result.skipped_count, 60);
     assert_eq!(result.skipped[0].alias, "h0", "the bidi override is gone");
@@ -169,4 +178,73 @@ fn a_sessions_link_is_not_followed() {
     assert_eq!(parsed.hosts_read().len(), 0);
     let _ = std::fs::remove_dir_all(&config);
     let _ = std::fs::remove_dir_all(&elsewhere);
+}
+
+/// A book on a host file in `dir`.
+async fn book_in(dir: &Path) -> HostBook {
+    HostBook::open(std::sync::Arc::new(tauminus_store::JsonHostStore::new(
+        dir.join("hosts.json"),
+    )))
+    .await
+    .unwrap()
+}
+
+/// A picked file whose read hangs, as one on a stalled network mount does:
+/// the import fails at its deadline with nothing saved, and the read that
+/// finishes later saves nothing either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_that_hangs_past_the_deadline_fails_the_import_and_saves_nothing() {
+    let dir = scratch("stalled");
+    let csv = dir.join("hosts.csv");
+    std::fs::write(&csv, "name,host\nweb,web.internal\n").unwrap();
+    let book = book_in(&dir).await;
+    let (release, stalled) = std::sync::mpsc::channel::<()>();
+    let path = csv.clone();
+    let reading = move || {
+        let _ = stalled.recv_timeout(Duration::from_secs(10));
+        read(ImportKind::Csv, &path, Path::new("/h"))
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        import_read(&book, reading, deadline),
+    )
+    .await
+    .expect("the import ends at its deadline, not with the read");
+
+    let error = result.unwrap_err();
+    assert_eq!(error.code, ErrorCode::TimedOut);
+    assert!(
+        error.message.contains("nothing was saved"),
+        "{}",
+        error.message
+    );
+    release.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!dir.join("hosts.json").exists());
+    assert_eq!(book.snapshot().await.hosts().count(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_read_within_the_deadline_imports_its_hosts() {
+    let dir = scratch("timely");
+    let csv = dir.join("hosts.csv");
+    std::fs::write(&csv, "name,host\nweb,web.internal\n").unwrap();
+    let book = book_in(&dir).await;
+    let path = csv.clone();
+
+    let done = import_read(
+        &book,
+        move || read(ImportKind::Csv, &path, Path::new("/h")),
+        tokio::time::Instant::now() + IMPORT_LIMIT,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(done.added, 1);
+    assert_eq!(done.durability_warning, None);
+    assert_eq!(book_in(&dir).await.snapshot().await.hosts().count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }

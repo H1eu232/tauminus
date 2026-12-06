@@ -289,6 +289,9 @@ pub(crate) struct HostsView {
     pub(crate) groups: Vec<GroupView>,
     pub(crate) hosts: Vec<HostView>,
     pub(crate) order: Vec<String>,
+    /// The revision of the list shown: a later list has a higher one, so a
+    /// reply that arrives late never replaces a newer view. Saturates.
+    pub(crate) revision: u32,
 }
 
 #[derive(Debug, Clone, Deserialize, Type)]
@@ -355,10 +358,16 @@ pub(crate) struct SkippedHost {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ImportResult {
     pub(crate) added: u32,
-    /// How many were skipped; `skipped` lists the first 50.
+    /// How many were skipped; `skipped` lists the first 50 for another
+    /// client's file or a cloud, and every one for `~/.ssh/config`, whose
+    /// import takes at most 10 000 chosen aliases.
     pub(crate) skipped_count: u32,
     pub(crate) skipped: Vec<SkippedHost>,
     pub(crate) view: HostsView,
+    /// Set when a timed import's write could not be confirmed durable, as
+    /// a file import's can: the hosts are saved and shown, and may be lost
+    /// after a crash. `~/.ssh/config` carries it beside the result instead.
+    pub(crate) durability_warning: Option<String>,
 }
 
 impl From<HostBookError> for CommandError {
@@ -366,6 +375,7 @@ impl From<HostBookError> for CommandError {
         let code = match &error {
             HostBookError::Hosts(_) => ErrorCode::InvalidArgument,
             HostBookError::Store(_) | HostBookError::Config { .. } => ErrorCode::StoreFailed,
+            HostBookError::TimedOut => ErrorCode::TimedOut,
         };
         Self::new(code, error.to_string())
     }
@@ -375,9 +385,18 @@ fn invalid(error: impl std::fmt::Display) -> CommandError {
     CommandError::new(ErrorCode::InvalidArgument, error.to_string())
 }
 
-fn view(inventory: &Inventory) -> HostsView {
+/// The list in force now, at its revision, as every reply that carries the
+/// host list shows it: no older than the change the reply is for. Reads
+/// without waiting for the list's lock.
+pub(crate) fn listed(book: &HostBook) -> HostsView {
+    let shown = book.revised();
+    view(&shown.inventory, shown.revision)
+}
+
+fn view(inventory: &Inventory, revision: u64) -> HostsView {
     let me = local_user().ok().and_then(|u| UserName::parse(&u).ok());
     HostsView {
+        revision: u32::try_from(revision).unwrap_or(u32::MAX),
         order: inventory
             .host_order()
             .iter()
@@ -745,7 +764,7 @@ fn parse_group(book: &HostBook, input: GroupInput) -> Result<Group, CommandError
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn hosts_list(hosts: State<'_, Hosts>) -> Result<HostsView, CommandError> {
-    Ok(view(&hosts.book()?.snapshot().await))
+    Ok(listed(hosts.book()?))
 }
 
 /// Moves a saved host relative to another row or by one step in the sidebar.
@@ -778,13 +797,11 @@ pub(crate) async fn host_move(
         .map(|id| HostId::parse(id))
         .collect::<Result<Vec<_>, _>>()
         .map_err(invalid)?;
-    let (inventory, moved) = hosts
-        .book()?
-        .move_host_with_fallback(&id, target, &fallback)
-        .await?;
+    let book = hosts.book()?;
+    let (_, moved) = book.move_host_with_fallback(&id, target, &fallback).await?;
     Ok(HostMoveResult {
         moved,
-        view: view(&inventory),
+        view: listed(book),
     })
 }
 
@@ -829,7 +846,7 @@ pub(crate) async fn host_save(
     }
     forwards.renamed(&id, &saved);
     stop_moved(&forwards, &before, &inventory);
-    Ok(view(&inventory))
+    Ok(listed(book))
 }
 
 /// Limits typed in Add host's Advanced, for one try. An absent one is the
@@ -1104,7 +1121,7 @@ pub(crate) async fn host_duplicate(
             "Saved hosts changed while duplicating. Try again.",
         ));
     }
-    Ok(view(&after))
+    Ok(listed(book))
 }
 
 #[tauri::command]
@@ -1117,9 +1134,8 @@ pub(crate) async fn host_delete(
     id: String,
 ) -> Result<HostsView, CommandError> {
     let id = HostId::parse(&id).map_err(invalid)?;
-    let inventory = hosts
-        .book()?
-        .edit(|inventory| inventory.remove_host(&id).map(drop))
+    let book = hosts.book()?;
+    book.edit(|inventory| inventory.remove_host(&id).map(drop))
         .await?;
     forwards.stop_host(&id);
     // The host's install rows and slot go with it (ADR 0042).
@@ -1135,7 +1151,7 @@ pub(crate) async fn host_delete(
     {
         tracing::warn!(%error, "could not drop a deleted host's setting overrides");
     }
-    Ok(view(&inventory))
+    Ok(listed(book))
 }
 
 #[tauri::command]
@@ -1162,7 +1178,7 @@ pub(crate) async fn group_save(
         .await?;
     gate.hosts_edited(library, &before, &inventory).await;
     stop_moved(&forwards, &before, &inventory);
-    Ok(view(&inventory))
+    Ok(listed(book))
 }
 
 /// Stops the running rules of every host an edit pointed elsewhere: a
@@ -1203,8 +1219,8 @@ pub(crate) async fn group_delete(
     let id = GroupId::parse(&id).map_err(invalid)?;
     let library = gate.library_before().await;
     let mut before = Inventory::default();
-    let inventory = hosts
-        .book()?
+    let book = hosts.book()?;
+    let inventory = book
         .edit(|inventory| {
             before = inventory.clone();
             inventory.remove_group(&id).map(drop)
@@ -1213,7 +1229,7 @@ pub(crate) async fn group_delete(
     gate.hosts_edited(library, &before, &inventory).await;
     // Its hosts move to the parent group and may inherit other settings.
     stop_moved(&forwards, &before, &inventory);
-    Ok(view(&inventory))
+    Ok(listed(book))
 }
 
 /// Checks the readings of a command line about to run on a saved host
@@ -1304,24 +1320,6 @@ pub(crate) async fn ssh_config_aliases(config: State<'_, SshConfig>) -> Result<u
     Ok(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
-/// Imports `~/.ssh/config` into the "SSH config" group. Hosts already saved
-/// are skipped, so importing again adds only new ones.
-#[tauri::command]
-#[specta::specta]
-pub(crate) async fn hosts_import_ssh_config(
-    hosts: State<'_, Hosts>,
-    config: State<'_, SshConfig>,
-) -> Result<ImportResult, CommandError> {
-    let config = config.0.as_ref().ok_or_else(|| {
-        CommandError::new(
-            ErrorCode::StoreFailed,
-            "no home directory to read ~/.ssh/config from",
-        )
-    })?;
-    let (report, inventory) = hosts.book()?.import(config).await?;
-    Ok(import_result(report, &inventory))
-}
-
 /// Skipped hosts listed to the view, and the longest name or reason shown:
 /// a file may skip thousands, each with text it chose.
 const MAX_SKIPPED: usize = 50;
@@ -1329,7 +1327,16 @@ const MAX_SKIPPED_TEXT: usize = 128;
 
 /// What an import did, for the view. Past 50 skipped hosts, the rest are
 /// counted, not listed.
-pub(crate) fn import_result(report: ImportReport, inventory: &Inventory) -> ImportResult {
+pub(crate) fn import_result(report: ImportReport, view: HostsView) -> ImportResult {
+    import_result_listing(report, view, MAX_SKIPPED)
+}
+
+/// As [`import_result`], listing up to `listed` skipped hosts.
+pub(crate) fn import_result_listing(
+    report: ImportReport,
+    view: HostsView,
+    listed: usize,
+) -> ImportResult {
     let cut = |text: String| -> String {
         let shown: String = text
             .chars()
@@ -1343,10 +1350,11 @@ pub(crate) fn import_result(report: ImportReport, inventory: &Inventory) -> Impo
         }
     };
     let skipped_count = u32::try_from(report.skipped.len()).unwrap_or(u32::MAX);
+    let durability_warning = report.durability_warning;
     let skipped: Vec<SkippedHost> = report
         .skipped
         .into_iter()
-        .take(MAX_SKIPPED)
+        .take(listed)
         .map(|(alias, reason)| SkippedHost {
             alias: cut(alias),
             reason: cut(reason),
@@ -1356,7 +1364,8 @@ pub(crate) fn import_result(report: ImportReport, inventory: &Inventory) -> Impo
         added: u32::try_from(report.added.len()).unwrap_or(u32::MAX),
         skipped_count,
         skipped,
-        view: view(inventory),
+        view,
+        durability_warning,
     }
 }
 

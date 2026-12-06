@@ -92,13 +92,12 @@ export function runCommand(command: Command, beforeRun?: () => void): CommandRes
 
 /** The palette's import commands, and the source each reads. */
 const IMPORTS = {
-  "hosts.import": undefined,
   "hosts.importPutty": "putty",
   "hosts.importPuttyExport": "puttyExport",
   "hosts.importMobaXterm": "mobaXterm",
   "hosts.importSecureCrt": "secureCrt",
   "hosts.importCsv": "csv",
-} as const satisfies Record<string, ImportKind | undefined>;
+} as const satisfies Record<string, ImportKind>;
 
 const NO_TAB = "No tab is open";
 const NO_TERMINAL = "No terminal is open";
@@ -477,8 +476,11 @@ export function registerCommands(shell: AppShell): void {
     () => (shell.focusedDetached() ? undefined : "This tab is not detached"),
   );
 
+  // ~/.ssh/config opens Add host on its list, where the hosts are chosen.
+  add("hosts.import", "Import hosts from ~/.ssh/config", "Host tools", ["import", "migrate"], () =>
+    shell.addHost("sshConfig"),
+  );
   for (const [id, label] of [
-    ["hosts.import", "Import hosts from ~/.ssh/config"],
     ["hosts.importPutty", "Import hosts from PuTTY on this computer"],
     ["hosts.importPuttyExport", "Import hosts from a PuTTY .reg export"],
     ["hosts.importMobaXterm", "Import hosts from MobaXterm"],
@@ -487,9 +489,7 @@ export function registerCommands(shell: AppShell): void {
   ] as const) {
     add(id, label, "Host tools", ["import", "migrate"], () => {
       shell.showTree();
-      const kind = IMPORTS[id];
-      const done = kind === undefined ? shell.hosts.importConfig() : shell.hosts.importFrom(kind);
-      return done.then(
+      return shell.hosts.importFrom(IMPORTS[id]).then(
         () => undefined,
         (error: unknown) => shell.hosts.notify(`Import failed: ${messageOf(error)}`),
       );

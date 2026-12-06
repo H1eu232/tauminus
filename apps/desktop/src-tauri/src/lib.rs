@@ -8,6 +8,7 @@ mod agents;
 mod clipboard;
 mod cloud;
 mod commands;
+mod config_import;
 mod drops;
 mod files;
 mod fill;
@@ -201,7 +202,8 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         recordings::recording_delete,
         serial::serial_ports,
         serial::serial_open,
-        hosts::hosts_import_ssh_config,
+        config_import::ssh_config_preview,
+        config_import::hosts_import_ssh_config_chosen::<tauri::Wry>,
         import::hosts_import_from::<tauri::Wry>,
         cloud::cloud_preview,
         cloud::cloud_import,
@@ -356,6 +358,8 @@ fn manage_hosts<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::path::
             hosts::Hosts::Unavailable(e.to_string())
         }
     });
+    // The ~/.ssh/config reading Add host shows, which an import saves from.
+    app.manage(config_import::ConfigImport::default());
 }
 
 /// The snippet and highlight libraries, each kept as it is and reported

@@ -229,6 +229,18 @@ describe("AppShell sidebar", () => {
     app.addHost();
     expect(app.getState()).toMatchObject({ addingHost: true, navSheet: true });
   });
+
+  it("opens Add host on the list of ~/.ssh/config from the palette's import", () => {
+    const app = shell(fakeLayout());
+    app.setFrameMode("wide");
+    expect(app.getState().addHostMode).toBe("create");
+    app.commands.run("hosts.import");
+    expect(app.getState()).toMatchObject({ addingHost: true, addHostMode: "sshConfig" });
+    app.addHostDone();
+    // An Add host asked while one is open changes nothing; the next opens as asked.
+    app.addHost();
+    expect(app.getState().addHostMode).toBe("create");
+  });
 });
 
 /** A layout whose Inspector saves wait until the test lets them go. */

@@ -506,21 +506,44 @@ export const commands = {
 	 */
 	serialOpen: (spec: SerialSpec, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<SessionHandle, CommandError>(__TAURI_INVOKE("serial_open", { spec, onOutput, onExit })),
 	/**
-	 *  Imports `~/.ssh/config` into the "SSH config" group. Hosts already saved
-	 *  are skipped, so importing again adds only new ones.
+	 *  Reads `~/.ssh/config` and shows what importing each alias would do.
+	 *  Nothing is saved.
 	 */
-	hostsImportSshConfig: () => typedError<ImportResult, CommandError>(__TAURI_INVOKE("hosts_import_ssh_config")),
+	sshConfigPreview: () => typedError<SshConfigPreview, CommandError>(__TAURI_INVOKE("ssh_config_preview")),
+	/**
+	 *  Imports the aliases at `chosen`, positions in the preview `token`
+	 *  showed, into the "SSH config" group. An alias a saved host now repeats
+	 *  is skipped and reported. If the deadline expires before rename, nothing
+	 *  is saved. An admitted rename returns `None` at the deadline, and `on_settled`
+	 *  carries the complete result once the host book reconciles the write.
+	 */
+	hostsImportSshConfigChosen: (token: number, chosen: number[], onSettled: Channel<ImportSettlement>) => typedError<{
+	result: ImportResult,
+	preview: SshConfigPreview,
+	durabilityWarning: string | null,
+} | null, CommandError>(__TAURI_INVOKE("hosts_import_ssh_config_chosen", { token, chosen, onSettled })),
 	/**
 	 *  Imports hosts from `kind`: from the file or folder the user picks, or
 	 *  for [`ImportKind::Putty`] from PuTTY's own store. `None` when the user
-	 *  picked nothing.
+	 *  picked nothing. The read and the save after the pick take at most
+	 *  [`IMPORT_LIMIT`] (see [`import_read`]).
 	 */
 	hostsImportFrom: (kind: ImportKind) => typedError<{
 	added: number,
-	/**  How many were skipped; `skipped` lists the first 50. */
+	/**
+	 *  How many were skipped; `skipped` lists the first 50 for another
+	 *  client's file or a cloud, and every one for `~/.ssh/config`, whose
+	 *  import takes at most 10 000 chosen aliases.
+	 */
 	skippedCount: number,
 	skipped: SkippedHost[],
 	view: HostsView,
+	/**
+	 *  Set when a timed import's write could not be confirmed durable, as
+	 *  a file import's can: the hosts are saved and shown, and may be lost
+	 *  after a crash. `~/.ssh/config` carries it beside the result instead.
+	 */
+	durabilityWarning: string | null,
 } | null, CommandError>(__TAURI_INVOKE("hosts_import_from", { kind })),
 	/**
 	 *  Lists a cloud account through its CLI and shows what an import would
@@ -1964,6 +1987,11 @@ export type HostsView = {
 	groups: GroupView[],
 	hosts: HostView[],
 	order: string[],
+	/**
+	 *  The revision of the list shown: a later list has a higher one, so a
+	 *  reply that arrives late never replaces a newer view. Saturates.
+	 */
+	revision: number,
 };
 
 /**
@@ -2019,11 +2047,23 @@ export type ImportKind =
 
 export type ImportResult = {
 	added: number,
-	/**  How many were skipped; `skipped` lists the first 50. */
+	/**
+	 *  How many were skipped; `skipped` lists the first 50 for another
+	 *  client's file or a cloud, and every one for `~/.ssh/config`, whose
+	 *  import takes at most 10 000 chosen aliases.
+	 */
 	skippedCount: number,
 	skipped: SkippedHost[],
 	view: HostsView,
+	/**
+	 *  Set when a timed import's write could not be confirmed durable, as
+	 *  a file import's can: the hosts are saved and shown, and may be lost
+	 *  after a crash. `~/.ssh/config` carries it beside the result instead.
+	 */
+	durabilityWarning: string | null,
 };
+
+export type ImportSettlement = { kind: "complete"; done: SshConfigImported } | { kind: "failed"; error: CommandError };
 
 /**  What Needs input waits for. */
 export type InputKindView = "permission" | "question" | "signIn";
@@ -2722,8 +2762,7 @@ herdr: HerdrOriginView | null;
  *  complete. Without it (tmux before 3.2, a Herdr client) nothing
  *  says so. With it the chunk may still never come (tmux set not to
  *  write synchronized output). A pane waiting for a fresh screen opens
- *  input only on the chunk, or when the person takes it over the
- *  client's own screen, its cached screen moved to the scrollback.
+ *  input only on the chunk, the first screen's or a screen check's.
  */
 firstScreenMark: boolean; 
 /**
@@ -3150,6 +3189,49 @@ export type SpaceView = {
 };
 
 export type SplitDirectionSpec = "row" | "column";
+
+/**  One alias of the config, as the user chooses it. */
+export type SshConfigHost = {
+	alias: string,
+	/**  The user it resolves to: the local one when the config names none. */
+	user: string | null,
+	/**  `HostName`, or the alias when none is set. */
+	address: string,
+	port: number,
+	/**
+	 *  The first `IdentityFile` it resolves to, OpenSSH's default keys when
+	 *  the config names none.
+	 */
+	identityFile: string | null,
+	/**  How many more it names. */
+	moreIdentityFiles: number,
+	state: SshConfigState,
+};
+
+/**  What an import did, and the same reading shown again after it. */
+export type SshConfigImported = {
+	result: ImportResult,
+	preview: SshConfigPreview,
+	durabilityWarning: string | null,
+};
+
+/**  The config as read, for the user to choose from by `token`. */
+export type SshConfigPreview = {
+	token: number,
+	/**  The first 10 000 aliases, in the config's order. */
+	hosts: SshConfigHost[],
+	/**  How many aliases the config names in all. */
+	total: number,
+};
+
+/**  What importing an alias would do. */
+export type SshConfigState = 
+/**  No saved host repeats it. */
+{ kind: "new" } | 
+/**  A saved host has its name or connects the same way: `label`. */
+{ kind: "added"; label: string } | 
+/**  It cannot be saved, and why. */
+{ kind: "problem"; reason: string };
 
 /**
  *  Where and how to connect. Omitted auth fields take the defaults: agent,

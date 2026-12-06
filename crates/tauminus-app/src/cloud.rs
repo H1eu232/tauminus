@@ -324,10 +324,34 @@ fn free_label(instance: &Instance, saved: &HashSet<&str>, new: &HashSet<String>)
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CloudReport {
     pub added: Vec<HostId>,
-    pub moved: usize,
-    pub back: usize,
-    pub gone: usize,
+    /// Saved hosts given a new address.
+    pub moved: Vec<HostId>,
+    /// Saved hosts listed again, their gone tag removed.
+    pub back: Vec<HostId>,
+    /// Saved hosts no longer listed, tagged gone.
+    pub gone: Vec<HostId>,
     pub skipped: Vec<(String, String)>,
+    /// Set when a timed import's write could not be confirmed durable.
+    pub durability_warning: Option<String>,
+}
+
+impl CloudReport {
+    /// Takes `id` out of what the import reports as done: `true` if it
+    /// was there. O(n).
+    pub(crate) fn forget(&mut self, id: &HostId) -> bool {
+        let mut found = false;
+        for list in [
+            &mut self.added,
+            &mut self.moved,
+            &mut self.back,
+            &mut self.gone,
+        ] {
+            let len = list.len();
+            list.retain(|done| done != id);
+            found |= list.len() != len;
+        }
+        found
+    }
 }
 
 /// Applies `plan` to `inventory`: new hosts under `Provider / account /
@@ -350,7 +374,7 @@ pub fn apply(
         if let Some(mut host) = inventory.host(&id).cloned() {
             host.address = address;
             inventory.put_host(host)?;
-            report.moved += 1;
+            report.moved.push(id);
         }
     }
     for (ids, gone) in [(plan.back, false), (plan.gone, true)] {
@@ -370,12 +394,14 @@ pub fn apply(
                     continue;
                 }
                 tags.push(Tag::parse(GONE_TAG)?);
-                report.gone += 1;
-            } else {
-                report.back += 1;
             }
             host.set_tags(tags)?;
             inventory.put_host(host)?;
+            if gone {
+                report.gone.push(id);
+            } else {
+                report.back.push(id);
+            }
         }
     }
     let mut groups: HashMap<String, GroupId> = HashMap::new();

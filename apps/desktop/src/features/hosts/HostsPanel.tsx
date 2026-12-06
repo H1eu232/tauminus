@@ -54,7 +54,7 @@ import type {
 import type { AppShell } from "@/app/shell.ts";
 
 import { AddHostDialog } from "./AddHostDialog.tsx";
-import { CloudImportDialog } from "./CloudImportDialog.tsx";
+import type { AddHostMode } from "./add-host.ts";
 import { type Editing, EditorDialog } from "./HostEditor.tsx";
 import { THIS_COMPUTER, hostNodes, useTabRefs } from "./host-nodes.ts";
 import type { HostNode } from "./host-tree.ts";
@@ -81,7 +81,6 @@ import {
 } from "./session-rows.ts";
 import { projectKey } from "./tree-state.ts";
 import { messageOf } from "./hosts-store.ts";
-import { ImportMenu } from "./ImportMenu.tsx";
 import { AssignSessionDialog, DiscoveredSessionInfo } from "./AssignSessionDialog.tsx";
 import { HerdrAttachDialog } from "./HerdrAttachDialog.tsx";
 import { ProjectDialog, type ProjectDialogMode } from "./ProjectDialog.tsx";
@@ -149,7 +148,7 @@ export function HostsPanel({
     shell.workspace.getSnapshot,
   );
   // Picking a project with no tab changes the shell's state, not the workspace's.
-  const { maximized, pickedProject, addingHost, treeFocus } = useSyncExternalStore(
+  const { maximized, pickedProject, addingHost, addHostMode, treeFocus } = useSyncExternalStore(
     shell.subscribe,
     shell.getState,
   );
@@ -173,7 +172,6 @@ export function HostsPanel({
   );
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState<Editing | undefined>();
-  const [cloud, setCloud] = useState(false);
   const [removing, setRemoving] = useState<{ project: ProjectView; host: string }>();
   const [sessionDialog, setSessionDialog] = useState<{
     kind: "assign" | "info";
@@ -266,7 +264,8 @@ export function HostsPanel({
   // sheet), then Add host opens here, where its dialog is in the page.
   const aside = useRef<HTMLElement>(null);
   const addFromRail = useRef(false);
-  const [adding, setAdding] = useState(false);
+  // The mode Add host shows, while it is open.
+  const [adding, setAdding] = useState<AddHostMode>();
   // A saved host Add host checks: its fields filled, its ProxyCommand read-only.
   const [checking, setChecking] = useState<HostView>();
   // A host whose changed key is verified: its Check dialog connects at once.
@@ -274,8 +273,8 @@ export function HostsPanel({
   useEffect(() => {
     if (!addingHost || addFromRail.current || !aside.current?.isConnected) return;
     addFromRail.current = true;
-    setAdding(true);
-  }, [addingHost]);
+    setAdding(addHostMode);
+  }, [addingHost, addHostMode]);
   // Open in Host tools in Settings: the shown tree opens the host's editor. A
   // sheet that has just opened is not in the page yet, so the panel looks for
   // itself on the next frames. A host that is not saved (any more) opens nothing.
@@ -306,7 +305,7 @@ export function HostsPanel({
     if (search.current?.isConnected) search.current.focus();
   }, [treeFocus]);
   const closeAdd = () => {
-    setAdding(false);
+    setAdding(undefined);
     if (addFromRail.current) {
       addFromRail.current = false;
       shell.addHostDone();
@@ -893,16 +892,11 @@ export function HostsPanel({
         {footer}
         <span className="flex-1" />
         <div className="flex shrink-0 items-center gap-0.5">
-          <IconButton size="sm" label="Add host" icon={<Plus />} onClick={() => setAdding(true)} />
-          <ImportMenu
-            onImport={(kind) => {
-              if (kind === "cloud") {
-                setCloud(true);
-                return;
-              }
-              const run = kind === "sshConfig" ? store.importConfig() : store.importFrom(kind);
-              run.catch((error: unknown) => store.notify(`Import failed: ${messageOf(error)}`));
-            }}
+          <IconButton
+            size="sm"
+            label="Add host"
+            icon={<Plus />}
+            onClick={() => setAdding("create")}
           />
           <IconButton
             size="sm"
@@ -997,7 +991,6 @@ export function HostsPanel({
           }}
         />
       )}
-      {cloud && <CloudImportDialog store={store} onClose={() => setCloud(false)} />}
       {editing && (
         <EditorDialog
           store={store}
@@ -1009,7 +1002,9 @@ export function HostsPanel({
           onClose={() => setEditing(undefined)}
         />
       )}
-      {adding && <AddHostDialog shell={shell} identities={identities} onClose={closeAdd} />}
+      {adding && (
+        <AddHostDialog shell={shell} identities={identities} mode={adding} onClose={closeAdd} />
+      )}
       {checking && (
         <AddHostDialog
           shell={shell}
