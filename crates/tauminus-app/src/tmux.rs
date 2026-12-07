@@ -2627,6 +2627,7 @@ async fn keys(
             TerminalInput::Pending(..) => unreachable!("delivery split above"),
             TerminalInput::Text(text) => text.into_bytes(),
             TerminalInput::Data(bytes) => bytes,
+            TerminalInput::SecretBytes(bytes) => bytes.to_vec(),
             // Hex on a command line, like any key: the bytes are wiped once
             // encoded, and the line once written.
             TerminalInput::Secret(secret) | TerminalInput::ControlLine(secret) => {

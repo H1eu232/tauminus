@@ -115,7 +115,7 @@ async fn open_core(
     env: &SnapshotEnv,
 ) -> Result<Option<(ExecStream, Hello)>, ExecError> {
     let files = SftpFiles(sftp);
-    let socket = socket_path(&files, env).await?;
+    let (socket, _) = socket_path(&files, env).await?;
     match endpoint_metadata(&files, &socket, env.uid).await? {
         None => return Ok(None),
         Some(entry) if owned_socket(&entry, env.uid) => {}
@@ -158,11 +158,18 @@ async fn open_core(
 pub(super) async fn pinned_socket(
     files: &dyn HostFiles,
     env: &SnapshotEnv,
-) -> Result<(String, bool), ExecError> {
-    let socket = socket_path(files, env).await?;
+) -> Result<(String, bool, u8), ExecError> {
+    let (socket, chord) = socket_path(files, env).await?;
+    let chord = chord.as_deref().unwrap_or("ctrl+\\");
+    let key = chord
+        .strip_prefix("ctrl+")
+        .filter(|value| value.len() == 1)
+        .map(|value| value.as_bytes()[0].to_ascii_lowercase())
+        .filter(|key| key.is_ascii_lowercase() || b"@[\\]^_".contains(key))
+        .ok_or_else(|| unavailable("the Herdr detach key must be a Ctrl chord"))?;
     match endpoint_metadata(files, &socket, env.uid).await? {
-        None => Ok((socket, false)),
-        Some(entry) if owned_socket(&entry, env.uid) => Ok((socket, true)),
+        None => Ok((socket, false, key)),
+        Some(entry) if owned_socket(&entry, env.uid) => Ok((socket, true, key)),
         Some(_) => Err(unavailable(
             "the Herdr endpoint is not a socket owned by this user",
         )),
@@ -228,12 +235,16 @@ impl HostFiles for SftpFiles<'_> {
     }
 }
 
-async fn socket_path(files: &dyn HostFiles, env: &SnapshotEnv) -> Result<String, ExecError> {
+async fn socket_path(
+    files: &dyn HostFiles,
+    env: &SnapshotEnv,
+) -> Result<(String, Option<String>), ExecError> {
     let config_path = format!(
         "{}/herdr-core/config.toml",
         env.config_home.trim_end_matches('/')
     );
-    let socket = if let Some(socket) = config_socket(files, &config_path, env.uid).await? {
+    let (socket, chord) = config_socket(files, &config_path, env.uid).await?;
+    let socket = if let Some(socket) = socket {
         socket
     } else if let Some(runtime) = &env.runtime_dir {
         format!("{}/herdr-core/default.sock", runtime.trim_end_matches('/'))
@@ -265,7 +276,7 @@ async fn socket_path(files: &dyn HostFiles, env: &SnapshotEnv) -> Result<String,
             "the Herdr socket path is not a usable absolute path",
         ));
     }
-    Ok(socket)
+    Ok((socket, chord))
 }
 
 /// Validate each parent before looking at its child. `StreamLocal` opens the
@@ -331,10 +342,10 @@ async fn config_socket(
     files: &dyn HostFiles,
     path: &str,
     uid: u32,
-) -> Result<Option<String>, ExecError> {
+) -> Result<(Option<String>, Option<String>), ExecError> {
     let invalid = || unavailable("the Herdr socket configuration could not be read");
     let Some(entry) = endpoint_metadata(files, path, uid).await? else {
-        return Ok(None);
+        return Ok((None, None));
     };
     if !trusted_owner(&entry, uid) || entry.mode.is_none_or(|mode| mode & 0o022 != 0) {
         return Err(invalid());
@@ -348,7 +359,7 @@ async fn config_socket(
     parse_config(text)
 }
 
-fn parse_config(text: &str) -> Result<Option<String>, ExecError> {
+fn parse_config(text: &str) -> Result<(Option<String>, Option<String>), ExecError> {
     let invalid = || unavailable("the Herdr socket configuration is invalid");
     let mut config: toml::Table = toml::from_str(text).map_err(|_| invalid())?;
     // Herdr falls back to its default socket if any known setting cannot be deserialized.
@@ -371,11 +382,11 @@ fn parse_config(text: &str) -> Result<Option<String>, ExecError> {
             return Err(invalid());
         }
     }
-    match config.remove("socket") {
-        Some(toml::Value::String(socket)) => Ok(Some(socket)),
-        None => Ok(None),
-        _ => Err(invalid()),
-    }
+    let mut setting = |name| match config.remove(name) {
+        Some(toml::Value::String(s)) => Some(s),
+        _ => None,
+    };
+    Ok((setting("socket"), setting("detach_key")))
 }
 
 async fn config_bytes(

@@ -129,7 +129,7 @@ pub(crate) fn herdr_screen_command(
             "The session id is not a Herdr terminal address.".into(),
         ));
     }
-    let format = octal(&screen_request(id, cols, rows));
+    let format = octal(&viewer_request(id, cols, rows, true));
     let mut request = ExecRequest::new(
         ["sh", "-c", SCREEN_SCRIPT, "sh", &format, &wait.to_string()]
             .map(str::to_owned)
@@ -149,21 +149,21 @@ pub(crate) fn screen_timeout(wait: u8) -> std::time::Duration {
 }
 
 /// `hello` as a line, then `terminal.attach` as one frame on channel 0.
-fn screen_request(id: &RuntimeId, cols: u16, rows: u16) -> Vec<u8> {
+pub(crate) fn viewer_request(id: &RuntimeId, cols: u16, rows: u16, observe: bool) -> Vec<u8> {
     let mut bytes = format!(
         r#"{{"jsonrpc":"2.0","id":0,"method":"hello","params":{{"framed":true,"generation":{GENERATION}}}}}"#
     )
     .into_bytes();
     bytes.push(b'\n');
     let attach = format!(
-        r#"{{"jsonrpc":"2.0","id":1,"method":"terminal.attach","params":{{"terminal":"{}","observe":true,"history":0,"cols":{cols},"rows":{rows}}}}}"#,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"terminal.attach","params":{{"terminal":"{}","observe":{observe},"history":0,"cols":{cols},"rows":{rows}}}}}"#,
         id.as_str()
     );
     bytes.extend(frame(0, DATA, attach.as_bytes()));
     bytes
 }
 
-fn frame(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn frame(channel: u32, kind: u8, payload: &[u8]) -> Vec<u8> {
     let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
     let mut out = Vec::with_capacity(HEADER + payload.len());
     out.extend(channel.to_le_bytes());
@@ -186,6 +186,8 @@ fn octal(bytes: &[u8]) -> String {
 
 #[derive(Deserialize)]
 struct HelloReply {
+    id: u64,
+    jsonrpc: String,
     #[serde(default)]
     result: Option<HelloResult>,
     #[serde(default)]
@@ -194,6 +196,7 @@ struct HelloReply {
 
 #[derive(Deserialize)]
 struct HelloResult {
+    generation: u32,
     core: CoreJson,
     version: String,
     framed: bool,
@@ -265,24 +268,7 @@ pub(crate) fn read_screen(
         _ => return Err(unreadable()),
     }
     let hello = take_line(&mut rest).ok_or_else(unreadable)?;
-    let hello: HelloReply = serde_json::from_slice(hello).map_err(|_| unreadable())?;
-    let hello = match (hello.result, hello.error) {
-        (Some(result), None) => result,
-        (None, Some(error)) => return Err(HerdrError::Refused(error.message)),
-        _ => return Err(unreadable()),
-    };
-    if !super::super::herdr_scan::supported_version(&hello.version) {
-        return Err(HerdrError::NeedsUpdate(
-            shown_text(&hello.version, 32).trim().to_owned(),
-        ));
-    }
-    let core = RuntimeInstance::herdr(&hello.core.id).map_err(|_| unreadable())?;
-    if core != *instance {
-        return Err(HerdrError::Changed(HerdrChange::Reset));
-    }
-    if !hello.framed {
-        return Err(unreadable());
-    }
+    validate_hello(hello, instance)?;
     let frames = frames(rest);
     // Channel 0 may carry notifications too: the reply is the message with
     // the attach's id.
@@ -292,30 +278,8 @@ pub(crate) fn read_screen(
         .filter_map(|(_, _, payload)| serde_json::from_slice::<AttachReply>(payload).ok())
         .find(|reply| reply.id == Some(1))
         .ok_or_else(unread_paint)?;
-    let attached = match (reply.result, reply.error) {
-        (Some(result), None) => result,
-        (None, Some(error)) => {
-            return Err(match error.data.map(|d| d.kind).as_deref() {
-                Some("not_found") => HerdrError::Changed(HerdrChange::Gone),
-                Some("finished") => HerdrError::Changed(HerdrChange::Finished),
-                _ => HerdrError::Refused(shown_text(&error.message, 200).trim().to_owned()),
-            });
-        }
-        _ => return Err(unreadable()),
-    };
+    let attached = validate_attach(reply, id, witness)?;
     let terminal = &attached.terminal;
-    if terminal.address != id.as_str() || attached.channel == 0 {
-        return Err(unreadable());
-    }
-    if terminal.created_ms != witness {
-        return Err(HerdrError::Changed(HerdrChange::WitnessChanged));
-    }
-    if terminal.state != "live" {
-        return Err(HerdrError::Changed(HerdrChange::Finished));
-    }
-    if terminal.cols == 0 || terminal.rows == 0 {
-        return Err(unreadable());
-    }
     let mut stream = Vec::new();
     for (channel, kind, payload) in &frames {
         if *channel != attached.channel {
@@ -344,8 +308,77 @@ pub(crate) fn read_screen(
     })
 }
 
+pub(crate) fn validate_hello(hello: &[u8], instance: &RuntimeInstance) -> Result<(), HerdrError> {
+    let hello: HelloReply = serde_json::from_slice(hello).map_err(|_| unreadable())?;
+    if hello.id != 0 || hello.jsonrpc != "2.0" {
+        return Err(unreadable());
+    }
+    let hello = match (hello.result, hello.error) {
+        (Some(result), None) => result,
+        (None, Some(error)) => return Err(HerdrError::Refused(error.message)),
+        _ => return Err(unreadable()),
+    };
+    if !super::super::herdr_scan::supported_version(&hello.version) {
+        return Err(HerdrError::NeedsUpdate(
+            shown_text(&hello.version, 32).trim().to_owned(),
+        ));
+    }
+    let core = RuntimeInstance::herdr(&hello.core.id).map_err(|_| unreadable())?;
+    if core != *instance {
+        return Err(HerdrError::Changed(HerdrChange::Reset));
+    }
+    if !hello.framed || hello.generation != GENERATION {
+        return Err(unreadable());
+    }
+    Ok(())
+}
+
+pub(crate) fn viewer_reply(
+    payload: &[u8],
+    id: &RuntimeId,
+    witness: u64,
+) -> Result<Option<u32>, HerdrError> {
+    let reply: AttachReply = serde_json::from_slice(payload).map_err(|_| unreadable())?;
+    if reply.id != Some(1) {
+        return Ok(None);
+    }
+    validate_attach(reply, id, witness).map(|attached| Some(attached.channel))
+}
+
+fn validate_attach(
+    reply: AttachReply,
+    id: &RuntimeId,
+    witness: u64,
+) -> Result<AttachResult, HerdrError> {
+    let attached = match (reply.result, reply.error) {
+        (Some(result), None) => result,
+        (None, Some(error)) => {
+            return Err(match error.data.map(|d| d.kind).as_deref() {
+                Some("not_found") => HerdrError::Changed(HerdrChange::Gone),
+                Some("finished") => HerdrError::Changed(HerdrChange::Finished),
+                _ => HerdrError::Refused(shown_text(&error.message, 200).trim().to_owned()),
+            });
+        }
+        _ => return Err(unreadable()),
+    };
+    let terminal = &attached.terminal;
+    if terminal.address != id.as_str() || attached.channel == 0 {
+        return Err(unreadable());
+    }
+    if terminal.created_ms != witness {
+        return Err(HerdrError::Changed(HerdrChange::WitnessChanged));
+    }
+    if terminal.state != "live" {
+        return Err(HerdrError::Changed(HerdrChange::Finished));
+    }
+    if terminal.cols == 0 || terminal.rows == 0 {
+        return Err(unreadable());
+    }
+    Ok(attached)
+}
+
 /// Where the first `ESC [?9001h` or `ESC [?9001l` ends. O(bytes).
-fn paint_end(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn paint_end(bytes: &[u8]) -> Option<usize> {
     const MODE: &[u8] = b"\x1b[?9001";
     bytes
         .windows(MODE.len() + 1)
@@ -569,7 +602,7 @@ mod tests {
 
     #[test]
     fn the_request_is_hello_then_an_observer_attach_frame_as_octal_escapes() {
-        let bytes = screen_request(&t1(), 100, 30);
+        let bytes = viewer_request(&t1(), 100, 30, true);
         let line = bytes.iter().position(|&b| b == b'\n').unwrap();
         let hello: serde_json::Value = serde_json::from_slice(&bytes[..line]).unwrap();
         assert_eq!(hello["method"], "hello");
@@ -633,7 +666,7 @@ mod tests {
         std::fs::set_permissions(&hc, std::fs::Permissions::from_mode(0o755)).unwrap();
         let socket = dir.path().join("hc.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let bytes = screen_request(&t1(), 80, 24);
+        let bytes = viewer_request(&t1(), 80, 24, true);
         // The whole exec command, as the login shell runs it.
         let run = |socket: &std::path::Path| {
             let command = herdr_screen_command(&t1(), 80, 24, 0, socket.to_str().unwrap()).unwrap();

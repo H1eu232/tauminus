@@ -218,6 +218,7 @@ impl FakeTmux {
             };
             let text = match input {
                 TerminalInput::Data(bytes) => String::from_utf8(bytes).unwrap(),
+                TerminalInput::SecretBytes(bytes) => String::from_utf8(bytes.to_vec()).unwrap(),
                 TerminalInput::Secret(secret) | TerminalInput::ControlLine(secret) => {
                     secret.as_str().to_owned()
                 }
@@ -3254,6 +3255,7 @@ mod real {
                     };
                     let bytes = match input {
                         TerminalInput::Data(bytes) => bytes,
+                        TerminalInput::SecretBytes(bytes) => bytes.to_vec(),
                         TerminalInput::Secret(secret) | TerminalInput::ControlLine(secret) => {
                             secret.as_bytes().to_vec()
                         }

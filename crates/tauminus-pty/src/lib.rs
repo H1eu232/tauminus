@@ -332,6 +332,9 @@ fn write_loop(
         let (message, delivery) = message.split_delivery();
         let written = match message {
             TerminalInput::Pending(..) => unreachable!("delivery unwrapped at writer"),
+            TerminalInput::SecretBytes(bytes) => {
+                write_input(&mut writer, &bytes, delivery.as_ref(), readiness)
+            }
             TerminalInput::Data(bytes) => {
                 write_input(&mut writer, &bytes, delivery.as_ref(), readiness)
             }

@@ -60,14 +60,13 @@ pub(crate) const SCRIPT: &str = concat!(
 );
 
 /// The PTY command of an attach: the same binary lookup, then the gate,
-/// then `attach tN` in place of the shell. A host with neither binary says
+/// then `hc connect` in place of the shell. A host with neither binary says
 /// so and exits 127.
 ///
 /// The gate binds the attach to the core the Rescan read. The app pins
 /// the socket in `HC_SOCKET`, which herdr-core reads before its config: the
 /// one it resolved and verified for the Rescan, so the gate, the
-/// client and the check after it all reach one endpoint. With echo and
-/// newline translation off, the gate refuses at once, starting no core,
+/// client and the check after it all reach one endpoint. With a raw PTY, the gate refuses at once, starting no core,
 /// unless a socket that is not a symlink is there. It prints `server
 /// status` framed as `#gate <exit status> <bytes>` on a fresh line, after
 /// whatever the login printed, then waits for one line: only `attach` runs
@@ -77,14 +76,14 @@ const ATTACH_SCRIPT: &str = concat!(
     r#"c=; if command -v herdr-core >/dev/null 2>&1; then c=herdr-core; "#,
     r#"elif command -v hc >/dev/null 2>&1; then case $(hc --version 2>/dev/null) in "hc "[0-9]*.[0-9]*.[0-9]*) c=hc;; esac; fi; "#,
     r#"if [ -z "$c" ]; then printf 'error: Herdr is not installed on this host.\r\n'; exit 127; fi; "#,
-    r#"t=$(stty -g 2>/dev/null); stty -echo -onlcr 2>/dev/null; "#,
+    r#"if [ -t 0 ]; then stty raw -echo || exit 3; fi; "#,
     r#"no() { m="error: $1"; printf '\n#gate 1 %s\n%s\n' "$(( $(printf %s "$m" | LC_ALL=C wc -c) ))" "$m"; exit 3; }; "#,
     r#"k=${HC_SOCKET-}; { [ -n "$k" ] && [ -S "$k" ] && [ ! -L "$k" ]; } || no "no Herdr core listens at its socket"; "#,
     r#"o=$(LC_ALL=C "$c" --json server status 2>&1); s=$?; n=$(printf %s "$o" | LC_ALL=C wc -c); "#,
     r#"printf '\n#gate %s %s\n%s\n' "$s" "$((n))" "$o"; "#,
-    r#"IFS= read -r go; if [ -n "$t" ]; then stty "$t" 2>/dev/null; fi; "#,
+    r#"IFS= read -r go || exit 3; "#,
     r#"[ "$go" = attach ] || exit 3; "#,
-    r#"exec "$c" attach "$1" 2>&1"#,
+    r#"exec "$c" connect"#,
 );
 
 /// The line that lets the gate run the client.
@@ -251,7 +250,7 @@ impl SshHosts {
         &self,
         host: &HostId,
         connection: &Arc<dyn SshConnection>,
-    ) -> Result<(String, bool), HerdrError> {
+    ) -> Result<(String, bool, u8), HerdrError> {
         let read = async {
             let channels = self.exec_channels(host, connection);
             if let Ok(sftp) = open_sftp(&channels.opens, OpenClass::Regular, connection).await {
@@ -769,7 +768,7 @@ fn exec_failure(error: &ExecError) -> HerdrError {
     })
 }
 
-mod screen;
+pub(crate) mod screen;
 pub(crate) use screen::{SCREEN_WAITS, ScreenRead};
 
 #[cfg(test)]

@@ -391,6 +391,7 @@ async fn forward_input(
                 codec.encode(&secret)
             }
             TerminalInput::Data(bytes) => bytes,
+            TerminalInput::SecretBytes(bytes) => bytes.to_vec(),
             TerminalInput::Resize(size) => {
                 if writer
                     .window_change(u32::from(size.cols()), u32::from(size.rows()), 0, 0)
@@ -490,7 +491,11 @@ async fn hand_off<L: Link>(
         delivery.begin();
         return Handed::Sent;
     }
-    let Some(first) = first_packet(bytes, whole, link.packet()) else {
+    let first = match delivery.first_frame() {
+        Some(len) => (len > 0 && len <= link.packet() && len <= bytes.len()).then_some(len),
+        None => first_packet(bytes, whole, link.packet()),
+    };
+    let Some(first) = first else {
         let _ = delivery.poll_start(|| Poll::Ready(()), |()| false);
         return Handed::Refused;
     };
@@ -886,6 +891,23 @@ mod tests {
             self.sent.lock().unwrap().push(bytes);
             Ok(())
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_conditional_viewer_frame_cannot_admit_just_its_binary_header() {
+        use tauminus_app::ports::TestOutcome;
+        // A length byte can itself be LF. The remote viewer needs the
+        // entire frame before any key reaches the program.
+        let frame = b"\x03\0\0\0\0\x0a\0\0\0abcdefghij";
+        let link = FakeLink::with_room(9);
+        let (decision, result) = InputDelivery::for_test(false, || true);
+        let decision = decision.with_first_frame(frame.len());
+        assert_eq!(
+            hand_off(&link, &decision, frame, false).await,
+            Handed::Refused
+        );
+        assert_eq!(result.recv().unwrap(), TestOutcome::Busy);
+        assert_eq!(link.sent(), Vec::<Vec<u8>>::new());
     }
 
     #[tokio::test(start_paused = true)]

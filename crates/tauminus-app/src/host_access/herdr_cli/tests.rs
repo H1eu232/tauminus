@@ -490,7 +490,7 @@ esac"#,
                 r#"echo "$* $HC_SOCKET" >> {log}
 case "$*" in
   "--json server status") printf '%s\n' '{STATUS}' ;;
-  "attach t1") echo attached ;;
+  "connect") echo attached ;;
   *) exit 3 ;;
 esac"#,
                 log = log.display()
@@ -547,7 +547,7 @@ esac"#,
         let shown = socket.display();
         assert_eq!(
             logged(&log),
-            format!("--json server status {shown}\nattach t1 {shown}\n")
+            format!("--json server status {shown}\nconnect {shown}\n")
         );
         // The frame starts on a line of its own, after a banner the login
         // printed without a newline.
@@ -580,7 +580,7 @@ esac"#,
         let a = a.display();
         assert_eq!(
             logged(&log),
-            format!("--json server status {a}\nattach t1 {a}\n"),
+            format!("--json server status {a}\nconnect {a}\n"),
             "the client went where the app verified"
         );
         std::fs::remove_dir_all(&dir).unwrap();

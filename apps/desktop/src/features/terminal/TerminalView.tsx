@@ -444,52 +444,6 @@ function CachedPane({
     (connection?.kind === "needsAttention" && connection.retryAtMs !== null);
   // The time this pane's own screen was last live, not the host's.
   const at = status.since;
-  if (liveSession === "comparable") {
-    return (
-      <div
-        data-testid="cached-terminal"
-        className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-1 px-3 py-1 text-xs"
-      >
-        <output className="min-w-0 flex-1">
-          Attached again. This session&apos;s client never says when its screen is complete, so the
-          cached screen stays and input is locked. Show the live session to discard the cached
-          screen and its scrollback. Input opens once the live screen matches the screen Herdr
-          paints for it.
-        </output>
-        <button
-          type="button"
-          className="btn btn-primary btn-xs"
-          onClick={() => controller.showLiveSession()}
-        >
-          Show live session
-        </button>
-        {controller.openFresh && (
-          <button type="button" className="btn btn-ghost btn-xs" onClick={controller.openFresh}>
-            New terminal
-          </button>
-        )}
-      </div>
-    );
-  }
-  if (liveSession === "comparing") {
-    return (
-      <div
-        data-testid="cached-terminal"
-        className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-1 px-3 py-1 text-xs"
-      >
-        <output className="min-w-0 flex-1">
-          The screen above is the session&apos;s live output, read only. Its client does not say
-          when its screen is complete, so this pane compares it with the screen Herdr paints now,
-          and input opens here once they match.
-        </output>
-        {controller.openFresh && (
-          <button type="button" className="btn btn-ghost btn-xs" onClick={controller.openFresh}>
-            New terminal
-          </button>
-        )}
-      </div>
-    );
-  }
   if (liveSession === "offered") {
     return (
       <div

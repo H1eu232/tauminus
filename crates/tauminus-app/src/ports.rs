@@ -36,6 +36,8 @@ pub enum TerminalInput {
     Data(Vec<u8>),
     /// A password from the vault, typed as text is; wiped once sent.
     Secret(Secret),
+    /// Already encoded sensitive bytes, including any transport framing.
+    SecretBytes(Zeroizing<Vec<u8>>),
     /// One line of tmux's control protocol, wiped once sent. A conditional
     /// one is handed off whole or not at all: tmux acts on a line only once
     /// its end arrives, so a prefix sent on one decision would run on a
@@ -52,7 +54,7 @@ impl fmt::Debug for TerminalInput {
         match self {
             Self::Text(text) => f.debug_tuple("Text").field(text).finish(),
             Self::Data(bytes) => f.debug_tuple("Data").field(bytes).finish(),
-            Self::Secret(_) => f.write_str("Secret(..)"),
+            Self::Secret(_) | Self::SecretBytes(_) => f.write_str("Secret(..)"),
             Self::ControlLine(_) => f.write_str("ControlLine(..)"),
             Self::Resize(size) => f.debug_tuple("Resize").field(size).finish(),
             Self::Pending(_, _) => f.write_str("Pending(..)"),
@@ -67,7 +69,7 @@ impl fmt::Debug for TerminalInput {
 /// write is refused as busy and the caller, which knows its target, decides
 /// again before it retries.
 #[derive(Clone)]
-pub struct InputDelivery(Arc<DeliveryState>);
+pub struct InputDelivery(Arc<DeliveryState>, Option<usize>);
 
 /// The check runs once under the agent record lock. The first write
 /// returns Pending when busy, or Ready with whether it sent anything.
@@ -165,17 +167,33 @@ impl InputDelivery {
         } else {
             pending.fetch_add(1, Ordering::AcqRel);
         }
-        Some(Self(Arc::new(DeliveryState {
-            pending: Arc::clone(pending),
-            nonblocking,
-            decision: check.map(|(check, report)| {
-                Arc::new(WriteDecision {
-                    check: std::sync::Mutex::new(Some(check)),
-                    report: std::sync::Mutex::new(Some(report)),
-                    allowed: std::sync::OnceLock::new(),
-                })
+        Some(Self(
+            Arc::new(DeliveryState {
+                pending: Arc::clone(pending),
+                nonblocking,
+                decision: check.map(|(check, report)| {
+                    Arc::new(WriteDecision {
+                        check: std::sync::Mutex::new(Some(check)),
+                        report: std::sync::Mutex::new(Some(report)),
+                        allowed: std::sync::OnceLock::new(),
+                    })
+                }),
             }),
-        })))
+            None,
+        ))
+    }
+
+    /// A framed viewer admits the first complete protocol frame in its prompt decision.
+    /// A header alone cannot deliver input to the remote terminal.
+    #[must_use]
+    pub fn with_first_frame(mut self, len: usize) -> Self {
+        self.1 = Some(len);
+        self
+    }
+
+    /// Size of the first complete frame required at handoff, if the input is framed.
+    pub fn first_frame(&self) -> Option<usize> {
+        self.1
     }
 
     /// Whether the first transport handoff needs a fresh prompt decision.

@@ -16,10 +16,12 @@ use super::*;
 #[test]
 fn reads_the_configured_socket_and_rejects_a_config_herdr_would_ignore() {
     assert_eq!(
-        parse_config("socket = '/home/me/run/custom.sock'\nnotes_quiet = 3.5\n").unwrap(),
+        parse_config("socket = '/home/me/run/custom.sock'\nnotes_quiet = 3.5\n")
+            .unwrap()
+            .0,
         Some("/home/me/run/custom.sock".into())
     );
-    assert_eq!(parse_config("notes = false\n").unwrap(), None);
+    assert_eq!(parse_config("notes = false\n").unwrap().0, None);
     assert!(parse_config("socket = '/home/me/run/custom.sock'\nnotes = 'off'").is_err());
     assert!(parse_config("socket = 12").is_err());
     assert!(parse_config("notes_quiet = inf").is_err());
@@ -32,14 +34,16 @@ fn reads_the_configured_socket_and_rejects_a_config_herdr_would_ignore() {
         r#"socket = "/tmp/herdr-\u0061.sock" # mine"#,
     ] {
         assert_eq!(
-            parse_config(text).unwrap(),
+            parse_config(text).unwrap().0,
             Some("/tmp/herdr-a.sock".into()),
             "{text}"
         );
     }
     // A key of a table is not the top-level socket.
     assert_eq!(
-        parse_config("[machine]\nsocket = '/tmp/herdr-a.sock'").unwrap(),
+        parse_config("[machine]\nsocket = '/tmp/herdr-a.sock'")
+            .unwrap()
+            .0,
         None
     );
 }
@@ -711,7 +715,7 @@ async fn an_explicit_action_is_pinned_only_to_this_accounts_own_socket() {
         pinned_socket(&SftpFiles(&Tree(tree())), &env())
             .await
             .unwrap(),
-        (SOCKET.to_owned(), false)
+        (SOCKET.to_owned(), false, b'\\')
     );
     let mut owned = tree();
     owned.insert(SOCKET.into(), socket(1000));
@@ -719,7 +723,7 @@ async fn an_explicit_action_is_pinned_only_to_this_accounts_own_socket() {
         pinned_socket(&SftpFiles(&Tree(owned.clone())), &env())
             .await
             .unwrap(),
-        (SOCKET.to_owned(), true)
+        (SOCKET.to_owned(), true, b'\\')
     );
     // A symlink could be retargeted after the check, another account's
     // socket is not this core, and a shared parent lets another account

@@ -2943,7 +2943,7 @@ impl<L: HostFolders, S: HostFolders> HostFolders for Routed<L, S> {
 mod tests;
 
 mod helper;
-mod herdr_cli;
+pub(crate) mod herdr_cli;
 mod herdr_scan;
 mod journal_scan;
 mod tmux_scan;

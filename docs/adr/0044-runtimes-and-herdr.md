@@ -414,7 +414,8 @@ shows no kind when no source gives one.
   shared folder, and terminals with no label, go to Unassigned with the reason.
   A space's display name is not in core's API, so the project is named after
   its folder until M4-05 reads the name from the app.
-- **Attach.** `hc attach tN` in a PTY, as the spec's Herdr row needs. Closing the
+- **Attach.** The pinned host client runs `hc connect` in a raw PTY. The app
+  requests a framed, input-capable `terminal.attach` for the verified terminal. Closing the
   PTY detaches, and the program keeps running ("Closing your viewer does not end
   the program", herdr-core README). The adapter never passes `hc kill` except
   from **End process**.
@@ -475,12 +476,11 @@ shows no kind when no source gives one.
     Herdr verify their keys from that one answer (core id, address, `state`,
     `created_ms`), with no further `hc` call per tab.
   - **Attach after Rescan.** The user's click on a verified tab runs
-    `hc attach tN` in a PTY. The call can start a core if the core exited after
+    `hc connect` in a raw PTY. The call can start a core if the core exited after
     the Rescan, and no hc option prevents that. The adapter reports the step
     that failed and never reports success it did not see:
     1. Rescan answered (core id, `state: live`, `created_ms`).
-    2. The PTY opened. `hc attach` of an address that no longer exists exits
-       with an error, and the tab says "Attach failed at step 2: <hc message>".
+    2. The framed hello and attach reply confirm the core, terminal address and creation time. A missing or replaced terminal fails this step.
     3. A check on a second channel, `hc server status --json`, compares the core
        id and the `uptime_ms` with the time since the Rescan. An uptime shorter
        than that time means a core started after the Rescan. The PTY closes and
@@ -498,10 +498,13 @@ shows no kind when no source gives one.
     reset core that lacks the address is named as reset. Addresses follow
     herdr-core's allocator (`t`, a digit 1-9, then digits and consonants but
     `l`: `t1b` is the 20th), checked by one validator for discovery and
-    attach. Step 2 counts as attached only once `hc attach` wrote focus
-    reporting on (`ESC[?1004h`), which herdr-core writes after the core
-    accepted `terminal.attach`. A client that exits before then fails step 2
-    with its `error:` line, or with a generic cause when it wrote none. The PTY
+    attach. Step 2 takes the viewer channel from the verified attach reply. The
+    core sends the initial screen on that channel before any live output. The
+    adapter splits its stream at the first `ESC[?9001h` or `ESC[?9001l`,
+    which the core appends after formatting the screen. The session pump
+    flushes the preceding bytes and delivers a screen mark at their exact
+    offset. Recovery enables input after xterm parses through that offset.
+    A separate observer's viewport cannot establish this ordering. The PTY
     gets none of the host's saved environment variables. Before the Rescan
     the app reads where herdr-core would listen for the login, as discovery
     does: `paths.rs` (the config's `socket`, read as TOML, else

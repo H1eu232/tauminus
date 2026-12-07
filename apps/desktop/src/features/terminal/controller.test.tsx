@@ -8,9 +8,9 @@ import { render } from "vitest-browser-react";
 import {
   type AgentStartView,
   type GridSize,
+  type HerdrScreen,
   type ConnectionView,
   type FreshnessView,
-  type HerdrScreen,
   type HostLinkClient,
   type LinkView,
   type HostRuntimeView,
@@ -2161,11 +2161,6 @@ function linked() {
 }
 
 /** What the session was sent, joined. */
-/** One frame of a counter a session draws over its whole screen. */
-function counterFrame(n: number): string {
-  return `\u001b[H\u001b[2Jcount ${n}\r\n$ `;
-}
-
 function sent(sessions: FakeSessions): string {
   return sessions.session.write.mock.calls.map(([data]) => data).join("");
 }
@@ -2520,192 +2515,56 @@ describe("a cached runtime pane on a host link", () => {
     expect(controller.terminal.options.disableStdin).toBe(true);
   });
 
-  it("opens a Herdr live screen to the same session once it matches a screen read after the reset, never over a partial redraw", async () => {
-    const pane = await cachedPane("cached top\r\n", { checkRetryMs: 50 });
-    const { links, sessions, controller, view } = pane;
-    // What the core paints for a new observer when the pane reads; until
-    // the reset, nothing may be read.
-    let core: string | undefined;
-    const readScreen = vi.fn<() => Promise<HerdrScreen>>(async () => {
-      if (core === undefined) {
-        throw new SessionCommandError({ code: "check_failed", message: "not whole" });
-      }
-      return {
-        cols: controller.terminal.cols,
-        rows: controller.terminal.rows,
-        paint: bytesOf(`\u0018\u001b[H\u001b[2J${core}\u001b]2;vim\u001b\\\u001b[?9001l`),
-      };
-    });
+  it("keeps Ctrl+C locked while a Herdr redraw tail is delayed past an observer's blank paint", async () => {
+    const { links, sessions, controller, view } = await cachedPane("cached top\r\n");
     links.publish(FRESH);
-    sessions.opened[1]?.events.runtime?.attached({
-      key: VERIFIED.key,
-      witness: VERIFIED.witness,
-      path: "pty",
-      firstScreenMark: false,
-      readScreen,
-    });
-    sessions.resolveOpen();
-    await vi.waitFor(() => expect(controller.canShowLiveSession).toBe(true));
-    expect(controller.getLiveSession()).toBe("comparable");
-    await expect.element(view.getByText(/matches the screen Herdr paints/u)).toBeVisible();
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(readScreen).not.toHaveBeenCalled();
-    await view.getByRole("button", { name: "Show live session" }).click();
-    await vi.waitFor(() => expect(controller.liveSessionReadOnly).toBe(true));
-    expect(controller.getLiveSession()).toBe("comparing");
-    await expect.element(view.getByText(/compares it with the screen Herdr/u)).toBeVisible();
-    await settledSize(controller);
-    // The core's screen is whole; the pane got its redraw up to the line
-    // feed into the last row, the status line still to come.
-    const full = redraw(controller, ["$ vim", "press a key"], "[0] 0:vim*");
-    const held = full.lastIndexOf("\r\n") + 2;
-    core = full;
-    sessions.events.onOutput(bytesOf(`\u001b[?1004h${full.slice(0, held)}`));
-    await vi.waitFor(() => expect(viewportText(controller)).toContain("press a key"));
-    const asked = readScreen.mock.calls.length;
-    await vi.waitFor(() => expect(readScreen.mock.calls.length).toBeGreaterThan(asked + 1));
-    // Every read differs from the partial redraw: Ctrl+C and keys reach
-    // nothing.
-    await view.getByTestId("terminal-host").click();
-    await userEvent.keyboard("{Control>}c{/Control}a");
-    await parsed();
-    expect(sent(sessions)).toBe("");
-    expect(controller.status.kind).toBe("cached");
-    expect(controller.terminal.options.disableStdin).toBe(true);
-    // The rest of the redraw comes: the next read matches, and input opens
-    // to the same session, with no attach in between.
-    const session = sessions.session;
-    sessions.events.onOutput(bytesOf(full.slice(held)));
-    await vi.waitFor(() => expect(controller.status.kind).toBe("running"), { timeout: 5000 });
-    expect(sessions.opened).toHaveLength(2);
-    expect(sessions.session).toBe(session);
-    expect(viewportText(controller)).toContain("[0] 0:vim*");
-    await view.getByTestId("terminal-host").click();
-    await userEvent.keyboard("{Control>}c{/Control}b");
-    await expect.poll(() => sent(sessions)).toBe("\u0003b");
-    // Reads stop once the screen is fresh.
-    const reads = readScreen.mock.calls.length;
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    expect(readScreen).toHaveBeenCalledTimes(reads);
-  });
-
-  /**
-   * A Herdr pane shown live, read only, whose session draws a counter every
-   * 100 ms. `paintOf` gives the frame the core paints for a read, from the
-   * frame the pane got last. Gives the controller and the frames sent.
-   */
-  const countingPane = async (paintOf: (latest: number) => number) => {
-    const pane = await cachedPane("cached top\r\n", { checkRetryMs: 50 });
-    const { links, sessions, controller, view } = pane;
-    let latest: number | undefined;
-    const readScreen = vi.fn<() => Promise<HerdrScreen>>(async () => {
-      const painted = latest === undefined ? -1 : paintOf(latest);
-      if (painted < 0) {
-        throw new SessionCommandError({ code: "check_failed", message: "not whole" });
-      }
-      return {
-        cols: controller.terminal.cols,
-        rows: controller.terminal.rows,
-        paint: bytesOf(`\u0018${counterFrame(painted)}\u001b[?9001l`),
-      };
-    });
-    links.publish(FRESH);
-    sessions.opened[1]?.events.runtime?.attached({
-      key: VERIFIED.key,
-      witness: VERIFIED.witness,
-      path: "pty",
-      firstScreenMark: false,
-      readScreen,
-    });
-    sessions.resolveOpen();
-    await vi.waitFor(() => expect(controller.canShowLiveSession).toBe(true));
-    await view.getByRole("button", { name: "Show live session" }).click();
-    await vi.waitFor(() => expect(controller.liveSessionReadOnly).toBe(true));
-    await settledSize(controller);
-    let next = 0;
-    const counter = setInterval(() => {
-      sessions.events.onOutput(bytesOf(counterFrame(next)));
-      latest = next;
-      next += 1;
-    }, 100);
-    return { controller, sessions, view, readScreen, stop: () => clearInterval(counter) };
-  };
-
-  it("opens the same Herdr session when its observer paint arrives more than 128 parsed writes late", async () => {
-    const { links, sessions, controller, view } = await cachedPane("old screen\r\n", {
-      checkRetryMs: 50,
-    });
-    let deliver!: (screen: HerdrScreen) => void;
-    const pending = new Promise<HerdrScreen>((resolve) => {
-      deliver = resolve;
-    });
-    const readScreen = vi.fn<() => Promise<HerdrScreen>>(() => pending);
-    links.publish(FRESH);
-    sessions.opened[1]?.events.runtime?.attached({
-      key: VERIFIED.key,
-      witness: VERIFIED.witness,
-      path: "pty",
-      firstScreenMark: false,
-      readScreen,
-    });
-    sessions.resolveOpen();
-    await vi.waitFor(() => expect(controller.canShowLiveSession).toBe(true));
-    await view.getByRole("button", { name: "Show live session" }).click();
-    await vi.waitFor(() => expect(readScreen).toHaveBeenCalledOnce());
-    await settledSize(controller);
-    const session = sessions.session;
-    const screen = {
+    const readScreen = vi.fn<() => Promise<HerdrScreen>>(async () => ({
       cols: controller.terminal.cols,
       rows: controller.terminal.rows,
-      paint: bytesOf(`\u0018${counterFrame(0)}\u001b[?9001l`),
-    };
-    for (let frame = 0; frame <= 140; frame += 1) {
-      sessions.events.onOutput(bytesOf(counterFrame(frame)));
-      // oxlint-disable-next-line no-await-in-loop -- each distinct screen must have been parsed.
-      await vi.waitFor(
-        () => expect(viewportText(controller).split("\n")[0]).toBe(`count ${frame}`),
-        { interval: 1 },
-      );
-    }
-    expect(controller.terminal.options.disableStdin).toBe(true);
-    deliver(screen);
-    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
-    expect(sessions.opened).toHaveLength(2);
-    expect(sessions.session).toBe(session);
+      paint: bytesOf("\u0018\u001b[H\u001b[2J\u001b[?9001l"),
+    }));
+    sessions.opened[1]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: true,
+      readScreen,
+    });
+    sessions.resolveOpen();
+    sessions.events.onOutput(bytesOf("\u0018\u001b[H\u001b[2Jprefix"));
+    await vi.waitFor(() => expect(viewportText(controller)).toContain("prefix"));
     await view.getByTestId("terminal-host").click();
+    await userEvent.keyboard("{Control>}c{/Control}a");
+    expect(sent(sessions)).toBe("");
+    expect(controller.awaitingFreshScreen).toBe(true);
+    expect(readScreen).not.toHaveBeenCalled();
+    sessions.events.onOutput(bytesOf("\u001b[H\u001b[2J"));
+    await parsed();
+    expect(controller.awaitingFreshScreen).toBe(true);
+    sessions.events.onOutput(DRAWN);
+    await vi.waitFor(() => expect(controller.awaitingFreshScreen).toBe(false));
     await userEvent.keyboard("{Control>}c{/Control}b");
     await expect.poll(() => sent(sessions)).toBe("\u0003b");
-  }, 15000);
-
-  it("opens a Herdr live screen that changes every 100 ms when a read paints a frame it already showed", async () => {
-    // Each read paints the frame two before the last one the pane got: the
-    // live screen never equals it at the moment it is compared.
-    const { controller, sessions, view, readScreen, stop } = await countingPane(
-      (latest) => latest - 2,
-    );
-    try {
-      await vi.waitFor(() => expect(controller.status.kind).toBe("running"), { timeout: 8000 });
-    } finally {
-      stop();
-    }
-    expect(readScreen).toHaveBeenCalled();
     expect(sessions.opened).toHaveLength(2);
-    await view.getByTestId("terminal-host").click();
-    await userEvent.keyboard("{Control>}c{/Control}b");
-    await expect.poll(() => sent(sessions)).toBe("\u0003b");
   });
 
-  it("opens a Herdr live screen that changes every 100 ms when it reaches a frame a read painted before", async () => {
-    // Each read paints the frame after the last one the pane got.
-    const { controller, sessions, readScreen, stop } = await countingPane((latest) => latest + 1);
-    try {
-      await vi.waitFor(() => expect(controller.status.kind).toBe("running"), { timeout: 8000 });
-    } finally {
-      stop();
-    }
-    expect(readScreen).toHaveBeenCalled();
-    expect(sent(sessions)).toBe("");
-    expect(controller.terminal.options.disableStdin).toBe(false);
+  it("opens a Herdr redraw followed by another update within the same xterm write", async () => {
+    const { links, sessions, controller, view, drain } = await heldLane();
+    sessions.events.onExit(null, true);
+    await expect.element(view.getByTestId("cached-terminal")).toBeVisible();
+    links.publish(FRESH);
+    attachedAs(sessions, 1, true);
+    sessions.resolveOpen();
+    sessions.events.onOutput(bytesOf("\u0018\u001b[H\u001b[2Jfirst"));
+    sessions.events.onOutput(DRAWN);
+    sessions.events.onOutput(bytesOf("\u001b[H\u001b[2Jsecond"));
+    expect(controller.awaitingFreshScreen).toBe(true);
+    await drain();
+    await vi.waitFor(() => expect(controller.awaitingFreshScreen).toBe(false));
+    expect(viewportText(controller)).toContain("second");
+    await view.getByTestId("terminal-host").click();
+    await userEvent.keyboard("x");
+    await expect.poll(() => sent(sessions)).toBe("x");
   });
 
   it("discards the cached screen only after the old stream's queued output", async () => {
@@ -3217,34 +3076,23 @@ describe("a Herdr session whose link comes back", () => {
     sessions.events.onOutput(bytesOf("\u001b[?1004h"));
     await parsed();
     expect(controller.terminal.options.disableStdin).toBe(true);
-    // A Herdr client marks no first screen: the cached screen stays, and
-    // input stays locked through the acknowledgement.
     sessions.opened[1]?.events.runtime?.attached({
       key: { instance: "herdr:core", runtimeId: "t1" },
       witness: HERDR.witness,
       path: "pty",
-      firstScreenMark: false,
+      firstScreenMark: true,
     });
     sessions.resolveOpen();
     await vi.waitFor(() => expect(controller.status.kind).toBe("cached"));
-    await parsed();
-    expect(controller.terminal.options.disableStdin).toBe(true);
-    expect(controller.canShowLiveSession).toBe(true);
-    // Its client draws, and nothing says the screen is complete: it is
-    // held, and the cached screen stays.
-    sessions.events.onOutput(bytesOf(`\u001b[?1049h${redraw(controller, ["herdr> "], "herdr")}`));
-    await parsed();
-    expect(viewportText(controller)).not.toContain("herdr>");
-    expect(controller.status.kind).toBe("cached");
-    expect(controller.terminal.options.disableStdin).toBe(true);
-    // The person shows the live session: the pane shows what it drew, read
-    // only, since nothing verifies that the screen is complete.
-    controller.showLiveSession();
+    sessions.events.onOutput(bytesOf("\u0018\u001b[H\u001b[2Jherdr> "));
     await vi.waitFor(() => expect(viewportText(controller)).toContain("herdr>"));
-    expect(controller.getLiveSession()).toBe("unmarked");
-    expect(controller.status.kind).toBe("cached");
     expect(controller.terminal.options.disableStdin).toBe(true);
-    controller.dispose();
+    await userEvent.keyboard("{Control>}c{/Control}");
+    expect(sent(sessions)).toBe("");
+    sessions.events.onOutput(DRAWN);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(controller.terminal.options.disableStdin).toBe(false);
+    expect(sessions.opened).toHaveLength(2);
   });
 
   it("takes its session and space from the record its attach verified", async () => {

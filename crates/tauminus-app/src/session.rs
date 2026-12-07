@@ -791,9 +791,10 @@ impl SessionManager {
         let interrupt = match &message {
             TerminalInput::Data(bytes) => bytes.contains(&0x03),
             TerminalInput::Text(text) => text.contains('\u{3}'),
-            TerminalInput::Secret(_) | TerminalInput::ControlLine(_) | TerminalInput::Resize(_) => {
-                false
-            }
+            TerminalInput::Secret(_)
+            | TerminalInput::SecretBytes(_)
+            | TerminalInput::ControlLine(_)
+            | TerminalInput::Resize(_) => false,
             TerminalInput::Pending(..) => unreachable!("tracking is attached below"),
         };
         if !matches!(message, TerminalInput::Resize(_)) {

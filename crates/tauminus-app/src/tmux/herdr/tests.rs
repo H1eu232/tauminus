@@ -201,17 +201,14 @@ impl Host {
             .map(|octal| u8::from_str_radix(octal, 8).unwrap())
             .collect();
         let wait = &words[at + 1];
-        let mut state = self.state();
-        state.seen.push(format!("screen {wait}"));
-        let line = request.iter().position(|&b| b == b'\n').unwrap();
-        let hello: serde_json::Value = serde_json::from_slice(&request[..line]).unwrap();
-        assert_eq!(hello["params"]["framed"], true);
-        let attach: serde_json::Value = serde_json::from_slice(&request[line + 1 + 9..]).unwrap();
-        assert_eq!(
-            attach["params"]["observe"], true,
-            "only an observer is asked"
-        );
+        self.state().seen.push(format!("screen {wait}"));
         let mut out = b"#client herdr-core\n".to_vec();
+        out.extend(self.viewer_reply(&request, true));
+        out
+    }
+
+    fn hello(state: &HostState) -> Vec<u8> {
+        let mut out = Vec::new();
         out.extend(
             format!(
                 r#"{{"jsonrpc":"2.0","id":0,"result":{{"generation":1,"version":"{}","core":{{"id":"{}","name":"db"}},"framed":true,"methods":[],"features":[]}}}}"#,
@@ -220,6 +217,21 @@ impl Host {
             .bytes(),
         );
         out.push(b'\n');
+        out
+    }
+
+    fn viewer_reply(&self, request: &[u8], observe: bool) -> Vec<u8> {
+        let state = self.state();
+        let line = request.iter().position(|&b| b == b'\n').unwrap();
+        let hello: serde_json::Value = serde_json::from_slice(&request[..line]).unwrap();
+        assert_eq!(hello["params"]["framed"], true);
+        let attach: serde_json::Value = serde_json::from_slice(&request[line + 1 + 9..]).unwrap();
+        assert_eq!(
+            attach["params"]["observe"], observe,
+            "the requested viewer type"
+        );
+        let mut out = Vec::new();
+        out.extend(Self::hello(&state));
         let address = attach["params"]["terminal"].as_str().unwrap();
         let (status, record) = state.core.get(address);
         let reply = if status == 0 {
@@ -407,40 +419,39 @@ impl SshConnection for Host {
                     let _ = to_app.send(TerminalEvent::Exited { code: Some(3) }).await;
                     return;
                 }
-                let live = {
+                {
                     let mut state = host.state();
                     state.seen.push(format!("attach {address}"));
-                    let state = &mut *state;
-                    let core = &mut state.core;
-                    core.ensure();
-                    let n: u32 = address[1..].parse().unwrap();
-                    core.terminals.iter().any(|t| t.0 == n && t.2)
-                };
-                if live {
-                    // The client asks the display first, then writes its proof
-                    // once the core accepted, here split across two reads.
-                    to_app
-                        .send(TerminalEvent::Output(
-                            b"\x1b]11;?\x07\x1b[c\x1b[?10".to_vec(),
-                        ))
-                        .await
-                        .unwrap();
-                    to_app
-                        .send(TerminalEvent::Output(b"04h\x1b[H$ screen".to_vec()))
-                        .await
-                        .unwrap();
-                    while inputs.recv().await.is_some() {}
-                    drop(to_app);
-                } else {
-                    to_app
-                        .send(TerminalEvent::Output(
-                            format!("\x1b[31merror: no terminal {address}\x1b[0m\r\nhint: pass an address like t7\r\n")
-                                .into_bytes(),
-                        ))
-                        .await
-                        .unwrap();
-                    let _ = to_app.send(TerminalEvent::Exited { code: Some(1) }).await;
+                    state.core.ensure();
                 }
+                let Some(TerminalInput::Data(mut request)) = inputs.recv().await else {
+                    return;
+                };
+                let hello = Host::hello(&host.state());
+                if to_app
+                    .send(TerminalEvent::Output(hello.clone()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let Some(TerminalInput::Data(attach)) = inputs.recv().await else {
+                    return;
+                };
+                request.extend(attach);
+                let reply = host.viewer_reply(&request, false);
+                let reply = &reply[hello.len()..];
+                let split = reply.len() / 2;
+                for bytes in [&reply[..split], &reply[split..]] {
+                    if to_app
+                        .send(TerminalEvent::Output(bytes.to_vec()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                while inputs.recv().await.is_some() {}
             });
             Ok(TerminalStream {
                 input,
@@ -816,7 +827,8 @@ async fn a_verified_terminal_attaches_after_the_three_steps_and_shows_its_screen
     // What the client drew from its proof on reaches the view; its
     // questions to the display before it do not.
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(sink.bytes(), b"[?1004h[H$ screen");
+    assert_eq!(sink.bytes(), b"\x18\x1b[H\x1b[2J$ screen");
+    assert_eq!(sink.drawn(), vec![sink.bytes().len()]);
     assert!(rig.tmuxes.is_open(&key));
     // A second attach of the open key is refused before anything runs.
     assert!(matches!(
@@ -835,7 +847,8 @@ async fn an_attached_terminal_s_screen_is_read_as_its_core_paints_a_new_observer
     let rig = rig(Core::live());
     let key = rig.key("core-1", "t1");
     let attached = rig.attach(&key, Some(1_700_000_000_123)).await.unwrap();
-    assert_eq!(attached.proof, ScreenProof::Read);
+    assert!(attached.first_screen_mark);
+    assert_eq!(attached.proof, ScreenProof::None);
     let AttachedHow::Pty(session) = attached.how else {
         panic!("a PTY");
     };
@@ -1031,7 +1044,7 @@ async fn a_core_that_exits_after_the_gate_fails_at_step_2_and_counts_one_start()
     let key = rig.key("core-1", "t1");
     let error = rig.attach(&key, Some(1_700_000_000_123)).await.unwrap_err();
     assert!(
-        matches!(&error, HerdrError::AttachFailed { step: 2, cause } if cause == "no terminal t1"),
+        matches!(&error, HerdrError::Changed(HerdrChange::Gone)),
         "{error}"
     );
     assert_eq!(rig.starts(), 1, "exactly one start, from the attach");
@@ -1226,10 +1239,50 @@ fn sampled_then_delayed(pid: u32, uptime_ms: u64, delay: Duration) -> impl FnOnc
     }
 }
 
+async fn confirm_herdr<F>(
+    stream: TerminalStream,
+    opened: Instant,
+    check: impl FnOnce() -> F,
+    answered: Instant,
+    rescanned: &HerdrStatus,
+) -> Result<TerminalStream, HerdrError>
+where
+    F: Future<Output = (Instant, Result<HerdrReply, HerdrError>)>,
+{
+    confirm_viewer(
+        stream,
+        opened,
+        check,
+        answered,
+        rescanned,
+        ViewerTarget {
+            terminal: &RuntimeId::parse("t1").unwrap(),
+            witness: 1_700_000_000_123,
+            size: TerminalSize::new(80, 24).unwrap(),
+            chord: b'\\',
+            encoding: Encoding::Utf8,
+        },
+    )
+    .await
+}
+
+fn accepted() -> Vec<u8> {
+    let rig = rig(Core::live());
+    rig.host.viewer_reply(
+        &crate::host_access::herdr_cli::screen::viewer_request(
+            &RuntimeId::parse("t1").unwrap(),
+            80,
+            24,
+            false,
+        ),
+        false,
+    )
+}
+
 fn attached_stream(gate: &HerdrStatus) -> (TerminalStream, Hand) {
     let (stream, hand) = hand_stream(gate);
     hand.to_app
-        .try_send(TerminalEvent::Output(ATTACHED.to_vec()))
+        .try_send(TerminalEvent::Output(accepted()))
         .unwrap();
     (stream, hand)
 }
@@ -1374,7 +1427,7 @@ async fn the_gate_lets_the_client_run_only_for_the_rescans_core_and_process() {
     let (input, mut inputs) = mpsc::channel(4);
     let frame = gate_frame(&status(7, 60_005));
     let (head, tail) = frame.split_at(9);
-    for bytes in [b"motd\r\n".as_slice(), head, tail, ATTACHED] {
+    for bytes in [b"motd\r\n".as_slice(), head, tail, &accepted()] {
         to_app
             .try_send(TerminalEvent::Output(bytes.to_vec()))
             .unwrap();
@@ -1392,7 +1445,7 @@ async fn the_gate_lets_the_client_run_only_for_the_rescans_core_and_process() {
     // Nothing of the login or the gate reaches the view.
     assert!(matches!(
         stream.events.recv().await,
-        Some(TerminalEvent::Output(bytes)) if bytes == ATTACHED
+        Some(TerminalEvent::Output(bytes)) if bytes.starts_with(&[0x18])
     ));
     drop(to_app);
 }

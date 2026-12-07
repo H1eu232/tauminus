@@ -359,6 +359,7 @@ async fn forward_input(
                 lock(&telnet).send(&zeroize::Zeroizing::new(codec.encode(&secret)))
             }
             TerminalInput::Data(bytes) => lock(&telnet).send(&bytes),
+            TerminalInput::SecretBytes(bytes) => lock(&telnet).send(&bytes),
             TerminalInput::Resize(size) => lock(&telnet).resize(size),
         };
         if bytes.is_empty() && delivery.is_none() {

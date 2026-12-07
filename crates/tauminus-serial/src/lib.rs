@@ -248,6 +248,7 @@ fn write_loop<L: Line>(
                 zeroize::Zeroizing::new(codec.encode(&secret))
             }
             TerminalInput::Data(bytes) => zeroize::Zeroizing::new(bytes),
+            TerminalInput::SecretBytes(bytes) => bytes,
             // A serial line carries no window size.
             TerminalInput::Resize(_) => continue,
         };
