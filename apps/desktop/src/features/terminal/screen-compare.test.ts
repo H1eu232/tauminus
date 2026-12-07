@@ -5,7 +5,7 @@ import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { Terminal } from "@xterm/xterm";
 import { describe, expect, it } from "vitest";
 
-import { paintScreen, sameScreen } from "./screen-compare.ts";
+import { ScreenKeys, paintScreen, sameScreen, screenKey } from "./screen-compare.ts";
 
 const COLS = 20;
 const ROWS = 4;
@@ -42,7 +42,12 @@ async function compare(authority: string, ...writes: string[]): Promise<boolean>
   });
   const term = await shown(...writes);
   try {
-    return sameScreen(painted, term);
+    const same = sameScreen(painted, term);
+    // The keys agree with the comparison, case by case, with any seed.
+    for (const seed of [0, 1, 0x7fffffff, 0xdeadbeef]) {
+      expect(screenKey(painted, seed) === screenKey(term, seed), `seed ${seed}`).toBe(same);
+    }
+    return same;
   } finally {
     painted.dispose();
     term.dispose();
@@ -107,7 +112,38 @@ describe("sameScreen", () => {
     });
     const term = await shown();
     expect(sameScreen(painted, term)).toBe(false);
+    expect(screenKey(painted, 7)).not.toBe(screenKey(term, 7));
     painted.dispose();
     term.dispose();
+  });
+});
+
+describe("screenKey", () => {
+  it("changes with the seed, so output cannot know the key of a screen", async () => {
+    const term = await shown(ROWS_DRAWN);
+    expect(screenKey(term, 1)).toBe(screenKey(term, 1));
+    expect(screenKey(term, 1)).not.toBe(screenKey(term, 2));
+    term.dispose();
+  });
+});
+
+describe("ScreenKeys", () => {
+  it("keeps the last keys added, a key added twice until both went", () => {
+    const keys = new ScreenKeys(3);
+    for (const key of ["a", "b", "a", "c"]) keys.add(key);
+    // "a" (the first) dropped, its second copy kept.
+    expect(["a", "b", "c", "d"].map((key) => keys.has(key))).toEqual([true, true, true, false]);
+    keys.add("d");
+    expect(keys.has("b")).toBe(false);
+    keys.add("e");
+    expect(["a", "c", "d", "e"].map((key) => keys.has(key))).toEqual([false, true, true, true]);
+  });
+
+  it("holds no more than its limit however many keys come", () => {
+    const keys = new ScreenKeys(128);
+    for (let n = 0; n < 10_000; n += 1) keys.add(`k${n}`);
+    expect(keys.has("k9871")).toBe(false);
+    expect(keys.has("k9872")).toBe(true);
+    expect(keys.has("k9999")).toBe(true);
   });
 });

@@ -81,7 +81,7 @@ import {
 } from "./paste.ts";
 import { type RendererPreference, chooseRenderer } from "./renderer.ts";
 import { hardenParser } from "./repeat-guard.ts";
-import { paintScreen, sameScreen } from "./screen-compare.ts";
+import { ScreenKeys, paintScreen, sameScreen, screenKey } from "./screen-compare.ts";
 import { TextareaPin } from "./textarea-pin.ts";
 import { webglBudget } from "./webgl-budget.ts";
 import { type HighlightSource, Highlighter } from "./highlighter.ts";
@@ -151,6 +151,14 @@ const MARK_WAIT_MS = 2000;
  */
 const CHECK_RETRY_MS = 1500;
 const CHECK_MAX_MS = 12_000;
+/**
+ * The live screens kept after a reset, one per write xterm parsed: a read
+ * paints the session at one moment, and the pane may have parsed past it
+ * (a screen that changes ten times a second) before the paint is in.
+ */
+const SEEN_SCREENS = 128;
+/** The paints kept that the live screen did not reach yet. */
+const PAINTS_KEPT = 8;
 
 /**
  * What happened in a pane while no one looked at it, most urgent last:
@@ -407,6 +415,16 @@ export class TerminalController {
   #readScreen: (() => Promise<HerdrScreen>) | undefined;
   /** Screen reads run for the current attach, until its screen is fresh. */
   #comparing = false;
+  /**
+   * While reads compare: the keys of the live screen after each write
+   * parsed since the reset (`#seen`), and of the paints no live screen
+   * matched yet (`#paints`). A paint equal to a screen the pane showed, at
+   * any of those writes, is a whole screen of the session.
+   */
+  #seen: ScreenKeys | undefined;
+  #paints: ScreenKeys | undefined;
+  /** This pane's seed for `screenKey`. */
+  readonly #keySeed = crypto.getRandomValues(new Uint32Array(1))[0]!;
   /** Screen checks run for the current attach, until its screen is fresh. */
   #checking = false;
   #checkTimer: ReturnType<typeof setTimeout> | undefined;
@@ -713,6 +731,7 @@ export class TerminalController {
         if (first?.epoch === this.#openEpoch) {
           this.#sessionParsed += bytes;
           this.#checkDrawn();
+          this.#keepSeen();
         }
         if (first) {
           first.bytes -= bytes;
@@ -1174,6 +1193,8 @@ export class TerminalController {
     const read = this.#readScreen;
     if (!read || this.#comparing) return;
     this.#comparing = true;
+    this.#seen = new ScreenKeys(SEEN_SCREENS);
+    this.#paints = new ScreenKeys(PAINTS_KEPT);
     const epoch = this.#openEpoch;
     let wait = this.#checkRetryMs;
     const current = () => !this.#disposed && epoch === this.#openEpoch && this.#staleScreen;
@@ -1185,11 +1206,17 @@ export class TerminalController {
           if (!current()) return;
           const painted = await paintScreen(screen);
           try {
-            // The live screen as xterm parsed it now: the paint is already
-            // in, so the comparison waits for nothing.
-            if (current() && sameScreen(painted, this.terminal)) {
+            if (!current() || this.#screenDrawn) return;
+            // The live screen as xterm parsed it now, or as it was after a
+            // write since the reset: the paint is already in, so the
+            // comparison waits for nothing.
+            const key = screenKey(painted, this.#keySeed);
+            if (sameScreen(painted, this.terminal) || this.#seen?.has(key)) {
               this.#screenDrawn = true;
               this.#maybeFresh();
+            } else {
+              // The live screen may reach it later.
+              this.#paints?.add(key);
             }
           } finally {
             painted.dispose();
@@ -1206,6 +1233,27 @@ export class TerminalController {
         });
     };
     ask();
+  }
+
+  /**
+   * Keeps the key of the live screen after a write of the current attach
+   * xterm parsed, while reads compare, and opens input when an earlier
+   * paint showed it. A paint shows the session at one moment and the pane
+   * parses the same output, write by write, so the pane's screen after
+   * some write equals a paint read after the reset once the screen is
+   * whole. O(cols × rows) per write while the screen is not fresh, nothing
+   * after.
+   */
+  #keepSeen(): void {
+    const seen = this.#seen;
+    if (!seen || this.#screenDrawn || !this.#discardShown || !this.#staleScreen) return;
+    const key = screenKey(this.terminal, this.#keySeed);
+    if (this.#paints?.has(key)) {
+      this.#screenDrawn = true;
+      this.#maybeFresh();
+      return;
+    }
+    seen.add(key);
   }
 
   /**
@@ -2728,6 +2776,8 @@ export class TerminalController {
     this.#checkScreen = undefined;
     this.#readScreen = undefined;
     this.#comparing = false;
+    this.#seen = undefined;
+    this.#paints = undefined;
     this.#checking = false;
     clearTimeout(this.#checkTimer);
     this.#checkTimer = undefined;
