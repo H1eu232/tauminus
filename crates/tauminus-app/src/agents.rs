@@ -1134,7 +1134,10 @@ impl AgentSessions {
             return Err(AgentError::Duplicate);
         }
         let at = (self.clock)();
-        record.state = if launched && book.tracking(&key.host).reports_status() {
+        record.state = if launched
+            && (book.tracking(&key.host).reports_status()
+                || key.instance.kind() == tauminus_domain::RuntimeKind::Plain)
+        {
             AgentState::launched(at)
         } else {
             AgentState::discovered(at)
@@ -1863,6 +1866,66 @@ impl AgentSessions {
         }
     }
 
+    /// Reserves the row and stream capacity before the plain process is started.
+    ///
+    /// # Errors
+    /// [`AgentError::Cap`] when every stream is taken, or a failed read of the
+    /// system's random source.
+    ///
+    /// # Panics
+    /// Never: `pty` is a valid runtime id.
+    pub fn reserve_plain(
+        &self,
+        host: &HostRef,
+    ) -> Result<(LaunchToken, SessionKey, AttachSlot), AgentError> {
+        use rand::TryRng as _;
+        let mut bytes = [0_u8; 16];
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut bytes)
+            .map_err(|error| AgentRuntimeError::Failed(error.to_string()))?;
+        let token = LaunchToken::from_bytes(bytes);
+        let key = SessionKey::new(
+            host.clone(),
+            tauminus_domain::RuntimeInstance::plain_agent(&token),
+            tauminus_domain::RuntimeId::parse("pty").expect("fixed runtime id"),
+        );
+        let mut book = self.book();
+        if book.attached + book.reserved >= MAX_ATTACHED {
+            return Err(AgentError::Cap);
+        }
+        book.reserved += 1;
+        let slot = AttachSlot {
+            book: Arc::clone(&self.book),
+            key: key.clone(),
+            counted: true,
+        };
+        Ok((token, key, slot))
+    }
+
+    /// Records a plain process only after its actual PTY opened.
+    pub fn record_plain(
+        &self,
+        request: StartRequest,
+        key: SessionKey,
+        token: LaunchToken,
+    ) -> Result<SessionKey, AgentError> {
+        self.record_started(
+            key,
+            Record {
+                agent: Some(token),
+                pane: None,
+                cli: Some(request.cli),
+                project: request.project,
+                folder: request.folder,
+                state: AgentState::launched(HostTime::default()),
+                attached: None,
+                seen_serial: 0,
+                applied_restart: 0,
+                conversation: None,
+            },
+        )
+    }
+
     /// Reserves one of the [`MAX_ATTACHED`] streams for attaching `key`,
     /// before the stream opens.
     ///
@@ -2317,7 +2380,7 @@ impl AgentSessions {
         // read after the stream was registered, so one of the two sees the
         // other.
         if stream.has_ended() {
-            self.stream_ended(session);
+            self.stream_closed(session, stream.was_lost());
             return Err(AgentError::NotFound);
         }
         let agent = self
@@ -2369,13 +2432,30 @@ impl AgentSessions {
         Ok(())
     }
 
-    /// The stream `session` ended or the connection of it was lost: its
-    /// record stays, detached and stale, since its pane no longer reports
-    /// (9.2-R13). A stream that is not the record's current one, replaced by
-    /// a later attach, changes nothing.
+    /// The stream `session` ended: its record stays, detached and stale,
+    /// since its pane no longer reports (9.2-R13). A plain agent's process
+    /// ended with its stream, so its record goes. A stream that is not the
+    /// record's current one, replaced by a later attach, changes nothing.
     pub fn stream_ended(&self, session: SessionId) {
+        self.stream_closed(session, false);
+    }
+
+    /// The connection of stream `session` was lost. Every record stays,
+    /// detached and stale with its last known state, a plain agent's too:
+    /// its process may still run on the host, and a lost connection never
+    /// makes a session disappear or look finished (9.4).
+    pub fn stream_lost(&self, session: SessionId) {
+        self.stream_closed(session, true);
+    }
+
+    fn stream_closed(&self, session: SessionId, lost: bool) {
         let mut book = self.book();
         if let Some(key) = book.detach_current(session) {
+            if !lost && key.instance.kind() == tauminus_domain::RuntimeKind::Plain {
+                drop(book);
+                let _ = self.remove(&key);
+                return;
+            }
             self.publish(&book, &key);
         }
     }
@@ -2429,6 +2509,8 @@ pub struct StreamSink<S> {
 pub struct StreamHandle {
     session: std::sync::OnceLock<SessionId>,
     ended: std::sync::atomic::AtomicBool,
+    /// The end was a lost connection.
+    lost: std::sync::atomic::AtomicBool,
 }
 
 impl StreamHandle {
@@ -2444,19 +2526,27 @@ impl StreamHandle {
     pub fn has_ended(&self) -> bool {
         self.ended.load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    /// Whether the stream ended by losing its connection.
+    fn was_lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl<S> StreamSink<S> {
-    fn ended(&self) {
-        // The flag first: a stream that is registered after this point reads
-        // it, and one registered before is found below.
+    fn ended(&self, lost: bool) {
+        // The flags first: a stream that is registered after this point
+        // reads them, and one registered before is found below.
+        self.handle
+            .lost
+            .store(lost, std::sync::atomic::Ordering::SeqCst);
         self.handle
             .ended
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if let (Some(sessions), Some(session)) =
             (self.sessions.upgrade(), self.handle.session.get())
         {
-            sessions.stream_ended(*session);
+            sessions.stream_closed(*session, lost);
         }
     }
 }
@@ -2468,19 +2558,19 @@ impl<S: OutputSink> OutputSink for StreamSink<S> {
             // The view closed: the session ends its stream without a word to
             // the sink (`Pump::deliver`), so this is the only place the end
             // is certain.
-            self.ended();
+            self.ended(false);
         }
         sent
     }
 
     fn send_exit(&self, code: Option<u32>) {
         self.inner.send_exit(code);
-        self.ended();
+        self.ended(false);
     }
 
     fn send_lost(&self) {
         self.inner.send_lost();
-        self.ended();
+        self.ended(true);
     }
 }
 

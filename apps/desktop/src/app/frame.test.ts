@@ -60,6 +60,14 @@ describe("the status bar text", () => {
       "router",
     );
   });
+
+  it("names a plain agent's host, never the agent", () => {
+    const agent = { kind: "plain-agent" as const, label: "Codex" };
+    expect(statusText(statusHostOf({ ...agent, hostId: null, hostLabel: "This computer" }))).toBe(
+      "Local shell",
+    );
+    expect(statusText(statusHostOf({ ...agent, hostId: "h1", hostLabel: "build" }))).toBe("build");
+  });
 });
 
 describe("the Inspector's width", () => {

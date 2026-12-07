@@ -385,6 +385,7 @@ impl SettingsDoc {
 
 /// Ids that have a reader in the app.
 pub const READERS: &[&str] = &[
+    "agents.defaultRuntime",
     "agents.claudeArgs",
     "agents.codexArgs",
     "agents.opencodeArgs",
@@ -451,6 +452,15 @@ const fn agent_args(id: &'static str) -> Definition {
 /// The first settings (M1-10). Later issues add definitions with their
 /// readers.
 pub const BUILTIN: &[Definition] = &[
+    Definition {
+        id: "agents.defaultRuntime",
+        group: "agents",
+        kind: Kind::Choice(&["plain", "tmux"]),
+        default: DefaultValue::Text("plain"),
+        apply: ApplyMode::NewSessions,
+        host: true,
+        device: false,
+    },
     agent_args("agents.claudeArgs"),
     agent_args("agents.codexArgs"),
     agent_args("agents.opencodeArgs"),

@@ -187,16 +187,34 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
   const launch = async (group: string) => {
     const store = shell.inventory;
     const current = shell.launchPlace(target);
-    if (!hostId || !store || current.hostId !== hostId || current.unavailable) return;
+    if (current.hostId !== hostId || current.unavailable) return;
     const project = target.kind === "project" ? target.project.id : null;
     try {
-      const settings = await shell.settings.client?.list(hostId);
+      const settings = await shell.settings.client?.list(hostId ?? undefined);
       const saved = settings?.find((item) => item.id === `agents.${group}Args`)?.value;
       const args = parseAgentArguments(saved && "text" in saved ? saved.text : "");
       if (!args) throw new Error("Check the agent's launch arguments in Settings.");
       const placeNow = shell.launchPlace(target);
       if (placeNow.hostId !== hostId || placeNow.path !== current.path || placeNow.unavailable)
         throw new Error("The launch target changed before the agent could start.");
+      const request = {
+        hostId,
+        projectId: project,
+        folder: current.path ?? null,
+        cli: group === "claude" ? "claude-code" : group === "gemini" ? "gemini-cli" : group,
+        executable: null,
+        args,
+      };
+      const defaultRuntime = settings?.find((item) => item.id === "agents.defaultRuntime")?.value;
+      if (shell.agentRuntime(hostId, defaultRuntime?.text) === "plain") {
+        shell.openPlainAgent(
+          request,
+          agentTools.find(([id]) => id === group)?.[1] ?? group,
+          current.host,
+        );
+        return;
+      }
+      if (!hostId || !store) throw new Error("The tmux session inventory is unavailable.");
       const identity = JSON.stringify([hostId, project, current.path ?? null, group, args]);
       let pending = unclaimedStarts.get(shell);
       if (!pending) {
@@ -205,16 +223,7 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
       }
       let start = pending.get(identity);
       if (!start) {
-        start = shell.agents().then((client) =>
-          client.start({
-            hostId,
-            projectId: project,
-            folder: current.path ?? null,
-            cli: group === "claude" ? "claude-code" : group === "gemini" ? "gemini-cli" : group,
-            executable: null,
-            args,
-          }),
-        );
+        start = shell.agents().then((client) => client.start(request));
         pending.set(identity, start);
         const attempts = pending;
         void start.catch(() => {
@@ -307,7 +316,7 @@ export function Launcher({ shell, launcher }: { shell: AppShell; launcher: TabLa
                 void tauriLinks.open(url).catch((error) => shell.hosts.notify(String(error)));
               },
               place.unavailable,
-              hostId && shell.inventory ? (group) => void launch(group) : undefined,
+              (group) => void launch(group),
             )
           : undefined,
       )}

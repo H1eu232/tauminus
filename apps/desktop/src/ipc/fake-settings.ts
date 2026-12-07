@@ -32,6 +32,15 @@ const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 
 /** The settings of the backend's registry. */
 export const BUILTIN_DEFINITIONS: readonly FakeDefinition[] = [
+  {
+    id: "agents.defaultRuntime",
+    group: "agents",
+    kind: { type: "choice", options: ["plain", "tmux"] },
+    default: "plain",
+    apply: "newSessions",
+    host: true,
+    device: false,
+  },
   ...["claude", "codex", "opencode", "gemini"].map((cli): FakeDefinition => ({
     id: `agents.${cli}Args`,
     group: "agents",

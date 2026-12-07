@@ -5,7 +5,8 @@ import { describe, expect, it } from "vitest";
 
 import { connectedLink } from "@/features/hosts/test-support.ts";
 import type { HostInventory } from "@/features/hosts/inventory-store.ts";
-import type { HostView, LinkView, SessionInventoryView } from "@/ipc/index.ts";
+import type { Tab } from "@/features/workspace/workspace.ts";
+import type { HostView, LinkView, SessionInventoryView, SessionSpec } from "@/ipc/index.ts";
 
 import { computeQuitImpact } from "./quit-impact.ts";
 
@@ -240,5 +241,52 @@ describe("a first Herdr read that failed", () => {
     const first = impact({ ...unconfirmed, version: null }, { sessions: [] });
     expect(first.keeping).toEqual([]);
     expect(first.unknown).toEqual(unknownHerdr);
+  });
+});
+
+const agentTab = (id: string, hostId: string | null): Tab => ({
+  id,
+  host: hostId,
+  project: "home",
+  kind: "agent",
+  root: { kind: "pane", id: `${id}-pane` },
+  focused: `${id}-pane`,
+});
+const agent = (hostId: string | null): SessionSpec => ({
+  kind: "plain-agent",
+  label: "Codex",
+  hostId,
+  hostLabel: hostId ?? "This computer",
+});
+
+const quit = (tabs: Tab[], retained: { tab: Tab; terminal: { spec: SessionSpec } }[] = []) =>
+  computeQuitImpact({
+    tabs,
+    specOf: (paneId) => agent(paneId.startsWith("remote") ? "gpu" : null),
+    retained,
+    hosts: [host],
+    links: new Map(),
+    inventory: new Map(),
+    activeForwards: 0,
+    transfers: [],
+  });
+
+describe("plain agents", () => {
+  it("lists a saved-host agent as a plain SSH session on its host", () => {
+    const result = quit([agentTab("remote1", "gpu"), agentTab("remote2", "gpu")]);
+    expect(result.plainSshByHost).toEqual([{ hostId: "gpu", hostName: "gpu", count: 2 }]);
+    expect(result.localTabs).toBe(0);
+  });
+
+  it("counts a local agent kept from another workspace as a local tab", () => {
+    const result = quit(
+      [],
+      [
+        { tab: agentTab("local1", null), terminal: { spec: agent(null) } },
+        { tab: agentTab("remote1", "gpu"), terminal: { spec: agent("gpu") } },
+      ],
+    );
+    expect(result.localTabs).toBe(1);
+    expect(result.plainSshByHost).toEqual([{ hostId: "gpu", hostName: "gpu", count: 1 }]);
   });
 });

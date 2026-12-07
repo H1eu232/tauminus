@@ -287,6 +287,17 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
       hostsWithPersistentPanes.add(spec.hostId);
       return;
     }
+    // A saved-host agent on a plain PTY holds an SSH channel as a shell does.
+    if (spec.kind === "plain-agent" && spec.hostId !== null) {
+      const entry = plainSshCounts.get(spec.hostId);
+      if (entry) entry.count++;
+      else
+        plainSshCounts.set(spec.hostId, {
+          hostName: hostById.get(spec.hostId)?.label ?? spec.hostId,
+          count: 1,
+        });
+      return;
+    }
     if (spec.kind !== "host") return;
     const key = spec.hostId;
     const fallback = spec.label;
@@ -303,7 +314,12 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
     }
   }
   for (const { tab, terminal } of input.retained ?? []) {
-    if (terminal.spec.kind === "local" || terminal.spec.kind === "serial") localTabs.add(tab);
+    if (
+      terminal.spec.kind === "local" ||
+      terminal.spec.kind === "serial" ||
+      (terminal.spec.kind === "plain-agent" && terminal.spec.hostId === null)
+    )
+      localTabs.add(tab);
     countSession(terminal.spec);
   }
 

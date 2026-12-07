@@ -46,6 +46,7 @@ export function launchOf(spec: SessionSpec | undefined, detached = false): PaneL
         witness: spec.witness,
         ...(detached ? { detached: true } : {}),
       };
+    case "plain-agent":
     case "runtime-new":
       // Nothing was created yet, and restoring never creates.
       return { kind: "unavailable", label: spec.label, reason: "notRestorable" };

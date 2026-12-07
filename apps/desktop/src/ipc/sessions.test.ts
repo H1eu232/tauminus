@@ -15,6 +15,7 @@ import type { RuntimeEvents, SessionEvents, SessionSpec } from "./sessions.ts";
 
 const replies = vi.hoisted(() => [] as [number, AnswerSpec][]);
 const commands = vi.hoisted(() => ({
+  agentOpenPlain: vi.fn<typeof wireCommands.agentOpenPlain>(),
   hostOpenBegin: vi.fn<typeof wireCommands.hostOpenBegin>(),
   hostOpenCancel: vi.fn<typeof wireCommands.hostOpenCancel>().mockResolvedValue(true),
   hostConnect: vi
@@ -115,6 +116,34 @@ function savedOpen(spec: SessionSpec) {
   });
   return { abort, opened, tmux };
 }
+
+it("opens a foreground agent on its own PTY and returns its agent key", async () => {
+  const request = {
+    hostId: null,
+    projectId: null,
+    folder: "/work",
+    cli: "codex",
+    args: [],
+    executable: null,
+  };
+  const key = { hostId: null, instance: "plain:1", runtimeId: "pty" };
+  commands.agentOpenPlain.mockResolvedValueOnce({ status: "ok", data: { session: 70, key } });
+  const { opened } = savedOpen({
+    kind: "plain-agent",
+    hostId: null,
+    hostLabel: "This computer",
+    label: "Codex",
+    takeRequest: () => request,
+  });
+  await expect(opened).resolves.toMatchObject({ id: 70, agentKey: key });
+  expect(commands.agentOpenPlain).toHaveBeenCalledExactlyOnceWith(
+    request,
+    SIZE,
+    expect.anything(),
+    expect.anything(),
+  );
+  expect(commands.runtimeCreate).not.toHaveBeenCalled();
+});
 
 describe("opening a saved host", () => {
   afterEach(() => vi.clearAllMocks());

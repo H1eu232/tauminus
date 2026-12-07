@@ -4,6 +4,8 @@
 import { Channel } from "@tauri-apps/api/core";
 
 import {
+  type AgentKeyView,
+  type AgentStartView,
   type AnswerSpec,
   type CommandError,
   type EndpointSpec,
@@ -49,6 +51,17 @@ export type {
  * for showing where it goes.
  */
 export type SessionSpec =
+  | {
+      kind: "plain-agent";
+      /** The agent's name. */
+      label: string;
+      hostId: string | null;
+      /** The host's name, This computer for a local agent. */
+      hostLabel: string;
+      takeRequest?: () => AgentStartView | undefined;
+      key?: AgentKeyView;
+    }
+
   /**
    * `project` is a project of This computer; `home` is Home. `shell` is the
    * path of a shell `localShells` listed, for this session only; absent, the
@@ -269,6 +282,7 @@ export interface SessionEvents {
 }
 
 export interface TerminalSession {
+  readonly agentKey?: AgentKeyView;
   readonly id: number;
   write(data: string): Promise<void>;
   /** Bytes that are not valid UTF-8, such as legacy mouse reports. */
@@ -389,7 +403,16 @@ export const tauriSessions: SessionClient = {
     };
     const prompts = () => promptChannel(events.onPrompt);
     let opening: CommandResult<number>;
-    if (spec.kind === "runtime" && spec.control !== undefined && spec.pane !== undefined) {
+    let agentKey: AgentKeyView | undefined;
+    if (spec.kind === "plain-agent") {
+      const request = spec.takeRequest?.();
+      if (!request) throw new Error("Start this agent again from New tab.");
+      opening = commands.agentOpenPlain(request, size, ...channels()).then((result) => {
+        if (result.status === "error") return result;
+        agentKey = result.data.key;
+        return { status: "ok", data: result.data.session };
+      });
+    } else if (spec.kind === "runtime" && spec.control !== undefined && spec.pane !== undefined) {
       // The window is named with its pane: the backend shows the pane only as
       // that window's.
       opening = attachWindowPane(spec.control, spec.window ?? 0, spec.pane, size, channels);
@@ -430,13 +453,17 @@ export const tauriSessions: SessionClient = {
     const id = await unwrap(opening);
     if (
       events.signal?.aborted &&
-      (spec.kind === "host" || spec.kind === "runtime" || spec.kind === "runtime-new")
+      (spec.kind === "plain-agent" ||
+        spec.kind === "host" ||
+        spec.kind === "runtime" ||
+        spec.kind === "runtime-new")
     ) {
       await commands.sessionClose(id).catch(openCleanupFailed);
       throw openCancelled();
     }
     return {
       id,
+      ...(agentKey ? { agentKey } : {}),
       write: (data) => done(commands.sessionWrite(id, data)),
       writeBytes: (data) => done(commands.sessionWriteBytes(id, [...data])),
       resize: (next) => done(commands.sessionResize(id, next)),

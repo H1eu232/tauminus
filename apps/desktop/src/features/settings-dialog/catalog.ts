@@ -74,6 +74,13 @@ export function catalogForTray(
 
 /** The settings this build shows. A group without entries names the milestone that fills it. */
 export const CATALOG: readonly Entry[] = [
+  {
+    id: "agents.defaultRuntime",
+    group: "agents",
+    label: "Default runtime",
+    description: "Choose how new agent sessions run on this host.",
+    optionLabels: { plain: "Plain PTY", tmux: "tmux" },
+  },
   ...Object.entries({
     claude: "Claude Code",
     codex: "Codex",

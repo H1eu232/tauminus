@@ -10,7 +10,7 @@
 import type { SessionSpec } from "@/ipc/index.ts";
 
 /** The shape of an origin mark. */
-export type OriginKind = "tmux" | "herdr" | "serial" | "remote";
+export type OriginKind = "plain" | "tmux" | "herdr" | "serial" | "remote";
 
 export interface TabOrigin {
   readonly kind: OriginKind;
@@ -39,6 +39,8 @@ export function originOf(
   placeHost: string | null,
 ): TabOrigin | undefined {
   switch (spec?.kind) {
+    case "plain-agent":
+      return { kind: "plain", label: "Plain PTY" };
     case "runtime":
       return spec.key.instance.startsWith("herdr:")
         ? {
@@ -105,6 +107,8 @@ export function lifecycleOf(spec: SessionSpec | undefined): Lifecycle | undefine
     case "runtime":
     case "runtime-new":
       return "persistent";
+    case "plain-agent":
+      return spec.hostId === null ? "process" : "connection";
     case "unavailable":
     default:
       return undefined;

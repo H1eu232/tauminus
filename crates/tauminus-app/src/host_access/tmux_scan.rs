@@ -750,6 +750,70 @@ const LAUNCH_POLL: Duration = if cfg!(test) {
     Duration::from_millis(100)
 };
 
+/// Launch data a host reads from a private file, written before its
+/// agent's PTY opens: for a host whose command shell caps the exec request
+/// (cmd.exe on Windows, 8,191 characters).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlainStaging {
+    /// Saves its stdin to the file and exits 0. Its size does not depend on
+    /// the data. Stdin is `data` and then the byte `1`, which only complete
+    /// data ends with: the command saves nothing without it.
+    pub write: String,
+    /// What the file holds, sent on stdin.
+    pub data: Vec<u8>,
+    /// Removes the file, for an agent that never opened to read it. It runs
+    /// over the same connection, so a file left by a connection that dropped
+    /// is the host's to expire: `write` and `remove` also clear launch files
+    /// past their lifetime.
+    pub remove: String,
+}
+
+/// Output kept from a staging command, which prints nothing when it works.
+const STAGE_OUTPUT: usize = 4 * 1024;
+/// A staging command that has not finished by then is given up.
+const STAGE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Runs the write of `staging` under the agent's admission `fence`. Errors
+/// name the failure and its exit status, never the data.
+async fn stage_plain(
+    channels: &super::ExecChannels,
+    connection: &Arc<dyn SshConnection>,
+    staging: &PlainStaging,
+    fence: &AdmissionFence,
+) -> Result<(), AgentRuntimeError> {
+    let permits = channels
+        .admit(OpenClass::Regular)
+        .map_err(|error| AgentRuntimeError::Unavailable(error.to_string()))?;
+    let mut request = ExecRequest::new(Vec::new()).limited(STAGE_OUTPUT, STAGE_TIMEOUT);
+    request.stdin = Some(staging.data.clone());
+    request.atomic_stdin = true;
+    let output = super::run_admitted_exec(
+        &channels.opens,
+        permits,
+        connection,
+        &staging.write,
+        &request,
+        None,
+        super::ExecReceipt {
+            admission: Some(fence),
+            ..super::ExecReceipt::default()
+        },
+    )
+    .await
+    .map_err(|error| {
+        AgentRuntimeError::Failed(format!(
+            "the agent's launch data could not be sent to the host: {error}"
+        ))
+    })?;
+    match output.code {
+        Some(0) => Ok(()),
+        code => Err(AgentRuntimeError::Failed(format!(
+            "the host could not save the agent's launch data (exit status {})",
+            code.map_or_else(|| "unknown".to_owned(), |code| code.to_string())
+        ))),
+    }
+}
+
 /// A link to a saved host that is open and authorized already, with what an
 /// action on it is raced against: the host being disabled or its sign-in
 /// changing.
@@ -1193,6 +1257,62 @@ impl SshHosts {
             ));
         }
         Ok(lease)
+    }
+
+    /// Opens one agent on the already-authorized saved login. The transport
+    /// checks the fence at exec, after the PTY request, and owns no mux client.
+    /// With `staging`, the launch data reaches the host first, on the stdin
+    /// of a channel with no PTY, so `command` stays the same size whatever
+    /// the agent's arguments. When the agent does not open, the staged file is
+    /// removed in the background.
+    pub async fn open_plain_agent(
+        &self,
+        host: &HostRef,
+        expected: Option<&crate::ports::AgentLink>,
+        size: tauminus_domain::TerminalSize,
+        command: &str,
+        staging: Option<&PlainStaging>,
+    ) -> Result<crate::ports::TerminalStream, AgentRuntimeError> {
+        let link = self.launch_lease(host, expected).await?;
+        let admission = self
+            .agent_admission
+            .get()
+            .ok_or_else(|| AgentRuntimeError::Unavailable("host policy unavailable".into()))?;
+        let fence = admission.admit(&link.host).await?;
+        let channels = self.exec_channels(&link.host, &link.connection);
+        let start = async {
+            if let Some(staging) = staging {
+                stage_plain(&channels, &link.connection, staging, &fence).await?;
+            }
+            link.connection
+                .open_agent_pty(size, command, &fence)
+                .await
+                .map_err(|error| AgentRuntimeError::Failed(error.to_string()))
+        };
+        let opened = tokio::select! {
+            biased;
+            () = link.revoked() => Err(AgentRuntimeError::Unavailable("host disconnected".into())),
+            () = link.sign_in_changed() => Err(AgentRuntimeError::Unavailable("saved host login changed".into())),
+            opened = start => opened,
+        };
+        if opened.is_err()
+            && let Some(staging) = staging
+        {
+            let connection = Arc::clone(&link.connection);
+            let remove = staging.remove.clone();
+            tokio::spawn(async move {
+                let _ = run_command(
+                    &channels,
+                    OpenClass::Regular,
+                    &connection,
+                    &remove,
+                    STAGE_OUTPUT,
+                    STAGE_TIMEOUT,
+                )
+                .await;
+            });
+        }
+        opened
     }
 
     /// Starts an agent over `link`, raced against the host being disabled

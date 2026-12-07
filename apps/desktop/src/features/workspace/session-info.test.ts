@@ -109,6 +109,23 @@ describe("statusText", () => {
   });
 });
 
+const plainAgentInfo = (hostId: string | null) =>
+  buildSessionInfo({
+    tabName: "Codex",
+    hostId,
+    hostLabel: hostId ?? "This computer",
+    project: homeProject,
+    projectId: "home",
+    panes: [
+      {
+        id: "p1",
+        label: "Codex",
+        spec: { kind: "plain-agent", label: "Codex", hostId, hostLabel: hostId ?? "This computer" },
+        status: { kind: "running" },
+      },
+    ],
+  });
+
 describe("buildSessionInfo", () => {
   it("builds local terminal info with process lifecycle and unknown cwd", () => {
     const info = buildSessionInfo({
@@ -185,6 +202,19 @@ describe("buildSessionInfo", () => {
     expect(info.runtime).toBe("Plain SSH");
     expect(info.lifecycle).toBe("Ends with its connection");
     expect(info.survival).toEqual(survivalRows("plain-ssh"));
+  });
+
+  it("describes a plain agent as a plain PTY that keeps nothing on the host", () => {
+    expect(plainAgentInfo(null)).toMatchObject({
+      runtime: "Plain PTY",
+      lifecycle: "Ends with its process",
+      survival: survivalRows("plain-local"),
+    });
+    expect(plainAgentInfo("box")).toMatchObject({
+      runtime: "Plain PTY over SSH",
+      lifecycle: "Ends with its connection",
+      survival: survivalRows("plain-ssh"),
+    });
   });
 
   it("builds tmux info with version, key, windows, attach state and pane cwd", () => {

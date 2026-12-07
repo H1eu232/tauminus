@@ -76,6 +76,7 @@
     "allow-project-connect",
     "allow-agent-capabilities",
     "allow-agent-start",
+    "allow-agent-open-plain",
     "allow-agent-list",
     "allow-agent-cancel",
     "allow-agent-resume",

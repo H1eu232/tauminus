@@ -684,6 +684,17 @@ pub trait SshConnection: Send + Sync + 'static {
         options: &'a SessionOptions,
     ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>>;
 
+    /// Opens a PTY and admits its agent exec under the current host policy.
+    /// No agent forwarding or saved shell environment is requested.
+    fn open_agent_pty<'a>(
+        &'a self,
+        _size: TerminalSize,
+        _command: &'a str,
+        _fence: &'a AdmissionFence,
+    ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>> {
+        Box::pin(async { Err(ConnectError::Protocol("agent PTYs are unavailable".into())) })
+    }
+
     fn start_forward<'a>(
         &'a self,
         forward: &'a Forward,

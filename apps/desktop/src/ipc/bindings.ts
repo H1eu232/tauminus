@@ -335,6 +335,11 @@ export const commands = {
 	 */
 	agentStart: (request: AgentStartView) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_start", { request })),
 	/**
+	 *  Opens a foreground agent on its own PTY. Its process belongs to this
+	 *  stream; no detached terminal or persistent runtime identity is created.
+	 */
+	agentOpenPlain: (request: AgentStartView, size: GridSize, onOutput: Channel<ArrayBuffer>, onExit: Channel<SessionExit>) => typedError<PlainAgentOpened, CommandError>(__TAURI_INVOKE("agent_open_plain", { request, size, onOutput, onExit })),
+	/**
 	 *  Streams the Agents list of every host: every row, then each change.
 	 *  A lost link marks rows stale and never removes one.
 	 */
@@ -2489,6 +2494,11 @@ confirmed: boolean } | { kind: "space";
 spaceId: string } | { kind: "unassigned"; 
 /**  The words the group shows: from a fixed set, with a window number. */
 reason: string };
+
+export type PlainAgentOpened = {
+	session: SessionHandle,
+	key: AgentKeyView,
+};
 
 export type PlanReply = { kind: "offered"; plan: InstallPlanView } | { kind: "refused"; refusal: RefusalView };
 

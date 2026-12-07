@@ -159,6 +159,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         projects::project_connect,
         agents::agent_capabilities,
         agents::agent_start,
+        agents::plain::agent_open_plain,
         agents::agent_list,
         agents::agent_cancel,
         agents::agent_resume,

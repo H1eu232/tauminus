@@ -35,6 +35,7 @@ use crate::ipc::{CommandError, ErrorCode};
 
 #[cfg(test)]
 mod model_tests;
+pub(crate) mod plain;
 #[cfg(test)]
 mod tests;
 
@@ -1271,7 +1272,16 @@ impl TryFrom<AgentKeyView> for SessionKey {
         let invalid = |what: &str| CommandError::new(ErrorCode::InvalidArgument, what.to_owned());
         Ok(Self::new(
             host_ref(view.host_id.as_deref())?,
-            RuntimeInstance::parse(&view.instance).map_err(|e| invalid(&e.to_string()))?,
+            if let Some(token) = view.instance.strip_prefix("plain:") {
+                if view.runtime_id != "pty" {
+                    return Err(invalid("invalid plain PTY identity"));
+                }
+                RuntimeInstance::plain_agent(
+                    &LaunchToken::parse(token).map_err(|e| invalid(&e.to_string()))?,
+                )
+            } else {
+                RuntimeInstance::parse(&view.instance).map_err(|e| invalid(&e.to_string()))?
+            },
             RuntimeId::parse(&view.runtime_id).map_err(|e| invalid(&e.to_string()))?,
         ))
     }

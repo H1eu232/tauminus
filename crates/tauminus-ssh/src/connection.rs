@@ -506,6 +506,46 @@ impl SshConnection for Connection {
         })
     }
 
+    fn open_agent_pty<'a>(
+        &'a self,
+        size: TerminalSize,
+        command: &'a str,
+        fence: &'a tauminus_app::ports::AdmissionFence,
+    ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>> {
+        Box::pin(async move {
+            let channel = self.open_session_channel().await.map_err(protocol)?;
+            let mut opening = CloseOnDrop {
+                channel: Some(channel),
+                runtime: self.runtime.clone(),
+            };
+            opening
+                .channel()
+                .request_pty(
+                    true,
+                    "xterm-256color",
+                    u32::from(size.cols()),
+                    u32::from(size.rows()),
+                    0,
+                    0,
+                    &[],
+                )
+                .await
+                .map_err(protocol)?;
+            fence
+                .enqueue(opening.channel().exec(true, command.to_owned()))
+                .map_err(|_| {
+                    protocol("host policy changed or its SSH writer is busy: agent not started")
+                })?
+                .map_err(protocol)?;
+            Ok(bridge::spawn(
+                opening.channel.take().expect("open agent channel"),
+                self.lease(),
+                Encoding::Utf8,
+                true,
+            ))
+        })
+    }
+
     fn start_forward<'a>(
         &'a self,
         forward: &'a Forward,

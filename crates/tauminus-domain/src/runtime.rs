@@ -60,6 +60,16 @@ pub struct RuntimeInstance {
 }
 
 impl RuntimeInstance {
+    /// An open plain agent's process-local identity. Stored runtime sessions
+    /// cannot parse this value: a plain PTY cannot be restored or reattached.
+    #[must_use]
+    pub fn plain_agent(token: &crate::agent_launch::LaunchToken) -> Self {
+        Self {
+            kind: RuntimeKind::Plain,
+            text: format!("plain:{}", token.as_str()),
+        }
+    }
+
     /// The instance of a tmux server, from `#{pid} #{start_time}`.
     #[must_use]
     pub fn tmux(pid: u32, start_time: u64) -> Self {

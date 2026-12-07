@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { filePagerCommand } from "./file-pager.ts";
-import { agentsClient, type AgentsClient } from "@/ipc/index.ts";
+import { agentsClient, type AgentsClient, type AgentStartView } from "@/ipc/index.ts";
 import { notifyGitRefresh } from "@/ipc/git-refresh.ts";
 import { type Keymap, type Platform, detectPlatform } from "@/features/keymap/keymap.ts";
 import type { MenuAnchor } from "@/design/Menu.tsx";
@@ -1364,6 +1364,34 @@ export class AppShell {
     if (typeof plain === "string" || plain.kind !== "host") return plain;
     if ((runtime ?? this.#defaultRuntime(host.id)) !== "tmux") return plain;
     return this.#newSessionSpec(host, project);
+  }
+
+  agentRuntime(host: string | null, configured?: string): "plain" | "tmux" {
+    if (host === null) return "plain";
+    return configured === "plain" || configured === "tmux"
+      ? configured
+      : this.#defaultRuntime(host);
+  }
+
+  openPlainAgent(request: AgentStartView, label: string, hostLabel: string): Opened {
+    // Pane splits and retries can copy this spec. Only the first open may start a process.
+    let pending: AgentStartView | undefined = request;
+    return this.#opened(
+      this.workspace.newTab(
+        { host: request.hostId, project: request.projectId ?? HOME_PROJECT, kind: "agent" },
+        {
+          kind: "plain-agent",
+          hostId: request.hostId,
+          hostLabel,
+          label,
+          takeRequest() {
+            const first = pending;
+            pending = undefined;
+            return first;
+          },
+        },
+      ),
+    );
   }
 
   /** The control client of the focused pane, or `pty` when tmux draws it. */
@@ -4266,6 +4294,7 @@ function plainSshSpec(host: HostView): Extract<SessionSpec, { kind: "host" }> | 
 
 /** The saved host a pane opened, whatever its protocol. */
 function savedHostId(spec: SessionSpec | undefined): string | undefined {
+  if (spec?.kind === "plain-agent") return spec.hostId ?? undefined;
   return spec?.kind === "host" ||
     spec?.kind === "telnet" ||
     spec?.kind === "mosh" ||

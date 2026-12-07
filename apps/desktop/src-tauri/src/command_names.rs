@@ -85,6 +85,7 @@ const COMMANDS: &[&str] = &[
     "project_connect",
     "agent_capabilities",
     "agent_start",
+    "agent_open_plain",
     "agent_list",
     "agent_cancel",
     "agent_resume",

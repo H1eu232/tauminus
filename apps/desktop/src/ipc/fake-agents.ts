@@ -68,6 +68,11 @@ export class FakeAgents implements AgentsClient {
     return Promise.resolve(this.#add(request, null));
   }
 
+  openPlain(request: AgentStartView): AgentKeyView {
+    this.starts.push(request);
+    return this.#add(request, null, true);
+  }
+
   list(onEvent: (event: AgentListEventView) => void): Promise<() => void> {
     this.#listeners.add(onEvent);
     onEvent({ kind: "rows", rows: [...this.#rows.values()] });
@@ -154,10 +159,11 @@ export class FakeAgents implements AgentsClient {
     return [...this.#rows.values()];
   }
 
-  #add(request: AgentStartView, conversation: string | null): AgentKeyView {
+  #add(request: AgentStartView, conversation: string | null, plain = false): AgentKeyView {
     this.#next += 1;
-    const key =
-      request.hostId && this.#createSession
+    const key = plain
+      ? { hostId: request.hostId, instance: "plain:" + this.#next, runtimeId: "pty" }
+      : request.hostId && this.#createSession
         ? this.#createSession(request.hostId, request.cli, request.folder)
         : { hostId: request.hostId, instance: INSTANCE, runtimeId: `$${this.#next}` };
     const hooks = this.#hooks.has(request.hostId);
@@ -165,13 +171,13 @@ export class FakeAgents implements AgentsClient {
       key,
       cli: request.cli,
       projectId: request.projectId,
-      activity: hooks ? "starting" : "unknown",
+      activity: plain || hooks ? "starting" : "unknown",
       inputKind: null,
       result: null,
       source: null,
       stale: false,
       changedMs: this.now,
-      attached: false,
+      attached: plain,
       unseen: false,
       conversation,
       tracked: hooks ? HOOKS_TRACKED : NOTHING_TRACKED,

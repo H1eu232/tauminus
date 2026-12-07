@@ -455,6 +455,7 @@ async function fakeSsh(
   spec: Exclude<
     SessionSpec,
     | { kind: "local" }
+    | { kind: "plain-agent" }
     | { kind: "telnet" }
     | { kind: "mosh" }
     | { kind: "serial" }
@@ -486,6 +487,23 @@ export const fakeSessions: SessionClient = {
         fakeOutputTaps.set(id, record);
         return new FakeShell(id, size, events, banner, drawn);
       });
+    }
+    if (spec.kind === "plain-agent") {
+      const request = spec.takeRequest?.();
+      if (!request) throw fail("not_allowed", "Start this agent again from New tab.");
+      const { fakeAgents } = await import("./fake-agents.ts");
+      const key = fakeAgents.openPlain(request);
+      const id = nextId++;
+      const session = new FakeShell(id, size, {
+        ...events,
+        onExit(code, lost) {
+          // A lost link leaves the agent's state unknown: its row stays, stale.
+          if (lost) fakeAgents.detach(key);
+          else fakeAgents.remove(key);
+          events.onExit(code, lost);
+        },
+      });
+      return Object.assign(session, { agentKey: key });
     }
     const banner =
       spec.kind === "local"

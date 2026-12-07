@@ -56,7 +56,9 @@ export function TerminalView({
   const fill = useSyncExternalStore(controller.subscribe, controller.getFill);
   const completion = useSyncExternalStore(controller.subscribe, controller.getCompletion);
   const receive = useSyncExternalStore(controller.subscribe, controller.getZmodem);
-  const remote = controller.spec.kind !== "local";
+  const remote =
+    controller.spec.kind !== "local" &&
+    !(controller.spec.kind === "plain-agent" && controller.spec.hostId === null);
   const runtime = controller.spec.kind === "runtime" || controller.spec.kind === "runtime-new";
 
   useEffect(() => {
@@ -155,6 +157,20 @@ export function TerminalView({
               Retry
             </button>
           </div>
+        ) : status.agentLost === true ? (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-1 px-3 py-1 text-xs"
+          >
+            <span className="min-w-0 flex-1">{status.message}</span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs"
+              onClick={() => controller.startNewAgent()}
+            >
+              Start new agent
+            </button>
+          </div>
         ) : controller.spec.kind === "unavailable" && controller.openFresh ? (
           <div className="flex items-center gap-2 border-t border-line bg-surface-1 px-3 py-1 text-xs">
             <output className="min-w-0 flex-1">{status.message}</output>
@@ -181,7 +197,11 @@ export function TerminalView({
             {...(onFixRuntime
               ? {
                   onFixRuntime: () =>
-                    onFixRuntime("hostId" in controller.spec ? controller.spec.hostId : undefined),
+                    onFixRuntime(
+                      "hostId" in controller.spec
+                        ? (controller.spec.hostId ?? undefined)
+                        : undefined,
+                    ),
                 }
               : {})}
             {...(onReview
@@ -189,7 +209,9 @@ export function TerminalView({
                   onReview: (retry: () => void) =>
                     onReview(
                       retry,
-                      "hostId" in controller.spec ? controller.spec.hostId : undefined,
+                      "hostId" in controller.spec
+                        ? (controller.spec.hostId ?? undefined)
+                        : undefined,
                     ),
                 }
               : {})}

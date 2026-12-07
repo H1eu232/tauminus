@@ -78,6 +78,13 @@ describe("tabOriginOf", () => {
   });
 });
 
+const plainAgent = (hostId: string | null): SessionSpec => ({
+  kind: "plain-agent",
+  label: "Codex",
+  hostId,
+  hostLabel: hostId ?? "This computer",
+});
+
 describe("lifecycleOf", () => {
   it("records that a plain terminal ends with its process or its connection", () => {
     expect(lifecycleOf(local)).toBe("process");
@@ -86,6 +93,11 @@ describe("lifecycleOf", () => {
     expect(lifecycleOf(serial)).toBe("connection");
     expect(lifecycleOf({ kind: "telnet", hostId: "h", label: "t" })).toBe("connection");
     expect(lifecycleOf({ kind: "mosh", hostId: "h", label: "m" })).toBe("connection");
+  });
+
+  it("ends a plain agent with its process here and its connection on a saved host", () => {
+    expect(lifecycleOf(plainAgent(null))).toBe("process");
+    expect(lifecycleOf(plainAgent("h"))).toBe("connection");
   });
 
   it("says a runtime session keeps running and gives a placeholder none", () => {

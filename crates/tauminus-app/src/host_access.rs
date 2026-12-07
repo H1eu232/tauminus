@@ -2951,6 +2951,7 @@ pub(crate) use herdr_cli::{
     GATE_GO, HerdrAction, HerdrReply, HerdrRescan, HerdrStatus, SCREEN_WAITS, ScreenRead,
     herdr_attach_command, read_gate,
 };
+pub use tmux_scan::PlainStaging;
 pub(crate) use tmux_scan::{AgentLink, AgentMarks};
 pub(crate) use tmux_scan::{
     Attach, Guarded, attach_acknowledgement, attach_refusal, attach_start, check_create_request,

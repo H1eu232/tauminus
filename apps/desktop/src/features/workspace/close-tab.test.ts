@@ -161,6 +161,38 @@ describe("closeImpact", () => {
     });
   });
 
+  it("asks before closing a running plain agent, which ends its process", () => {
+    const localAgent: SessionSpec = {
+      kind: "plain-agent",
+      label: "Codex",
+      hostId: null,
+      hostLabel: "This computer",
+    };
+    const remoteAgent: SessionSpec = {
+      kind: "plain-agent",
+      label: "Codex",
+      hostId: "h",
+      hostLabel: "web",
+    };
+    expect(closeImpact([{ spec: localAgent, live: true }])).toEqual({
+      ask: true,
+      detaches: false,
+      ends: true,
+      closesPort: false,
+      defaultAction: "cancel",
+      lines: ["This is an agent in a local terminal. Closing the tab ends its process."],
+    });
+    expect(closeImpact([{ spec: remoteAgent, live: true }], "pane")).toEqual({
+      ask: true,
+      detaches: false,
+      ends: true,
+      closesPort: false,
+      defaultAction: "cancel",
+      lines: ["This is an agent over plain SSH. Closing ends the remote process."],
+    });
+    expect(closeImpact([{ spec: remoteAgent, live: false }]).ask).toBe(false);
+  });
+
   it("asks nothing for a pane that opens nothing", () => {
     const unavailable: SessionSpec = {
       kind: "unavailable",

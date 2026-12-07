@@ -208,6 +208,10 @@ function runtimeClassification(
       return { runtime: "Mosh", survivalKind: "plain-ssh" };
     case "serial":
       return { runtime: "Serial port", survivalKind: "plain-local" };
+    case "plain-agent":
+      return primarySpec.hostId === null
+        ? { runtime: "Plain PTY", survivalKind: "plain-local" }
+        : { runtime: "Plain PTY over SSH", survivalKind: "plain-ssh" };
     case "unavailable":
       return { runtime: "Unavailable", survivalKind: undefined };
     case "runtime":

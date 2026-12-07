@@ -68,6 +68,7 @@ it("retries attachment after a stale shared scan and a full workspace without st
       ],
     });
   const settings = fakeSettings();
+  await settings.override("build-id", "agents.defaultRuntime", "tmux");
   await settings.set("agents.codexArgs", '["--model","default"]');
   await settings.override("build-id", "agents.codexArgs", '["--model","my model"]');
   const shell = new AppShell({

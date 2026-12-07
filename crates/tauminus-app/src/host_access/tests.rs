@@ -278,6 +278,10 @@ struct FakeConn {
     socket_replies: StdMutex<Option<Vec<&'static [u8]>>>,
     /// Paths of the Unix sockets opened.
     sockets: Arc<StdMutex<Vec<String>>>,
+    /// Commands of the agent PTYs opened.
+    agent_ptys: StdMutex<Vec<String>>,
+    /// The next agent PTY is refused.
+    refuse_agent_pty: AtomicBool,
 }
 
 impl FakeConn {
@@ -480,6 +484,29 @@ impl SshConnection for FakeConn {
             terminator: Box::new(Killer(Arc::clone(&self.kills))),
         };
         Box::pin(async move { Ok(stream) })
+    }
+    fn open_agent_pty<'a>(
+        &'a self,
+        _size: tauminus_domain::TerminalSize,
+        command: &'a str,
+        _fence: &'a crate::ports::AdmissionFence,
+    ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>> {
+        self.agent_ptys.lock().unwrap().push(command.to_owned());
+        let refused = self.refuse_agent_pty.swap(false, Ordering::SeqCst);
+        let (input, _requests) = mpsc::channel::<TerminalInput>(1);
+        let (_events_tx, events) = mpsc::channel(1);
+        let stream = TerminalStream {
+            input,
+            events,
+            terminator: Box::new(Killer(Arc::clone(&self.kills))),
+        };
+        Box::pin(async move {
+            if refused {
+                Err(ConnectError::Protocol("the PTY was refused".into()))
+            } else {
+                Ok(stream)
+            }
+        })
     }
     fn open_sftp(&self) -> BoxFuture<'_, Result<Arc<dyn SftpPort>, ConnectError>> {
         let sftp = Arc::clone(&self.sftp) as Arc<dyn SftpPort>;
@@ -6517,4 +6544,87 @@ async fn extended_install_command_forwards_the_account_path_as_literal_data() {
         .unwrap();
     assert!(result.status.success(), "{:?}", result.stderr);
     assert_eq!(result.stdout, format!("TAUMINUS_OLDPATH={path}").as_bytes());
+}
+
+/// Admits every agent, under a decision that never changes.
+struct AdmitAll(watch::Sender<u64>, Arc<Mutex<()>>);
+
+impl crate::ports::AgentAdmission for AdmitAll {
+    fn admit<'a>(
+        &'a self,
+        _host: &'a HostId,
+    ) -> BoxFuture<'a, Result<crate::ports::AdmissionFence, crate::ports::AgentRuntimeError>> {
+        let fence = crate::ports::AdmissionFence::new(self.0.subscribe(), Arc::clone(&self.1));
+        Box::pin(async move { Ok(fence) })
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_plain_agent_gets_its_staged_data_before_its_pty_and_leaves_none_when_it_fails() {
+    let home = std::env::temp_dir().join(format!("tauminus-plain-stage-{}", std::process::id()));
+    std::fs::create_dir_all(home.join("tmp")).unwrap();
+    let r = connected().await;
+    *r.conn.shell_home.lock().unwrap() = Some(home.clone());
+    r.hosts
+        .set_agent_admission(Arc::new(AdmitAll(watch::Sender::new(0), Arc::default())));
+    let size = tauminus_domain::TerminalSize::new(80, 24).unwrap();
+    let file = home.join("launch.json");
+    // Larger than any command line, with what a shell would expand.
+    let data = format!(
+        "{{\"line\":\"{}$(touch run) %PATH%\"}}",
+        "\\\"".repeat(20_000)
+    )
+    .into_bytes();
+    let staging = PlainStaging {
+        write: "cat > \"$HOME/launch.json\"".into(),
+        data: data.clone(),
+        remove: "rm -f \"$HOME/launch.json\"".into(),
+    };
+
+    r.hosts
+        .open_plain_agent(&r.web, None, size, "agent", Some(&staging))
+        .await
+        .unwrap();
+    // The transport ends the data with its completion byte, `1`.
+    let mut sent = data.clone();
+    sent.push(b'1');
+    assert_eq!(std::fs::read(&file).unwrap(), sent);
+    assert_eq!(*r.conn.agent_ptys.lock().unwrap(), ["agent"]);
+    assert!(!home.join("run").exists());
+
+    // The PTY is refused: the file goes, in the background.
+    r.conn.refuse_agent_pty.store(true, Ordering::SeqCst);
+    let error = r
+        .hosts
+        .open_plain_agent(&r.web, None, size, "agent", Some(&staging))
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().contains("touch"));
+    for _ in 0..200 {
+        if !file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!file.exists());
+
+    // A write that fails opens no PTY, and names its status only.
+    let failing = PlainStaging {
+        write: "cat > /dev/null; exit 3".into(),
+        ..staging
+    };
+    let error = r
+        .hosts
+        .open_plain_agent(&r.web, None, size, "agent", Some(&failing))
+        .await
+        .unwrap_err();
+    let _ = std::fs::remove_dir_all(&home);
+    assert_eq!(
+        error,
+        crate::ports::AgentRuntimeError::Failed(
+            "the host could not save the agent's launch data (exit status 3)".into()
+        )
+    );
+    assert_eq!(r.conn.agent_ptys.lock().unwrap().len(), 2);
 }

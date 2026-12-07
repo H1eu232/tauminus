@@ -17,6 +17,7 @@ import { describePort } from "@/ipc/serial.ts";
 import { connectionOf } from "@/features/hosts/host-status.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import {
+  type AgentStartView,
   type AnswerSpec,
   type ClipboardAccess,
   type ClipboardGateClient,
@@ -188,6 +189,11 @@ export type TerminalStatus =
        */
       waiting?: true;
       projectFolder?: true;
+      /**
+       * A saved-host agent whose SSH connection dropped: its process may
+       * still run, unverified. Only the person starts a new one.
+       */
+      agentLost?: true;
     };
 
 /**
@@ -214,6 +220,16 @@ export type LiveSessionStep =
 export class RestoreFolderError extends Error {}
 
 const CANCEL: AnswerSpec = { kind: "cancel" };
+
+/** Hands `request` out once: a copied spec never starts a second process. */
+function once(request: AgentStartView): () => AgentStartView | undefined {
+  let pending: AgentStartView | undefined = request;
+  return () => {
+    const first = pending;
+    pending = undefined;
+    return first;
+  };
+}
 /** A shell of This computer in Home. */
 const LOCAL: SessionSpec = { kind: "local", project: "home" };
 
@@ -436,6 +452,11 @@ export class TerminalController {
   readonly #markWaitMs: number;
   /** When the screen was cached, for the Cached bar. */
   #cachedSince: number | undefined;
+  /**
+   * The request this pane's plain agent was started with. Kept here, never in
+   * the spec a split or a retry copies, for an explicit fresh launch only.
+   */
+  #agentRequest: AgentStartView | undefined;
   /** Set while a pointer event is being handled, so its keys stay here. */
   #fromPointer = false;
   /** What the shell's OSC 133 marks say. */
@@ -2373,6 +2394,12 @@ export class TerminalController {
 
   /** Opens the session again after it failed to start. */
   retry(): void {
+    // A lost agent starts again only through [`startNewAgent`].
+    if (this.#status.kind === "failed" && this.#status.agentLost === true) return;
+    this.#reopen();
+  }
+
+  #reopen(): void {
     if (this.#disposed || this.#status.kind !== "failed" || this.#opening) return;
     // A window of a client that ended is never opened again with its control.
     if (this.#spec.kind === "runtime" && this.#spec.control !== undefined && this.#retryByKey?.()) {
@@ -2396,6 +2423,8 @@ export class TerminalController {
   /** What to call this terminal before a program sets a title. */
   get defaultTitle(): string {
     switch (this.spec.kind) {
+      case "plain-agent":
+        return this.spec.label;
       case "host":
       case "telnet":
       case "mosh":
@@ -2736,7 +2765,7 @@ export class TerminalController {
           }
         : this.#sessions;
     this.#inflight = sessions
-      .open(trial?.spec ?? this.spec, this.#sentSize, {
+      .open(this.#withAgentRequest(trial?.spec ?? this.spec), this.#sentSize, {
         runtime: {
           attached: (info) => this.#attached(info),
           created: (info) => this.#created(info),
@@ -2754,7 +2783,12 @@ export class TerminalController {
           this.#session = undefined;
           this.#clipboardSkipped = undefined;
           this.#recorder?.flush();
-          if (lost && (this.#savedLinkHost || this.spec.kind === "telnet")) {
+          if (
+            lost &&
+            (this.#savedLinkHost ||
+              this.spec.kind === "telnet" ||
+              (this.spec.kind === "plain-agent" && this.spec.hostId !== null))
+          ) {
             this.#lost();
           } else {
             this.#afterLoss = false;
@@ -2788,6 +2822,15 @@ export class TerminalController {
           this.#setSpec(trial.spec);
           trial.confirmed();
           this.#specChanged?.();
+        }
+        if (this.#spec.kind === "plain-agent" && opened.agentKey) {
+          this.#setSpec({
+            kind: "plain-agent",
+            label: this.#spec.label,
+            hostId: this.#spec.hostId,
+            hostLabel: this.#spec.hostLabel,
+            key: opened.agentKey,
+          });
         }
         this.#session = opened;
         void this.#drainClipboard(opened.id);
@@ -2877,6 +2920,11 @@ export class TerminalController {
             ? { projectFolder: true }
             : {}),
           ...(this.#afterLoss ? { afterLoss: true } : {}),
+          // A new agent after a lost one failed: the person may start
+          // another, with a new request, when they choose.
+          ...(this.#afterLoss && this.#spec.kind === "plain-agent" && this.#agentRequest
+            ? { agentLost: true }
+            : {}),
         });
         return undefined;
       });
@@ -2904,12 +2952,61 @@ export class TerminalController {
       return;
     }
     this.#afterLoss = true;
+    if (this.#spec.kind === "plain-agent") {
+      this.#setStatus({
+        kind: "failed",
+        message: `The connection to ${this.#spec.hostLabel} was lost. The agent may still be running there; Tauminus cannot confirm that it ended.`,
+        code: "connect_failed",
+        afterLoss: true,
+        agentLost: true,
+      });
+      return;
+    }
     this.#setStatus({
       kind: "failed",
       message: "The connection was lost.",
       code: "connect_failed",
       afterLoss: true,
     });
+  }
+
+  /**
+   * Takes a plain agent's one-shot request for this open and keeps it for
+   * [`startNewAgent`]. A spec whose request was taken opens nothing new.
+   */
+  #withAgentRequest(spec: SessionSpec): SessionSpec {
+    if (spec.kind !== "plain-agent") return spec;
+    const request = spec.takeRequest?.();
+    if (!request) return spec;
+    this.#agentRequest = request;
+    return { ...spec, takeRequest: once(request) };
+  }
+
+  /**
+   * Starts a new agent from the same request after the connection to the
+   * last one was lost. The person asks for it: the earlier process may
+   * still run, and nothing replays the request on its own. Each call hands
+   * the open one new request; a failed attempt leaves this action offered.
+   */
+  startNewAgent(): void {
+    const request = this.#agentRequest;
+    if (
+      this.#disposed ||
+      this.#opening ||
+      this.#spec.kind !== "plain-agent" ||
+      this.#status.kind !== "failed" ||
+      this.#status.agentLost !== true ||
+      !request
+    )
+      return;
+    this.#setSpec({
+      kind: "plain-agent",
+      label: this.#spec.label,
+      hostId: this.#spec.hostId,
+      hostLabel: this.#spec.hostLabel,
+      takeRequest: once(request),
+    });
+    this.#reopen();
   }
 
   /** Output is whatever a remote program printed: open only what passes. */

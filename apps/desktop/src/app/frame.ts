@@ -87,7 +87,9 @@ export function statusText(host: StatusHost): string {
  * the serial port.
  */
 export function statusHostOf(spec: SessionSpec | undefined): StatusHost {
-  if (!spec || spec.kind === "local") return { kind: "local" };
+  if (!spec || spec.kind === "local" || (spec.kind === "plain-agent" && spec.hostId === null))
+    return { kind: "local" };
   if (spec.kind === "serial") return { kind: "remote", name: `Serial ${spec.port.path}` };
+  if (spec.kind === "plain-agent") return { kind: "remote", name: spec.hostLabel };
   return { kind: "remote", name: spec.label };
 }

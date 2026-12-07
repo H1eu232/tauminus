@@ -90,6 +90,19 @@ function effectOf(pane: ClosingPane, what: Closing): PaneEffect | undefined {
         line: "This is a plain SSH session. Closing ends the remote process.",
         ends: true,
       };
+    // A plain PTY keeps nothing on the host: the agent ends with its tab.
+    case "plain-agent":
+      return pane.spec.hostId === null
+        ? {
+            kind: "other",
+            line: `This is an agent in a local terminal. Closing the ${what} ends its process.`,
+            ends: true,
+          }
+        : {
+            kind: "other",
+            line: "This is an agent over plain SSH. Closing ends the remote process.",
+            ends: true,
+          };
     case "mosh":
       return {
         kind: "other",

@@ -78,6 +78,17 @@ impl LocalShells {
         })
     }
 
+    /// Starts the executable and argv chosen by the native agent planner.
+    pub fn launch_agent(
+        &self,
+        process: &LocalShell,
+        size: TerminalSize,
+    ) -> Result<crate::ports::TerminalStream, SessionError> {
+        self.launcher
+            .launch(process, size)
+            .map_err(SessionError::Launch)
+    }
+
     /// Starts a local shell and streams its output to `sink` until it exits.
     ///
     /// Launching a process blocks for the length of a fork and exec, so async
