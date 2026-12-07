@@ -8,6 +8,17 @@ import type { HostsClient } from "@/ipc/index.ts";
 
 import { HostsStore } from "./hosts-store.ts";
 
+function gate() {
+  let open!: () => void;
+  const waiting = new Promise<void>((done) => {
+    open = done;
+  });
+  return { open, waiting };
+}
+
+/** A host write that the backend refuses. */
+const refuse = () => Promise.reject(new Error("write failed"));
+
 describe("HostsStore", () => {
   it("loads the list and the import offer", async () => {
     const store = new HostsStore(fakeHosts());
@@ -26,6 +37,201 @@ describe("HostsStore", () => {
     expect(store.groupName(host)).toBe("prod");
     await store.deleteGroup(group.id);
     expect(store.groupName(store.getSnapshot().view.hosts[0]!)).toBe("");
+  });
+
+  it.each(["delete", "rename", "clear favourite"] as const)(
+    "keeps the stored result of %s when an earlier favourite reply arrives last",
+    async (edit) => {
+      const backend = fakeHosts();
+      let release!: () => void;
+      let committed!: () => void;
+      const reply = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const wrote = new Promise<void>((resolve) => {
+        committed = resolve;
+      });
+      const store = new HostsStore({
+        ...backend,
+        async setFavourite(id, value) {
+          const snapshot = await backend.setFavourite(id, value);
+          if (value) {
+            committed();
+            await reply;
+          }
+          return snapshot;
+        },
+      });
+      const id = (await store.saveHost({
+        label: "Before",
+        address: "router.test",
+        notes: "keep",
+      }))!;
+      const first = store.setFavourite(id, true);
+      await wrote;
+      if (edit === "delete") await store.deleteHost(id);
+      else if (edit === "rename")
+        await store.saveHost({ id, label: "After", address: "router.test" });
+      else await store.setFavourite(id, false);
+      release();
+      await first;
+      const stored = await backend.list();
+      expect(store.getSnapshot().view).toEqual(stored);
+      expect(
+        stored.hosts.map(({ label, notes, favourite }) => ({ label, notes, favourite })),
+      ).toEqual(
+        edit === "delete"
+          ? []
+          : [
+              {
+                notes: "keep",
+                label: edit === "rename" ? "After" : "Before",
+                favourite: edit === "rename",
+              },
+            ],
+      );
+    },
+  );
+
+  it.each(["save", "delete"] as const)(
+    "counts a group %s as pending until its list is shown",
+    async (write) => {
+      const backend = fakeHosts();
+      await backend.saveGroup({ name: "ops" });
+      const id = (await backend.list()).groups[0]!.id;
+      const reply = gate();
+      const store = new HostsStore({
+        ...backend,
+        async saveGroup(group) {
+          const view = await backend.saveGroup(group);
+          await reply.waiting;
+          return view;
+        },
+        async deleteGroup(group) {
+          const view = await backend.deleteGroup(group);
+          await reply.waiting;
+          return view;
+        },
+      });
+      await store.load();
+      const running =
+        write === "save" ? store.saveGroup({ id, name: "ops-1" }) : store.deleteGroup(id);
+      expect(store.getSnapshot().groupWrites).toBe(1);
+      reply.open();
+      await running;
+      expect(store.getSnapshot().groupWrites).toBe(0);
+      expect(store.getSnapshot().view).toEqual(await backend.list());
+    },
+  );
+
+  it.each(["save", "favourite", "duplicate", "delete", "move", "step"] as const)(
+    "reads the list again after a failed host %s",
+    async (write) => {
+      const backend = fakeHosts();
+      await backend.saveHost({ label: "db", address: "db.lan" });
+      await backend.saveHost({ label: "web", address: "web.lan" });
+      const id = (await backend.list()).hosts.find((h) => h.label === "db")!.id;
+      const store = new HostsStore({
+        ...backend,
+        saveHost: refuse,
+        setFavourite: refuse,
+        duplicateHost: refuse,
+        deleteHost: refuse,
+        moveHost: refuse,
+      });
+      await store.load();
+      // The backend's list moved on, as a write that landed before its
+      // error or a conflict's reload moves it.
+      await backend.saveHost({ id, label: "db-1", address: "db.lan" });
+      const run = {
+        save: () => store.saveHost({ id, label: "db-2", address: "db.lan" }),
+        favourite: () => store.setFavourite(id, true),
+        duplicate: () => store.duplicateHost(id),
+        delete: () => store.deleteHost(id),
+        move: () => store.moveHost(id, { kind: "afterLocal" }),
+        step: () => store.stepHost(id, 1),
+      }[write];
+      await expect(run()).rejects.toThrow("write failed");
+      expect(store.getSnapshot().view).toEqual(await backend.list());
+    },
+  );
+
+  it("reads the list again before a failed group write stops counting", async () => {
+    const backend = fakeHosts();
+    await backend.saveGroup({ name: "ops", settings: { port: 2222 } });
+    const id = (await backend.list()).groups[0]!.id;
+    await backend.saveHost({ label: "db", address: "db.lan", group: id });
+    const store = new HostsStore({
+      ...backend,
+      // The delete saved, then its reply was lost.
+      async deleteGroup(group) {
+        await backend.deleteGroup(group);
+        throw new Error("reply lost");
+      },
+    });
+    await store.load();
+    // The groups each notification shows, beside the count of group writes.
+    const seen: [number, number][] = [];
+    const unsubscribe = store.subscribe(() => {
+      const { groupWrites, view } = store.getSnapshot();
+      seen.push([groupWrites, view.groups.length]);
+    });
+    await expect(store.deleteGroup(id)).rejects.toThrow("reply lost");
+    unsubscribe();
+    // The count drops only once the list read again shows the group gone.
+    expect(seen.filter(([writes]) => writes === 0)).toEqual([[0, 0]]);
+    expect(seen.at(-1)).toEqual([0, 0]);
+    expect(store.getSnapshot().view.hosts[0]!.settings.port).toBe(2222);
+  });
+
+  it("keeps confirmed deletes out of the inventory whatever order their replies arrive in", async () => {
+    const backend = fakeHosts();
+    const a = (await backend.saveHost({ label: "A", address: "a" })).hosts[0]!.id;
+    const b = (await backend.saveHost({ label: "B", address: "b" })).hosts.find(
+      (h) => h.label === "B",
+    )!.id;
+    const c = (await backend.saveHost({ label: "C", address: "c" })).hosts.find(
+      (h) => h.label === "C",
+    )!.id;
+    const appliedA = gate(),
+      appliedB = gate();
+    const replyA = gate(),
+      replyB = gate();
+    // Each delete is saved before its reply is held, as the backend applies it.
+    const store = new HostsStore({
+      ...backend,
+      async deleteHost(id) {
+        const view = await backend.deleteHost(id);
+        (id === a ? appliedA : appliedB).open();
+        await (id === a ? replyA : replyB).waiting;
+        return view;
+      },
+    });
+    await store.load();
+    const removingA = store.deleteHost(a);
+    await appliedA.waiting;
+    const removingB = store.deleteHost(b);
+    await appliedB.waiting;
+    await store.setFavourite(c, true);
+    const shown: string[] = [];
+    const unsubscribe = store.subscribe(() => {
+      shown.push(...store.getSnapshot().view.hosts.map((host) => host.id));
+    });
+    replyB.open();
+    await removingB;
+    const pending = store.getSnapshot();
+    expect(pending.pendingDeletes.has(a)).toBe(true);
+    expect(pending.pendingDeletes.has(b)).toBe(false);
+    expect(pending.view.hosts.find((host) => host.id === c)?.favourite).toBe(true);
+    // A's reply lists B, which was deleted after it.
+    replyA.open();
+    await removingA;
+    unsubscribe();
+    expect(shown).not.toContain(a);
+    expect(shown).not.toContain(b);
+    expect(store.getSnapshot().view).toEqual(await backend.list());
+    expect(store.getSnapshot().pendingDeletes.size).toBe(0);
+    expect(store.getSnapshot().status).toBe("ready");
   });
 
   it.each(["save", "delete"])(

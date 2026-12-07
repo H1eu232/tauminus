@@ -8,12 +8,13 @@ import { GitDiffTab } from "@/features/inspector/GitDiffTab.tsx";
 import { Inspector } from "@/features/inspector/Inspector.tsx";
 import type { InspectorStore } from "@/features/inspector/inspector-store.ts";
 
-import { Button } from "@/design/Button.tsx";
+import { Button, IconButton } from "@/design/Button.tsx";
 import { type MenuEntry } from "@/design/Menu.tsx";
-import { Power, Settings, StartScreen, TerminalMark } from "@/design/icons.tsx";
+import { Layers, Power, Settings, StartScreen, TerminalMark } from "@/design/icons.tsx";
 import { layerOpen } from "@/design/focus.ts";
 import { ToastProvider, useToast } from "@/design/Toast.tsx";
 import { TooltipLayer } from "@/design/Tooltip.tsx";
+import { HostToolsDialog } from "@/features/hosts/HostToolsDialog.tsx";
 import { HostsPanel } from "@/features/hosts/HostsPanel.tsx";
 import { connectionOf } from "@/features/hosts/host-status.ts";
 import { isProd, messageOf } from "@/features/hosts/hosts-store.ts";
@@ -85,6 +86,7 @@ export function Root({
     pickedProject,
     pickedHost,
     workspaceAction,
+    hostTools,
     quitDialogOpen,
     quitTransfers,
     hostLinks,
@@ -479,7 +481,7 @@ export function Root({
           preflight={shell.preflight}
           installs={shell.installs}
           dependencies={shell.dependencies}
-          onOpenHostTools={(id) => shell.openHostTools(id)}
+          onOpenHostTools={(id) => shell.openHostTools(id, true)}
           notify={(text) => shell.toast(text)}
           trayAvailable={lifecycleStatus.trayAvailable}
           updates={shell.updates}
@@ -497,6 +499,15 @@ export function Root({
           impact={shutdownImpact}
           onKeepRunning={() => shell.closeQuitDialog()}
           onConfirmQuit={() => shell.confirmQuit()}
+        />
+      )}
+      {hostTools && (
+        <HostToolsDialog
+          shell={shell}
+          initialHost={hostTools.host}
+          initialEdit={hostTools.edit}
+          initialGroup={hostTools.group}
+          onClose={() => shell.closeHostTools()}
         />
       )}
       {workspaceAction && (
@@ -528,22 +539,6 @@ const noSubscribe = (): (() => void) => () => {};
 function HostSidebar({ shell }: { shell: AppShell }) {
   const { dismiss } = useFrame();
   const vault = useSyncExternalStore(shell.vault.subscribe, shell.vault.getSnapshot);
-  const snippets = useSyncExternalStore(
-    shell.snippets?.subscribe ?? noSubscribe,
-    // Only a loaded library: an empty one would show every startup snippet as deleted.
-    () => {
-      const state = shell.snippets?.getSnapshot();
-      return state?.loaded ? state.snippets : undefined;
-    },
-  );
-  const highlightSets = useSyncExternalStore(
-    shell.triggers?.subscribe ?? noSubscribe,
-    // Only a loaded library: an empty one would show every set as deleted.
-    () => {
-      const state = shell.triggers?.getSnapshot();
-      return state?.loaded ? state.sets : undefined;
-    },
-  );
   const reason = shell.commands.unavailableReason("app.settings");
   const keymap = useKeymap(shell);
   const settingsChord = keymap.chords("app.settings")[0];
@@ -560,23 +555,32 @@ function HostSidebar({ shell }: { shell: AppShell }) {
       {...(shell.sync ? { onOpenSync: () => shell.legacy.open("sync") } : {})}
       {...(shell.files ? { onFiles: (host: HostView) => shell.openFiles(host) } : {})}
       identities={vault.identities}
-      snippets={snippets}
-      highlightSets={highlightSets}
       footer={
-        <Button
-          size="sm"
-          variant="ghost"
-          icon={<Settings />}
-          {...(reason ? { disabled: true, reason } : {})}
-          {...(settingsChord ? { kbd: displayChord(settingsChord, shell.platform) } : {})}
-          onClick={() => {
-            shell.commands.run("app.settings");
-            // A sheet covers the dialog's opener, so opening Settings puts it away.
-            dismiss();
-          }}
-        >
-          Settings
-        </Button>
+        <>
+          <IconButton
+            size="sm"
+            label="Host tools"
+            className="shrink-0"
+            icon={<Layers />}
+            onClick={() => shell.openHostTools(shell.focusedHost()?.id ?? null)}
+          />
+          <Button
+            size="sm"
+            variant="ghost"
+            // The shortcut shows only when the label fits beside it; the palette lists it too.
+            className="min-w-0 [&>kbd]:hidden @min-[10rem]:[&>kbd]:inline"
+            icon={<Settings />}
+            {...(reason ? { disabled: true, reason } : {})}
+            {...(settingsChord ? { kbd: displayChord(settingsChord, shell.platform) } : {})}
+            onClick={() => {
+              shell.commands.run("app.settings");
+              // A sheet covers the dialog's opener, so opening Settings puts it away.
+              dismiss();
+            }}
+          >
+            Settings
+          </Button>
+        </>
       }
     />
   );

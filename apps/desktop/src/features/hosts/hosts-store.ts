@@ -26,6 +26,13 @@ import { type MoveOutcome, orderHosts } from "./reorder.ts";
 
 export interface HostsState {
   readonly view: HostsView;
+  readonly pendingDeletes: ReadonlyMap<string, Promise<void>>;
+  /**
+   * Group saves and deletes without a reply yet. Each can save member hosts
+   * again (a delete copies the group's settings onto them), so a host draft
+   * waits for them before it saves.
+   */
+  readonly groupWrites: number;
   readonly sshImport?:
     | { kind: "finalizing" }
     | { kind: "complete"; done: SshConfigImported; count: number }
@@ -92,6 +99,8 @@ export class HostsStore {
   readonly #listeners = new Set<() => void>();
   #state: HostsState = {
     view: EMPTY,
+    pendingDeletes: new Map(),
+    groupWrites: 0,
     status: "loading",
     error: undefined,
     configAliases: 0,
@@ -188,8 +197,7 @@ export class HostsStore {
    */
   async saveHost(host: HostInput): Promise<string | undefined> {
     const before = new Set(this.#hosts.keys());
-    const view = await this.#client.saveHost(host);
-    this.#setView(view);
+    const view = await this.#write(() => this.#client.saveHost(host));
     if (host.id) return host.id;
     return view.hosts.find(
       (h) => !before.has(h.id) && h.label === host.label && h.address === host.address,
@@ -212,11 +220,63 @@ export class HostsStore {
   }
 
   async duplicateHost(id: string): Promise<void> {
-    this.#setView(await this.#client.duplicateHost(id));
+    await this.#write(() => this.#client.duplicateHost(id));
   }
 
-  async deleteHost(id: string): Promise<void> {
-    this.#setView(await this.#client.deleteHost(id));
+  async setFavourite(id: string, favourite: boolean): Promise<void> {
+    await this.#write(() => this.#client.setFavourite(id, favourite));
+  }
+
+  /**
+   * Runs one write and shows the list it returns. A write that failed may
+   * still have saved, and a conflict reloads the backend's list, so the
+   * list is read again before the error goes out: an open host draft then
+   * rebases on what is stored before its Save is enabled again.
+   */
+  async #write(write: () => Promise<HostsView>): Promise<HostsView> {
+    try {
+      const view = await write();
+      this.#setView(view);
+      return view;
+    } catch (error) {
+      await this.#reread();
+      throw error;
+    }
+  }
+
+  /**
+   * Shows the list as the backend holds it now. The same revision is the
+   * list shown already, so it changes nothing, as a failed read does not.
+   */
+  async #reread(): Promise<void> {
+    try {
+      const view = await this.#client.list();
+      if (view.revision > this.#state.view.revision) this.#setView(view);
+    } catch {
+      // The write's own error is the one to report.
+    }
+  }
+
+  /**
+   * Deletes host `id`. A second call while the first is pending joins it,
+   * and `pendingDeletes` lists the hosts whose delete has not replied yet.
+   */
+  deleteHost(id: string): Promise<void> {
+    const existing = this.#state.pendingDeletes.get(id);
+    if (existing) return existing;
+    const request = Promise.resolve()
+      .then(() => this.#write(() => this.#client.deleteHost(id)))
+      .then(() => undefined)
+      .finally(() => {
+        const pendingDeletes = new Map(this.#state.pendingDeletes);
+        pendingDeletes.delete(id);
+        this.#set({ ...this.#state, pendingDeletes });
+      });
+    this.#set({
+      ...this.#state,
+      pendingDeletes: new Map(this.#state.pendingDeletes).set(id, request),
+    });
+    return request;
   }
 
   /**
@@ -227,8 +287,7 @@ export class HostsStore {
   moveHost(id: string, target: HostMoveTarget): Promise<MoveOutcome | undefined> {
     return this.#enqueueMove(async () => {
       const fallback = this.orderedHosts().map((h) => h.id);
-      const result = await this.#client.moveHost(id, target, fallback);
-      this.#setView(result.view);
+      const result = await this.#moved(() => this.#client.moveHost(id, target, fallback));
       if (!result.moved) return undefined;
       const updated = this.orderedHosts();
       const index = updated.findIndex((h) => h.id === id);
@@ -248,13 +307,24 @@ export class HostsStore {
       if (!ordered.some((h) => h.id === id)) return undefined;
       const fallback = ordered.map((h) => h.id);
       const target: HostMoveTarget = delta < 0 ? { kind: "stepUp" } : { kind: "stepDown" };
-      const result = await this.#client.moveHost(id, target, fallback);
-      this.#setView(result.view);
+      const result = await this.#moved(() => this.#client.moveHost(id, target, fallback));
       if (!result.moved) return undefined;
       const updated = this.orderedHosts();
       const index = updated.findIndex((h) => h.id === id);
       return index < 0 ? undefined : { index, total: updated.length };
     });
+  }
+
+  /** A move, shown as `#write` shows a write. */
+  async #moved<T extends { view: HostsView }>(move: () => Promise<T>): Promise<T> {
+    try {
+      const result = await move();
+      this.#setView(result.view);
+      return result;
+    } catch (error) {
+      await this.#reread();
+      throw error;
+    }
   }
 
   #enqueueMove<T>(task: () => Promise<T>): Promise<T> {
@@ -267,12 +337,26 @@ export class HostsStore {
     return run;
   }
 
-  async saveGroup(group: GroupInput): Promise<void> {
-    this.#setView(await this.#client.saveGroup(group));
+  saveGroup(group: GroupInput): Promise<void> {
+    return this.#groupWrite(() => this.#client.saveGroup(group));
   }
 
-  async deleteGroup(id: string): Promise<void> {
-    this.#setView(await this.#client.deleteGroup(id));
+  deleteGroup(id: string): Promise<void> {
+    return this.#groupWrite(() => this.#client.deleteGroup(id));
+  }
+
+  /**
+   * Runs one group save or delete, counted in `groupWrites` until its list is
+   * shown. A failed write may still have saved, so the list is read again
+   * before the count drops: a host draft then rebases on what is stored.
+   */
+  async #groupWrite(write: () => Promise<HostsView>): Promise<void> {
+    this.#set({ ...this.#state, groupWrites: this.#state.groupWrites + 1 });
+    try {
+      await this.#write(write);
+    } finally {
+      this.#set({ ...this.#state, groupWrites: this.#state.groupWrites - 1 });
+    }
   }
 
   /** What importing each alias of `~/.ssh/config` would do; nothing is saved. */

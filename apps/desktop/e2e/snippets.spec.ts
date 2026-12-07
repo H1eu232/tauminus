@@ -81,7 +81,7 @@ test("a host types its startup snippets into each new shell", async ({ page }) =
   await editor.getByRole("combobox", { name: "Add" }).selectOption({ label: "hello" });
   await expect(editor.getByRole("list", { name: "Startup snippets" })).toContainText("hello");
   await editor.getByRole("button", { name: "Save" }).click();
-  await expect(editor).toHaveCount(0);
+  await frame(page).closeHostTools();
 
   await frame(page).connectHost("db");
   await dialogs(page).trustOnce.click();

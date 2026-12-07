@@ -4290,3 +4290,36 @@ fn named_workspace_name_and_count_limits_through_state_db() {
         50
     );
 }
+
+#[test]
+fn host_metadata_omission_clear_and_favourite_edits_use_the_saved_record() {
+    let (app, _dir) = app("host-metadata");
+    let first = call(&app, "host_save", json!({"host":{"label":"Build","address":"one.test","notes":"line one\nline two","favourite":true}})).unwrap();
+    let id = &first["hosts"][0]["id"];
+    let edit =
+        |input: Value| call(&app, "host_save", json!({"host":input})).unwrap()["hosts"][0].clone();
+    let replaced = edit(json!({"id":id,"label":"Changed","address":"two.test","tags":["ci"]}));
+    assert_eq!(replaced["notes"], "line one\nline two");
+    assert_eq!(replaced["favourite"], true);
+    let toggled = call(
+        &app,
+        "host_set_favourite",
+        json!({"id":id,"favourite":false}),
+    )
+    .unwrap();
+    let mut expected = replaced;
+    expected["favourite"] = json!(false);
+    assert_eq!(toggled["hosts"][0], expected);
+    assert_eq!(
+        edit(json!({"id":id,"label":"Changed","address":"two.test","notes":"","favourite":null}))["notes"],
+        ""
+    );
+    assert!(
+        call(
+            &app,
+            "host_set_favourite",
+            json!({"id":"missing","favourite":true})
+        )
+        .is_err()
+    );
+}

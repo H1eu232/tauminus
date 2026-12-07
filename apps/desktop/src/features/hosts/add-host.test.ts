@@ -12,8 +12,14 @@ import {
   applyQuick,
   authMethod,
   emptyForm,
+  agentProblem,
   failureOf,
   formFrom,
+  hopProblem,
+  hostProblem,
+  jumpsProblem,
+  labelProblem,
+  rustTrim,
   keyFirst,
   hostOf,
   identityUser,
@@ -61,6 +67,8 @@ function saved(settings: HostView["settings"] = {}): HostView {
     id: "h1",
     label: "build",
     address: "build.internal",
+    notes: "",
+    favourite: false,
     group: "ci",
     tags: ["linux"],
     settings,
@@ -359,6 +367,25 @@ describe("Add host validation", () => {
     expect(validate({ ...filled(), jump: "bad host" }).jump).toBeDefined();
   });
 
+  it("checks jump hosts as the backend reads the hops it is sent", () => {
+    // A bare IPv6 shape `ssh -J` reads but the backend's parser does not,
+    // named as the hop is sent.
+    expect(validate({ ...filled(), jump: "1:2:3" }).jump).toBe(
+      "[1:2:3]: use a host name, an IPv4 address or an IPv6 address",
+    );
+    const nine = Array.from({ length: 9 }, (_, n) => `hop${n}`).join(",");
+    expect(validate({ ...filled(), jump: nine }).jump).toBe("At most 8 jump hosts");
+    expect(validate({ ...filled(), jump: nine.replace(/,hop8$/u, "") })).toEqual({});
+  });
+
+  it("checks the name as the backend's Label does", () => {
+    expect(validate({ ...filled(), name: "x".repeat(128) })).toEqual({});
+    expect(validate({ ...filled(), name: "x".repeat(129) }).name).toBe(
+      "Use at most 128 characters, with no control characters",
+    );
+    expect(validate({ ...filled(), name: " \u3000 " }).name).toBe("Enter a name for this host");
+  });
+
   it("holds keepalive to 0–300 s and the timeout to 5–120 s, the ranges the app accepts", () => {
     expect(validate({ ...filled(), keepalive: "0", timeout: "5" })).toEqual({});
     expect(validate({ ...filled(), keepalive: "300", timeout: "120" })).toEqual({});
@@ -370,6 +397,102 @@ describe("Add host validation", () => {
       keepalive: "Keepalive must be 0 to 300 seconds",
       timeout: "Timeout must be 5 to 120 seconds",
     });
+  });
+});
+
+/** `count` jump hosts, `h0` up. */
+const hops = (count: number) => Array.from({ length: count }, (_, n) => `h${n}`);
+
+describe("the backend's field rules", () => {
+  it("trims what Rust's str::trim trims, and only that", () => {
+    expect(rustTrim(" \t\u0085\u00a0\u3000a b\u2029\n")).toBe("a b");
+    // JavaScript's trim cuts U+FEFF; Rust keeps it.
+    expect(rustTrim("\ufeffa\ufeff")).toBe("\ufeffa\ufeff");
+  });
+
+  it("takes a name as Label::parse does: 1 to 128 characters once trimmed, no control", () => {
+    expect(labelProblem(" web ", "empty")).toBeUndefined();
+    expect(labelProblem(`${"é".repeat(128)}\u0085`, "empty")).toBeUndefined();
+    expect(labelProblem(" \u0085 ", "empty")).toBe("empty");
+    expect(labelProblem("é".repeat(129), "empty")).toMatch(/^Use at most 128/u);
+    expect(labelProblem("a\u0007b", "empty")).toMatch(/^Use at most 128/u);
+    // U+FEFF is not white space to Rust, so it is a name.
+    expect(labelProblem("\ufeff", "empty")).toBeUndefined();
+  });
+
+  it("reads the address the backend trims", () => {
+    expect(hostProblem("db.lan\u0085")).toBeUndefined();
+    expect(hostProblem("[::1]")).toBeUndefined();
+    expect(hostProblem("\u0085")).toBe("Enter a host name or IP address");
+    // The form sends `hostOf(text)`, whose JavaScript trim also cuts U+FEFF.
+    expect(hostProblem("\ufeffdb.lan")).toBeUndefined();
+    expect(hostProblem("db\ufeff.lan")).toBe("Use a host name, an IPv4 address or an IPv6 address");
+  });
+
+  it("takes a hop as Hop::parse does", () => {
+    const valid = [
+      "bastion",
+      "ssh://ops@bastion:2222",
+      "me@corp@bastion",
+      "db_1.lan",
+      "[2001:db8::1]:22",
+      "[bastion]:22",
+      "[::1]",
+      "2001:db8::1",
+      "bastion:+22",
+      "bastion:00022",
+      "bastion.",
+    ];
+    expect(valid.filter((hop) => hopProblem(hop) !== undefined)).toEqual([]);
+    const invalid = [
+      "-x@bastion",
+      "@bastion",
+      "bastion:",
+      "bastion:0",
+      "bastion:65536",
+      "bastion:-22",
+      "bastion:2a",
+      "[::1",
+      "[::1]22",
+      "1:2:3",
+      "ssh://bastion/",
+      "SSH://bastion",
+      " bastion",
+      "bad host",
+    ];
+    expect(invalid.filter((hop) => hopProblem(hop) === undefined)).toEqual([]);
+    expect(hopProblem("bastion:0")).toBe("bastion:0: the port must be 1 to 65535");
+    expect(hopProblem("[::1")).toBe("[::1: missing ]");
+  });
+
+  it("refuses a hop of an earlier IPv6 shape on save, as Hop::parse does", () => {
+    // `Hop::parse_stored` loads these from a saved list; `settings` reads what
+    // a save sends with `Hop::parse`, which refuses them, so they are named.
+    for (const hop of ["1:2:3", "[1:2:3]:22", "ops@[1:2:3:4:5:6:7]:2222", "::ffff:192.0.2.01"]) {
+      expect(hopProblem(hop)).toMatch(/: use a host name, an IPv4 address or an IPv6 address$/u);
+    }
+    // Hop's Display form of each valid shape reads back unchanged.
+    for (const hop of ["ops@[2001:db8::1]:2222", "2001:db8::1", "[::1]", "bastion:22"]) {
+      expect(hopProblem(hop)).toBeUndefined();
+    }
+  });
+
+  it("takes at most 8 hops, and none beside a ProxyCommand", () => {
+    expect(jumpsProblem(hops(8), false)).toBeUndefined();
+    expect(jumpsProblem(hops(9), false)).toBe("At most 8 jump hosts");
+    expect(jumpsProblem(hops(33), false)).toBe("At most 8 jump hosts");
+    // Each hop is read before the count of 8, as the backend does.
+    expect(jumpsProblem([...hops(9), "h:0"], false)).toBe("h:0: the port must be 1 to 65535");
+    expect(jumpsProblem([], true)).toBeUndefined();
+    expect(jumpsProblem(["h"], true)).toMatch(/ProxyCommand/u);
+  });
+
+  it("reads IdentityAgent after the backend trims it", () => {
+    expect(agentProblem(" ~/agent.sock\u0085")).toBeUndefined();
+    expect(agentProblem("\u0085")).toBeDefined();
+    expect(agentProblem("${SSH_SOCK}")).toBeUndefined();
+    expect(agentProblem("${SSH_SOCK")).toBe("${SSH_SOCK is not a variable name");
+    expect(agentProblem("agent.sock")).toBe("agent.sock is not an absolute path");
   });
 });
 

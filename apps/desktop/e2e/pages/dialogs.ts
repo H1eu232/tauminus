@@ -22,6 +22,10 @@ export class DialogsPage {
     return this.page.locator("dialog[open], [role=dialog]");
   }
 
+  /** Host tools, which holds the host and group forms. */
+  get hostTools(): Locator {
+    return this.named("Host tools");
+  }
   get vault(): Locator {
     return this.named("Vault");
   }

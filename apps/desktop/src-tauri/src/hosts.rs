@@ -231,6 +231,8 @@ pub(crate) struct GroupView {
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HostView {
+    pub(crate) notes: String,
+    pub(crate) favourite: bool,
     pub(crate) id: String,
     pub(crate) label: String,
     pub(crate) address: String,
@@ -314,6 +316,12 @@ pub(crate) struct HostMoveResult {
 #[derive(Debug, Clone, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HostInput {
+    /// Omitted keeps the saved notes. An empty string clears them.
+    #[serde(default)]
+    pub(crate) notes: Option<String>,
+    /// Omitted keeps the saved flag.
+    #[serde(default)]
+    pub(crate) favourite: Option<bool>,
     /// Absent for a new host.
     #[serde(default)]
     pub(crate) id: Option<String>,
@@ -445,6 +453,8 @@ fn view(inventory: &Inventory, revision: u64) -> HostsView {
                     }
                 };
                 HostView {
+                    notes: h.notes.clone(),
+                    favourite: h.favourite,
                     id: h.id.to_string(),
                     label: h.label.as_str().to_owned(),
                     address: h.address.to_string(),
@@ -720,15 +730,17 @@ fn parse_host(book: &HostBook, input: HostInput) -> Result<Host, CommandError> {
 }
 
 /// What a save leaves as stored because the view did not send it.
-#[derive(Debug, Clone, Copy)]
-struct Keep {
+#[derive(Debug, Default, Clone, Copy)]
+struct Keep<'a> {
+    notes: Option<&'a str>,
+    favourite: Option<bool>,
     forwards: bool,
     startup: bool,
 }
 
 /// Saves `host`, keeping its stored `ProxyCommand` and, when the view sent
 /// none, its stored forwarding rules and startup snippets.
-fn put_host(inventory: &mut Inventory, mut host: Host, keep: Keep) -> Result<(), HostsError> {
+fn put_host(inventory: &mut Inventory, mut host: Host, keep: Keep<'_>) -> Result<(), HostsError> {
     let stored = inventory.host(&host.id);
     keep_proxy_command(&host.settings, stored.map(|h| &h.settings))?;
     if let Some(stored) = stored {
@@ -741,6 +753,14 @@ fn put_host(inventory: &mut Inventory, mut host: Host, keep: Keep) -> Result<(),
             host.startup.clone_from(&stored.startup);
         }
     }
+    keep.notes
+        .or_else(|| stored.map(|h| h.notes.as_str()))
+        .unwrap_or_default()
+        .clone_into(&mut host.notes);
+    host.favourite = keep
+        .favourite
+        .or_else(|| stored.map(|h| h.favourite))
+        .unwrap_or_default();
     inventory.put_host_first(host)
 }
 
@@ -812,10 +832,13 @@ pub(crate) async fn host_save(
     hosts: State<'_, Hosts>,
     forwards: State<'_, Arc<Forwards>>,
     gate: State<'_, crate::sync::Gate>,
-    host: HostInput,
+    mut host: HostInput,
 ) -> Result<HostsView, CommandError> {
+    let notes = host.notes.take();
     let book = hosts.book()?;
     let keep = Keep {
+        notes: notes.as_deref(),
+        favourite: host.favourite,
         forwards: host.forwards.is_none(),
         startup: host.startup.is_none(),
     };
@@ -846,6 +869,25 @@ pub(crate) async fn host_save(
     }
     forwards.renamed(&id, &saved);
     stop_moved(&forwards, &before, &inventory);
+    Ok(listed(book))
+}
+
+/// Changes the picker flag without resubmitting connection settings or notes.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn host_set_favourite(
+    hosts: State<'_, Hosts>,
+    gate: State<'_, crate::sync::Gate>,
+    id: String,
+    favourite: bool,
+) -> Result<HostsView, CommandError> {
+    let id = HostId::parse(&id).map_err(invalid)?;
+    let library = gate.library_before().await;
+    let book = hosts.book()?;
+    let (before, after) = book
+        .edit_both(|inventory| inventory.set_favourite(&id, favourite))
+        .await?;
+    gate.hosts_edited(library, &before, &after).await;
     Ok(listed(book))
 }
 
@@ -1011,6 +1053,7 @@ async fn draft_of(book: &HostBook, host: Host) -> Result<tauminus_app::Draft, Co
         let keep = Keep {
             forwards: true,
             startup: true,
+            ..Keep::default()
         };
         put_host(inventory, host, keep)?;
         Ok(id)

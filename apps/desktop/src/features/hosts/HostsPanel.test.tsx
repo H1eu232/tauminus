@@ -412,23 +412,41 @@ describe("HostsPanel", () => {
     await expect.element(page.getByText("No host matches.")).toBeVisible();
   });
 
-  it("edits and deletes a group that holds no host from the sidebar menu", async () => {
+  it("opens New group and a group that holds no host in Host tools from the sidebar menu", async () => {
     const { app } = await setup();
     await app.hosts.saveGroup({ name: "staging", parent: null, settings: {} });
+    const staging = app.hosts.getSnapshot().view.groups[0]!;
     await show(app);
     // The tree has no group heading, and no host leads to the group.
     expect(names()).not.toContain("staging");
     await page.getByRole("button", { name: "More sidebar actions" }).click();
     await page.getByRole("menuitem", { name: "Edit group staging" }).click();
-    await expect.element(page.getByRole("textbox", { name: "Name" })).toHaveValue("staging");
-    await page.getByRole("button", { name: "Delete" }).click();
-    await page.getByRole("button", { name: "Confirm delete" }).click();
-    await expect.poll(() => app.hosts.getSnapshot().view.groups).toEqual([]);
+    expect(app.getState().hostTools).toEqual({ host: null, edit: false, group: staging.id });
+    // Host tools holds the form; this panel opens no dialog of its own.
+    expect(page.getByRole("dialog").elements()).toHaveLength(0);
+    app.closeHostTools();
+    await page.getByRole("button", { name: "More sidebar actions" }).click();
+    await page.getByRole("menuitem", { name: "New group" }).click();
+    expect(app.getState().hostTools).toEqual({ host: null, edit: false, group: null });
+
+    await app.hosts.deleteGroup(staging.id);
     await page.getByRole("button", { name: "More sidebar actions" }).click();
     await expect.element(page.getByRole("menuitem", { name: "New group" })).toBeVisible();
     await expect
       .element(page.getByRole("menuitem", { name: "Edit group staging" }))
       .not.toBeInTheDocument();
+  });
+
+  it("opens a host's group in Host tools from the host's menu", async () => {
+    const { app, web } = await setup();
+    await app.hosts.saveGroup({ name: "prod", parent: null, settings: {} });
+    const prod = app.hosts.getSnapshot().view.groups[0]!;
+    await app.hosts.saveHost({ id: web.id, label: "web", address: "web.test", group: prod.id });
+    await show(app);
+    await page.getByRole("button", { name: "More actions for web" }).click();
+    await page.getByRole("menuitem", { name: "Edit group" }).click();
+    expect(app.getState().hostTools).toEqual({ host: web.id, edit: false, group: prod.id });
+    expect(page.getByRole("dialog").elements()).toHaveLength(0);
   });
 
   it("connects and edits a host from its menu", async () => {
@@ -440,7 +458,7 @@ describe("HostsPanel", () => {
     expect(connected.map((h) => h.id)).toEqual([web.id]);
     await page.getByRole("button", { name: "More actions for web" }).click();
     await page.getByRole("menuitem", { name: "Edit host" }).click();
-    await expect.element(page.getByRole("textbox", { name: "Name" })).toHaveValue("web");
+    expect(app.getState().hostTools).toEqual({ host: web.id, edit: true });
   });
   it("gives focus back to what opened Add host, and to the pane only once that is gone", async () => {
     const { app } = await setup();
@@ -889,7 +907,9 @@ describe("HostsPanel", () => {
     await dialog.getByRole("button", { name: "Show requirements" }).click();
     const requirements = dialog.getByRole("region", { name: "Platform requirements" });
     await requirements.getByRole("button", { name: "Edit host" }).click();
-    await expect.element(page.getByRole("textbox", { name: "Name" })).toHaveValue("web");
+    // Host tools holds the host form.
+    const web = app.hosts.getSnapshot().view.hosts.find((host) => host.label === "web");
+    expect(app.getState().hostTools).toEqual({ host: web?.id, edit: true });
     await expect.element(dialog).not.toBeInTheDocument();
     expect(links.reconnected).toEqual([]);
   });

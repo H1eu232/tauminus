@@ -15,7 +15,7 @@ test("a dropped Telnet connection waits for an explicit retry", async ({ page })
   const editor = await frame(page).editHost("router");
   await editor.getByLabel("Protocol").selectOption("telnet");
   await editor.getByRole("button", { name: "Save" }).click();
-  await expect(editor).toHaveCount(0);
+  await frame(page).closeHostTools();
   await frame(page).connectHost("router");
   await expect(screen(page)).toContainText("Connected to router over Telnet");
   await page.keyboard.type("echo before");

@@ -6,6 +6,15 @@ import type { EndpointSpec } from "@/ipc/index.ts";
 export type Parsed<T> = { ok: true; value: T } | { ok: false; error: string };
 
 const USER = /^[A-Za-z0-9._@-]{1,64}$/;
+
+/**
+ * A user name as the backend's `UserName::parse` takes it: 1 to 64 ASCII
+ * letters, digits, `.`, `_`, `-` or `@`, not starting with `-`. O(n).
+ */
+export function isUserName(text: string): boolean {
+  return USER.test(text) && !text.startsWith("-");
+}
+
 const HOST_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 const IPV6 = /^[0-9A-Fa-f:.]+$/;
 
@@ -24,7 +33,7 @@ export function parseDestination(input: string, defaultPort = 22): Parsed<Endpoi
   const at = text.lastIndexOf("@");
   const user = at >= 0 ? text.slice(0, at) : "";
   const rest = at >= 0 ? text.slice(at + 1) : text;
-  if (at >= 0 && !(USER.test(user) && !user.startsWith("-"))) {
+  if (at >= 0 && !isUserName(user)) {
     return fail(`"${user}" is not a valid user name`);
   }
 

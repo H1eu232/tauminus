@@ -14,6 +14,8 @@ const host: HostView = {
   id: "gpu",
   label: "gpu",
   address: "gpu.example",
+  notes: "",
+  favourite: false,
   group: null,
   tags: [],
   settings: {},

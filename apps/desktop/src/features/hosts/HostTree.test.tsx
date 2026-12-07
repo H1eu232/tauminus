@@ -115,6 +115,8 @@ function savedView(label: string, address: string, user: string): HostView {
     id: label,
     label,
     address,
+    notes: "",
+    favourite: false,
     group: null,
     tags: [],
     settings: {},

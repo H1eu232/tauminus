@@ -202,6 +202,8 @@ export const commands = {
 	linkWake: () => __TAURI_INVOKE<void>("link_wake"),
 	/**  Adds a host, or replaces the one with the same id. */
 	hostSave: (host: HostInput) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_save", { host })),
+	/**  Changes the picker flag without resubmitting connection settings or notes. */
+	hostSetFavourite: (id: string, favourite: boolean) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_set_favourite", { id, favourite })),
 	/**
 	 *  Tries `host` before it is saved (spec 4.1-R5): signs in once, as the
 	 *  host would once saved with its group's settings, and closes the
@@ -1910,6 +1912,10 @@ export type HostDependencyView = {
 export type HostFamilyView = "posix" | "windows";
 
 export type HostInput = {
+	/**  Omitted keeps the saved notes. An empty string clears them. */
+	notes?: string | null,
+	/**  Omitted keeps the saved flag. */
+	favourite?: boolean | null,
 	/**  Absent for a new host. */
 	id?: string | null,
 	label: string,
@@ -1986,6 +1992,8 @@ recorded: string; replaceable: boolean;
 shared: boolean };
 
 export type HostView = {
+	notes: string,
+	favourite: boolean,
 	id: string,
 	label: string,
 	address: string,

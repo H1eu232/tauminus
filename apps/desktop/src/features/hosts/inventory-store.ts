@@ -149,6 +149,21 @@ export function linkIsUp(link: LinkView | undefined): boolean {
   return connectionOf(link)?.kind === "connected";
 }
 
+/**
+ * The link state a scan is confirmed on: the connection kind, with Connected
+ * split by whether the host state read. A scan made before the state became
+ * unreadable is not confirmed after it, and the reverse.
+ */
+function linkStateOf(link: LinkView): string {
+  if (link.kind === "removed") return "removed";
+  const { connection, freshness, runtime } = link;
+  return connection.kind === "connected" &&
+    freshness.kind !== "live" &&
+    runtime.kind === "checkFailed"
+    ? "stateUnavailable"
+    : connection.kind;
+}
+
 /** Why Rescan sessions is off, or `undefined` when it can run. */
 export function rescanReason(link: LinkView | undefined, scanning: boolean): string | undefined {
   if (scanning) return "A scan of this host is already running";
@@ -213,7 +228,7 @@ export class InventoryStore {
   // A restore reads each host once, even if several projects refer to that desktop.
   readonly #spaceChecks = new Map<string, { names?: Set<string> }>();
   readonly #attempted = new Set<string>();
-  /** Each host's connection state (or `removed`), and how often it changed. */
+  /** Each host's link state (`linkStateOf`), and how often it changed. */
   readonly #linkStates = new Map<string, { kind: string; generation: number }>();
   /** Counts the starts and ends of scans per host: rule 4. */
   readonly #activity = new Map<string, number>();
@@ -304,7 +319,7 @@ export class InventoryStore {
     watch.up = up;
 
     const before = this.#linkStates.get(host);
-    const kind = connectionOf(link)?.kind ?? link.kind;
+    const kind = linkStateOf(link);
     if (before?.kind === kind) return;
     this.#linkStates.set(host, { kind, generation: (before?.generation ?? 0) + 1 });
     if (before) {
@@ -455,7 +470,9 @@ export class InventoryStore {
     const sameLink =
       !this.#links ||
       (link?.generation === generation &&
-        (link?.kind === "connected" || link?.kind === "connecting"));
+        (link?.kind === "connected" ||
+          link?.kind === "stateUnavailable" ||
+          link?.kind === "connecting"));
     this.#update(host, {
       scanning: false,
       view: answer.view,

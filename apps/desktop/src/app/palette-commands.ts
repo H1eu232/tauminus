@@ -81,7 +81,9 @@ export function paletteCommands(
         const spec = specFor(host);
         return typeof spec === "string" ? spec : undefined;
       },
-      run: () => shell.connectHost(host),
+      run: () => {
+        shell.connectHost(host);
+      },
     })),
     // Attach the scanned runtime identity in its project when one was confirmed.
     ...hosts.flatMap((host) =>

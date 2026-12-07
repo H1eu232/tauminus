@@ -17,6 +17,7 @@ import type {
   HostView,
   HostsClient,
   HostsView,
+  SettingsSpec,
   SshConfigPreview,
   SshConfigState,
 } from "./hosts.ts";
@@ -94,6 +95,57 @@ export function fakeHostAddress(id: string): string | undefined {
 }
 
 const ORDER_KEY = "tauminus.e2e.hostOrder";
+
+/** Both levels' patterns, sorted and each once, as `GuardSettings::inherit` keeps them. */
+function mergedPatterns(mine: readonly string[], theirs: readonly string[]): string[] {
+  return [...new Set([...mine, ...theirs])].toSorted();
+}
+
+/**
+ * A child's settings with what it got from `parent` written in, as the
+ * domain's `inherit` does when a group is deleted: a field the child leaves
+ * unset takes the parent's, variables and patterns add up, the child's value
+ * winning, and jump hosts and route come as one choice.
+ */
+function inheritSettings(child: SettingsSpec, parent: SettingsSpec): SettingsSpec {
+  const out: SettingsSpec = { ...child };
+  const fill = (key: keyof SettingsSpec) => {
+    if (out[key] == null && parent[key] != null) Object.assign(out, { [key]: parent[key] });
+  };
+  for (const key of [
+    "user",
+    "port",
+    "methods",
+    "identityFiles",
+    "identitiesOnly",
+    "identityAgent",
+    "forwardAgent",
+    "identity",
+    "history",
+    "encoding",
+  ] as const)
+    fill(key);
+  const names = new Set((child.env ?? []).map((v) => v.name));
+  const env = [...(child.env ?? []), ...(parent.env ?? []).filter((v) => !names.has(v.name))];
+  if (env.length > 0) out.env = env;
+  if (child.jumps == null && child.route == null) {
+    if (parent.jumps != null) out.jumps = parent.jumps;
+    if (parent.route != null) out.route = parent.route;
+  }
+  if (parent.guard) {
+    out.guard = {
+      enabled: child.guard?.enabled ?? parent.guard.enabled ?? null,
+      allow: mergedPatterns(child.guard?.allow ?? [], parent.guard.allow ?? []),
+      deny: mergedPatterns(child.guard?.deny ?? [], parent.guard.deny ?? []),
+    };
+  }
+  const triggers = [
+    ...(child.triggers ?? []),
+    ...(parent.triggers ?? []).filter((t) => !(child.triggers ?? []).includes(t)),
+  ];
+  if (triggers.length > 0) out.triggers = triggers;
+  return out;
+}
 
 export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly string[] } {
   let groups: GroupView[] = [];
@@ -229,6 +281,8 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
       id: input.id ?? id(),
       label: input.label.trim(),
       address: input.address.trim(),
+      notes: input.notes ?? existing?.notes ?? "",
+      favourite: input.favourite ?? existing?.favourite ?? false,
       group: input.group ?? null,
       tags: [...new Set((input.tags ?? []).map((t) => t.toLowerCase()))].toSorted(),
       settings: input.settings ?? {},
@@ -324,6 +378,12 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
       );
       return view();
     },
+    setFavourite: async (hostId, favourite) => {
+      const host = hosts.find((item) => item.id === hostId);
+      if (!host) throw new Error("the saved host was deleted");
+      host.favourite = favourite;
+      return view();
+    },
     deleteHost: async (hostId) => {
       hosts = hosts.filter((h) => h.id !== hostId);
       order = order.filter((item) => item !== hostId);
@@ -374,10 +434,21 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
       return view();
     },
     deleteGroup: async (groupId) => {
-      const parent = groups.find((g) => g.id === groupId)?.parent ?? null;
+      const removed = groups.find((g) => g.id === groupId);
+      const parent = removed?.parent ?? null;
+      const settings = removed?.settings ?? {};
       groups = groups.filter((g) => g.id !== groupId);
-      for (const group of groups) if (group.parent === groupId) group.parent = parent;
-      for (const host of hosts) if (host.group === groupId) host.group = parent;
+      // As `Inventory::remove_group`: its children move up and keep what they inherited.
+      for (const group of groups)
+        if (group.parent === groupId) {
+          group.parent = parent;
+          group.settings = inheritSettings(group.settings, settings);
+        }
+      for (const host of hosts)
+        if (host.group === groupId) {
+          host.group = parent;
+          host.settings = inheritSettings(host.settings, settings);
+        }
       return view();
     },
     configAliases: async () => CONFIG.length,

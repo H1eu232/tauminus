@@ -9,12 +9,17 @@ use tauminus_domain::{Inventory, Library, ProjectList, Repair};
 
 /// `inventory` as the sync wire holds it, at the lowest version that holds
 /// its content (ADR 0030): version 12 by default, 14 with a rule project,
-/// and 16 with explicit host order. O(H + G + r).
+/// 16 with explicit host order, and 18 with notes or favourites. O(H + G + r).
 ///
 /// # Errors
 /// Serialization failing, which it does not for a valid inventory.
 pub fn hosts_to_json(inventory: &Inventory) -> Result<Vec<u8>, String> {
-    let version = if !inventory.host_order().is_empty() {
+    let version = if inventory
+        .hosts()
+        .any(|h| !h.notes.is_empty() || h.favourite)
+    {
+        HOSTS_WIRE_VERSION_METADATA
+    } else if !inventory.host_order().is_empty() {
         HOSTS_WIRE_VERSION_ORDER
     } else if inventory
         .hosts()
@@ -89,6 +94,8 @@ pub const HOSTS_WIRE_VERSION: u32 = 12;
 pub const HOSTS_WIRE_VERSION_PROJECTS: u32 = 14;
 /// The hosts version of a wire object that carries explicit host order.
 pub const HOSTS_WIRE_VERSION_ORDER: u32 = 16;
+/// Host notes and favourites, stamped independently.
+pub const HOSTS_WIRE_VERSION_METADATA: u32 = 18;
 /// The newest `snippets.json` version this build reads and writes.
 pub const SNIPPETS_VERSION: u32 = crate::snippets::VERSION;
 /// The newest project document version this build reads and writes.
@@ -214,7 +221,7 @@ mod tests {
         // keeps the build's version.
         let bytes = hosts_to_json(&host_with_rule(None)).unwrap();
         assert_eq!(hosts_version(&bytes), Some(12));
-        assert_eq!(HOSTS_VERSION, 17);
+        assert_eq!(HOSTS_VERSION, 18);
     }
 
     #[test]

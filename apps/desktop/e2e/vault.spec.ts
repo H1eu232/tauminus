@@ -72,15 +72,14 @@ test("a host picks an identity, and keeps it while the vault is locked", async (
   const editor = await frame(page).editHost("web");
   await editor.getByLabel("Identity from the vault").selectOption({ label: "Deploy" });
   await editor.getByRole("button", { name: "Save" }).click();
-  await expect(editor).toHaveCount(0);
+  await frame(page).closeHostTools();
 
   await page.keyboard.press("Control+Shift+P");
   await page.keyboard.type("lock the vault");
   await page.keyboard.press("Enter");
-  await frame(page).hostAction("web", "Edit host");
-  await expect(dialogs(page).named("Edit web").getByLabel("Identity from the vault")).toHaveValue(
-    "identity1",
-  );
+  await expect(
+    (await frame(page).editHost("web")).getByLabel("Identity from the vault"),
+  ).toHaveValue("identity1");
 });
 
 test("a host that needs the vault unlocks it and connects", async ({ page }) => {

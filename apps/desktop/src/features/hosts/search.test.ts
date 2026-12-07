@@ -12,6 +12,8 @@ function host(label: string, address: string, tags: string[] = [], user = "me"):
     id: label,
     label,
     address,
+    notes: "",
+    favourite: false,
     group: null,
     tags,
     settings: {},

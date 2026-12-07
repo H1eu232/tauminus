@@ -2539,3 +2539,57 @@ async fn the_hosts_wire_rises_with_the_first_rule_that_has_a_project_and_falls_b
     assert_eq!(newest_hosts_version(&target, &key, &device), 12);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn host_metadata_merges_independent_edits_and_propagates_clears() {
+    let (a, b, root) = pair("host-metadata").await;
+    a.hosts
+        .edit(|i| i.put_host(new_host("h1", "Build", "build.test")))
+        .await
+        .unwrap();
+    a.sync().await;
+    b.sync().await;
+    let id = HostId::parse("h1").unwrap();
+    a.hosts
+        .edit(|i| {
+            let mut h = i.host(&id).unwrap().clone();
+            h.notes = "first\nsecond".into();
+            i.put_host(h)
+        })
+        .await
+        .unwrap();
+    b.hosts.edit(|i| i.set_favourite(&id, true)).await.unwrap();
+    a.sync().await;
+    b.sync().await;
+    a.sync().await;
+    for peer in [&a, &b] {
+        let h = peer.host("h1").await.unwrap();
+        assert_eq!(h.notes, "first\nsecond");
+        assert!(h.favourite);
+    }
+    a.hosts
+        .edit(|i| {
+            let mut h = i.host(&id).unwrap().clone();
+            h.notes.clear();
+            h.favourite = false;
+            i.put_host(h)
+        })
+        .await
+        .unwrap();
+    a.sync().await;
+    b.sync().await;
+    let h = b.host("h1").await.unwrap();
+    assert_eq!(h.notes, "");
+    assert!(!h.favourite);
+    let base = b
+        .remote
+        .inner
+        .load_doc(&b.remote.inner.doc_path(), "doc")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        hosts_wire_version(&base),
+        interchange::HOSTS_WIRE_VERSION_METADATA
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

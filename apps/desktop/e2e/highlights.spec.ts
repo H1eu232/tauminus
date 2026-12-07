@@ -84,12 +84,13 @@ test("a group's set colours its hosts' panes and no other", async ({ page }) => 
   await dialog(page).getByRole("button", { name: "Close" }).click();
   await frame(page).importSshConfig();
   await frame(page).hostAction("prompt", "Edit group");
-  const group = dialogs(page).named("Edit group SSH config");
+  const group = dialogs(page).hostTools;
+  await expect(group.getByRole("heading", { name: "Edit group SSH config" })).toBeVisible();
   await group.getByText("Highlight sets", { exact: true }).click();
   await group.getByLabel("Add a highlight set").selectOption({ label: "Errors" });
   await expect(group.getByRole("list", { name: "Highlight sets" })).toContainText("Errors");
   await group.getByRole("button", { name: "Save" }).click();
-  await expect(group).toHaveCount(0);
+  await frame(page).closeHostTools();
 
   // The local pane names no set.
   await frame(page).focusedPane.click();

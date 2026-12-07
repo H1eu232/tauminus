@@ -134,12 +134,19 @@ export class FramePage {
     await dialog.getByRole("button", { name: "Save host", exact: true }).click();
     await expect(dialog).toHaveCount(0);
   }
-  /** Opens a saved host's editor from its menu, and returns it. */
+  /** Opens a saved host's edit form from its menu, and returns Host tools, which holds it. */
   async editHost(name: string): Promise<Locator> {
     await this.hostAction(name, "Edit host");
-    const editor = this.page.getByRole("dialog", { name: `Edit ${name}` });
-    await expect(editor).toBeVisible();
-    return editor;
+    const tools = this.page.getByRole("dialog", { name: "Host tools" });
+    await expect(tools.getByRole("heading", { name: `Edit ${name}` })).toBeVisible();
+    return tools;
+  }
+  /** Waits for the host or group form to leave after a save, then closes Host tools. */
+  async closeHostTools(): Promise<void> {
+    const tools = this.page.getByRole("dialog", { name: "Host tools" });
+    await expect(tools.getByRole("button", { name: "Add host", exact: true })).toBeVisible();
+    await tools.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(tools).toHaveCount(0);
   }
   /** The menu of a host's row, opened from its More actions button. */
   async openHostMenu(name: string): Promise<Locator> {

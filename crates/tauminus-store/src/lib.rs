@@ -1099,12 +1099,9 @@ fn publish(
             error
         }
     })?;
+    // A successful rename published these exact bytes for ordinary edits too.
     sync(&dir).map_err(|error| {
-        if gate.timed() {
-            ImportPublicationUncertain::after_rename(error, StoreVersion(Some(fingerprint(bytes))))
-        } else {
-            error
-        }
+        ImportPublicationUncertain::after_rename(error, StoreVersion(Some(fingerprint(bytes))))
     })?;
     Ok(())
 }

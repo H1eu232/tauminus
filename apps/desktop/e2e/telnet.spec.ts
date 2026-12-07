@@ -18,7 +18,7 @@ test("a Telnet host opens without SSH prompts and has no files", async ({ page }
   await editor.getByLabel("Protocol").selectOption("telnet");
   await expect(editor).toContainText("clear text");
   await editor.getByRole("button", { name: "Save" }).click();
-  await expect(editor).toHaveCount(0);
+  await frame(page).closeHostTools();
 
   const menu = await frame(page).openHostMenu("router");
   await expect(menu.getByRole("menuitem", { name: "Connect", exact: true })).toHaveCount(1);

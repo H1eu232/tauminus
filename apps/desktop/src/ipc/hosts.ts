@@ -74,6 +74,7 @@ export type {
 export interface HostsClient {
   list(): Promise<HostsView>;
   saveHost(host: HostInput): Promise<HostsView>;
+  setFavourite(id: string, favourite: boolean): Promise<HostsView>;
   /**
    * Signs in to `host` once, as it would be saved, and closes the
    * connection; nothing is saved (spec 4.1-R5). Questions go to `ask`. A
@@ -151,6 +152,7 @@ async function unwrap<T>(result: Result<T>): Promise<T> {
 export const tauriHosts: HostsClient = {
   list: () => unwrap(commands.hostsList()),
   saveHost: (host) => unwrap(commands.hostSave(host)),
+  setFavourite: (id, favourite) => unwrap(commands.hostSetFavourite(id, favourite)),
   test: (host, limits, replace, ask) =>
     unwrap(commands.hostTest(host, limits, replace, promptChannel(ask))),
   login: (host) => unwrap(commands.hostLogin(host)),

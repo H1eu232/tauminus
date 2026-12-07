@@ -124,6 +124,9 @@ export interface AddHostDialogProps {
   verifyNow?: boolean;
   /** The host connected and was saved: a changed key the person accepted is in place. */
   onVerified?: () => void;
+  /** Return to the picker with the new saved host selected. */
+  onSaved?: (id: string) => void;
+  inHostTools?: boolean;
   /** The mode a new host's dialog opens in; Create connection when absent. */
   mode?: AddHostMode;
   onClose: () => void;
@@ -137,6 +140,8 @@ export function AddHostDialog({
   onVerified,
   mode: opening = "create",
   onClose,
+  onSaved,
+  inHostTools = false,
 }: AddHostDialogProps) {
   // A saved host is only checked: the import modes are for new hosts.
   const [mode, setMode] = useState<AddHostMode>(host ? "create" : opening);
@@ -204,7 +209,7 @@ export function AddHostDialog({
       setFailure(undefined);
       setStep("connection");
     },
-    onDone: onClose,
+    onDone: () => (added && onSaved ? onSaved(added.id) : onClose()),
   });
   const [advanced, setAdvanced] = useState(
     () => form.jump !== "" || form.options !== "" || importedCommand(host) !== undefined,
@@ -360,7 +365,10 @@ export function AddHostDialog({
       setAdded({ id, label: name, target: checkAs });
       return;
     }
-    if (mine === attempt.current) onClose();
+    if (mine === attempt.current) {
+      if (onSaved && id) onSaved(id);
+      else onClose();
+    }
   };
 
   /** {@link save}, or back on Connection saying why the save failed. */
@@ -581,8 +589,9 @@ export function AddHostDialog({
 
   return (
     <Dialog
-      size="md"
-      title={host ? `Check ${host.label}` : "Add host"}
+      size={inHostTools ? "lg" : "md"}
+      {...(inHostTools ? { className: "tm-host-tools", label: "Host tools" } : {})}
+      title={inHostTools ? "Host tools" : host ? `Check ${host.label}` : "Add host"}
       description={
         host
           ? "Connect, verify its identity, and save what you changed."
@@ -595,6 +604,7 @@ export function AddHostDialog({
       footer={footer}
     >
       <div ref={content} className="relative">
+        {inHostTools && <h3 className="mb-3 font-semibold">Add host</h3>}
         {switchable && (
           <ModeTabs
             id={tabsId}

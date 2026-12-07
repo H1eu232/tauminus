@@ -211,6 +211,35 @@ test("keeps the sidebar's width through a restart, and Reset layout puts it back
   await expect(frame(page).sidebarEdge).toHaveAttribute("aria-valuenow", "232");
 });
 
+test("keeps the sidebar's footer inside it, and shows the Settings shortcut when it fits", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await expect(focusedScreen(page)).toContainText("$");
+  const side = (await sidebar(page).boundingBox())!;
+  const settings = sidebar(page).getByRole("button", { name: "Settings" });
+  const names = ["Host tools", "Settings", "Add host", "More sidebar actions"];
+  const controls = names.map((name) => sidebar(page).getByRole("button", { name, exact: true }));
+  for (const box of await Promise.all(controls.map((control) => control.boundingBox()))) {
+    expect(box!.x).toBeGreaterThanOrEqual(side.x);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(side.x + side.width);
+  }
+  // Nothing lies over them: a click lands on each control itself.
+  await Promise.all(controls.map((control) => control.click({ trial: true })));
+  // At the default width the label keeps its room and the shortcut gives way.
+  await expect(settings.locator(".tm-btn-text")).toHaveText("Settings");
+  expect(
+    await settings.locator(".tm-btn-text").evaluate((text) => text.scrollWidth <= text.clientWidth),
+  ).toBe(true);
+  await expect(settings.locator("kbd")).toBeHidden();
+  const edge = frame(page).sidebarEdge;
+  await edge.focus();
+  await edge.press("ArrowRight");
+  await edge.press("ArrowRight");
+  await expect(edge).toHaveAttribute("aria-valuetext", "264 px");
+  await expect(settings.locator("kbd")).toBeVisible();
+});
+
 test("names hosts as written, whatever their typeface", async ({ page }) => {
   await page.goto("/");
   await importConfig(page);

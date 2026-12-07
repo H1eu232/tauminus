@@ -45,6 +45,7 @@ import {
   type Tab,
   Workspace,
 } from "@/features/workspace/workspace.ts";
+import { type HostSessions, type LiveSnapshot, snapshotOf } from "@/features/hosts/host-axes.ts";
 import type { AddHostMode } from "@/features/hosts/add-host.ts";
 import { THIS_COMPUTER } from "@/features/hosts/host-nodes.ts";
 import { indexTree, revealOf } from "@/features/hosts/host-tree.ts";
@@ -185,6 +186,11 @@ export interface ClosePrompt {
 export type WorkspaceAction = "save" | "open" | "delete" | "retained";
 
 interface ShellState {
+  /**
+   * Host tools, at `host` or This computer. `edit` opens the host's edit
+   * form; `group` opens the group form, a group's id or `null` for a new one.
+   */
+  hostTools?: { host: string | null; edit: boolean; group?: string | null } | undefined;
   workspaceAction?: WorkspaceAction | undefined;
   restorePath?: { project: ProjectView; pane: PaneId } | undefined;
   paletteOpen: boolean;
@@ -261,6 +267,11 @@ interface ShellState {
   hostLinks: ReadonlyMap<string, LinkView>;
   /** Last confirmed persistent runtime per host, kept so offline Herdr/tmux hosts show last seen. */
   lastConfirmedRuntimes: ReadonlyMap<string, LastConfirmedRuntime>;
+  /**
+   * Each host's last live connection snapshot, kept after a disconnect so
+   * Host tools can say what was last seen and how old it is.
+   */
+  lastLive: ReadonlyMap<string, LiveSnapshot>;
   /** Current transfer lookup state while the Quit dialog is open. */
   quitTransfers: QuitTransfersState;
 }
@@ -325,6 +336,8 @@ export class AppShell {
   readonly localOs: LocalOs;
   /** The tab each project showed last, keyed by host and project. */
   readonly #lastTab = new Map<string, string>();
+  /** The last `hostSessions` answer per host and protocol, returned again while the counts hold. O(H). */
+  readonly #sessionsSeen = new Map<string, HostSessions>();
   readonly vault: VaultStore;
   /** Sync with other devices, when this window has a backend for it. */
   readonly sync: SyncStore | undefined;
@@ -561,6 +574,7 @@ export class AppShell {
       minimizeBehavior: "taskbar",
       hostLinks: new Map(),
       lastConfirmedRuntimes: new Map(),
+      lastLive: new Map(),
       quitTransfers: { kind: "ready", transfers: [] },
     };
     this.settings = new SettingsHub(
@@ -1093,9 +1107,6 @@ export class AppShell {
   readonly #toastListeners = new Set<(message: string) => void>();
   /** Toast messages raised before a view listened. */
   readonly #toastsHeld: string[] = [];
-  readonly #toolsListeners = new Set<(host: string) => void>();
-  /** The host of an Open in Host tools no panel was listening for yet. */
-  #toolsHeld: string | undefined;
   /** The room the panes of the shown tab have, once a tab has been drawn. */
   #workArea: { width: number; height: number } | undefined;
   #stopScheme: (() => void) | undefined;
@@ -3278,6 +3289,96 @@ export class AppShell {
   }
 
   /**
+   * What the open panes of saved host `hostId` over `protocol` observe of
+   * its connection. A pane opened over another protocol, before the host's
+   * protocol changed, is not one of them:
+   * how many run, how many are opening, whether one lost its connection,
+   * whether one failed to connect, and how many failed panes a retry can
+   * open again. The same counts return the same object, so a view can read
+   * it as a store snapshot. O(T) for T terminals.
+   */
+  hostSessions(hostId: string, protocol: PaneProtocol): HostSessions {
+    let live = 0;
+    let opening = 0;
+    let lost = false;
+    let failed = false;
+    let retryable = 0;
+    this.workspace.forEachTerminal((terminal) => {
+      if (!paneOf(terminal.spec, hostId, protocol)) return;
+      const status = terminal.getStatus();
+      if (status.kind === "failed") retryable += 1;
+      if (status.kind === "running") live += 1;
+      else if (status.kind === "starting") opening += 1;
+      else if (
+        status.kind === "cached" ||
+        (status.kind === "exited" && status.lost) ||
+        (status.kind === "failed" && status.afterLoss)
+      ) {
+        lost = true;
+      } else if (status.kind === "failed") {
+        failed = true;
+      }
+    });
+    const key = `${protocol}\n${hostId}`;
+    const seen = this.#sessionsSeen.get(key);
+    if (
+      seen?.live === live &&
+      seen.opening === opening &&
+      seen.lost === lost &&
+      seen.failed === failed &&
+      seen.retryable === retryable
+    ) {
+      return seen;
+    }
+    const next = { live, opening, lost, failed, retryable };
+    this.#sessionsSeen.set(key, next);
+    return next;
+  }
+
+  /**
+   * Opens again every pane of saved host `hostId` over `protocol` whose
+   * session failed or lost its connection, through that pane's own open. A pane after
+   * a loss keeps its screen. Running, opening and ended panes are left as
+   * they are, and the keyboard stays where it is. Returns how many it
+   * started. O(T) for T terminals.
+   */
+  retryFailedPanes(hostId: string, protocol: PaneProtocol): number {
+    let started = 0;
+    this.workspace.forEachTerminal((terminal) => {
+      if (!paneOf(terminal.spec, hostId, protocol)) return;
+      if (terminal.getStatus().kind !== "failed") return;
+      terminal.retry({ focus: false });
+      if (terminal.getStatus().kind === "starting") started += 1;
+    });
+    return started;
+  }
+
+  /**
+   * Calls `listener` when a pane of `hostId` over `protocol` changes status
+   * or the panes change. The panes watched follow the workspace. O(T) per
+   * workspace change.
+   */
+  watchHostSessions(hostId: string, protocol: PaneProtocol, listener: () => void): () => void {
+    let panes: (() => void)[] = [];
+    const watchPanes = () => {
+      for (const stop of panes) stop();
+      panes = [];
+      this.workspace.forEachTerminal((terminal) => {
+        if (paneOf(terminal.spec, hostId, protocol)) panes.push(terminal.subscribe(listener));
+      });
+    };
+    watchPanes();
+    const stopWorkspace = this.workspace.subscribe(() => {
+      watchPanes();
+      listener();
+    });
+    return () => {
+      stopWorkspace();
+      for (const stop of panes) stop();
+    };
+  }
+
+  /**
    * Why a saved host is not connected. The host link decides when a pane
    * watches it; otherwise a live pane outweighs a failed one, and an
    * ordinary exit gives no connection evidence.
@@ -3373,13 +3474,13 @@ export class AppShell {
   }
 
   /** Connects to a saved host in a new tab, or says why it cannot. */
-  connectHost(host: HostView): void {
+  connectHost(host: HostView): Opened {
     const spec = this.#terminalSpec(host);
     if (typeof spec === "string") {
       this.hosts.notify(`${host.label}: ${spec}`);
-      return;
+      return { ok: false, reason: spec };
     }
-    this.connect(spec);
+    return this.connect(spec);
   }
 
   /**
@@ -3563,34 +3664,27 @@ export class AppShell {
     });
   }
 
-  /**
-   * Open in Host tools: closes Settings, shows the tree and asks its panel
-   * for the editor of saved host `id`, where every field of the host is set
-   * (the character set among them).
-   */
-  openHostTools(id: string): void {
+  openHostTools(id: string | null, edit = false): void {
+    if (id !== null && !this.hosts.getSnapshot().view.hosts.some((host) => host.id === id)) return;
     this.settings.controller.close();
-    this.showTree();
-    if (this.#toolsListeners.size === 0) {
-      // The tree is not mounted yet: its panel takes the request when it listens.
-      this.#toolsHeld = id;
-      return;
-    }
-    for (const listener of this.#toolsListeners) listener(id);
+    this.#set({ ...this.#state, hostTools: { host: id, edit } });
   }
 
-  /** Calls `listener` with the host each Open in Host tools names, a held one first. */
-  onHostTools = (listener: (host: string) => void): (() => void) => {
-    this.#toolsListeners.add(listener);
-    if (this.#toolsHeld !== undefined) {
-      const held = this.#toolsHeld;
-      this.#toolsHeld = undefined;
-      listener(held);
-    }
-    return () => {
-      this.#toolsListeners.delete(listener);
-    };
-  };
+  /**
+   * Opens Host tools at the form of group `id`, or of a new group when `id`
+   * is null, with `host` as the target. A group with no host is reached here.
+   */
+  editGroupInHostTools(id: string | null, host: string | null = null): void {
+    const { view } = this.hosts.getSnapshot();
+    if (id !== null && !view.groups.some((group) => group.id === id)) return;
+    if (host !== null && !view.hosts.some((item) => item.id === host)) return;
+    this.settings.controller.close();
+    this.#set({ ...this.#state, hostTools: { host, edit: false, group: id } });
+  }
+
+  closeHostTools(): void {
+    this.#set({ ...this.#state, hostTools: undefined });
+  }
 
   /** The editor that `addHost` opened closed. */
   addHostDone(): void {
@@ -3823,6 +3917,13 @@ export class AppShell {
           const next = new Map(this.#state.hostLinks);
           next.set(id, link);
           let lastConfirmedRuntimes = this.#state.lastConfirmedRuntimes;
+          let lastLive = this.#state.lastLive;
+          const snapshot = snapshotOf(link);
+          if (snapshot) {
+            const kept = new Map(lastLive);
+            kept.set(id, snapshot);
+            lastLive = kept;
+          }
           const live = liveState(link);
           if (live && live.runtimes.length > 0) {
             const runtime = live.runtimes.includes("herdr")
@@ -3836,7 +3937,7 @@ export class AppShell {
               lastConfirmedRuntimes = updated;
             }
           }
-          this.#set({ ...this.#state, hostLinks: next, lastConfirmedRuntimes });
+          this.#set({ ...this.#state, hostLinks: next, lastConfirmedRuntimes, lastLive });
         },
         () => {},
       );
@@ -4290,6 +4391,14 @@ export function specFor(host: HostView): SessionSpec | string {
 function plainSshSpec(host: HostView): Extract<SessionSpec, { kind: "host" }> | undefined {
   if (host.protocol !== "ssh" || !host.target) return undefined;
   return { kind: "host", hostId: host.id, label: host.label, target: host.target, plain: true };
+}
+
+/** The protocols whose panes are a saved host's only connection. */
+export type PaneProtocol = "telnet" | "mosh";
+
+/** Whether `spec` is a pane of saved host `hostId` opened over `protocol`. O(1). */
+function paneOf(spec: SessionSpec, hostId: string, protocol: PaneProtocol): boolean {
+  return spec.kind === protocol && spec.hostId === hostId;
 }
 
 /** The saved host a pane opened, whatever its protocol. */

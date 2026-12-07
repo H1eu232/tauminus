@@ -43,19 +43,11 @@ import { paneIds } from "@/features/workspace/layout.ts";
 import { tabActions } from "@/features/workspace/TabActions.tsx";
 import { useKeymap } from "@/app/use-keymap.ts";
 import { HOME_PROJECT } from "@/features/workspace/workspace.ts";
-import type {
-  HostView,
-  LinkView,
-  IdentityView,
-  ProjectView,
-  SnippetView,
-  TriggerSetView,
-} from "@/ipc/index.ts";
+import type { HostView, LinkView, IdentityView, ProjectView } from "@/ipc/index.ts";
 import type { AppShell } from "@/app/shell.ts";
 
 import { AddHostDialog } from "./AddHostDialog.tsx";
 import type { AddHostMode } from "./add-host.ts";
-import { type Editing, EditorDialog } from "./HostEditor.tsx";
 import { THIS_COMPUTER, hostNodes, useTabRefs } from "./host-nodes.ts";
 import type { HostNode } from "./host-tree.ts";
 import { HostTree } from "./HostTree.tsx";
@@ -94,9 +86,6 @@ export const NO_OPEN_TAB = "No tab is open";
 /** What Reveal active tab says when the tab has no row. */
 export const NO_TAB_ROW = "The active tab has no row in the host tree";
 
-/** Frames a panel waits to be in the page when Open in Host tools asks it for an editor. */
-const HOST_TOOLS_FRAMES = 30;
-
 const NO_IDENTITIES: readonly IdentityView[] = [];
 const noop = () => {};
 /** For a shell with no session inventory: nothing to follow, nothing to show. */
@@ -121,8 +110,6 @@ interface HostsPanelProps {
   /** Opens a host's files; without it the host menu has no Files. */
   onFiles?: (host: HostView) => void;
   identities?: readonly IdentityView[];
-  snippets?: readonly SnippetView[] | undefined;
-  highlightSets?: readonly TriggerSetView[] | undefined;
   /** Controls at the start of the bottom bar, such as Settings. */
   footer?: ReactNode;
 }
@@ -135,8 +122,6 @@ export function HostsPanel({
   onOpenSync,
   onFiles,
   identities = NO_IDENTITIES,
-  snippets,
-  highlightSets,
   footer,
 }: HostsPanelProps) {
   const store = shell.hosts;
@@ -171,7 +156,6 @@ export function HostsPanel({
     shell.runtimeTabs.getWaitingKeys,
   );
   const [query, setQuery] = useState("");
-  const [editing, setEditing] = useState<Editing | undefined>();
   const [removing, setRemoving] = useState<{ project: ProjectView; host: string }>();
   const [sessionDialog, setSessionDialog] = useState<{
     kind: "assign" | "info";
@@ -196,11 +180,6 @@ export function HostsPanel({
   // The dialog follows the host's status while it is open.
   const fixingLink = useHostLink(shell.hostLinks, fixing?.host.id);
   const fixingStatus = fixingLink?.kind === "status" ? fixingLink : fixing?.status;
-  // Open in Host tools shows the host's live status above its settings.
-  const editingLink = useHostLink(
-    shell.hostLinks,
-    editing?.kind === "host" ? editing.host?.id : undefined,
-  );
   const hostReconnect = useHostReconnect(shell.hostLinks);
   const reconnectHost = (host: HostView) =>
     hostReconnect
@@ -275,27 +254,6 @@ export function HostsPanel({
     addFromRail.current = true;
     setAdding(addHostMode);
   }, [addingHost, addHostMode]);
-  // Open in Host tools in Settings: the shown tree opens the host's editor. A
-  // sheet that has just opened is not in the page yet, so the panel looks for
-  // itself on the next frames. A host that is not saved (any more) opens nothing.
-  useEffect(() => {
-    let frame = 0;
-    const stop = shell.onHostTools((id) => {
-      const attempt = (left: number) => {
-        if (aside.current?.isConnected) {
-          const view = store.getSnapshot().view.hosts.find((h) => h.id === id);
-          if (view) setEditing({ kind: "host", host: view });
-        } else if (left > 0) {
-          frame = requestAnimationFrame(() => attempt(left - 1));
-        }
-      };
-      attempt(HOST_TOOLS_FRAMES);
-    });
-    return () => {
-      stop();
-      cancelAnimationFrame(frame);
-    };
-  }, [shell, store]);
   // The tree was asked to take the keyboard as it showed: its search does.
   const search = useRef<HTMLInputElement>(null);
   const focusSeen = useRef(treeFocus);
@@ -618,11 +576,17 @@ export function HostsPanel({
     }
     entries.push({
       label: "Edit host",
-      run: () => setEditing({ kind: "host", host: view }),
+      ...(state.pendingDeletes.has(view.id)
+        ? { reason: "Deletion in progress" }
+        : { run: () => shell.openHostTools(view.id, true) }),
     });
     const group = state.view.groups.find((g) => g.id === view.group);
-    if (group)
-      entries.push({ label: "Edit group", run: () => setEditing({ kind: "group", group }) });
+    if (group) {
+      entries.push({
+        label: "Edit group",
+        run: () => shell.editGroupInHostTools(group.id, view.id),
+      });
+    }
     return entries;
   };
 
@@ -645,13 +609,13 @@ export function HostsPanel({
     "sep",
     ...(onOpenVault ? [{ label: "Vault", run: onOpenVault }] : []),
     ...(onOpenSync ? [{ label: "Sync", run: onOpenSync }] : []),
-    { label: "New group", run: () => setEditing({ kind: "group", group: undefined }) },
+    { label: "New group", run: () => shell.editGroupInHostTools(null) },
     // The tree shows no groups, so every group is edited, or deleted, from
     // here, also one that holds no host. O(G log G).
     ...(groups.length > 0 ? ["sep" as const] : []),
     ...groups.map((group) => ({
       label: `Edit group ${group.name}`,
-      run: () => setEditing({ kind: "group", group }),
+      run: () => shell.editGroupInHostTools(group.id),
     })),
   ];
 
@@ -889,8 +853,9 @@ export function HostsPanel({
         }
       />
       <div className="flex shrink-0 items-center gap-0.5 border-t border-line p-1.5">
-        {footer}
-        <span className="flex-1" />
+        {/* The footer takes the room left and gives way first, so the sidebar's own
+            actions stay inside it. Its content can size itself by that room. */}
+        <div className="@container flex min-w-0 flex-1 items-center gap-0.5">{footer}</div>
         <div className="flex shrink-0 items-center gap-0.5">
           <IconButton
             size="sm"
@@ -922,7 +887,7 @@ export function HostsPanel({
           status={fixingStatus}
           onReconnect={() => hostReconnect.reconnect(fixing.host.id)}
           onVerifyIdentity={() => setVerifying(fixing.host)}
-          onEditHost={() => setEditing({ kind: "host", host: fixing.host })}
+          onEditHost={() => shell.openHostTools(fixing.host.id, true)}
           onOpenUpdates={() => shell.settings.open({ group: "updates", host: fixing.host.id })}
           onClose={() => setFixing(undefined)}
         />
@@ -990,17 +955,6 @@ export function HostsPanel({
               aside.current?.querySelector<HTMLElement>('[role="treeitem"][tabindex="0"]')?.focus();
             });
           }}
-        />
-      )}
-      {editing && (
-        <EditorDialog
-          store={store}
-          editing={editing}
-          identities={identities}
-          {...(snippets ? { snippets } : {})}
-          {...(highlightSets ? { highlightSets } : {})}
-          status={editingLink?.kind === "status" ? editingLink : undefined}
-          onClose={() => setEditing(undefined)}
         />
       )}
       {adding && (

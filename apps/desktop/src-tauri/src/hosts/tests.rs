@@ -45,6 +45,8 @@ async fn book() -> HostBook {
 
 fn input(label: &str, address: &str) -> HostInput {
     HostInput {
+        notes: None,
+        favourite: None,
         id: None,
         label: label.into(),
         address: address.into(),
@@ -521,6 +523,7 @@ async fn forwarding_rules_save_list_and_survive_an_edit_that_omits_them() {
                     Keep {
                         forwards: false,
                         startup: true,
+                        ..Keep::default()
                     },
                 )
             })
@@ -547,6 +550,7 @@ async fn forwarding_rules_save_list_and_survive_an_edit_that_omits_them() {
                     Keep {
                         forwards: true,
                         startup: true,
+                        ..Keep::default()
                     },
                 )
             })
@@ -571,6 +575,7 @@ async fn forwarding_rules_save_list_and_survive_an_edit_that_omits_them() {
                     Keep {
                         forwards: false,
                         startup: true,
+                        ..Keep::default()
                     },
                 )
             })
@@ -591,6 +596,7 @@ async fn startup_snippets_save_and_survive_an_edit_that_omits_them() {
     let keep = |startup| Keep {
         forwards: true,
         startup,
+        ..Keep::default()
     };
     let listed = view(
         &book.edit(|i| put_host(i, host, keep(false))).await.unwrap(),
@@ -688,6 +694,7 @@ async fn a_telnet_host_lists_as_one_and_connects_on_23() {
     let keep = Keep {
         forwards: true,
         startup: true,
+        ..Keep::default()
     };
     let listed = view(&book.edit(|i| put_host(i, host, keep)).await.unwrap(), 0);
     assert_eq!(listed.hosts[0].protocol, ProtocolSpec::Telnet);
@@ -730,6 +737,7 @@ async fn an_edit_from_the_view_keeps_where_the_host_came_from() {
     let keep = Keep {
         forwards: true,
         startup: true,
+        ..Keep::default()
     };
     book.edit(|i| put_host(i, edited, keep)).await.unwrap();
     let saved = book.snapshot().await.host(&id).unwrap().clone();

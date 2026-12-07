@@ -16,7 +16,12 @@ import {
   SessionCommandError,
   type SettingsSpec,
 } from "@/ipc/index.ts";
-import { formatEndpoint, parseDestination, parseJumps } from "@/features/ssh/destination.ts";
+import {
+  formatEndpoint,
+  isUserName,
+  parseDestination,
+  parseJumps,
+} from "@/features/ssh/destination.ts";
 
 /** The steps of Add host, in order (4.4-R5). */
 export const STEPS = ["connection", "verify", "preflight", "environment", "ready"] as const;
@@ -296,22 +301,120 @@ export function hostOf(text: string): string {
   return bracketed ? (bracketed[1] ?? "") : host;
 }
 
-/** Why `text` is not an address alone, or undefined when it is one. O(n). */
-function hostProblem(text: string): string | undefined {
-  if (text.trim() === "") return "Enter a host name or IP address";
-  if (text.includes("@")) return "Enter the user in User name, and only the host here";
-  const host = hostOf(text);
+/** The characters Rust's `char::is_whitespace` takes, which `str::trim` cuts. */
+const RUST_SPACE =
+  "\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
+const RUST_TRIM = new RegExp(`^[${RUST_SPACE}]+|[${RUST_SPACE}]+$`, "gu");
+/** Runs of Rust white space, as `str::split_whitespace` splits on them. */
+export const RUST_WORDS = new RegExp(`[${RUST_SPACE}]+`, "u");
+
+/**
+ * `text` as Rust's `str::trim` leaves it. JavaScript's `trim` also cuts
+ * U+FEFF and keeps U+0085, so a check on what the backend reads uses this. O(n).
+ */
+export function rustTrim(text: string): string {
+  return text.replace(RUST_TRIM, "");
+}
+
+/**
+ * Why the address the form sends for `text` (see {@link hostOf}) is not
+ * one `HostName::parse` takes once the backend trims it, or undefined. O(n).
+ */
+export function hostProblem(text: string): string | undefined {
+  const host = rustTrim(hostOf(text));
+  if (host === "") return "Enter a host name or IP address";
+  if (host.includes("@")) return "Enter the user in User name, and only the host here";
   if (/^[^:]+:\d*$/.test(host) || /^\[[^\]]*\]:\d*$/.test(host)) {
     return "Enter the port in Port, and only the host here";
   }
   return isHostName(host) ? undefined : "Use a host name, an IPv4 address or an IPv6 address";
 }
 
+/** Longest name `Label::parse` takes, in characters. */
+const MAX_LABEL = 128;
+
+/**
+ * Why `Label::parse` refuses the name `text`, or undefined: it trims, then
+ * takes 1 to 128 characters with no control character. `empty` is the
+ * message for nothing but white space. O(n).
+ */
+export function labelProblem(text: string, empty: string): string | undefined {
+  const label = rustTrim(text);
+  if (label === "") return empty;
+  if (Array.from(label).length > MAX_LABEL || /\p{Cc}/u.test(label)) {
+    return `Use at most ${MAX_LABEL} characters, with no control characters`;
+  }
+  return undefined;
+}
+
+export const USER_RULE =
+  "Use letters, digits, dot, dash, underscore or @, not starting with a dash";
+
+/** Most jump hosts one connect takes (`SshTarget::MAX_JUMPS`). */
+export const MAX_JUMPS = 8;
+/** Most entries the backend reads in one list setting (`MAX_LIST`). */
+export const MAX_LIST = 32;
+
+/**
+ * Why `Hop::parse` refuses one jump host as the form sends it, or
+ * undefined: `[ssh://][user@]host[:port]`, an IPv6 address in brackets when
+ * a port follows. Nothing is trimmed. O(n).
+ */
+export function hopProblem(text: string): string | undefined {
+  const bare = text.startsWith("ssh://") ? text.slice("ssh://".length) : text;
+  const at = bare.lastIndexOf("@");
+  if (at >= 0 && !isUserName(bare.slice(0, at))) {
+    return `${text}: the user name must be 1 to 64 letters, digits, dot, dash, underscore or @, not starting with a dash`;
+  }
+  const rest = bare.slice(at + 1);
+  let host = rest;
+  let port: string | undefined;
+  if (rest.startsWith("[")) {
+    const close = rest.indexOf("]");
+    if (close < 0) return `${text}: missing ]`;
+    host = rest.slice(1, close);
+    const after = rest.slice(close + 1);
+    if (after !== "" && !after.startsWith(":")) return `${text}: expected :port after ]`;
+    port = after === "" ? undefined : after.slice(1);
+  } else if (rest.split(":").length === 2) {
+    [host = "", port] = rest.split(":");
+  }
+  // As Rust's `u16::from_str`: digits after an optional +, then above 0.
+  if (
+    port !== undefined &&
+    !(/^\+?\d+$/u.test(port) && Number(port) >= 1 && Number(port) <= 65_535)
+  ) {
+    return `${text}: the port must be 1 to 65535`;
+  }
+  return isHostName(host)
+    ? undefined
+    : `${text}: use a host name, an IPv4 address or an IPv6 address`;
+}
+
+/**
+ * Why the backend refuses the jump hosts `hops`, as sent, or undefined: at
+ * most 32 in the list and 8 on a host, each one {@link hopProblem} takes,
+ * and none beside a `ProxyCommand` route. O(n) in the text.
+ */
+export function jumpsProblem(hops: readonly string[], proxyCommand: boolean): string | undefined {
+  const tooMany = `At most ${MAX_JUMPS} jump hosts`;
+  if (hops.length > MAX_LIST) return tooMany;
+  for (const hop of hops) {
+    const problem = hopProblem(hop);
+    if (problem) return problem;
+  }
+  if (hops.length > MAX_JUMPS) return tooMany;
+  if (proxyCommand && hops.length > 0) {
+    return "This host connects through a ProxyCommand from ~/.ssh/config, which takes no jump hosts";
+  }
+  return undefined;
+}
+
 /**
  * As the backend's `HostName::parse` takes a new name: an IPv6 literal, or
  * labels of letters, digits, `-` and `_` joined by dots. O(n).
  */
-function isHostName(host: string): boolean {
+export function isHostName(host: string): boolean {
   if (host === "" || host.length > 253) return false;
   if (host.includes(":")) return isIpv6(host);
   if (!/^[\w.-]+$/.test(host)) return false;
@@ -324,6 +427,17 @@ function isHostName(host: string): boolean {
 const HEX_GROUP = /^[\dA-Fa-f]{1,4}$/;
 const OCTET = /^(0|[1-9]\d{0,2})$/;
 
+/** An IPv4 address as the standard library reads one: four octets, no leading zero. */
+function isIpv4(text: string): boolean {
+  const octets = text.split(".");
+  return octets.length === 4 && octets.every((o) => OCTET.test(o) && Number(o) <= 255);
+}
+
+/** An IP address as Rust's `IpAddr::from_str` reads one, with no brackets or zone. O(n). */
+export function isIpAddress(text: string): boolean {
+  return text.includes(":") ? isIpv6(text) : isIpv4(text);
+}
+
 /**
  * An IPv6 literal as the standard library reads one: eight groups, or
  * fewer around a single `::`, the last two maybe an IPv4 address. No zone
@@ -333,10 +447,7 @@ function isIpv6(text: string): boolean {
   let groups = text;
   const v4 = /^(.*:)([^:]*\.[^:]*)$/.exec(text);
   if (v4) {
-    const octets = (v4[2] ?? "").split(".");
-    if (octets.length !== 4 || !octets.every((o) => OCTET.test(o) && Number(o) <= 255)) {
-      return false;
-    }
+    if (!isIpv4(v4[2] ?? "")) return false;
     groups = `${v4[1] ?? ""}0:0`;
   }
   const halves = groups.split("::");
@@ -374,7 +485,6 @@ function shortName(host: string): string {
   return host.split(".")[0] ?? host;
 }
 
-const USER = /^[A-Za-z0-9._@-]{1,64}$/;
 const PROXY_URL = /^(socks5|http):\/\/(.+)$/i;
 
 /** A proxy URL's parts, or why it is not one. */
@@ -416,7 +526,8 @@ export function validate(
     if (!quick.ok) errors.quick = quick.error;
   }
   const draft = toInput(form, context.saved);
-  if (form.name.trim() === "") errors.name = "Enter a name for this host";
+  const name = labelProblem(draft.label, "Enter a name for this host");
+  if (name) errors.name = name;
   const host = hostProblem(form.host);
   if (host) errors.host = host;
   const inherits = context.saved?.host.settings;
@@ -429,8 +540,8 @@ export function validate(
   const user = form.user.trim();
   if (user === "") {
     if (!inherits || inherits.user != null) errors.user = "Enter the user name to log in as";
-  } else if (!USER.test(user) || user.startsWith("-")) {
-    errors.user = "Use letters, digits, dot, dash, underscore or @, not starting with a dash";
+  } else if (!isUserName(user)) {
+    errors.user = USER_RULE;
   } else {
     const signs = signsAs(draft, identities, context.login);
     if (signs?.user !== undefined && signs.user !== user) {
@@ -455,7 +566,14 @@ export function validate(
     if (typeof proxy === "string") errors.jump = proxy;
     else if (proxy === undefined) {
       const hops = parseJumps(jump);
-      if (!hops.ok) errors.jump = hops.error;
+      // The hops as `routeSettings` sends them, which the backend reads again.
+      const problem = hops.ok
+        ? jumpsProblem(
+            hops.value.map((hop) => formatEndpoint(hop)),
+            false,
+          )
+        : hops.error;
+      if (problem) errors.jump = problem;
     }
   }
   if (!seconds(form.keepalive, 0, 300)) {
@@ -532,8 +650,12 @@ function words(text: string): string[] | undefined {
   return out;
 }
 
-/** An agent `IdentityAgent` names, or why the backend would refuse it. */
-function agentProblem(value: string): string | undefined {
+/**
+ * Why `IdentityAgent::parse` refuses `text`, which it trims first, or
+ * undefined. O(n).
+ */
+export function agentProblem(text: string): string | undefined {
+  const value = rustTrim(text);
   if (value === "" || new TextEncoder().encode(value).length > 4096 || ANY_CONTROL.test(value)) {
     return "IdentityAgent takes none, SSH_AUTH_SOCK, $NAME or an absolute path";
   }

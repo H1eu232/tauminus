@@ -5,7 +5,7 @@
 // the in-memory backend; files still go over SSH.
 
 import { type Page, expect, test } from "@playwright/test";
-import { dialogs, frame } from "./pages/index.ts";
+import { frame } from "./pages/index.ts";
 
 const screen = (page: Page) => frame(page).focusedScreen;
 
@@ -17,7 +17,7 @@ test("a Mosh host opens over Mosh and keeps its files", async ({ page }) => {
   await editor.getByLabel("Protocol").selectOption("mosh");
   await expect(editor).toContainText("UDP ports 60000 to 61000");
   await editor.getByRole("button", { name: "Save" }).click();
-  await expect(editor).toHaveCount(0);
+  await frame(page).closeHostTools();
 
   const menu = await frame(page).openHostMenu("laptop-db");
   await expect(menu.getByRole("menuitem", { name: "Files", exact: true })).toHaveCount(1);
@@ -28,6 +28,7 @@ test("a Mosh host opens over Mosh and keeps its files", async ({ page }) => {
   await page.keyboard.press("Enter");
   await expect(screen(page)).toContainText("over mosh$");
 
-  await frame(page).hostAction("laptop-db", "Edit host");
-  await expect(dialogs(page).named("Edit laptop-db").getByLabel("Protocol")).toHaveValue("mosh");
+  await expect((await frame(page).editHost("laptop-db")).getByLabel("Protocol")).toHaveValue(
+    "mosh",
+  );
 });

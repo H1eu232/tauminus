@@ -15,7 +15,7 @@ import type { AppShell } from "@/app/shell.ts";
 import { IconButton } from "@/design/Button.tsx";
 import { cx } from "@/design/cx.ts";
 import { AsksInput, Layers, PanelLeft, Plus, Search, Settings, Warning } from "@/design/icons.tsx";
-import { type MenuEntry, Menu, useMenu } from "@/design/Menu.tsx";
+import { Menu } from "@/design/Menu.tsx";
 import { hostNodes, useTabRefs } from "@/features/hosts/host-nodes.ts";
 import { displayChord } from "@/features/keymap/keymap.ts";
 import { indexTree } from "@/features/hosts/host-tree.ts";
@@ -60,7 +60,7 @@ export function Rail({ shell, toggleChord, searchChord }: RailProps) {
     shell.workspace.subscribe,
     shell.workspace.getSnapshot,
   );
-  const { maximized, navSheet, pickedProject, pickedHost } = useSyncExternalStore(
+  const { maximized, navSheet, pickedProject, pickedHost, hostTools } = useSyncExternalStore(
     shell.subscribe,
     shell.getState,
   );
@@ -151,18 +151,6 @@ export function Rail({ shell, toggleChord, searchChord }: RailProps) {
   const settingsReason = shell.commands.unavailableReason("app.settings");
   const settingsChord = keymap.chords("app.settings")[0];
   const showLabels = shell.settings.railLabels;
-
-  const tools = useMenu();
-  // Built when the menu shows: each command's availability is read then.
-  const toolEntries: MenuEntry[] = shell.commands
-    .list()
-    .filter((command) => command.group === "Host tools")
-    .map((command): MenuEntry => {
-      const reason = shell.commands.unavailableReason(command.id);
-      return reason === undefined
-        ? { label: command.label, run: () => shell.commands.run(command.id) }
-        : { label: command.label, reason };
-    });
 
   const pickProject = (project: ProjectView) => {
     const was = opener.current;
@@ -266,16 +254,9 @@ export function Rail({ shell, toggleChord, searchChord }: RailProps) {
           label="Host tools"
           icon={<Layers />}
           className="tm-rail-btn"
-          aria-haspopup="menu"
-          aria-expanded={tools.at !== null}
-          onClick={(e) => {
-            if (tools.at) {
-              tools.close(false);
-              return;
-            }
-            const r = e.currentTarget.getBoundingClientRect();
-            tools.openAt(e.currentTarget, r.right + 6, r.top);
-          }}
+          aria-haspopup="dialog"
+          aria-expanded={hostTools !== undefined}
+          onClick={() => shell.openHostTools(currentKey || null)}
         />
         <IconButton
           label="Settings"
@@ -292,16 +273,6 @@ export function Rail({ shell, toggleChord, searchChord }: RailProps) {
           onClick={() => shell.addHost()}
         />
       </div>
-      {tools.at && (
-        <Menu
-          x={tools.at.x}
-          y={tools.at.y}
-          label="Host tools"
-          items={toolEntries}
-          onClose={tools.close}
-          opener={tools.at.opener}
-        />
-      )}
       {fly && flyHost && (
         <HostFlyout
           key={fly.key}

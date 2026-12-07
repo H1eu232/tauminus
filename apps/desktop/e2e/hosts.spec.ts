@@ -36,7 +36,7 @@ async function newHost(
   }
   if (fields.tags) await dialog.getByLabel("Tags (comma-separated)").fill(fields.tags);
   await dialog.getByRole("button", { name: "Save" }).click();
-  await expect(dialog).toHaveCount(0);
+  await frame(page).closeHostTools();
 }
 
 /** Answers the host key and password prompts of a fake SSH host. */
@@ -47,10 +47,9 @@ async function signIn(page: Page, login: string) {
   await password.getByLabel("Password", { exact: true }).press("Enter");
 }
 
-/** The port the host editor shows for a saved host. */
+/** The port the host's edit form shows for a saved host. */
 async function portOf(page: Page, name: string): Promise<Locator> {
-  await frame(page).hostAction(name, "Edit host");
-  return dialogs(page).named(`Edit ${name}`).getByLabel("Port");
+  return (await frame(page).editHost(name)).getByLabel("Port", { exact: true });
 }
 
 async function connectProd(page: Page) {
@@ -156,18 +155,19 @@ test.describe("saved hosts", () => {
 
     const port = await portOf(page, "web");
     await port.fill("2222");
-    const dialog = dialogs(page).named("Edit web");
-    await dialog.getByRole("button", { name: "Save" }).click();
-    await expect(dialog).toHaveCount(0);
+    await dialogs(page).hostTools.getByRole("button", { name: "Save" }).click();
+    await frame(page).closeHostTools();
     await expect(await portOf(page, "web")).toHaveValue("2222");
   });
 
   test("a host inherits its group's user until it sets its own", async ({ page }) => {
     await frame(page).sidebarAction("New group");
-    const groupDialog = dialogs(page).named("New group");
-    await groupDialog.getByLabel("Name").fill("prod");
-    await groupDialog.getByLabel("User").fill("ops");
-    await groupDialog.getByRole("button", { name: "Save" }).click();
+    const groupForm = dialogs(page).hostTools;
+    await expect(groupForm.getByRole("heading", { name: "New group" })).toBeVisible();
+    await groupForm.getByLabel("Name", { exact: true }).fill("prod");
+    await groupForm.getByLabel("User", { exact: true }).fill("ops");
+    await groupForm.getByRole("button", { name: "Save" }).click();
+    await frame(page).closeHostTools();
 
     await newHost(page, { name: "db", address: "prompt.test", group: "prod" });
     await frame(page).connectHost("db");
@@ -176,10 +176,11 @@ test.describe("saved hosts", () => {
 
     // Removing the group keeps the host, and its menu no longer offers the group.
     await frame(page).hostAction("db", "Edit group");
-    const edit = dialogs(page).named("Edit group prod");
-    await edit.getByRole("button", { name: "Delete" }).click();
-    await expect(edit).toBeVisible();
+    const edit = dialogs(page).hostTools;
+    await expect(edit.getByRole("heading", { name: "Edit group prod" })).toBeVisible();
+    await edit.getByRole("button", { name: "Delete", exact: true }).click();
     await edit.getByRole("button", { name: "Confirm delete" }).click();
+    await frame(page).closeHostTools();
     await expect(frame(page).host("db")).toBeVisible();
     const menu = await frame(page).openHostMenu("db");
     await expect(menu.getByRole("menuitem", { name: "Edit group" })).toHaveCount(0);
@@ -188,9 +189,8 @@ test.describe("saved hosts", () => {
 
   test("deleting a host takes a second click", async ({ page }) => {
     await newHost(page, { name: "temp", address: "temp.internal" });
-    await frame(page).hostAction("temp", "Edit host");
-    const dialog = dialogs(page).named("Edit temp");
-    await dialog.getByRole("button", { name: "Delete" }).click();
+    const dialog = await frame(page).editHost("temp");
+    await dialog.getByRole("button", { name: "Delete", exact: true }).click();
     await expect(dialog.getByRole("button", { name: "Confirm delete" })).toBeVisible();
     await dialog.getByRole("button", { name: "Confirm delete" }).click();
     await expect(frame(page).host("temp")).toHaveCount(0);
@@ -303,13 +303,13 @@ test.describe("saved hosts", () => {
 
   test("turning the guard off in the editor stops the checks", async ({ page }) => {
     await connectProd(page);
-    await frame(page).hostAction("db", "Edit host");
-    const editor = dialogs(page).named("Edit db");
+    const editor = await frame(page).editHost("db");
     await editor.getByText("Prod guard").click();
     await editor
       .getByRole("combobox", { name: "Check commands before they run" })
       .selectOption("off");
     await editor.getByRole("button", { name: "Save" }).click();
+    await frame(page).closeHostTools();
     await expect(frame(page).focusedPane).toHaveAttribute("data-guarded", "false");
     // The prod tag still marks the work area.
     await expect(page.getByTestId("prod-line")).toBeVisible();
@@ -321,8 +321,7 @@ test.describe("saved hosts", () => {
 
   test("sets agent forwarding and environment variables, with a warning", async ({ page }) => {
     await newHost(page, { name: "app", address: "app.internal" });
-    await frame(page).hostAction("app", "Edit host");
-    let editor = dialogs(page).named("Edit app");
+    let editor = await frame(page).editHost("app");
     await editor.getByText("Session").click();
     await editor
       .getByRole("combobox", { name: "Forward the SSH agent (ssh -A)" })
@@ -333,10 +332,9 @@ test.describe("saved hosts", () => {
     await expect(editor.getByRole("alert")).toHaveText('"NOT A PAIR" is not NAME=value');
     await editor.getByLabel(/Environment variables/).fill("LANG=C.UTF-8\nTEAM=ops");
     await editor.getByRole("button", { name: "Save" }).click();
-    await expect(editor).toHaveCount(0);
+    await frame(page).closeHostTools();
 
-    await frame(page).hostAction("app", "Edit host");
-    editor = dialogs(page).named("Edit app");
+    editor = await frame(page).editHost("app");
     await editor.getByText("Session").click();
     await expect(
       editor.getByRole("combobox", { name: "Forward the SSH agent (ssh -A)" }),

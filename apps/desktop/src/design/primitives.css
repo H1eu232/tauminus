@@ -148,7 +148,14 @@
   .tm-btn[aria-busy="true"] {
     cursor: progress;
   }
+  /* A button given min-width: 0 shrinks by cutting its label, never its icon or shortcut. */
+  .tm-btn-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   .tm-btn kbd {
+    flex-shrink: 0;
     color: inherit;
     opacity: 0.75;
     font-family: var(--tm-font-mono);

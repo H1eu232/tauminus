@@ -23,7 +23,7 @@ function status(
 }
 
 /** Connected, with the host's state read at `atMs` and the runtimes it confirmed running. */
-export function connectedLink(runtimes: string[] = [], atMs = 0): LinkView {
+export function connectedLink(runtimes: string[] = [], atMs: number | null = 0): LinkView {
   return status(
     { kind: "connected" },
     { kind: "live", atMs },
@@ -42,8 +42,22 @@ export function connectingLink(): LinkView {
   return status({ kind: "connecting", syncing: false }, { kind: "neverRead" });
 }
 
-/** Lost, and trying again at `retryAtMs`. */
-export function reconnectingLink(attempt: number, retryAtMs: number): LinkView {
+/** Connected and live, with the runtime axis reporting that `name` needs an update. */
+export function needsUpdateLink(
+  name: string,
+  version: string | null,
+  reason: string | null,
+  atMs: number | null = null,
+): LinkView {
+  return status(
+    { kind: "connected" },
+    { kind: "live", atMs },
+    { kind: "needsUpdate", name, version, reason },
+  );
+}
+
+/** Lost, and trying again at `retryAtMs` when it is known. */
+export function reconnectingLink(attempt: number, retryAtMs: number | null): LinkView {
   return status(
     {
       kind: "reconnecting",

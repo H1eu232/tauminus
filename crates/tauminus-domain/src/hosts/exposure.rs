@@ -34,6 +34,8 @@ impl Inventory {
         // Destructured in full: a field added to `Host` fails to compile
         // here until it is listed.
         let Host {
+            notes: _,
+            favourite: _,
             id: _,
             label,
             address,

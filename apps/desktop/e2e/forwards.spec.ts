@@ -28,7 +28,7 @@ test.beforeEach(async ({ page }) => {
   await dialog.getByRole("button", { name: "Add SOCKS (-D)" }).click();
   await dialog.locator("fieldset").nth(1).getByLabel("Rule name").fill("busy");
   await dialog.getByRole("button", { name: "Save" }).click();
-  await expect(dialog).toHaveCount(0);
+  await frame(page).closeHostTools();
 });
 
 test("a saved rule starts and stops from the palette", async ({ page }) => {
@@ -65,8 +65,7 @@ test("a rule that cannot start says why", async ({ page }) => {
 });
 
 test("the editor keeps rules and warns about a listener open to the network", async ({ page }) => {
-  await frame(page).hostAction("db", "Edit host");
-  const dialog = dialogs(page).named("Edit db");
+  const dialog = await frame(page).editHost("db");
   const postgres = dialog.getByRole("group", { name: "postgres" });
   await expect(postgres.getByLabel("Listen port")).toHaveValue("15432");
   await postgres.getByLabel("Listen on this machine").selectOption("any");

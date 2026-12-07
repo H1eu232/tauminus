@@ -123,6 +123,7 @@
     "allow-serial-ports",
     "allow-serial-open",
     "allow-host-save",
+    "allow-host-set-favourite",
     "allow-host-test",
     "allow-host-login",
     "allow-host-duplicate",

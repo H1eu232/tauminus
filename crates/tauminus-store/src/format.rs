@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The file format, versions 1 to 17. Domain types stay free of serde; these types
+//! The file format, versions 1 to 18. Domain types stay free of serde; these types
 //! translate at the boundary and validate everything they read.
 
 use std::path::PathBuf;
@@ -33,8 +33,8 @@ use tauminus_domain::{
 /// sidebar host order. Version 17 drops the per-host `tmux` and tmux-tabs
 /// settings (ADR 0044): a file of any older version reads them, reports what
 /// they held once ([`TmuxLeftover`]) and never writes them. Every save writes
-/// version 17, which an older build refuses in place.
-pub(crate) const VERSION: u32 = 17;
+/// version 18, which adds optional host notes and favourite flags.
+pub(crate) const VERSION: u32 = 18;
 /// The oldest version this build reads.
 const VERSION_OLDEST: u32 = 1;
 
@@ -77,6 +77,10 @@ struct HostRecord {
     id: String,
     label: String,
     address: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    notes: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    favourite: bool,
     /// What it came from: a cloud instance (version 12).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     origin: Option<String>,
@@ -299,6 +303,8 @@ fn write(
                 id: h.id.to_string(),
                 label: h.label.as_str().to_owned(),
                 address: h.address.to_string(),
+                notes: h.notes.clone(),
+                favourite: h.favourite,
                 origin: h.origin.as_ref().map(ToString::to_string),
                 group: h.group.as_ref().map(ToString::to_string),
                 tags: h.tags().iter().map(|t| t.as_str().to_owned()).collect(),
@@ -465,6 +471,8 @@ pub(crate) fn parts(bytes: &[u8]) -> Result<Parts, String> {
                 Label::parse(&h.label).map_err(|e| err("host label", &e))?,
                 HostName::parse_stored(&h.address).map_err(|e| err("host address", &e))?,
             );
+            host.notes = h.notes;
+            host.favourite = h.favourite;
             host.origin = h
                 .origin
                 .map(|o| Origin::parse(&o))

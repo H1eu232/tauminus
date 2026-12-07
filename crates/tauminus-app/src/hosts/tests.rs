@@ -123,6 +123,9 @@ struct Window {
     /// Loads and saves to let through before the one that fails.
     load_fails_after: StdMutex<Option<usize>>,
     save_fails_after: StdMutex<Option<usize>>,
+    /// Saves to let through before the one whose rename lands and whose
+    /// directory flush then fails.
+    flush_fails_after: StdMutex<Option<usize>>,
     /// How long a save waits for the writer before its rename, when set.
     stall: StdMutex<Option<std::time::Duration>>,
 }
@@ -133,6 +136,7 @@ impl Window {
             file: Arc::clone(file),
             load_fails_after: StdMutex::new(None),
             save_fails_after: StdMutex::new(None),
+            flush_fails_after: StdMutex::new(None),
             stall: StdMutex::new(None),
         }
     }
@@ -169,6 +173,12 @@ impl Window {
     /// Fails the save after the next `n`, once, before it writes.
     fn fail_save_after(&self, n: usize) {
         *self.save_fails_after.lock().unwrap() = Some(n);
+    }
+
+    /// Fails the save after the next `n`, once, after its rename: the file
+    /// holds the new list and the save reports an error.
+    fn fail_flush_after(&self, n: usize) {
+        *self.flush_fails_after.lock().unwrap() = Some(n);
     }
 
     /// Counts one call down, and whether this one fails.
@@ -223,6 +233,12 @@ impl HostStore for Window {
         Box::pin(async move {
             if Self::fails(&self.save_fails_after) {
                 return Err(StoreError::Io(std::io::Error::other("disk full")));
+            }
+            if Self::fails(&self.flush_fails_after) {
+                Self::commit(&self.file, inventory.clone(), read)?;
+                return Err(StoreError::Io(std::io::Error::other(
+                    "directory flush failed",
+                )));
             }
             let stall = *self.stall.lock().unwrap();
             let Some(wait) = stall else {
@@ -907,6 +923,45 @@ async fn login_revisions_follow_effective_inheritance_instead_of_inventory_edits
         .unwrap();
     assert!(inherited_changes.has_changed().unwrap());
     assert!(!override_changes.has_changed().unwrap());
+}
+
+#[tokio::test]
+async fn a_published_group_delete_with_a_failed_flush_updates_the_live_host_before_retry() {
+    let (store, book) = book().await;
+    let (host_id, group_id) = guarded_host(&book).await;
+    book.edit(|inventory| {
+        let mut group = inventory.group(&group_id).unwrap().clone();
+        group.settings.port = Some(2222);
+        inventory.put_group(group)
+    })
+    .await
+    .unwrap();
+    *store.import_fault.lock().unwrap() = Some(ImportFault::DirectoryFlush);
+    let error = book
+        .edit(|inventory| inventory.remove_group(&group_id).map(drop))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("directory flush failed"));
+    assert!(book.snapshot().await.group(&group_id).is_none());
+    let mut host = book.snapshot().await.host(&host_id).unwrap().clone();
+    assert_eq!(host.settings.port, Some(2222));
+    host.label = Label::parse("db renamed").unwrap();
+    book.edit(|inventory| inventory.put_host(host))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .saved
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .host(&host_id)
+            .unwrap()
+            .settings
+            .port,
+        Some(2222)
+    );
 }
 
 fn deny(patterns: &[&str]) -> tauminus_domain::GuardSettings {
@@ -1596,6 +1651,67 @@ async fn after_a_failed_save_the_next_edit_saves() {
     set_deny(&a, &id, "a1").await.unwrap();
     assert_eq!(saved_deny(&file, &id), ["a1"]);
     assert_eq!(file.saved().policy_revision(&id).unwrap().get(), 2);
+}
+
+/// A group delete whose rename lands and whose directory flush fails: the
+/// book takes in the file, so the port the delete copied onto the host is
+/// in the list and the next edit keeps it.
+#[tokio::test]
+async fn a_save_that_fails_after_its_rename_leaves_the_list_equal_to_the_file() {
+    let (file, [(window, a), _]) = two_windows().await;
+    let (id, group) = guarded_host(&a).await;
+    a.edit(|inventory| {
+        let mut team = inventory.group(&group).unwrap().clone();
+        team.settings.port = Some(2222);
+        inventory.put_group(team)
+    })
+    .await
+    .unwrap();
+    assert_eq!(a.snapshot().await.host(&id).unwrap().settings.port, None);
+    window.fail_flush_after(0);
+    let failed = a
+        .edit(|inventory| inventory.remove_group(&group).map(drop))
+        .await;
+    assert!(
+        matches!(failed, Err(HostBookError::Store(StoreError::Io(_)))),
+        "{failed:?}"
+    );
+    assert_eq!(file.saved().host(&id).unwrap().settings.port, Some(2222));
+    assert_eq!(a.snapshot().await, file.saved());
+    assert_eq!(*a.revised().inventory, file.saved());
+    // The next edit builds on the file, with no conflict, and keeps the port.
+    a.edit(|inventory| {
+        let mut host = inventory.host(&id).unwrap().clone();
+        host.label = Label::parse("db-1").unwrap();
+        inventory.put_host(host)
+    })
+    .await
+    .unwrap();
+    let saved = file.saved();
+    assert_eq!(saved.host(&id).unwrap().label.as_str(), "db-1");
+    assert_eq!(saved.host(&id).unwrap().settings.port, Some(2222));
+    assert!(saved.group(&group).is_none());
+}
+
+/// A sync merge whose save fails after its rename leaves the list equal to
+/// the file as well.
+#[tokio::test]
+async fn a_merge_that_fails_after_its_rename_leaves_the_list_equal_to_the_file() {
+    let (file, [(window, a), _]) = two_windows().await;
+    let (id, _) = guarded_host(&a).await;
+    let expected = a.snapshot().await;
+    let mut next = expected.clone();
+    let mut host = next.host(&id).unwrap().clone();
+    host.label = Label::parse("merged").unwrap();
+    next.put_host(host).unwrap();
+    window.fail_flush_after(0);
+    let failed = a.replace_if(&expected, next).await;
+    assert!(
+        matches!(failed, Err(HostBookError::Store(StoreError::Io(_)))),
+        "{failed:?}"
+    );
+    assert_eq!(file.saved().host(&id).unwrap().label.as_str(), "merged");
+    assert_eq!(a.snapshot().await, file.saved());
 }
 
 /// The saved hosts' side of the fence, with the real book: a guard turned on
