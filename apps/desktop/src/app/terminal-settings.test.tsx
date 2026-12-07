@@ -13,6 +13,7 @@ import { Root } from "@/app/Root.tsx";
 import {
   connectedLink,
   connectingLink,
+  needsUpdateLink,
   reconnectingLink,
   stateUnavailableLink,
   unreachableLink,
@@ -302,6 +303,30 @@ describe("Terminal settings in the dialog", () => {
     );
     const status = dialog.getByRole("definition").elements();
     expect(status.slice(3, 5).map((dd) => dd.textContent)).toEqual(["Unknown", "Unknown"]);
+  });
+
+  it("offers Open updates in Host tools for a connected host whose runtime needs an update", async () => {
+    const links = linkHub();
+    const { app, web } = await start(async () => {}, { hostLinks: links.client });
+    app.openHostTools(web);
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    const update = dialog.getByRole("button", { name: "Open updates" });
+    links.emit(web, connectedLink(["tmux"], todayAt(14, 32)));
+    await statusAxes(dialog)("Connected", "Running tmux", "Live, read at 14:32");
+    expect(update.elements()).toHaveLength(0);
+    // The shape the backend sends for a Herdr core that is too old.
+    links.emit(
+      web,
+      needsUpdateLink(
+        "herdr",
+        "0.1.20",
+        "Herdr 0.1.20 needs an update. Tauminus supports Herdr core protocol generation 1, version 0.1.22 or later",
+        todayAt(14, 40),
+      ),
+    );
+    await update.click();
+    expect(app.settings.controller.request).toEqual({ group: "updates", host: web });
+    expect(app.getState().hostTools).toBeUndefined();
   });
 
   it("opens a group's form inside Host tools, and a new group's, closing Settings", async () => {

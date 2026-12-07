@@ -5,7 +5,7 @@ import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore }
 
 import type { AppShell } from "@/app/shell.ts";
 import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
-import type { AnswerSpec, HostLinkClient, PromptKind } from "@/ipc/index.ts";
+import type { AnswerSpec, HostLinkClient, LinkView, PromptKind } from "@/ipc/index.ts";
 import { Dialog } from "@/design/Dialog.tsx";
 import type { InventoryView, PreflightClient } from "@/ipc/preflight.ts";
 
@@ -14,7 +14,7 @@ import { useEditorRun } from "./editor-run.ts";
 import { GroupForm, HostForm } from "./HostEditForm.tsx";
 import { inheritedConnection } from "./host-edit.ts";
 import { hostAxes, observedAt } from "./host-axes.ts";
-import { connectionOf, knownText } from "./host-status.ts";
+import { connectionOf, knownText, runtimeFix } from "./host-status.ts";
 import { isProd } from "./hosts-store.ts";
 import { rescanReason } from "./inventory-store.ts";
 
@@ -29,6 +29,10 @@ function subscribeCompact(update: () => void) {
 }
 
 const noSubscribe = () => () => {};
+
+/** The runtime axis's fix of a saved SSH host's link, if its runtime has one. */
+const runtimeFixOf = (link: LinkView | undefined) =>
+  link?.kind === "status" ? runtimeFix(link.runtime) : undefined;
 
 function HostEnvironment({
   client,
@@ -631,6 +635,20 @@ export function HostToolsDialog({
                         Reconnect
                       </button>
                     ))}
+                  {host && runtimeFixOf(link) && (
+                    // The runtime axis's fix (spec 2.4-R3): Updates and
+                    // dependencies installs and updates tmux and Herdr Core.
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        onClose();
+                        shell.settings.open({ group: "updates", host: host.id });
+                      }}
+                    >
+                      {runtimeFixOf(link)?.label}
+                    </button>
+                  )}
                   {host &&
                     (confirmDelete ? (
                       <div>

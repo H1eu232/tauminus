@@ -871,13 +871,19 @@ describe("HostsPanel", () => {
     const links = new DrivenLinks();
     const { app } = await setup({ links, settings: true });
     await show(app);
+    // The shape the native link gives a Herdr core outside the supported
+    // range: Connected, the issue on the runtime axis only.
     links.emit(
-      linkStatus({
-        kind: "needsAttention",
-        reason: "Herdr 0.1.20 needs an update",
-        retryAtMs: null,
-        class: "runtimeNeedsUpdate",
-      }),
+      linkStatus(
+        { kind: "connected" },
+        {
+          kind: "needsUpdate",
+          name: "herdr",
+          version: "0.1.20",
+          reason:
+            "Herdr 0.1.20 needs an update. Tauminus supports Herdr core protocol generation 1, version 0.1.22 or later",
+        },
+      ),
     );
     await page.getByRole("button", { name: "More actions for web" }).click();
     await page.getByRole("menuitem", { name: "Connection details…" }).click();

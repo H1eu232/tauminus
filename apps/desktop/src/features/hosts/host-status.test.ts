@@ -22,6 +22,7 @@ import {
   reconnectingText,
   rowFix,
   rowStatus,
+  runtimeFix,
   runtimeText,
   statusLines,
 } from "./host-status.ts";
@@ -254,5 +255,33 @@ describe("host status", () => {
       { kind: "needsUpdate", name: "herdr", version: "0.1.20", reason: null },
     );
     expect(liveState(herdr)?.herdrNeedsUpdate).toBe(true);
+  });
+
+  it("gives the runtime axis its own fix, from each of its states", () => {
+    // One of each state, keyed by it: a new state fails to compile until it
+    // has a row.
+    const runtimes: { [K in HostRuntimeView["kind"]]: Extract<HostRuntimeView, { kind: K }> } = {
+      unchecked: { kind: "unchecked" },
+      running: { kind: "running", version: "3.6a" },
+      notRunning: { kind: "notRunning" },
+      notInstalled: {
+        kind: "notInstalled",
+        reason: "tmux is not installed, or not on the login shell's PATH",
+      },
+      needsUpdate: { kind: "needsUpdate", name: "herdr", version: "0.1.20", reason: null },
+      checkFailed: { kind: "checkFailed", reason: "the read failed" },
+    };
+    const offered = Object.values(runtimes).map((runtime) => {
+      const fix = runtimeFix(runtime);
+      return [runtime.kind, fix && { heading: fix.heading, action: fix.action, label: fix.label }];
+    });
+    expect(Object.fromEntries(offered)).toEqual({
+      unchecked: undefined,
+      running: undefined,
+      notRunning: undefined,
+      notInstalled: { heading: "Install a runtime", action: "openUpdates", label: "Open updates" },
+      needsUpdate: { heading: "Update the runtime", action: "openUpdates", label: "Open updates" },
+      checkFailed: undefined,
+    });
   });
 });

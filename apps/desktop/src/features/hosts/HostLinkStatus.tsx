@@ -16,6 +16,7 @@ import {
   freshnessText,
   knownText,
   rowStatus,
+  runtimeFix,
   runtimeText,
   statusLines,
 } from "./host-status.ts";
@@ -248,13 +249,27 @@ const HEADINGS = {
 } as const;
 
 /**
- * A host's connection details and the fix for its failure (spec 2.4-R1,
- * 2.4-R2, 4.3-R1): connection with attempt, next try and reason, runtime,
- * freshness and survival, with the class's action and Reconnect. A changed
- * host key opens this review, never a toast, and goes on only to Verify
- * identity, which compares the saved key with the one presented and replaces
- * it only on the person's decision: an ordinary reconnect would only meet
- * the same changed key again.
+ * A host's connection details and the fixes its axes offer (spec 2.4-R1,
+ * 2.4-R2, 2.4-R3, 4.3-R1): connection with attempt, next try and reason,
+ * runtime, freshness and survival. A changed host key opens this review,
+ * never a toast, and goes on only to Verify identity, which compares the
+ * saved key with the one presented and replaces it only on the person's
+ * decision: an ordinary reconnect would only meet the same changed key
+ * again. Each axis gives its own actions, and the dialog offers all of
+ * them, each once:
+ *
+ * | Axis       | State                                       | Actions |
+ * | ---------- | ------------------------------------------- | ------- |
+ * | connection | connecting                                  | Reconnect |
+ * | connection | connected, disabled                         | none |
+ * | connection | reconnecting, needsAttention, unreachable   | the class's action (`ERROR_CLASSES`); Reconnect too, except for a sign-in or access review, whose button reconnects, and a changed host key |
+ * | runtime    | needsUpdate, notInstalled                   | Open updates (`runtimeFix`) |
+ * | runtime    | unchecked, running, notRunning, checkFailed | none |
+ * | freshness  | any                                         | none: a link that is up reads the host again |
+ * | survival   | any                                         | none: a fact about the host |
+ *
+ * The heading names the connection's fix when it has one, else the
+ * runtime's.
  */
 export function HostFixDialog({
   name,
@@ -279,6 +294,8 @@ export function HostFixDialog({
   const klass = "class" in connection ? connection.class : undefined;
   const copy = klass ? ERROR_CLASSES[klass] : undefined;
   const action = copy?.action;
+  const runtime = runtimeFix(status.runtime);
+  const openUpdates = action === "openUpdates" || runtime !== undefined;
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
   const [requirements, setRequirements] = useState(false);
@@ -321,14 +338,20 @@ export function HostFixDialog({
   };
   return (
     <Dialog
-      title={action ? `${HEADINGS[action]}: ${name}` : `Connection: ${name}`}
+      title={
+        action
+          ? `${HEADINGS[action]}: ${name}`
+          : runtime
+            ? `${runtime.heading}: ${name}`
+            : `Connection: ${name}`
+      }
       size="sm"
       onClose={onClose}
       footer={
         <>
           <Button onClick={onClose}>Close</Button>
           {action === "editJumpHosts" && <Button onClick={leave(onEditHost)}>Edit host</Button>}
-          {action === "openUpdates" && <Button onClick={leave(onOpenUpdates)}>Open updates</Button>}
+          {openUpdates && <Button onClick={leave(onOpenUpdates)}>Open updates</Button>}
           {action === "showRequirements" && (
             <Button
               aria-expanded={requirements}
@@ -358,6 +381,7 @@ export function HostFixDialog({
     >
       <div className="flex flex-col gap-2 text-sm">
         {copy && <p>{copy.message}</p>}
+        {runtime && action !== "openUpdates" && <p>{runtime.message}</p>}
         {action === "showRequirements" && requirements && (
           <PlatformRequirements id={requirementsId} onEditHost={leave(onEditHost)} />
         )}

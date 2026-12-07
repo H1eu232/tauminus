@@ -169,6 +169,50 @@ export function runtimeText(runtime: HostRuntimeView): string {
   }
 }
 
+/** What the runtime axis offers to fix its issue. */
+export interface RuntimeFix {
+  readonly heading: string;
+  readonly message: string;
+  readonly action: "openUpdates";
+  readonly label: string;
+}
+
+/**
+ * The fix of a host's runtime axis, whatever its connection (spec 2.4-R3,
+ * 4.3-R1). Updates and dependencies installs and updates tmux and Herdr
+ * Core on the host, so it is where both issues are fixed. Down, the axis
+ * is the runtime last read, and its fix still holds.
+ *
+ * | Runtime        | Fix                                       |
+ * | -------------- | ----------------------------------------- |
+ * | `unchecked`    | none                                      |
+ * | `running`      | none                                      |
+ * | `notRunning`   | none: a stopped server is no issue        |
+ * | `notInstalled` | Open updates, to install a runtime        |
+ * | `needsUpdate`  | Open updates, to update the runtime named |
+ * | `checkFailed`  | none: the next read checks again          |
+ */
+export function runtimeFix(runtime: HostRuntimeView): RuntimeFix | undefined {
+  switch (runtime.kind) {
+    case "needsUpdate":
+      return {
+        heading: "Update the runtime",
+        message: ERROR_CLASSES.runtimeNeedsUpdate.message,
+        action: "openUpdates",
+        label: ERROR_CLASSES.runtimeNeedsUpdate.label,
+      };
+    case "notInstalled":
+      return {
+        heading: "Install a runtime",
+        message: "tmux is not on the host and Herdr does not run.",
+        action: "openUpdates",
+        label: ERROR_CLASSES.runtimeNeedsUpdate.label,
+      };
+    default:
+      return undefined;
+  }
+}
+
 /** The runtime issue that stops a terminal on a connected host (spec 2.4-R3). */
 export function runtimeIssue(runtime: HostRuntimeView): string | undefined {
   return runtime.kind === "notInstalled" ||
