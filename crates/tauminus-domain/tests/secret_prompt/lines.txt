@@ -1,0 +1,72 @@
+# SPDX-FileCopyrightText: 2026 Tauminus contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Lines that ask for a secret (yes) and lines that do not (no), as
+# tauminus_domain::secret_prompt and the renderer's SECRET_PROMPT both decide
+# them. Each entry is `yes|<line>|` or `no|<line>|`: the closing `|` keeps the
+# trailing spaces a prompt ends with.
+
+# su, telnet, a bare login prompt
+yes|Password: |
+yes|Password:|
+yes|password: |
+yes|Passwort: |
+yes|Password: (press TAB for no echo) |
+# sudo, with and without pwfeedback
+yes|[sudo] password for ops: |
+yes|[sudo] password for me: ****|
+yes|[sudo] Passwort für ops: |
+yes|[sudo] mật khẩu cho ops: |
+# OpenSSH
+yes|ops@db.example's password: |
+yes|(ops@db.example) Password: |
+yes|ops@[2001:db8::1]'s password: |
+# database clients
+yes|Enter password: |
+yes|Password for user postgres: |
+yes|Enter password for user root: |
+# keys and other secrets
+yes|Enter passphrase for key '/home/me/.ssh/id_ed25519': |
+yes|Enter PEM pass phrase:|
+yes|Enter passphrase (empty for no passphrase): |
+yes|Password for 'https://u@github.com': |
+yes|Enter MFA code for arn:aws:iam::1:mfa/me: |
+yes|Unseal Key (will be hidden): |
+yes|Verification code: |
+yes|Enter PIN for 'PIV Card Holder pin (PIV_II)': |
+yes|One-time code? |
+yes|API key> |
+yes|Mot de passe : |
+yes|Contraseña: |
+yes|パスワード: |
+yes|密码: |
+
+# shells, paths and ordinary questions
+no|me@host:~/passwords$ |
+no|~/k8s/secrets> |
+no|PS C:\tokens> |
+no|ops@db:~$ |
+no|$ echo token|
+no|Do you want to continue? [Y/n] y|
+no|mysql> |
+no|postgres=# |
+no|login: |
+no|db login: ops|
+no|Password changed.|
+no|passwd: password updated successfully|
+no|Enter password: hunter2|
+no|Last login: Mon Jan  5 10:00:00 2026 from 10.0.0.1|
+no||
+
+# edges of the pattern: a keyword after a path separator, inside a word, or
+# with too much text before the question mark
+no|cd /password: |
+no|C:\secrets> |
+no|mypassword: |
+no|password_file: |
+yes|a password: |
+yes|Tokens: |
+yes|/パスワード: |
+yes|PASSWORD:  * * |
+no|Password: is what this line says, not a question|
+yes|Password xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx:|
+no|Password xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx:|

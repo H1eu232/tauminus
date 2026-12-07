@@ -67,7 +67,7 @@ function runtimeList(names: readonly string[]): string {
     : `${shown.slice(0, -1).join(", ")} and ${shown.at(-1) ?? ""}`;
 }
 
-function connectionText(link: LinkView | undefined, nowMs: number): string {
+export function sshConnectionText(link: LinkView | undefined, nowMs: number): string {
   if (link?.kind === "removed") return "Saved host removed";
   if (link === undefined) return "Status unknown";
   const { connection } = link;
@@ -240,7 +240,7 @@ export function hostAxes(input: HostAxesInput): HostAxes {
       freshness: seen ? "Live, from open terminals" : "Not read yet",
     };
   }
-  const connection = connectionText(link, nowMs);
+  const connection = sshConnectionText(link, nowMs);
   const snapshot = snapshotOf(link);
   // SSH is up but the host state did not read: a session scan still can.
   const unreadReason =

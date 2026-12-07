@@ -25,14 +25,16 @@ mod local_host;
 mod process;
 mod shells;
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
+use std::task::Poll;
 use std::thread;
 use std::time::Duration;
 
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tauminus_app::ports::{
-    LaunchError, PtyLauncher, TerminalEvent, TerminalInput, TerminalStream, Terminator,
+    InputDelivery, LaunchError, PtyLauncher, TerminalEvent, TerminalInput, TerminalStream,
+    Terminator,
 };
 use tauminus_domain::{LocalShell, TerminalSize};
 use tokio::sync::mpsc;
@@ -72,14 +74,14 @@ impl PtyLauncher for NativePtyLauncher {
             || "default shell".to_owned(),
             |p| p.to_string_lossy().into_owned(),
         );
-        let launch_error = |source: std::io::Error| LaunchError::Spawn {
+        let launch_error = |source: io::Error| LaunchError::Spawn {
             program: program.clone(),
             source,
         };
 
         let pair = native_pty_system()
             .openpty(pty_size(size))
-            .map_err(|e| launch_error(std::io::Error::other(e)))?;
+            .map_err(|e| launch_error(io::Error::other(e)))?;
         let child = pair.slave.spawn_command(command).map_err(|error| {
             // The OS rejects a vanished cwd at spawn. Distinguish it from
             // an unavailable executable so the pane can offer a new folder.
@@ -91,17 +93,16 @@ impl PtyLauncher for NativePtyLauncher {
                     source,
                 };
             }
-            launch_error(std::io::Error::other(error))
+            launch_error(io::Error::other(error))
         })?;
         // The child holds its own copy of the slave side. Closing ours lets the
         // reader see EOF when the child exits.
         drop(pair.slave);
 
-        let reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(std::io::Error::other)?;
-        let writer = pair.master.take_writer().map_err(std::io::Error::other)?;
+        let reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
+        let readiness = PtyReadiness::new(&*pair.master);
+        let writer = pair.master.take_writer().map_err(io::Error::other)?;
+        let read_ready = readiness.clone();
         let master = Arc::new(Mutex::new(pair.master));
         let guard = Arc::new(process::ProcessGuard::default());
         let terminator = PtyTerminator {
@@ -122,10 +123,10 @@ impl PtyLauncher for NativePtyLauncher {
         let reader_events = events_tx.clone();
         thread::Builder::new()
             .name("pty-reader".into())
-            .spawn(move || read_loop(reader, &reader_events, reader_done_tx))?;
+            .spawn(move || read_loop(reader, &reader_events, reader_done_tx, &read_ready))?;
         thread::Builder::new()
             .name("pty-writer".into())
-            .spawn(move || write_loop(&master, writer, input_rx))?;
+            .spawn(move || write_loop(&master, writer, input_rx, &readiness))?;
         thread::Builder::new()
             .name("pty-waiter".into())
             .spawn(move || {
@@ -262,8 +263,8 @@ fn check_cmd_working_directory(command: &CommandBuilder) -> Result<(), LaunchErr
         }) {
             return Err(LaunchError::FolderUnavailable {
                 path: path.to_owned(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
+                source: io::Error::new(
+                    io::ErrorKind::Unsupported,
                     "cmd.exe cannot start in a UNC folder",
                 ),
             });
@@ -295,6 +296,7 @@ fn read_loop(
     mut reader: Box<dyn Read + Send>,
     events: &mpsc::Sender<TerminalEvent>,
     _drained: std_mpsc::Sender<()>,
+    readiness: &PtyReadiness,
 ) {
     let mut buffer = vec![0u8; READ_BUFFER_BYTES];
     loop {
@@ -309,7 +311,8 @@ fn read_loop(
                     return;
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && readiness.wait(false).is_ok() => {}
             // Linux reports EIO on the master once the slave side closes.
             Err(e) => {
                 debug!(error = %e, "pty read ended");
@@ -323,36 +326,27 @@ fn write_loop(
     master: &Mutex<Box<dyn MasterPty + Send>>,
     mut writer: Box<dyn Write + Send>,
     mut input: mpsc::Receiver<TerminalInput>,
+    readiness: &PtyReadiness,
 ) {
     while let Some(message) = input.blocking_recv() {
-        match message {
+        let (message, delivery) = message.split_delivery();
+        let written = match message {
+            TerminalInput::Pending(..) => unreachable!("delivery unwrapped at writer"),
             TerminalInput::Data(bytes) => {
-                if let Err(e) = writer.write_all(&bytes).and_then(|()| writer.flush()) {
-                    debug!(error = %e, "pty write failed; shell has exited");
-                    return;
-                }
+                write_input(&mut writer, &bytes, delivery.as_ref(), readiness)
             }
             // A local shell speaks the system's UTF-8.
             TerminalInput::Text(text) => {
-                if let Err(e) = writer
-                    .write_all(text.as_bytes())
-                    .and_then(|()| writer.flush())
-                {
-                    debug!(error = %e, "pty write failed; shell has exited");
-                    return;
-                }
+                write_input(&mut writer, text.as_bytes(), delivery.as_ref(), readiness)
             }
             // Wiped when it drops, after the write.
-            TerminalInput::Secret(secret) => {
-                if let Err(e) = writer
-                    .write_all(secret.as_bytes())
-                    .and_then(|()| writer.flush())
-                {
-                    debug!(error = %e, "pty write failed; shell has exited");
-                    return;
-                }
+            TerminalInput::Secret(secret) | TerminalInput::ControlLine(secret) => {
+                write_input(&mut writer, secret.as_bytes(), delivery.as_ref(), readiness)
             }
             TerminalInput::Resize(size) => {
+                if delivery.as_ref().is_some_and(InputDelivery::is_conditional) {
+                    continue;
+                }
                 let resized = master
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -360,9 +354,160 @@ fn write_loop(
                 if let Err(e) = resized {
                     warn!(error = %e, "pty resize failed");
                 }
+                continue;
+            }
+        };
+        if let Err(e) = written {
+            // The agent that sent it hears that the terminal did not take it.
+            if let Some(delivery) = &delivery {
+                delivery.failed();
+            }
+            debug!(error = %e, "pty write failed; shell has exited");
+            return;
+        }
+    }
+}
+
+/// Configure the input transport before the writer is taken. Unix shares
+/// the open file description with the reader. ConPTY changes only the
+/// input pipe's write end. Ordinary writes wait outside the gate.
+#[derive(Clone, Default)]
+struct PtyReadiness {
+    #[cfg(unix)]
+    descriptor: Option<Arc<std::os::fd::OwnedFd>>,
+    #[cfg(windows)]
+    immediate: bool,
+}
+
+impl PtyReadiness {
+    #[cfg(unix)]
+    fn new(master: &dyn MasterPty) -> Self {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+        use std::os::fd::AsRawFd as _;
+        let descriptor = master.as_fd().and_then(|borrowed| {
+            let file = borrowed.try_clone_to_owned().ok()?;
+            let fd = file.as_raw_fd();
+            let flags = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL).ok()?);
+            fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).ok()?;
+            Some(Arc::new(file))
+        });
+        Self { descriptor }
+    }
+
+    #[cfg(windows)]
+    fn new(master: &dyn MasterPty) -> Self {
+        Self {
+            immediate: master.set_input_nonblocking().is_ok(),
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn new(_: &dyn MasterPty) -> Self {
+        Self {}
+    }
+
+    fn nonblocking(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.descriptor.is_some()
+        }
+        #[cfg(windows)]
+        {
+            self.immediate
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait(&self, writing: bool) -> io::Result<()> {
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+        use std::os::fd::AsFd as _;
+        let file = self.descriptor.as_ref().ok_or(io::ErrorKind::WouldBlock)?;
+        let mut fds = [PollFd::new(
+            file.as_fd(),
+            if writing {
+                PollFlags::POLLOUT
+            } else {
+                PollFlags::POLLIN
+            },
+        )];
+        loop {
+            match poll(&mut fds, PollTimeout::NONE) {
+                Err(nix::errno::Errno::EINTR) => {}
+                result => return result.map(|_| ()).map_err(io::Error::from),
             }
         }
     }
+
+    #[cfg(windows)]
+    fn wait(&self, writing: bool) -> io::Result<()> {
+        if writing && self.immediate {
+            // A synchronous PIPE_NOWAIT write returns zero when its buffer is full.
+            // Only a manual write or an already admitted tail may wait for room.
+            thread::sleep(Duration::from_millis(4));
+            return Ok(());
+        }
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn wait(&self, _writing: bool) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+fn write_input(
+    writer: &mut dyn Write,
+    mut bytes: &[u8],
+    delivery: Option<&InputDelivery>,
+    readiness: &PtyReadiness,
+) -> io::Result<()> {
+    if let Some(guard) = delivery.filter(|d| d.is_conditional()) {
+        if !readiness.nonblocking() {
+            guard.skip_busy();
+            return Ok(());
+        }
+        // Only the first syscall occurs under the prompt/target fence.
+        // EAGAIN sends nothing and never registers a write for later.
+        match guard.poll_start(
+            || match writer.write(bytes) {
+                #[cfg(windows)]
+                Ok(0) if !bytes.is_empty() => Poll::Pending,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    Poll::Pending
+                }
+                sent => Poll::Ready(sent),
+            },
+            |result| matches!(result, Ok(n) if *n > 0),
+        ) {
+            Poll::Ready(Some(Ok(n))) => bytes = &bytes[n..],
+            Poll::Ready(Some(Err(e))) => return Err(e),
+            Poll::Ready(None) => return Ok(()),
+            // A pending first handoff is refused above. Pending here means
+            // an earlier chunk already started this delivery.
+            Poll::Pending => {}
+        }
+    }
+    while !bytes.is_empty() {
+        match writer.write(bytes) {
+            #[cfg(windows)]
+            Ok(0) if readiness.nonblocking() => readiness.wait(true)?,
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => readiness.wait(true)?,
+            Err(e) => return Err(e),
+        }
+    }
+    writer.flush()
 }
 
 #[cfg(test)]

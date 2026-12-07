@@ -228,6 +228,9 @@ export {
   tauriLifecycle,
 } from "./lifecycle.ts";
 export {
+  type AgentInputConfirmationView,
+  type AgentInputGateView,
+  type AgentInputGuardView,
   type AgentKeyView,
   type AgentListEventView,
   type AgentRowView,

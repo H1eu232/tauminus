@@ -9,6 +9,24 @@ import type { PaneId } from "./layout.ts";
  */
 export class Broadcast {
   #panes: ReadonlySet<PaneId> = new Set();
+  #desired = new Set<PaneId>();
+  readonly #pending = new Map<PaneId, { acknowledgement?: Promise<void> }>();
+  readonly #membership = new Map<PaneId, number>();
+  #generation = 0;
+  readonly #invalidate: ((pane: PaneId) => void | Promise<void>) | undefined;
+  readonly #onError: ((reason: unknown) => void) | undefined;
+  constructor(
+    invalidate?: (pane: PaneId) => void | Promise<void>,
+    onError?: (reason: unknown) => void,
+  ) {
+    this.#invalidate = invalidate;
+    this.#onError = onError;
+  }
+
+  /** Changes when a pane leaves the group and later rejoins it. */
+  membership(pane: PaneId): number | undefined {
+    return this.#membership.get(pane);
+  }
   readonly #listeners = new Set<() => void>();
 
   subscribe = (listener: () => void): (() => void) => {
@@ -24,7 +42,7 @@ export class Broadcast {
 
   /** Adds `pane`, or takes it out. */
   toggle(pane: PaneId): void {
-    const next = new Set(this.#panes);
+    const next = new Set(this.#desired);
     if (!next.delete(pane)) next.add(pane);
     this.#set(next);
   }
@@ -36,24 +54,72 @@ export class Broadcast {
   }
 
   remove(pane: PaneId): void {
-    if (!this.#panes.has(pane)) return;
-    const next = new Set(this.#panes);
+    if (!this.#desired.has(pane)) return;
+    const next = new Set(this.#desired);
     next.delete(pane);
     this.#set(next);
   }
 
   clear(): void {
-    if (this.#panes.size > 0) this.#set(new Set());
+    if (this.#desired.size > 0) this.#set(new Set());
+  }
+
+  /** A live terminal may leave the active layout only after its last removal was acknowledged. */
+  clearForLayoutChange(): Promise<void> | undefined {
+    this.clear();
+    if (this.#pending.size === 0) return undefined;
+    const acknowledgements = [...this.#pending.values()].flatMap(
+      (change) => change.acknowledgement ?? [],
+    );
+    return Promise.all(acknowledgements).then(() => {});
+  }
+
+  /** A pane can be closed while its request to join is still pending. */
+  retain(open: ReadonlySet<PaneId>): void {
+    for (const pane of this.#desired) if (!open.has(pane)) this.remove(pane);
   }
 
   /** The others `from` types into: none unless `from` is one of them. O(P). */
   targets(from: PaneId): PaneId[] {
-    return this.#panes.has(from) ? [...this.#panes].filter((p) => p !== from) : [];
+    return this.#membership.has(from) ? [...this.#membership.keys()].filter((p) => p !== from) : [];
   }
 
-  #set(panes: ReadonlySet<PaneId>): void {
-    this.#panes = panes;
-    for (const listener of this.#listeners) listener();
+  #set(panes: Set<PaneId>): void {
+    const previous = this.#desired;
+    this.#desired = panes;
+    for (const pane of new Set([...previous, ...panes])) {
+      const joining = panes.has(pane);
+      if (previous.has(pane) === joining) continue;
+      const generation = ++this.#generation;
+      const change: { acknowledgement?: Promise<void> } = {};
+      this.#pending.set(pane, change);
+      // Stop routing new keys as soon as the user changes the selection.
+      // The badge describes the native decision and changes only after its acknowledgement.
+      this.#membership.delete(pane);
+      const apply = () => {
+        if (this.#pending.get(pane) !== change) return;
+        this.#pending.delete(pane);
+        if (joining) this.#membership.set(pane, generation);
+        const confirmed = new Set(this.#panes);
+        if (joining) confirmed.add(pane);
+        else confirmed.delete(pane);
+        this.#panes = confirmed;
+        for (const listener of this.#listeners) listener();
+      };
+      const acknowledgement = this.#invalidate?.(pane);
+      if (acknowledgement) {
+        change.acknowledgement = acknowledgement;
+        void acknowledgement.then(apply, (error: unknown) => {
+          if (this.#pending.get(pane) !== change) return;
+          this.#pending.delete(pane);
+          if (this.#panes.has(pane)) {
+            this.#desired.add(pane);
+            this.#membership.set(pane, generation);
+          } else this.#desired.delete(pane);
+          this.#onError?.(error);
+        });
+      } else apply();
+    }
   }
 }
 

@@ -9,6 +9,12 @@ precedence = "override"
 SPDX-FileCopyrightText = ["2018 Wez Furlong", "2026 Tauminus contributors"]
 SPDX-License-Identifier = "MIT"
 
+[[annotations]]
+path = ["vendor/russh/**"]
+precedence = "override"
+SPDX-FileCopyrightText = ["2016 Pierre-Étienne Meunier", "2026 Tauminus contributors"]
+SPDX-License-Identifier = "Apache-2.0"
+
 # Files that cannot carry a comment header.
 [[annotations]]
 path = [

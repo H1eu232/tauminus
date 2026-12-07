@@ -61,19 +61,30 @@ export function fakeForwards(
   const lastProbe = new Map<string, number>();
   let nextPort = 41_000;
   let nextCopy = 1;
+  const occupied = new Map<string, number>();
 
   const spec = (host: string, rule: string) => saved?.list(host).find((r) => r.id === rule);
   const answer = (host: string, rule: string): ServiceSpec =>
     ruleLabel(host, rule) === "down"
       ? { state: "notResponding", at: Date.now(), cause: "connection refused" }
       : { state: "answering", at: Date.now(), cause: null };
+  const isBusy = (host: string, rule: string) => {
+    if (ruleLabel(host, rule) !== "busy") return false;
+    const port = spec(host, rule)?.port ?? 1080;
+    const id = key(host, rule);
+    if (!occupied.has(id)) occupied.set(id, port);
+    return port === occupied.get(id);
+  };
   const fail = (host: string, rule: string, code: "port_in_use", message: string) => {
     const failure: ForwardState["failure"] = {
       kind: "portInUse",
       message,
-      port: 1080,
+      port: occupied.get(key(host, rule)) ?? 1080,
       owner: null,
-      suggestion: 1081,
+      suggestion:
+        (occupied.get(key(host, rule)) ?? 1080) < 65535
+          ? (occupied.get(key(host, rule)) ?? 1080) + 1
+          : null,
     };
     const running = states.get(key(host, rule));
     if (running?.port != null) {
@@ -89,6 +100,7 @@ export function fakeForwards(
         resets: 0,
         total: 0,
         ended: message,
+        transportConnected: false,
         phase: "failed",
         failure,
         service: { state: "notChecked", at: null, cause: null },
@@ -112,6 +124,7 @@ export function fakeForwards(
       total: 0,
       resets: 0,
       ended: null,
+      transportConnected: true,
       phase: "active",
       failure: null,
       service: answer(host, rule),
@@ -126,16 +139,17 @@ export function fakeForwards(
   return {
     status: () => Promise.resolve([...states.values()]),
     start: (host, rule) => {
-      if (ruleLabel(host, rule) === "busy") {
+      if (isBusy(host, rule)) {
         return Promise.reject(fail(host, rule, "port_in_use", BUSY_MESSAGE));
       }
       // Running keeps running as it started, whatever was saved since.
       const running = states.get(key(host, rule));
       if (running?.port != null) return Promise.resolve(running.port);
-      return Promise.resolve(activate(host, rule, nextPort++));
+      const requested = spec(host, rule)?.port;
+      return Promise.resolve(activate(host, rule, requested || nextPort++));
     },
     apply: (host, rule) => {
-      if (ruleLabel(host, rule) === "busy") {
+      if (isBusy(host, rule)) {
         return Promise.reject(fail(host, rule, "port_in_use", BUSY_MESSAGE));
       }
       const running = states.get(key(host, rule));

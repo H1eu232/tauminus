@@ -39,7 +39,7 @@ use tauminus_domain::{
 use thiserror::Error;
 use tokio::time::Instant;
 
-use crate::connections::{Connections, Login};
+use crate::connections::{Connections, LiveKey, Login};
 use crate::ports::{
     BoxFuture, Clock, ConnectError, ForwardHandle, ForwardStatus, LocalPorts, Prompter,
     SystemClock, TunnelError,
@@ -171,6 +171,8 @@ pub struct RuleState {
     pub rule: ForwardId,
     /// The port listening, while it runs.
     pub port: Option<u16>,
+    /// This running listener still holds an authorized, open SSH transport.
+    pub transport_connected: bool,
     /// Logging in or binding now.
     pub starting: bool,
     pub phase: Phase,
@@ -200,7 +202,7 @@ enum Entry {
 /// What a rule runs and where: an edit of the rule or of its host may
 /// change either, and the next start then starts it again.
 struct Running {
-    handle: ForwardHandle,
+    opened: Opened,
     forward: Forward,
     /// The rule's name, for a conflict that names it. Follows an edit at
     /// once, since a name changes no traffic.
@@ -217,10 +219,31 @@ struct Running {
     apply_failure: Option<Failure>,
 }
 
+/// The exact SSH connection used to open the listener and its original authorization.
+struct Opened {
+    listener: ForwardHandle,
+    transport: std::sync::Weak<dyn crate::ports::SshConnection>,
+    login: Box<LiveKey>,
+    epoch: u64,
+}
+
+impl Opened {
+    /// A passive read of this listener's SSH connection, even before its close reaches the listener.
+    fn connected(
+        &self,
+        connections: &Connections,
+        reviewed: &[tokio::sync::watch::Receiver<u64>],
+    ) -> bool {
+        let current = self.login.for_status(reviewed);
+        connections.check_authorized(&current, self.epoch).is_ok()
+            && self.transport.upgrade().is_some_and(|ssh| ssh.is_open())
+    }
+}
+
 impl Running {
-    fn new(handle: ForwardHandle, rule: &ForwardRule, login: &Login, generation: u64) -> Self {
+    fn new(opened: Opened, rule: &ForwardRule, login: &Login, generation: u64) -> Self {
         Self {
-            handle,
+            opened,
             forward: rule.forward.clone(),
             label: rule.label.clone(),
             target: login.target.clone(),
@@ -283,12 +306,12 @@ impl Table {
             .filter_map(|((host, _), entry)| match entry {
                 // A remote rule's port is on the server, not on this machine.
                 Entry::Running(r)
-                    if r.handle.status().ended.is_none()
+                    if r.opened.listener.status().ended.is_none()
                         && r.forward.kind() != ForwardKind::Remote =>
                 {
                     let bind = Bind {
                         address: r.forward.bind().address,
-                        port: r.handle.port(),
+                        port: r.opened.listener.port(),
                     };
                     Some((bind, host.clone(), r.label.clone()))
                 }
@@ -331,7 +354,7 @@ impl Shared {
                 return Err(CheckError::NotRunning);
             };
             if generation.is_some_and(|g| g != run.generation)
-                || run.handle.status().ended.is_some()
+                || run.opened.listener.status().ended.is_some()
             {
                 return Err(CheckError::NotRunning);
             }
@@ -348,7 +371,7 @@ impl Shared {
                 generation: run.generation,
                 kind: run.forward.kind(),
                 destination,
-                probe: run.handle.probe(),
+                probe: run.opened.listener.probe(),
             };
             table.probing.insert(key.clone());
             table.last_probes.insert(key.clone(), now);
@@ -456,7 +479,7 @@ impl fmt::Debug for Forwards {
 /// How an Apply that listens first ended.
 enum Swap {
     /// The rule was stopped meanwhile: what the attempt made is dropped.
-    Gone(Option<ForwardHandle>),
+    Gone(Option<Opened>),
     /// The new listener could not start; the old one still runs.
     Kept(StartError),
     /// The new listener runs; the old one, if any, is to stop.
@@ -548,10 +571,10 @@ impl Forwards {
                 Some(Entry::Running(running))
                     if running.target == login.target
                         && running.identity == login.identity
-                        && running.handle.status().ended.is_none() =>
+                        && running.opened.listener.status().ended.is_none() =>
                 {
                     running.label = rule.label.clone();
-                    return Ok(running.handle.port());
+                    return Ok(running.opened.listener.port());
                 }
                 _ => {}
             }
@@ -600,8 +623,8 @@ impl Forwards {
                     return Err(StartError::Busy);
                 }
                 Some(Entry::Running(run))
-                    if run.handle.status().ended.is_none()
-                        && !collides(&run.forward, run.handle.port(), &rule.forward) =>
+                    if run.opened.listener.status().ended.is_none()
+                        && !collides(&run.forward, run.opened.listener.port(), &rule.forward) =>
                 {
                     run.applying = Some(attempt);
                     run.apply_failure = None;
@@ -646,7 +669,7 @@ impl Forwards {
         match self.swap(login, rule, &key, attempt, started) {
             Swap::Gone(leftover) => {
                 if let Some(handle) = leftover {
-                    handle.stop(RELEASE).await;
+                    handle.listener.stop(RELEASE).await;
                 }
                 Err(StartError::Stopped)
             }
@@ -657,7 +680,7 @@ impl Forwards {
                 generation,
             } => {
                 if let Some(old) = old {
-                    old.handle.stop(RELEASE).await;
+                    old.opened.listener.stop(RELEASE).await;
                 }
                 self.probe_when_active(key, generation);
                 Ok(port)
@@ -674,7 +697,7 @@ impl Forwards {
         rule: &ForwardRule,
         key: &Key,
         attempt: u64,
-        started: Result<ForwardHandle, StartError>,
+        started: Result<Opened, StartError>,
     ) -> Swap {
         let mut table = self.lock();
         let ours = matches!(
@@ -686,7 +709,7 @@ impl Forwards {
         }
         match started {
             Ok(handle) => {
-                let port = handle.port();
+                let port = handle.listener.port();
                 let generation = table.number();
                 let fresh = Entry::Running(Box::new(Running::new(handle, rule, login, generation)));
                 let old = table.entries.insert(key.clone(), fresh);
@@ -717,10 +740,19 @@ impl Forwards {
         forward: &Forward,
         key: &Key,
         prompter: Arc<dyn Prompter>,
-    ) -> Result<ForwardHandle, StartError> {
-        let connection = self.connections.acquire(login, prompter).await?;
+    ) -> Result<Opened, StartError> {
+        let epoch = self.connections.host_epoch(&login.host);
+        let connection = self
+            .connections
+            .acquire_in_epoch(login, prompter, epoch)
+            .await?;
         match connection.start_forward(forward).await {
-            Ok(handle) => Ok(handle),
+            Ok(handle) => Ok(Opened {
+                listener: handle,
+                transport: Arc::downgrade(&connection),
+                login: Box::new(LiveKey::of(login)),
+                epoch,
+            }),
             Err(error) => Err(self.explain(key, forward, error).await),
         }
     }
@@ -815,10 +847,12 @@ impl Forwards {
             // cause. A different bind that collided with the old one has
             // closed a tunnel for nothing, so the old rule is listened for
             // again.
-            if old.handle.status().ended.is_none() && old.forward.bind() != rule.forward.bind() {
+            if old.opened.listener.status().ended.is_none()
+                && old.forward.bind() != rule.forward.bind()
+            {
                 previous = Some(old.forward.clone());
             }
-            old.handle.stop(RELEASE).await;
+            old.opened.listener.stop(RELEASE).await;
             // A stop while it let go wins before any login starts.
             if !self.is_current(&key, start) {
                 return Err(StartError::Stopped);
@@ -849,7 +883,7 @@ impl Forwards {
                     Err(error.unwrap_or(StartError::Stopped))
                 }
                 Err(handle) => {
-                    handle.stop(RELEASE).await;
+                    handle.listener.stop(RELEASE).await;
                     Err(StartError::Stopped)
                 }
             };
@@ -863,7 +897,7 @@ impl Forwards {
             if ours {
                 return match started {
                     Ok(handle) => {
-                        let port = handle.port();
+                        let port = handle.listener.port();
                         let generation = table.number();
                         table.entries.insert(
                             key.clone(),
@@ -884,7 +918,7 @@ impl Forwards {
         // Stopped meanwhile: what it made goes, and its port is free
         // before this returns.
         if let Some(handle) = leftover {
-            handle.stop(RELEASE).await;
+            handle.listener.stop(RELEASE).await;
         }
         Err(StartError::Stopped)
     }
@@ -898,9 +932,9 @@ impl Forwards {
         before: &ForwardRule,
         key: &Key,
         start: u64,
-        handle: ForwardHandle,
+        handle: Opened,
         failure: Failure,
-    ) -> Result<u64, ForwardHandle> {
+    ) -> Result<u64, Opened> {
         let mut table = self.lock();
         if !matches!(
             table.entries.get(key),
@@ -1033,13 +1067,17 @@ impl Forwards {
         let Some(Entry::Running(run)) = table.entries.get(&(host.clone(), rule.clone())) else {
             return Err(PreviewSourceError::NotRunning);
         };
-        if run.handle.status().ended.is_some() {
+        if run.opened.listener.status().ended.is_some() {
             return Err(PreviewSourceError::NotRunning);
         }
         let Forward::Local { to, .. } = &run.forward else {
             return Err(PreviewSourceError::NotLocal);
         };
-        let starter = run.handle.preview().ok_or(PreviewSourceError::NotLocal)?;
+        let starter = run
+            .opened
+            .listener
+            .preview()
+            .ok_or(PreviewSourceError::NotLocal)?;
         Ok(PreviewSource {
             starter,
             destination: to.clone(),
@@ -1066,11 +1104,36 @@ impl Forwards {
     /// Every rule that runs, starts, ran, or failed, sorted by host then
     /// rule. O(n log n).
     pub fn list(&self) -> Vec<RuleState> {
+        self.list_reviewed(|_, _| Some(&[]))
+    }
+
+    /// Hosts whose listeners may need fresh sync approval for a status read.
+    pub fn running_hosts(&self) -> HashSet<HostId> {
+        self.lock()
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                matches!(entry, Entry::Running(r) if r.opened.listener.status().ended.is_none())
+            })
+            .map(|((host, _), _)| host.clone())
+            .collect()
+    }
+
+    /// Lists existing listeners against a current sync approval for the exact
+    /// host and identity. A held host has no approval. No action takes this key.
+    pub fn list_reviewed<'a>(
+        &self,
+        review: impl Fn(&HostId, Option<&IdentityId>) -> Option<&'a [tokio::sync::watch::Receiver<u64>]>,
+    ) -> Vec<RuleState> {
         let mut states: Vec<RuleState> = self
             .lock()
             .entries
             .iter()
-            .map(|((host, rule), entry)| state_of(host, rule, entry))
+            .map(|((host, rule), entry)| {
+                let connected = matches!(entry, Entry::Running(run) if review(host, run.identity.as_ref())
+                    .is_some_and(|checked| run.opened.connected(&self.connections, checked)));
+                state_of(host, rule, entry, connected)
+            })
             .collect();
         states.sort_by(|a, b| (&a.host, &a.rule).cmp(&(&b.host, &b.rule)));
         states
@@ -1115,11 +1178,12 @@ fn initial_service(forward: &Forward) -> ServiceState {
     }
 }
 
-fn state_of(host: &HostId, rule: &ForwardId, entry: &Entry) -> RuleState {
+fn state_of(host: &HostId, rule: &ForwardId, entry: &Entry, connected: bool) -> RuleState {
     let base = |phase, port, status, failure, service, running, applying| RuleState {
         host: host.clone(),
         rule: rule.clone(),
         port,
+        transport_connected: phase == Phase::Active && connected,
         starting: phase == Phase::Starting,
         phase,
         status,
@@ -1130,7 +1194,7 @@ fn state_of(host: &HostId, rule: &ForwardId, entry: &Entry) -> RuleState {
     };
     match entry {
         Entry::Running(running) => {
-            let status = running.handle.status();
+            let status = running.opened.listener.status();
             match status.ended.clone() {
                 // A tunnel that ended proves nothing about the service.
                 Some(reason) => base(
@@ -1144,7 +1208,7 @@ fn state_of(host: &HostId, rule: &ForwardId, entry: &Entry) -> RuleState {
                 ),
                 None => base(
                     Phase::Active,
-                    Some(running.handle.port()),
+                    Some(running.opened.listener.port()),
                     status,
                     running.apply_failure.clone(),
                     running.service.clone(),

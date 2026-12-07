@@ -202,6 +202,8 @@ export const commands = {
 	linkWake: () => __TAURI_INVOKE<void>("link_wake"),
 	/**  Adds a host, or replaces the one with the same id. */
 	hostSave: (host: HostInput) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_save", { host })),
+	/**  Applies a tunnel card's change to the latest host under the inventory lock. */
+	hostEditForward: (id: string, edit: ForwardEditSpec) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_edit_forward", { id, edit })),
 	/**  Changes the picker flag without resubmitting connection settings or notes. */
 	hostSetFavourite: (id: string, favourite: boolean) => typedError<HostsView, CommandError>(__TAURI_INVOKE("host_set_favourite", { id, favourite })),
 	/**
@@ -356,6 +358,27 @@ export const commands = {
 	 *  stays.
 	 */
 	agentResume: (key: AgentKeyView) => typedError<AgentKeyView, CommandError>(__TAURI_INVOKE("agent_resume", { key })),
+	/**  Checks one automatic input operation immediately before it types. */
+	agentGateInput: (session: SessionHandle, confirmed: {
+	key: AgentKeyView,
+	stamp: string,
+} | null) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_gate_input", { session, confirmed })),
+	/**
+	 *  Admits one automatic write to the live session. It goes out only if its
+	 *  transport takes it at once and its `guards` still hold there; a busy
+	 *  refusal says so, and the caller checks its target again before it
+	 *  retries.
+	 */
+	agentWriteInput: (session: SessionHandle, data: string, confirmed: {
+	key: AgentKeyView,
+	stamp: string,
+} | null, guards: AgentInputGuardView[]) => typedError<AgentInputGateView, CommandError>(__TAURI_INVOKE("agent_write_input", { session, data, confirmed, guards })),
+	/**
+	 *  The pane of `session` left or joined a broadcast, or its sign-in state
+	 *  changed: an automatic write the view decided before `epoch` is refused
+	 *  where its transport takes it.
+	 */
+	agentInputChanged: (session: SessionHandle, epoch: number) => __TAURI_INVOKE<void>("agent_input_changed", { session, epoch }),
 	/**  This device showed the session's result to the user. */
 	agentSeen: (key: AgentKeyView) => typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key })),
 	/**  The current workspace; empty when none was saved. */
@@ -998,6 +1021,30 @@ export type AgentCapabilitiesView = {
 	preToolHook: SupportView,
 };
 
+export type AgentInputConfirmationView = {
+	key: AgentKeyView,
+	stamp: string,
+};
+
+export type AgentInputGateView = { kind: "allowed" } | { kind: "skipped"; reason: string; confirmation: AgentInputConfirmationView | null; 
+/**
+ *  Only the queue or the transport stood in the way: the same write
+ *  may succeed once the caller has checked its target again.
+ */
+busy: boolean };
+
+/**
+ *  What the view decided an automatic write on, for one pane's session:
+ *  its input epoch then, and the output it had parsed when the write
+ *  belongs to the line shown.
+ */
+export type AgentInputGuardView = {
+	session: SessionHandle,
+	epoch: number,
+	/**  Bytes of output parsed; a count below 2^53. */
+	seen: number | null,
+};
+
 /**
  *  A session key over IPC: the host, the runtime instance and the id the
  *  runtime gave the session. Opaque to the view, which compares keys whole.
@@ -1510,6 +1557,8 @@ export type FolderView = {
  */
 export type ForgeView = "github" | "gitlab" | "bitbucket";
 
+export type ForwardEditSpec = { kind: "save"; rule: ForwardSpec } | { kind: "port"; id: string; port: number } | { kind: "delete"; id: string };
+
 /**  Why a rule is not running, or why its last Apply did not take. */
 export type ForwardFailure = {
 	kind: ForwardFailureKind,
@@ -1567,6 +1616,8 @@ export type ForwardState = {
 	rule: string,
 	/**  The port listening, while it runs. */
 	port: number | null,
+	/**  The running listener has an authorized, open SSH transport. */
+	transportConnected: boolean,
 	/**  Logging in or binding now. */
 	starting: boolean,
 	open: number,

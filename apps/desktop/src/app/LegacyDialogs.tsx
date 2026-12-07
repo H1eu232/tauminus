@@ -7,7 +7,6 @@
 import { useMemo, useSyncExternalStore } from "react";
 
 import { FilesView } from "@/features/files/FilesView.tsx";
-import { ForwardsDialog } from "@/features/forwards/ForwardsDialog.tsx";
 import { HistoryDialog } from "@/features/history/HistoryDialog.tsx";
 import { RecordingsDialog } from "@/features/recording/RecordingsDialog.tsx";
 import { SerialDialog } from "@/features/serial/SerialDialog.tsx";
@@ -55,9 +54,6 @@ export function LegacyDialogs({ shell }: { shell: AppShell }) {
           hostLabel={files.host.label}
           onClose={() => shell.closeFiles()}
         />
-      )}
-      {open.has("forwards") && shell.forwards && (
-        <ForwardsDialog store={shell.forwards} hosts={savedHosts} onClose={close("forwards")} />
       )}
       {open.has("snippets") && shell.snippets && (
         <SnippetsDialog

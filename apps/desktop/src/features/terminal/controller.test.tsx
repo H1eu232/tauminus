@@ -130,6 +130,40 @@ afterEach(() => {
 });
 
 describe("TerminalController with TerminalView", () => {
+  it("keeps the manually typed line when an automatic Enter is refused", async () => {
+    const { controller } = await running("web");
+    controller.type("manual");
+    const finish = vi.fn<(sent: boolean) => void>();
+    controller.withAutomaticInput({ write: async () => false, finish }, () =>
+      controller.type("\r"),
+    );
+    await expect.poll(() => finish.mock.calls).toEqual([[false]]);
+    expect(controller.canSendFromTrigger).toBe(false);
+  });
+
+  it("settles unused automatic admissions and drops automatic input behind a cancelled paste", async () => {
+    const { controller, sessions } = await running("web");
+    const write = vi.fn<(session: TerminalSession, data: string) => Promise<boolean>>(
+      async () => true,
+    );
+    const unused = vi.fn<(sent: boolean) => void>();
+    controller.withAutomaticInput({ write, finish: unused }, () => {});
+    expect(unused.mock.calls).toEqual([[false]]);
+
+    const paste = vi.fn<(sent: boolean) => void>();
+    const following = vi.fn<(sent: boolean) => void>();
+    controller.withAutomaticInput({ write, finish: paste }, () =>
+      controller.type("one\rtwo\r", { paste: true }),
+    );
+    expect(controller.getPasteRequest()).toBeDefined();
+    controller.withAutomaticInput({ write, finish: following }, () => controller.type("three"));
+    controller.answerPaste(false);
+    expect(paste.mock.calls).toEqual([[false]]);
+    expect(following.mock.calls).toEqual([[false]]);
+    expect(write).not.toHaveBeenCalled();
+    expect(sessions.session.write).not.toHaveBeenCalled();
+  });
+
   it("holds its first open until the pane it replaces has closed its session", async () => {
     const { sessions, controller } = setup({
       spec: {
@@ -264,6 +298,40 @@ describe("TerminalController with TerminalView", () => {
       expect(document.querySelector(".terminal-history-suggestion")).toBeNull(),
     );
     expect(sessions.session.write.mock.calls.map(([text]) => text)).not.toContain("\r");
+  });
+  it("keeps a held accept valid through cursor-only output and drops it when the line changes", async () => {
+    const { sessions, controller } = setup({
+      suggestions: {
+        current: () => "a",
+        read: async () => ({ history: ["git status --short"], snippets: [] }),
+        subscribe: () => () => {},
+      },
+    });
+    await mount(controller);
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    sessions.events.onOutput(new TextEncoder().encode("\x1b]133;A\x07$ \x1b]133;B\x07git"));
+    await vi.waitFor(() =>
+      expect(document.querySelector(".terminal-history-suggestion")?.textContent).toBe(
+        " status --short",
+      ),
+    );
+    const held = deferred();
+    let valid: (() => boolean) | undefined;
+    controller.setInputListener(undefined, (_data, check) => {
+      valid = check;
+      return held.promise.then(() => false);
+    });
+    controller.focus();
+    await userEvent.keyboard("{ArrowRight}");
+    await vi.waitFor(() => expect(valid).toBeDefined());
+    // Hides the cursor; the paste mode after it marks the chunk as parsed.
+    sessions.events.onOutput(new TextEncoder().encode("\x1b[?25l\x1b[?2004h"));
+    await vi.waitFor(() => expect(controller.terminal.modes.bracketedPasteMode).toBe(true));
+    expect(valid?.()).toBe(true);
+    sessions.events.onOutput(new TextEncoder().encode("x"));
+    await vi.waitFor(() => expect(valid?.()).toBe(false));
+    held.resolve();
   });
   it.each([
     ["{ArrowRight}", " status --short"],

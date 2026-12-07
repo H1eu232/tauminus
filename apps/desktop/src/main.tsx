@@ -15,6 +15,7 @@ import { importLegacyWorkspaces } from "@/features/workspace/persist.ts";
 import { AppShell } from "@/app/shell.ts";
 import {
   type ForwardSpec,
+  agentsClient,
   filesClient,
   runtimeClient,
   migrationNoticeClient,
@@ -73,6 +74,7 @@ const storage = await openSettingsStorage(safeLocalStorage(), settingsStore);
 const inspector = new InspectorStore(await inspectorClient(), await gitClient());
 const shell = new AppShell({
   sessions: await sessionClient(),
+  gateInput: (await agentsClient()).gateInput,
   preflight: await preflightClient(),
   installs: await installClient(),
   dependencies: await hostDependenciesClient(),

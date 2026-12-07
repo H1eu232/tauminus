@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
 
 use tauminus_domain::{
-    EnvVar, ForwardError, ForwardId, ForwardRule, Group, GroupId, Hop, Host, HostId,
+    EnvVar, Forward, ForwardError, ForwardId, ForwardRule, Group, GroupId, Hop, Host, HostId,
     HostMoveTarget, HostName, HostsError, IdentityAgent, IdentityId, Inventory, Label,
     LinkSettings, MAX_GROUP_DEPTH, MAX_GROUPS, MAX_HOSTS, Policy, PolicyRevision, Route, Settings,
     SnippetId, SshTarget, TelnetTarget, TriggerSetId, UserName, env_list,
@@ -18,6 +18,15 @@ use crate::ports::{
     ConfigHost, HostStore, ImportDeadline, ImportExpired, ImportPublicationUncertain,
     SshConfigSource, StoreError, StoreVersion,
 };
+
+/// A change to one saved forwarding rule. Each edit reads the owning host while the book is locked.
+#[derive(Debug)]
+pub enum ForwardEdit {
+    Add(ForwardRule),
+    Replace(ForwardRule),
+    Port(ForwardId, u16),
+    Delete(ForwardId),
+}
 
 #[derive(Debug, Error)]
 pub enum HostBookError {
@@ -763,6 +772,48 @@ impl HostBook {
             before,
             after,
         })
+    }
+
+    /// Changes one rule without resubmitting the host or its other rules.
+    pub async fn edit_forward(
+        &self,
+        host: &HostId,
+        edit: ForwardEdit,
+    ) -> Result<(Inventory, Inventory), HostBookError> {
+        self.edit_both(|inventory| {
+            let mut current = inventory
+                .host(host)
+                .ok_or_else(|| HostsError::NoSuchHost(host.clone()))?
+                .clone();
+            let rules = &mut current.forwards;
+            let index = |id: &ForwardId| {
+                rules
+                    .iter()
+                    .position(|r| r.id == *id)
+                    .ok_or_else(|| ForwardError::NoSuchRule(id.to_string()))
+            };
+            match edit {
+                ForwardEdit::Add(rule) => rules.push(rule),
+                ForwardEdit::Replace(rule) => {
+                    let at = index(&rule.id)?;
+                    rules[at] = rule;
+                }
+                ForwardEdit::Delete(id) => {
+                    let at = index(&id)?;
+                    rules.remove(at);
+                }
+                ForwardEdit::Port(id, port) => {
+                    let at = index(&id)?;
+                    match &mut rules[at].forward {
+                        Forward::Local { bind, .. }
+                        | Forward::Remote { bind, .. }
+                        | Forward::Dynamic { bind } => bind.port = port,
+                    }
+                }
+            }
+            inventory.put_host(current)
+        })
+        .await
     }
 
     /// A host's startup snippets, as saved now. O(log H + k).

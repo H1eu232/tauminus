@@ -17,6 +17,7 @@ import {
   type GuardSpec,
   type GuardVerdict,
   type HostInput,
+  type ForwardEditSpec,
   type HostLoginView,
   type HostMoveResult,
   type HostMoveTarget,
@@ -74,6 +75,7 @@ export type {
 export interface HostsClient {
   list(): Promise<HostsView>;
   saveHost(host: HostInput): Promise<HostsView>;
+  editForward(id: string, edit: ForwardEditSpec): Promise<HostsView>;
   setFavourite(id: string, favourite: boolean): Promise<HostsView>;
   /**
    * Signs in to `host` once, as it would be saved, and closes the
@@ -152,6 +154,7 @@ async function unwrap<T>(result: Result<T>): Promise<T> {
 export const tauriHosts: HostsClient = {
   list: () => unwrap(commands.hostsList()),
   saveHost: (host) => unwrap(commands.hostSave(host)),
+  editForward: (id, edit) => unwrap(commands.hostEditForward(id, edit)),
   setFavourite: (id, favourite) => unwrap(commands.hostSetFavourite(id, favourite)),
   test: (host, limits, replace, ask) =>
     unwrap(commands.hostTest(host, limits, replace, promptChannel(ask))),

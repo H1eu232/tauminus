@@ -228,12 +228,58 @@ fn pending_saved_host_commands_share_admission_and_settle_without_a_prompt() {
 }
 
 #[test]
+fn agent_input_gate_refuses_a_vanished_stream_over_ipc() {
+    let (app, _dir) = app("agent-gate-input");
+    let skipped = call(
+        &app,
+        "agent_gate_input",
+        json!({"session": 999_999,"confirmed": null}),
+    )
+    .unwrap();
+    assert_eq!(
+        skipped,
+        json!({"kind":"skipped", "reason":"the terminal session is no longer open","confirmation":null,"busy":false})
+    );
+}
+
+#[test]
+fn agent_input_guards_cross_ipc_and_a_bad_output_count_is_refused() {
+    let (app, _dir) = app("agent-input-guards");
+    assert_eq!(
+        call(
+            &app,
+            "agent_input_changed",
+            json!({"session": 999_999, "epoch": 3}),
+        ),
+        Ok(json!(null))
+    );
+    let guarded = json!({"session": 999_999, "epoch": 3, "seen": 12});
+    let gone = call(
+        &app,
+        "agent_write_input",
+        json!({"session": 999_999, "data": "ls\r", "confirmed": null, "guards": [guarded]}),
+    )
+    .unwrap_err();
+    assert_eq!(gone["code"], "not_found");
+    for seen in [json!(-1), json!(1.5)] {
+        let bad = json!({"session": 999_999, "epoch": 3, "seen": seen});
+        let error = call(
+            &app,
+            "agent_write_input",
+            json!({"session": 999_999, "data": "ls\r", "confirmed": null, "guards": [bad]}),
+        )
+        .unwrap_err();
+        assert_eq!(error["code"], "invalid_argument", "{seen}");
+    }
+}
+
+#[test]
 fn hosts_commands_run_against_the_managed_state() {
     let (app, _dir) = app("hosts");
     assert_eq!(call(&app, "ssh_config_aliases", json!({})), Ok(json!(0)));
     assert_eq!(
         call(&app, "hosts_list", json!({})),
-        Ok(json!({"groups": [], "hosts": [], "order": []}))
+        Ok(json!({"groups": [], "hosts": [], "order": [], "revision": 0}))
     );
 
     let group = call(
@@ -243,12 +289,15 @@ fn hosts_commands_run_against_the_managed_state() {
     )
     .unwrap();
     let group_id = group["groups"][0]["id"].as_str().unwrap().to_owned();
+    let revision = |view: &Value| view["revision"].as_u64().unwrap();
+    assert!(revision(&group) > 0, "{group}");
     let saved = call(
         &app,
         "host_save",
         json!({"host": {"label": "db", "address": "db.internal", "group": group_id}}),
     )
     .unwrap();
+    assert!(revision(&saved) > revision(&group), "{saved}");
     let host = &saved["hosts"][0];
     assert_eq!(host["target"]["destination"]["user"], "ops");
     let host_id = host["id"].as_str().unwrap().to_owned();
@@ -273,7 +322,9 @@ fn hosts_commands_run_against_the_managed_state() {
     assert!(call(&app, "link_wake", json!({})).is_ok());
     let after = call(&app, "host_delete", json!({"id": host_id})).unwrap();
     assert_eq!(after["hosts"], json!([]));
-    assert!(call(&app, "group_delete", json!({"id": group_id})).is_ok());
+    assert!(revision(&after) > revision(&saved), "{after}");
+    let emptied = call(&app, "group_delete", json!({"id": group_id})).unwrap();
+    assert!(revision(&emptied) > revision(&after), "{emptied}");
 }
 
 #[test]
@@ -341,17 +392,24 @@ fn host_moves_use_anchors_and_keep_the_order_after_reopening_the_file() {
     assert_eq!(gamma["order"], json!([g, b]));
     let edited = call(&app, "host_save", json!({"host": {"id": b, "label": "Beta", "address": "renamed.test", "protocol": "telnet"}})).unwrap();
     assert_eq!(edited["order"], gamma["order"]);
+    let revision = |view: &Value| view["revision"].as_u64().unwrap();
+    assert!(revision(&alpha) < revision(&beta));
+    assert!(revision(&beta) < revision(&gamma));
+    assert!(revision(&gamma) < revision(&edited));
     let move_host =
         |id: &Value, target| call(&app, "host_move", json!({"id": id, "target": target}));
     let before = move_host(a, json!({"kind": "before", "id": b})).unwrap();
     assert_eq!(before["moved"], json!(true));
     assert_eq!(before["view"]["order"], json!([g, a, b]));
+    assert!(revision(&edited) < revision(&before["view"]));
     let after = move_host(g, json!({"kind": "after", "id": b})).unwrap();
     assert_eq!(after["moved"], json!(true));
     assert_eq!(after["view"]["order"], json!([a, b, g]));
+    assert!(revision(&before["view"]) < revision(&after["view"]));
     let first = move_host(b, json!({"kind": "afterLocal"})).unwrap();
     assert_eq!(first["moved"], json!(true));
     assert_eq!(first["view"]["order"], json!([b, a, g]));
+    assert!(revision(&after["view"]) < revision(&first["view"]));
     let noop_first = move_host(b, json!({"kind": "afterLocal"})).unwrap();
     assert_eq!(noop_first["moved"], json!(false));
     assert_eq!(noop_first["view"], first["view"]);
@@ -361,15 +419,18 @@ fn host_moves_use_anchors_and_keep_the_order_after_reopening_the_file() {
     let stepped_down = move_host(b, json!({"kind": "stepDown"})).unwrap();
     assert_eq!(stepped_down["moved"], json!(true));
     assert_eq!(stepped_down["view"]["order"], json!([a, b, g]));
+    assert!(revision(&first["view"]) < revision(&stepped_down["view"]));
     let stepped_up = move_host(b, json!({"kind": "stepUp"})).unwrap();
     assert_eq!(stepped_up["moved"], json!(true));
     assert_eq!(stepped_up["view"]["order"], json!([b, a, g]));
+    assert!(revision(&stepped_down["view"]) < revision(&stepped_up["view"]));
+    // A move that changes nothing replies with the list in force, at its revision.
     let missing_anchor = move_host(a, json!({"kind": "before", "id": "missing"})).unwrap();
     assert_eq!(missing_anchor["moved"], json!(false));
-    assert_eq!(missing_anchor["view"], first["view"]);
+    assert_eq!(missing_anchor["view"], stepped_up["view"]);
     let missing_host = move_host(&json!("missing"), json!({"kind": "afterLocal"})).unwrap();
     assert_eq!(missing_host["moved"], json!(false));
-    assert_eq!(missing_host["view"], first["view"]);
+    assert_eq!(missing_host["view"], stepped_up["view"]);
     assert_eq!(
         move_host(&json!("invalid id"), json!({"kind": "afterLocal"})).unwrap_err()["code"],
         "invalid_argument"
@@ -556,7 +617,7 @@ fn the_webview_cannot_add_a_proxy_command() {
     assert!(group.is_err());
     assert_eq!(
         call(&app, "hosts_list", json!({})),
-        Ok(json!({"groups": [], "hosts": [], "order": []}))
+        Ok(json!({"groups": [], "hosts": [], "order": [], "revision": 0}))
     );
 }
 
@@ -678,7 +739,7 @@ fn host_test_refuses_what_it_cannot_try_before_connecting_and_saves_nothing() {
     }
     assert_eq!(
         call(&app, "hosts_list", json!({})),
-        Ok(json!({"groups": [], "hosts": [], "order": []}))
+        Ok(json!({"groups": [], "hosts": [], "order": [], "revision": 0}))
     );
 }
 

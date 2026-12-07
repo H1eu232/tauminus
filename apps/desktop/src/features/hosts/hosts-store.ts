@@ -223,6 +223,10 @@ export class HostsStore {
     await this.#write(() => this.#client.duplicateHost(id));
   }
 
+  async editForward(id: string, edit: Parameters<HostsClient["editForward"]>[1]): Promise<void> {
+    await this.#write(() => this.#client.editForward(id, edit));
+  }
+
   async setFavourite(id: string, favourite: boolean): Promise<void> {
     await this.#write(() => this.#client.setFavourite(id, favourite));
   }

@@ -67,6 +67,7 @@ const EVERY_MS = 100;
 export interface FiredBatch {
   readonly prepared: PreparedView;
   readonly fired: readonly FiredView[];
+  readonly stillWaiting?: () => boolean;
 }
 
 export class TriggerWatcher {
@@ -179,8 +180,8 @@ export class TriggerWatcher {
     }
   }
 
-  #hand(prepared: PreparedView, fired: readonly FiredView[]): void {
-    if (fired.length > 0) this.#fired({ prepared, fired });
+  #hand(prepared: PreparedView, fired: readonly FiredView[], stillWaiting?: () => boolean): void {
+    if (fired.length > 0) this.#fired({ prepared, fired, ...(stillWaiting && { stillWaiting }) });
   }
 
   /** Reads the line the cursor waits on, for send rules, once per line. */
@@ -198,6 +199,10 @@ export class TriggerWatcher {
       this.#hand(
         prepared,
         fired.filter((one) => !finishedLines(prepared.triggers[one.rule])),
+        () =>
+          !this.#disposed &&
+          this.#prepared === prepared &&
+          this.#waitingLine()?.key === waiting.key,
       );
     } catch (error) {
       console.warn("could not run triggers", error);

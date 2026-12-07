@@ -75,7 +75,8 @@ fn start_of(
 ) -> Result<Start, CommandError> {
     let HostRef::Local = host else {
         return Ok(if family == OsFamily::Windows {
-            let (command, staging) = windows::remote_launch(&plan, folder, &windows::file_name())?;
+            let (command, staging) =
+                windows::remote_launch(&plan, folder, &windows::launch_pipe())?;
             Start::Remote(command, Some(staging))
         } else {
             Start::Remote(posix_command(&plan, folder), None)

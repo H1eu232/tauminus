@@ -161,6 +161,29 @@ async fn starting_a_running_rule_again_changes_nothing() {
 }
 
 #[tokio::test]
+async fn forwarding_reports_only_the_open_authorized_transport_without_dialing() {
+    let (connector, forwards) = setup();
+    let (changes, approved) = tokio::sync::watch::channel(0);
+    let db = login("db", "db.internal").with_sign_in_sources([approved]);
+    let rule = rule("socks", 1080);
+    forwards
+        .start(&db, &rule, ticket(&forwards, &db, "socks"), prompter())
+        .await
+        .unwrap();
+    assert!(forwards.list()[0].transport_connected);
+    let connection = Arc::clone(&connector.made.lock().unwrap()[0]);
+    connection.closed.store(true, Ordering::Relaxed);
+    assert_eq!(forwards.list()[0].phase, Phase::Active);
+    assert!(!forwards.list()[0].transport_connected);
+    connection.closed.store(false, Ordering::Relaxed);
+    changes.send_modify(|value| *value += 2);
+    assert!(!forwards.list()[0].transport_connected);
+    assert!(forwards.stop(&db.host, &rule.id));
+    assert!(forwards.list().is_empty());
+    assert_eq!(connector.logins(), 1);
+}
+
+#[tokio::test]
 async fn a_lost_connection_shows_and_a_restart_logs_in_again() {
     let (connector, forwards) = setup();
     let db = login("db", "db.internal");
@@ -173,7 +196,9 @@ async fn a_lost_connection_shows_and_a_restart_logs_in_again() {
         )
         .await
         .unwrap();
+    assert!(forwards.list()[0].transport_connected);
     connector.made.lock().unwrap()[0].drop_link();
+    assert!(!forwards.list()[0].transport_connected);
     let state = &forwards.list()[0];
     assert_eq!(state.port, None);
     assert_eq!(state.status.ended.as_deref(), Some("the connection closed"));

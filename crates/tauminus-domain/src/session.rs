@@ -42,6 +42,10 @@ pub enum SessionKind {
 /// Facts about a session that policies need, independent of its transport.
 /// Prod guard and recording read this; the pump does not.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is a separate fact a different policy reads"
+)]
 pub struct SessionMeta {
     pub kind: SessionKind,
     /// The saved host the session logs in to, when it was opened from one:
@@ -64,6 +68,10 @@ pub struct SessionMeta {
     /// 27-R8). Control mode panes are not this: each pane is its own session
     /// and its writes name the pane.
     pub tmux_client: bool,
+    /// A serial line under XON/XOFF flow control. The device can pause it
+    /// with nothing queued, and bytes taken then wait in the driver for
+    /// whatever prompt shows at XON, so no automatic input goes to it.
+    pub software_flow: bool,
 }
 
 /// A saved host as a session opened from it logged in: its id, the vault
@@ -84,6 +92,7 @@ impl SessionMeta {
             transfers: false,
             agent: false,
             tmux_client: false,
+            software_flow: false,
         }
     }
 
@@ -95,6 +104,7 @@ impl SessionMeta {
             transfers: false,
             agent: false,
             tmux_client: false,
+            software_flow: false,
         }
     }
 }

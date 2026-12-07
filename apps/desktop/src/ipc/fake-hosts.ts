@@ -323,6 +323,23 @@ export function fakeHosts(storage?: Storage): HostsClient & { ids(): readonly st
       saveHost(input, true);
       return view();
     },
+    editForward: async (hostId, edit) => {
+      const host = hosts.find((item) => item.id === hostId);
+      if (!host) throw new Error("Saved host unavailable");
+      const rules = [...host.forwards];
+      const ruleId = edit.kind === "save" ? edit.rule.id : edit.id;
+      if (edit.kind === "save" && !ruleId) {
+        rules.push({ ...edit.rule, id: crypto.randomUUID() });
+      } else {
+        const index = rules.findIndex((rule) => rule.id === ruleId);
+        const original = rules[index];
+        if (!original) throw new Error("This tunnel was deleted");
+        if (edit.kind === "delete") rules.splice(index, 1);
+        else rules[index] = edit.kind === "port" ? { ...original, port: edit.port } : edit.rule;
+      }
+      saveHost({ ...host, forwards: rules }, true);
+      return view();
+    },
     test: fakeHostTest,
     // As the backend resolves it; the fake vault is not read, so the
     // identity's name and user are left to the identities the view has.

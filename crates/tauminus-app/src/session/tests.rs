@@ -370,15 +370,16 @@ async fn write_and_resize_reach_stream_in_order() {
     h.sessions.resize(id, size).await.unwrap();
     h.sessions.write(id, b"\x03".to_vec()).await.unwrap();
 
-    assert_eq!(
-        remote.input.recv().await,
-        Some(TerminalInput::Data(b"ls\r".to_vec()))
-    );
-    assert_eq!(remote.input.recv().await, Some(TerminalInput::Resize(size)));
-    assert_eq!(
-        remote.input.recv().await,
-        Some(TerminalInput::Data(b"\x03".to_vec()))
-    );
+    for expected in [
+        TerminalInput::Data(b"ls\r".to_vec()),
+        TerminalInput::Resize(size),
+        TerminalInput::Data(b"\x03".to_vec()),
+    ] {
+        assert_eq!(
+            remote.input.recv().await.unwrap().at_writer().unwrap().0,
+            expected
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -881,6 +882,44 @@ async fn the_tail_keeps_the_last_output_across_chunks_and_counts_it_all() {
     assert!(h.sessions.mark_filled(id, after).unwrap());
 }
 
+#[tokio::test(start_paused = true)]
+async fn output_after_what_the_view_parsed_moves_the_prompt_on_only_with_a_new_line() {
+    let h = Harness::new(config());
+    let (id, remote) = h.open_ok();
+    output(&remote, b"$ ").await;
+    settle().await;
+    let seen = h.sessions.received(id).unwrap();
+    assert!(!h.sessions.moved_on(id, seen).unwrap());
+    // The echo of typed keys keeps the line.
+    output(&remote, b"ls -l").await;
+    settle().await;
+    assert!(!h.sessions.moved_on(id, seen).unwrap());
+    // A view ahead of the count, as after a reopen, holds nothing back.
+    assert!(!h.sessions.moved_on(id, seen + 1000).unwrap());
+    output(&remote, b"\r\n").await;
+    settle().await;
+    assert!(h.sessions.moved_on(id, seen).unwrap());
+    // A prompt drawn over the line without a line feed.
+    let seen = h.sessions.received(id).unwrap();
+    output(&remote, b"\r\x1b[K\x1b]133;A\x07$ ").await;
+    settle().await;
+    assert!(h.sessions.moved_on(id, seen).unwrap());
+    // A mark split at what the view parsed.
+    let seen = h.sessions.received(id).unwrap();
+    output(&remote, b"\x1b]13").await;
+    settle().await;
+    let split = h.sessions.received(id).unwrap();
+    output(&remote, b"3;A\x07$ ").await;
+    settle().await;
+    assert!(h.sessions.moved_on(id, split).unwrap());
+    assert!(h.sessions.moved_on(id, seen).unwrap());
+    // More output than is kept: what came may hold a new line.
+    let seen = h.sessions.received(id).unwrap();
+    output(&remote, &vec![b'x'; RECENT_OUTPUT + 1]).await;
+    settle().await;
+    assert!(h.sessions.moved_on(id, seen).unwrap());
+}
+
 #[test]
 fn recent_output_keeps_the_last_bytes_in_order_across_the_wrap() {
     let mut recent = Recent::default();
@@ -1098,6 +1137,48 @@ mod transfers {
     }
 
     const OFFER: &[u8] = b"rz\r**\x18B00000000000000\r\x8a\x11";
+
+    #[tokio::test]
+    async fn a_transfer_offer_before_handoff_refuses_automatic_input_until_declined() {
+        let mut w = world();
+        let (peer_tx, _peer_input) = mpsc::channel(8);
+        let (_keep_peer, peer_events) = mpsc::channel(8);
+        let peer = attach(&w.sessions, peer_tx, peer_events, &RecordingSink::default());
+        let guards = [crate::agents::InputGuard {
+            session: w.id,
+            epoch: 0,
+            seen: None,
+        }];
+        // A broadcast was ready for both panes before the new offer.
+        assert!(w.sessions.gate(w.id, false).unwrap());
+        w.events
+            .send(TerminalEvent::Output(OFFER.to_vec()))
+            .await
+            .unwrap();
+        until("transfer offer", || {
+            w.host.offers.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        for target in [w.id, peer] {
+            let mut calls = 0;
+            let result = w.sessions.start_guarded_input(target, &guards, &[], || {
+                calls += 1;
+                std::task::Poll::Ready(true)
+            });
+            assert_eq!(result, Err(Refusal::Transferring), "write at {target:?}");
+            assert_eq!(calls, 0);
+        }
+        assert!(w.input.try_recv().is_err());
+        w.sessions
+            .answer_transfer(w.id, 1, TransferAnswer::Decline)
+            .unwrap();
+        until("decline", || w.sessions.gate(w.id, false).is_ok()).await;
+        assert_eq!(
+            w.sessions
+                .start_guarded_input(peer, &guards, &[], || std::task::Poll::Ready(true)),
+            Ok(())
+        );
+    }
 
     #[tokio::test]
     async fn an_offer_waits_for_the_user_and_a_decline_shows_it_as_it_came() {

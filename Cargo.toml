@@ -18,6 +18,9 @@ publish = false
 # 0.9.0 replaces an unavailable explicit cwd with Home before spawning.
 # Keep explicit working directories mandatory on Unix and Windows.
 portable-pty = { path = "vendor/portable-pty" }
+# 0.65.4 offers no way to queue channel data without waiting; see
+# vendor/russh/PATCHES.md.
+russh = { path = "vendor/russh" }
 
 [workspace.dependencies]
 # Internal crates

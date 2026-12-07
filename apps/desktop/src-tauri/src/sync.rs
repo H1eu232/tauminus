@@ -85,6 +85,7 @@ pub(crate) struct Before<T> {
 }
 
 pub(crate) struct SaveReview {
+    trust_sources: usize,
     configured: Option<tauminus_domain::IdentityId>,
     hosts_changed: tokio::sync::watch::Receiver<u64>,
     snippets_changed: Option<tokio::sync::watch::Receiver<u64>>,
@@ -95,6 +96,18 @@ pub(crate) struct SaveReview {
 }
 
 impl SaveReview {
+    /// The verified sync notes only. Credentials and vault lifecycle revisions
+    /// belong to the transport that originally opened the listener.
+    pub(crate) fn transport_review(
+        &self,
+        book: &HostBook,
+        id: &HostId,
+        identity: Option<&tauminus_domain::IdentityId>,
+    ) -> Option<&[tokio::sync::watch::Receiver<u64>]> {
+        (self.identity.as_ref() == identity && self.current(book, id))
+            .then_some(&self.watched[..self.trust_sources])
+    }
+
     pub(crate) fn current(&self, book: &HostBook, id: &HostId) -> bool {
         let books_unchanged = matches!(self.hosts_changed.has_changed(), Ok(false))
             && self
@@ -199,6 +212,7 @@ impl Gate {
             .or_else(|| book.link_settings(id).identity);
         let trust = self.trust()?;
         let mut watched = trust.sign_in_changes(id, identity.as_ref());
+        let trust_sources = watched.len();
         let vault = identity.as_ref().map(|id| self.vault.identity_changes(id));
         let notes = trust
             .check_with_inputs(
@@ -219,6 +233,7 @@ impl Gate {
             ));
         }
         Ok(SaveReview {
+            trust_sources,
             configured,
             hosts_changed,
             snippets_changed,

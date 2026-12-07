@@ -142,6 +142,42 @@ describe("ForwardsStore", () => {
     expect(kept).toBe(first.running.get(ruleKey("db", "pg")));
   });
 
+  it("publishes a service-only update while the same listener keeps running", async () => {
+    const client = fakeForwards(label);
+    const store = new ForwardsStore(client, () => {});
+    await store.start("db", "pg");
+    const [running] = await client.status();
+    if (!running) throw new Error("expected an active listener");
+    const changed = {
+      ...running,
+      service: { state: "notResponding" as const, at: 1234, cause: "connection refused" },
+    };
+    vi.spyOn(client, "status").mockResolvedValue([changed]);
+    const notified = vi.fn<() => void>();
+    store.subscribe(notified);
+    await store.refresh();
+    expect(store.getSnapshot().running.get(ruleKey("db", "pg"))).toEqual(changed);
+    expect(store.isRunning("db", "pg")).toBe(true);
+    await store.refresh();
+    expect(notified).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the newest completed poll when an earlier read returns late", async () => {
+    const client = fakeForwards(label);
+    const store = new ForwardsStore(client, () => {});
+    type States = Awaited<ReturnType<ForwardsClient["status"]>>;
+    let resolve!: (states: States) => void;
+    const promise = new Promise<States>((done) => {
+      resolve = done;
+    });
+    vi.spyOn(client, "status").mockReturnValueOnce(promise);
+    const oldPoll = store.refresh();
+    await store.start("db", "pg");
+    resolve([]);
+    await oldPoll;
+    expect(store.isRunning("db", "pg")).toBe(true);
+  });
+
   it("stops a rule while it is still starting", async () => {
     const inner = fakeForwards(label);
     let release: (() => void) | undefined;

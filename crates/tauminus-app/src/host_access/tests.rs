@@ -6561,7 +6561,7 @@ impl crate::ports::AgentAdmission for AdmitAll {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn a_plain_agent_gets_its_staged_data_before_its_pty_and_leaves_none_when_it_fails() {
+async fn a_plain_agent_gets_its_complete_data_before_its_pty() {
     let home = std::env::temp_dir().join(format!("tauminus-plain-stage-{}", std::process::id()));
     std::fs::create_dir_all(home.join("tmp")).unwrap();
     let r = connected().await;
@@ -6579,7 +6579,6 @@ async fn a_plain_agent_gets_its_staged_data_before_its_pty_and_leaves_none_when_
     let staging = PlainStaging {
         write: "cat > \"$HOME/launch.json\"".into(),
         data: data.clone(),
-        remove: "rm -f \"$HOME/launch.json\"".into(),
     };
 
     r.hosts
@@ -6592,22 +6591,6 @@ async fn a_plain_agent_gets_its_staged_data_before_its_pty_and_leaves_none_when_
     assert_eq!(std::fs::read(&file).unwrap(), sent);
     assert_eq!(*r.conn.agent_ptys.lock().unwrap(), ["agent"]);
     assert!(!home.join("run").exists());
-
-    // The PTY is refused: the file goes, in the background.
-    r.conn.refuse_agent_pty.store(true, Ordering::SeqCst);
-    let error = r
-        .hosts
-        .open_plain_agent(&r.web, None, size, "agent", Some(&staging))
-        .await
-        .unwrap_err();
-    assert!(!error.to_string().contains("touch"));
-    for _ in 0..200 {
-        if !file.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(!file.exists());
 
     // A write that fails opens no PTY, and names its status only.
     let failing = PlainStaging {
@@ -6626,5 +6609,5 @@ async fn a_plain_agent_gets_its_staged_data_before_its_pty_and_leaves_none_when_
             "the host could not save the agent's launch data (exit status 3)".into()
         )
     );
-    assert_eq!(r.conn.agent_ptys.lock().unwrap().len(), 2);
+    assert_eq!(r.conn.agent_ptys.lock().unwrap().len(), 1);
 }

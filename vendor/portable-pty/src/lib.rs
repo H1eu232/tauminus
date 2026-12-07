@@ -101,6 +101,12 @@ pub trait MasterPty: Downcast + Send {
     /// It is invalid to take the writer more than once.
     fn take_writer(&self) -> Result<Box<dyn std::io::Write + Send>, Error>;
 
+    /// Enables immediate writes on the input pipe before the writer is taken.
+    #[cfg(windows)]
+    fn set_input_nonblocking(&self) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
     /// If applicable to the type of the tty, return the local process id
     /// of the process group or session leader
     #[cfg(unix)]
@@ -112,6 +118,12 @@ pub trait MasterPty: Downcast + Send {
     /// "know things" to query similar information for themselves.
     #[cfg(unix)]
     fn as_raw_fd(&self) -> Option<unix::RawFd>;
+
+    /// Borrows the master descriptor for callers that need to duplicate it.
+    #[cfg(unix)]
+    fn as_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        None
+    }
 
     #[cfg(unix)]
     fn tty_name(&self) -> Option<std::path::PathBuf>;

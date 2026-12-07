@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { AutomaticInput } from "@/features/terminal/auto-input.ts";
 import { filePagerCommand } from "./file-pager.ts";
-import { agentsClient, type AgentsClient, type AgentStartView } from "@/ipc/index.ts";
+import { agentsClient, tauriAgents, type AgentsClient, type AgentStartView } from "@/ipc/index.ts";
 import { notifyGitRefresh } from "@/ipc/git-refresh.ts";
 import { type Keymap, type Platform, detectPlatform } from "@/features/keymap/keymap.ts";
 import type { MenuAnchor } from "@/design/Menu.tsx";
@@ -117,6 +118,7 @@ import type {
   TextClipboard,
   VaultClient,
   SettingsClient,
+  AgentInputGuardView,
 } from "@/ipc/index.ts";
 import { SessionCommandError } from "@/ipc/index.ts";
 
@@ -156,8 +158,16 @@ const ENDS_SECRET = /[\r\n\u0003\u0004]/u;
  */
 interface Route {
   /** The panes the key may reach: none while a maximised tab pauses broadcast. */
-  readonly peers: ReadonlySet<PaneId>;
+  readonly peers: ReadonlyMap<
+    PaneId,
+    { session: number | undefined; membership: number | undefined }
+  >;
+  readonly sourceMembership: number | undefined;
+  readonly sourceSession: number | undefined;
+  readonly sourceAdmission?: Promise<boolean>;
   readonly acceptance?: boolean;
+  /** The source's output parsed when a completion was accepted: its line. */
+  readonly sourceSeen?: number;
 }
 
 /** A key held after a line went out, with the route it had when typed. */
@@ -190,7 +200,9 @@ interface ShellState {
    * Host tools, at `host` or This computer. `edit` opens the host's edit
    * form; `group` opens the group form, a group's id or `null` for a new one.
    */
-  hostTools?: { host: string | null; edit: boolean; group?: string | null } | undefined;
+  hostTools?:
+    | { host: string | null; edit: boolean; group?: string | null; section?: "Tunnels" }
+    | undefined;
   workspaceAction?: WorkspaceAction | undefined;
   restorePath?: { project: ProjectView; pane: PaneId } | undefined;
   paletteOpen: boolean;
@@ -363,7 +375,11 @@ export class AppShell {
   /** As the backend limits system notifications, so most calls are not made. */
   readonly #systemNotices = new SendLimiter(30_000, Number.POSITIVE_INFINITY, false);
   /** The panes that type together. */
-  readonly broadcast = new Broadcast();
+  readonly broadcast = new Broadcast(
+    (pane) => this.workspace.terminal(pane)?.invalidateInput(),
+    (error) => this.hosts.notify(`Broadcast selection could not be updated: ${messageOf(error)}`),
+  );
+  readonly automaticInput: AutomaticInput;
   /** Stops saving the open tabs, once restoring started it. */
   #workspaceClient: WorkspacesClient | undefined;
   #drainWorkspace: (() => Promise<void>) | undefined;
@@ -397,9 +413,7 @@ export class AppShell {
   readonly #ready = new WeakMap<
     TerminalController,
     {
-      promise: Promise<boolean>;
-      done: (ran: boolean) => void;
-      settled: boolean;
+      promise: Promise<number | undefined>;
     }
   >();
   /** When each kind of skipped-input notice was last shown, so each shows at most every 2 s. */
@@ -411,6 +425,8 @@ export class AppShell {
    * prompt does not.
    */
   readonly #secret = new Map<PaneId, number>();
+  /** A prompt can appear and disappear while a native gate check is in flight. */
+  readonly #authRevision = new WeakMap<TerminalController, number>();
   /**
    * Keys held after a line went out, with whether the source showed an
    * authentication prompt at any moment while they were held.
@@ -440,6 +456,7 @@ export class AppShell {
   #state: ShellState;
 
   constructor(options: {
+    gateInput?: AgentsClient["gateInput"];
     agents?: () => Promise<AgentsClient>;
     preflight?: PreflightClient | undefined;
     dependencies?: HostDependenciesClient | undefined;
@@ -486,6 +503,7 @@ export class AppShell {
     /** The recent projects; without them Start lists none and nothing is noted. */
     recents?: RecentsClient;
   }) {
+    this.automaticInput = new AutomaticInput(options.gateInput ?? tauriAgents.gateInput);
     this.platform = detectPlatform(options.userAgent);
     this.#layout = options.layout;
     this.#clipboard = options.clipboard;
@@ -795,13 +813,38 @@ export class AppShell {
           this.runtimeTabs.register(paneId, spec);
         }
         controller.setKeyHandler((event) => this.handleKey(event));
+        controller.terminal.onWriteParsed(() => {
+          if (this.broadcast.has(paneId) && controller.atSecretPrompt) {
+            this.#authRevision.set(controller, (this.#authRevision.get(controller) ?? 0) + 1);
+            void controller.invalidateInput();
+          }
+        });
         controller.setInputListener(
           (data) => this.#broadcastFrom(paneId, data),
-          (data) => {
-            if (!this.#acceptTarget(paneId, true)) return false;
+          (data, valid, deliver, validated) => {
+            if (!this.#acceptTarget(paneId, true)) return undefined;
             const { reached, paused } = this.#reachOf(paneId);
-            this.#route(paneId, data, { peers: new Set(paused ? [] : reached), acceptance: true });
-            return true;
+            const route = this.#inputRoute(paneId, paused ? [] : reached, true);
+            const session = controller.sessionId;
+            // The native write refuses it once the line it was accepted on
+            // is gone, as `valid` does here.
+            const sourceAdmission = this.automaticInput.send(
+              controller,
+              "Completion",
+              deliver,
+              () => valid() && this.#acceptTarget(paneId, true),
+              false,
+              false,
+              false,
+              undefined,
+              session === undefined
+                ? []
+                : [{ session, epoch: controller.inputEpoch, seen: route.sourceSeen ?? null }],
+            );
+            // Peers type the suffix only once it reached this pane's shell
+            // at the prompt it was accepted for.
+            this.#route(paneId, data, { ...route, sourceAdmission: validated });
+            return sourceAdmission;
           },
         );
         // A secret typed into a session that went away ends with it: the next
@@ -814,7 +857,10 @@ export class AppShell {
         // Not over Telnet: it reports running once TCP connects, and the text
         // would go to the device's login prompt.
         // Restoring the layout must not replay a startup snippet that launches an agent.
-        if (!this.#openingSaved && (spec?.kind === "host" || spec?.kind === "mosh"))
+        if (
+          !this.#openingSaved &&
+          (spec?.kind === "host" || spec?.kind === "mosh" || spec?.kind === "runtime-new")
+        )
           this.#startupOn(controller, spec.hostId);
         return controller;
       },
@@ -846,11 +892,8 @@ export class AppShell {
     // A closed pane leaves the broadcast. Read from the layout, which
     // changes before the pane is disposed. O(P), P ≤ 64.
     this.workspace.subscribe(() => {
-      if (this.broadcast.getSnapshot().size === 0) return;
       const open = new Set(this.workspace.getSnapshot().tabs.flatMap((t) => paneIds(t.root)));
-      for (const pane of this.broadcast.getSnapshot()) {
-        if (!open.has(pane)) this.broadcast.remove(pane);
-      }
+      this.broadcast.retain(open);
       for (const pane of this.#secret.keys()) if (!open.has(pane)) this.#secret.delete(pane);
     });
     // The tab each project showed last, and a picked project gives way to
@@ -1246,7 +1289,7 @@ export class AppShell {
     });
     if (ready)
       void ready.promise.then((up) => {
-        if (up) whenRunning();
+        if (up !== undefined && pane.sessionId === up) whenRunning();
         else {
           stopFocus();
           stopStatus?.();
@@ -1264,7 +1307,7 @@ export class AppShell {
   /** Starts or stops a saved rule, with the forwarding list open to show it. */
   toggleForward(hostId: string, ruleId: string): void {
     if (!this.forwards) return;
-    this.legacy.open("forwards");
+    this.openHostTools(hostId, false, "Tunnels");
     void this.forwards.toggle(hostId, ruleId);
   }
 
@@ -1467,7 +1510,7 @@ export class AppShell {
     paneId: string,
     controller: TerminalController,
     spec: SessionSpec | undefined,
-    { prepared, fired }: FiredBatch,
+    { prepared, fired, stillWaiting }: FiredBatch,
   ): void {
     const pane = controller.defaultTitle;
     const now = Date.now();
@@ -1484,15 +1527,23 @@ export class AppShell {
       } else if (action.kind === "capture") {
         kept.push({ at: now, rule: trigger.name, pane, text: one.text });
       } else if (action.kind === "send" && controller.canSendFromTrigger) {
-        // Counted only when it could be sent.
-        const allowed = this.#sends.allow(key, now);
-        if (allowed === "off") {
-          this.hosts.notify(
-            `${trigger.name} sent too often on ${pane}; it is off in that pane until the rules change`,
-          );
-        }
-        if (allowed === true)
-          controller.sendFromTrigger(`${action.text}${action.enter ? "\r" : ""}`);
+        void this.automaticInput.send(
+          controller,
+          "Trigger",
+          () => {
+            if (!controller.canSendFromTrigger) return;
+            // Counted only when it could be sent.
+            const allowed = this.#sends.allow(key, Date.now());
+            if (allowed === "off") {
+              this.hosts.notify(
+                `${trigger.name} sent too often on ${pane}; it is off in that pane until the rules change`,
+              );
+            }
+            if (allowed === true)
+              controller.sendFromTrigger(`${action.text}${action.enter ? "\r" : ""}`);
+          },
+          () => (stillWaiting?.() ?? true) && controller.canSendFromTrigger,
+        );
       }
     }
     if (kept.length > 0) this.captures.addMany(kept);
@@ -1607,7 +1658,16 @@ export class AppShell {
       return;
     }
     try {
-      controller.type(await snippets.client.command(id, values));
+      const session = controller.sessionId;
+      const text = await snippets.client.command(id, values);
+      await this.automaticInput.send(
+        controller,
+        "Snippet",
+        () => controller.type(text),
+        () =>
+          session !== undefined && controller.sessionId === session && this.#takesKeys(controller),
+        true,
+      );
     } catch (error) {
       this.hosts.notify(`Snippet: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1615,7 +1675,7 @@ export class AppShell {
   }
 
   /**
-   * Opens `hosts` in a new tab, one pane each, broadcasting together, and
+   * Opens `hosts` in a new tab, one pane each, and
    * types the snippet into each once its session is up and its startup
    * snippets typed. A host that cannot connect is left out and named.
    */
@@ -1639,6 +1699,7 @@ export class AppShell {
       const host = saved.find((h) => h.id === hostId);
       const spec = host ? specFor(host) : "deleted";
       if (typeof spec === "string") {
+        this.automaticInput.skipped(host?.label ?? hostId, undefined, "Snippet", spec);
         unable.push(`${host?.label ?? hostId} (${spec})`);
         continue;
       }
@@ -1647,19 +1708,51 @@ export class AppShell {
     const { panes, reason } = this.#openGrid(specs);
     for (const spec of specs.slice(panes.length)) {
       if (spec.kind === "host" || spec.kind === "telnet" || spec.kind === "mosh") {
+        this.automaticInput.skipped(
+          spec.label,
+          undefined,
+          "Snippet",
+          reason ?? "No room for more panes",
+        );
         unable.push(`${spec.label} (${reason ?? "no room for more panes"})`);
       }
     }
     // One notice: each would replace the one before.
     if (unable.length > 0) this.hosts.notify(`Not run on ${unable.join(", ")}`);
-    this.broadcast.set(panes);
     for (const pane of panes) {
       const controller = this.workspace.terminal(pane);
       if (!controller) continue;
-      void this.#ready.get(controller)?.promise.then((up) => {
-        if (up) controller.type(text);
-        else
+      const ready = this.#ready.get(controller);
+      if (!ready) {
+        this.automaticInput.skipped(
+          controller.defaultTitle,
+          controller.sessionId,
+          "Snippet",
+          controller.spec.kind === "telnet"
+            ? "Sign in on the Telnet session first"
+            : "Session unavailable",
+        );
+        continue;
+      }
+      void ready.promise.then((up) => {
+        if (up !== undefined) {
+          void this.automaticInput.send(
+            controller,
+            "Snippet",
+            () => controller.type(text),
+            () => controller.sessionId === up && this.#takesKeys(controller),
+            true,
+            true,
+          );
+        } else {
+          this.automaticInput.skipped(
+            controller.defaultTitle,
+            undefined,
+            "Snippet",
+            "Did not connect",
+          );
           this.hosts.notify(`${controller.defaultTitle}: did not connect; the snippet did not run`);
+        }
       });
     }
     this.focusActivePane();
@@ -1731,7 +1824,28 @@ export class AppShell {
     const { reached, paused } = this.#reachOf(from);
     // Panes a maximised tab hides miss this key: the restore says so.
     if (paused) for (const pane of reached) this.#missed.add(pane);
-    this.#route(from, data, { peers: new Set(paused ? [] : reached) });
+    this.#route(from, data, this.#inputRoute(from, paused ? [] : reached));
+  }
+
+  #inputRoute(from: PaneId, peers: readonly PaneId[], acceptance = false): Route {
+    const source = this.workspace.terminal(from);
+    const pending = source?.pendingCompletion;
+    return {
+      peers: new Map(
+        peers.map((pane) => [
+          pane,
+          {
+            session: this.workspace.terminal(pane)?.sessionId,
+            membership: this.broadcast.membership(pane),
+          },
+        ]),
+      ),
+      sourceMembership: this.broadcast.membership(from),
+      sourceSession: source?.sessionId,
+      ...(pending ? { sourceAdmission: pending } : {}),
+      ...(acceptance && source ? { sourceSeen: source.outputSeen } : {}),
+      acceptance,
+    };
   }
 
   /**
@@ -1746,12 +1860,12 @@ export class AppShell {
     return { reached, paused: this.#state.maximized === tab.id };
   }
 
-  /** Agent tabs have no live readiness provider yet, so an accept skips them. */
+  /** Completion belongs to the focused terminal and its selected peers. */
   #acceptTarget(pane: PaneId, source: boolean): boolean {
     const tab = this.workspace.activeTab;
     const controller = this.workspace.terminal(pane);
     if (
-      tab?.kind === "terminal" &&
+      (tab?.kind === "terminal" || tab?.kind === "agent") &&
       paneIds(tab.root).includes(pane) &&
       (!source || tab.focused === pane) &&
       controller &&
@@ -1813,19 +1927,72 @@ export class AppShell {
       );
     }
     for (const pane of secret ? [] : targets) {
-      if (route.acceptance && !this.#acceptTarget(pane, false)) continue;
       const controller = this.workspace.terminal(pane);
       if (!controller) {
         this.broadcast.remove(pane);
       } else if (this.#latched(pane) || controller.atSecretPrompt) {
+        this.automaticInput.skipped(
+          controller.title || controller.defaultTitle,
+          controller.sessionId,
+          route.acceptance ? "Completion" : "Broadcast",
+          "Authentication prompt",
+        );
+        if (route.acceptance) this.#acceptTarget(pane, false);
         this.#authenticationHeldBack(
           `target:${pane}`,
           `Broadcast skipped ${controller.title || "a pane"}: waiting for authentication`,
         );
-      } else if (interrupt) {
-        controller.interrupt();
-      } else if (this.#takesKeys(controller)) {
-        controller.typeShared(data);
+      } else {
+        const sourceSession = route.sourceSession;
+        const sourceRevision = source && this.#authRevision.get(source);
+        const targetRevision = this.#authRevision.get(controller);
+        // What `valid` reads, as the backend checks it where the transport
+        // takes the write: each pane's broadcast and sign-in changes, and
+        // for a completion the source's line.
+        const guards: AgentInputGuardView[] = [];
+        if (controller.sessionId !== undefined)
+          guards.push({ session: controller.sessionId, epoch: controller.inputEpoch, seen: null });
+        if (source && sourceSession !== undefined)
+          guards.push({
+            session: sourceSession,
+            epoch: source.inputEpoch,
+            seen: route.sourceSeen ?? null,
+          });
+        const valid = () =>
+          source !== undefined &&
+          sourceSession !== undefined &&
+          this.#authRevision.get(source) === sourceRevision &&
+          this.#authRevision.get(controller) === targetRevision &&
+          this.workspace.terminal(from)?.sessionId === sourceSession &&
+          this.#targetsOf(from, route).includes(pane) &&
+          route.sourceMembership === this.broadcast.membership(from) &&
+          route.peers.get(pane)?.membership === this.broadcast.membership(pane) &&
+          route.peers.get(pane)?.session === controller.sessionId &&
+          !this.#latched(from) &&
+          !source?.atSecretPrompt &&
+          !this.#latched(pane) &&
+          (interrupt || this.#takesKeys(controller)) &&
+          (!route.acceptance || this.#acceptTarget(pane, false));
+        if (interrupt)
+          void this.automaticInput.interrupt(
+            controller,
+            "Broadcast interrupt",
+            () => controller.interrupt(),
+            valid,
+            guards,
+          );
+        else
+          void this.automaticInput.send(
+            controller,
+            "Broadcast",
+            () => controller.typeShared(data),
+            valid,
+            false,
+            false,
+            false,
+            route.sourceAdmission,
+            guards,
+          );
       }
     }
     // Any line, whatever its route: what comes next may be a password, a
@@ -1904,7 +2071,9 @@ export class AppShell {
   #latch(pane: PaneId): void {
     if (this.#secret.has(pane)) return;
     const row = this.#cursorRow(pane);
-    if (row !== undefined) this.#secret.set(pane, row);
+    if (row === undefined) return;
+    this.#secret.set(pane, row);
+    void this.workspace.terminal(pane)?.invalidateInput();
   }
 
   /** Whether `pane` is still in the secret it started: same row, not ended. */
@@ -1935,42 +2104,44 @@ export class AppShell {
   }
 
   /**
-   * Types a host's startup snippets each time the user brings its session
-   * up. Only a plain connection runs them: a session that was running before
-   * would get the text typed into whatever it shows.
-   * A host with none costs no call.
+   * Startup belongs to the first connection attempt. A lookup from that
+   * stream cannot send its result after a reconnect.
    */
   #startupOn(controller: TerminalController, hostId: string): void {
-    const { promise, done } = deferred<boolean>();
-    const ready = { promise, done, settled: false };
-    void promise.then(() => {
-      ready.settled = true;
-    });
+    const ready = deferred<number | undefined>();
     this.#ready.set(controller, ready);
     const snippets = this.snippets;
-    let was = controller.getStatus().kind;
-    controller.subscribe(() => {
-      const now = controller.getStatus().kind;
-      const started = now === "running" && was !== "running";
-      was = now;
-      // A session that ends before it ever came up never gets its keys:
-      // a retry an hour later is not the moment the user ran them for.
-      if (!ready.settled && (now === "failed" || now === "exited")) {
-        done(false);
+    let started = false;
+    const stop = controller.subscribe(() => {
+      const status = controller.getStatus().kind;
+      if (status === "cached" || status === "failed" || status === "exited") {
+        stop();
+        this.#startupTyped.delete(controller);
+        ready.done(undefined);
         return;
       }
-      if (!started) return;
+      const session = controller.sessionId;
+      if (started || status !== "running" || session === undefined) return;
+      started = true;
       const host = this.hosts.getSnapshot().view.hosts.find((h) => h.id === hostId);
       if (!snippets || !host || host.startup.length === 0) {
-        this.#startupTyped.set(controller, true);
-        done(true);
+        stop();
+        ready.done(session);
         return;
       }
       this.#startupTyped.set(controller, false);
       snippets.client
         .startup(hostId)
-        .then(({ text, skipped }) => {
-          if (text) controller.type(text);
+        .then(async ({ text, skipped }) => {
+          if (controller.sessionId !== session || controller.getStatus().kind !== "running") return;
+          if (text)
+            await this.automaticInput.send(
+              controller,
+              "Startup snippet",
+              () => controller.type(text),
+              () => controller.sessionId === session,
+              true,
+            );
           for (const s of skipped) {
             const name = snippets.find(s.id)?.name ?? s.id;
             this.hosts.notify(`${host.label}: startup snippet ${name} skipped: ${s.reason}`);
@@ -1982,8 +2153,9 @@ export class AppShell {
           ),
         )
         .finally(() => {
-          this.#startupTyped.set(controller, true);
-          done(true);
+          stop();
+          this.#startupTyped.delete(controller);
+          ready.done(controller.sessionId === session ? session : undefined);
         });
     });
   }
@@ -2732,6 +2904,15 @@ export class AppShell {
         throw new Error(`Could not detach the current session: ${messageOf(failure.reason)}`);
       if (this.#workspaceClient !== client || this.#state.workspaceAction !== "open") return;
       // A process can exit or a tab can change while the backend detaches its client.
+      for (
+        let pending = this.broadcast.clearForLayoutChange();
+        pending;
+        pending = this.broadcast.clearForLayoutChange()
+      ) {
+        // oxlint-disable-next-line no-await-in-loop -- a pane may rejoin while a previous removal is pending.
+        await pending;
+        if (this.#workspaceClient !== client || this.#state.workspaceAction !== "open") return;
+      }
       const reuse = this.#planNamedSwitch(loaded);
       this.#stopSaving?.();
       this.#heldWorkspace = undefined;
@@ -3664,10 +3845,10 @@ export class AppShell {
     });
   }
 
-  openHostTools(id: string | null, edit = false): void {
+  openHostTools(id: string | null, edit = false, section?: "Tunnels"): void {
     if (id !== null && !this.hosts.getSnapshot().view.hosts.some((host) => host.id === id)) return;
     this.settings.controller.close();
-    this.#set({ ...this.#state, hostTools: { host: id, edit } });
+    this.#set({ ...this.#state, hostTools: { host: id, edit, ...(section && { section }) } });
   }
 
   /**
@@ -3836,6 +4017,7 @@ export class AppShell {
   }
 
   dispose(): void {
+    this.automaticInput.dispose();
     this.#workspaceClient = undefined;
     // Closing the tabs below is not a change to keep.
     this.#cancelClosePrompt?.();

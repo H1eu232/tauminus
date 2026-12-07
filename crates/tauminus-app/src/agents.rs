@@ -40,10 +40,8 @@
 //! user can write a line for it. OSC 7501 reaches the app through the pane's
 //! tty, where anything that prints to the pane can write it. Such status
 //! shows a row and may let the user decide, and it must not by itself unlock
-//! an unattended send once [`AgentSessions::gate`] has a production caller
-//! (ADR 0038). [`agent_gate::check`] passes Hook and OSC 7501 status today;
-//! before a send path calls the gate unattended it has to ask for more: a
-//! source a program in the pane cannot forge, or the user's confirmation.
+//! an unattended send (ADR 0038). A user may confirm a single operation
+//! for the exact stream and current agent key.
 //!
 //! # Nothing disappears
 //!
@@ -60,8 +58,8 @@
 //! send, completion and suggestion accept, a prompt from another device). It
 //! reads each target's status under the lock at that moment and refuses what
 //! [`agent_gate::check`] refuses, with the reason, in the skipped list. The
-//! user can confirm one session ([`AgentSessions::confirm`]): the next send
-//! to it passes once, whatever its status (9.1-R9).
+//! caller can supply the skipped stream's key to [`AgentSessions::gate_input`]
+//! on the operation it confirms. No permission is stored for a later send.
 //!
 //! # Streams
 //!
@@ -100,6 +98,7 @@
 mod tests;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::BuildHasher as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -141,6 +140,11 @@ pub const HELD_FOR: Duration = Duration::from_secs(120);
 
 /// Changes a subscriber may fall behind by before it gets every row again.
 const CHANGES: usize = 1024;
+
+/// How long an automatic write may take from admission to its transport.
+/// Its caller checked the target just before; a write that waited longer is
+/// refused as busy, and the caller checks again before it retries.
+const HANDOFF: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Error)]
 pub enum AgentError {
@@ -461,6 +465,41 @@ pub struct GateSkip {
     pub refusal: Refusal,
 }
 
+/// An in-memory offer for one confirmed input into one agent stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputConfirmation {
+    pub key: SessionKey,
+    pub stamp: String,
+}
+
+/// What the view decided an automatic write on, for one session. The
+/// view counts an `epoch` per pane and raises it when the pane leaves or
+/// joins a broadcast, or its sign-in state changes, and tells
+/// [`AgentSessions::input_changed`]; `seen` is the output the view had
+/// parsed, when the write belongs to the line it showed then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputGuard {
+    pub session: SessionId,
+    pub epoch: u64,
+    pub seen: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct PromptTicket {
+    offer: InputConfirmation,
+    revision: u64,
+    changed_at: HostTime,
+    kind: Option<tauminus_domain::agent_status::InputKind>,
+    source: Source,
+}
+
+/// The reason and, only for a live Needs input prompt, a one-use confirmation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InputRefused {
+    pub skip: GateSkip,
+    pub confirmation: Option<InputConfirmation>,
+}
+
 /// What to start: an agent CLI on a host, for a project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartRequest {
@@ -565,6 +604,11 @@ struct Book {
     records: HashMap<SessionKey, Record>,
     by_agent: HashMap<LaunchToken, SessionKey>,
     by_stream: HashMap<SessionId, SessionKey>,
+    prompt_tickets: HashMap<SessionId, PromptTicket>,
+    next_ticket: u64,
+    /// The newest input epoch the view told or a write carried, per
+    /// session: a write decided at an older one is refused.
+    input_epochs: HashMap<SessionId, u64>,
     tracking: HashMap<HostRef, Tracking>,
     /// The hosts whose link is down now. A row made while its host is here is
     /// stale from the start, and `watch_link` is what keeps this set: it is
@@ -572,8 +616,6 @@ struct Book {
     /// between a session being made and its row being made cannot leave the
     /// row fresh.
     lost: HashSet<HostRef>,
-    /// Sessions the user confirmed for one send.
-    confirmed: HashSet<SessionKey>,
     /// Streams attached, and attaches under way.
     attached: usize,
     reserved: usize,
@@ -695,6 +737,7 @@ impl Book {
         }
         record.attached = None;
         record.state = record.state.mark_stale();
+        self.prompt_tickets.remove(&session);
         self.by_stream.remove(&session);
         self.attached -= 1;
         Some(key)
@@ -1174,10 +1217,10 @@ impl AgentSessions {
             book.by_agent.remove(agent);
         }
         if let Some(id) = record.attached {
+            book.prompt_tickets.remove(&id);
             book.by_stream.remove(&id);
             book.attached -= 1;
         }
-        book.confirmed.remove(key);
         let _ = self.changes.send(AgentChange::Removed(key.clone()));
         Ok(())
     }
@@ -1977,6 +2020,7 @@ impl AgentSessions {
         let record = book.records.get_mut(&key).ok_or(AgentError::NotFound)?;
         let before = record.attached.replace(id);
         if let Some(before) = before {
+            book.prompt_tickets.remove(&before);
             book.by_stream.remove(&before);
         } else {
             book.attached += 1;
@@ -2010,65 +2054,317 @@ impl AgentSessions {
         Ok(())
     }
 
-    /// The user confirmed `key` for one automatic send, whatever its
-    /// status: the next send to it passes once.
+    /// Checks this live stream and its current agent under the record lock.
+    /// A confirmation belongs only to this call and must match both identifiers.
     ///
     /// # Errors
-    /// [`AgentError::NotFound`].
-    pub fn confirm(&self, key: &SessionKey) -> Result<(), AgentError> {
+    /// Returns the reason to show in the skipped list, and the key that a
+    /// user can confirm when the stream still shows that agent.
+    pub fn gate_input(
+        &self,
+        id: SessionId,
+        confirmed: Option<&InputConfirmation>,
+    ) -> Result<(), Box<InputRefused>> {
+        self.check_locked(&mut self.book(), id, confirmed)
+    }
+
+    /// The view's input epoch of `id` is now `epoch`: a write it decided at
+    /// an older one is refused where its transport takes it. Kept as the
+    /// newest seen, so a late call changes nothing. O(1), and O(n) over the
+    /// sessions kept when `id` is new, which drops the closed ones.
+    pub fn input_changed(&self, id: SessionId, epoch: u64) {
         let mut book = self.book();
-        if !book.records.contains_key(key) {
-            return Err(AgentError::NotFound);
+        if !book.input_epochs.contains_key(&id) {
+            book.input_epochs
+                .retain(|session, _| self.sessions.meta(*session).is_ok());
+            if self.sessions.meta(id).is_err() {
+                return;
+            }
         }
-        book.confirmed.insert(key.clone());
+        let kept = book.input_epochs.entry(id).or_default();
+        *kept = (*kept).max(epoch);
+    }
+
+    /// Adopt a write's epoch for each live pane unless it already knows a
+    /// newer one. Under the record lock.
+    fn accept_epochs(&self, book: &mut Book, guards: &[InputGuard]) -> Result<(), Refusal> {
+        for guard in guards {
+            if self.sessions.meta(guard.session).is_err() {
+                return Err(Refusal::Retargeted);
+            }
+            let kept = book.input_epochs.entry(guard.session).or_default();
+            if *kept > guard.epoch {
+                return Err(Refusal::Retargeted);
+            }
+            *kept = guard.epoch;
+        }
         Ok(())
     }
 
-    /// Checks each target of an automatic send now, right before sending.
-    /// A stream that shows no agent passes. An agent's passes when its
-    /// status allows input or the user confirmed it; the next send uses a
-    /// confirmation up either way. An agent pane with no record is refused as
-    /// Unknown.
-    ///
-    /// No send path calls this in production yet, and none may until it can ask
-    /// for more than a Hook status to let a send through unattended: that status
-    /// is written by the same user as the agent, and by any program that holds the
-    /// launch key (ADR 0038), so it is advisory until a source the agent cannot
-    /// write exists. The bounds of the hook numbers keep a forged line from
-    /// freezing the status; they do not make it trustworthy.
+    /// Reserves capacity without holding the record lock, then validates and
+    /// enqueues before any other evidence or confirmation can intervene. The
+    /// write is decided once more where its transport takes the first byte,
+    /// under the record lock: it goes out only if the transport takes it at
+    /// once, within [`HANDOFF`], the agent still allows it and its `guards`
+    /// still hold. Otherwise it is refused, as busy when only the transport
+    /// or the time stood in the way, and nothing of it is sent.
+    pub async fn write_input(
+        self: &Arc<Self>,
+        id: SessionId,
+        text: String,
+        confirmed: Option<&InputConfirmation>,
+        guards: Vec<InputGuard>,
+    ) -> Result<Result<(), Box<InputRefused>>, crate::session::SessionError> {
+        let refused = move |key, refusal| {
+            Box::new(InputRefused {
+                skip: GateSkip { id, key, refusal },
+                confirmation: None,
+            })
+        };
+        let Some(permit) = self.sessions.try_reserve_input(id)? else {
+            return Ok(Err(refused(None, Refusal::Busy)));
+        };
+        let nonblocking = text.contains(char::from(3));
+        let admitted = Instant::now();
+        let (reply, written) = tokio::sync::oneshot::channel();
+        // Held only by the check and the report: once both are gone without
+        // answering, the wait below ends.
+        let answer = {
+            let reply = Arc::new(Mutex::new(Some(reply)));
+            move |result| {
+                if let Some(reply) = reply.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                    let _ = reply.send(result);
+                }
+            }
+        };
+        {
+            let mut book = self.book();
+            if let Err(refused) = self.check_locked(&mut book, id, confirmed) {
+                return Ok(Err(refused));
+            }
+            if let Err(refusal) = self.accept_epochs(&mut book, &guards) {
+                return Ok(Err(refused(None, refusal)));
+            }
+            for guard in &guards {
+                if let Some(seen) = guard.seen
+                    && self.sessions.moved_on(guard.session, seen).unwrap_or(true)
+                {
+                    return Ok(Err(refused(None, Refusal::PromptMoved)));
+                }
+            }
+            let source_echo = guards
+                .iter()
+                .any(|g| g.session != id && g.seen.is_some())
+                .then(|| text.as_bytes().to_vec());
+            let ticket = confirmed.and_then(|_| book.prompt_tickets.get(&id).cloned());
+            let agents = Arc::downgrade(self);
+            let decide = answer.clone();
+            let check: crate::ports::BeginWrite =
+                Box::new(move |start: &mut dyn FnMut() -> std::task::Poll<bool>| {
+                    let Some(agents) = agents.upgrade() else {
+                        return false;
+                    };
+                    let mut book = agents.book();
+                    let result = if let Some(ticket) = &ticket {
+                        agents
+                            .ticket_holds(&book, id, ticket)
+                            .then_some(())
+                            .ok_or_else(|| {
+                                refused(Some(ticket.offer.key.clone()), Refusal::Changed)
+                            })
+                    } else {
+                        agents.check_locked(&mut book, id, None)
+                    };
+                    if let Err(refusal) = result {
+                        decide(Err(refusal));
+                        return false;
+                    }
+                    // The view's facts as the handoff finds them: a pane
+                    // that left the broadcast, or a prompt that moved on,
+                    // after the view asked.
+                    if let Err(refusal) = agents.accept_epochs(&mut book, &guards) {
+                        decide(Err(refused(None, refusal)));
+                        return false;
+                    }
+                    if let Err(reason) = agents.sessions.start_guarded_input(
+                        id,
+                        &guards,
+                        source_echo.as_deref().unwrap_or_default(),
+                        || {
+                            if admitted.elapsed() <= HANDOFF {
+                                start()
+                            } else {
+                                std::task::Poll::Pending
+                            }
+                        },
+                    ) {
+                        decide(Err(refused(None, reason)));
+                        return false;
+                    }
+                    // The confirmation is spent by the write it let out, and
+                    // stays for a retry when the write was busy.
+                    if ticket.is_some() {
+                        book.prompt_tickets.remove(&id);
+                    }
+                    // The report sends the outcome of this first write.
+                    true
+                });
+            let report: crate::ports::ReportWrite = Box::new(move |sent: bool| {
+                answer(if sent {
+                    Ok(())
+                } else {
+                    Err(refused(None, Refusal::Failed))
+                });
+            });
+            match self
+                .sessions
+                .admit_text(id, permit, text, nonblocking, (check, report))
+            {
+                Ok(true) => {}
+                Ok(false) => return Ok(Err(refused(None, Refusal::Busy))),
+                Err(crate::session::SessionError::Transferring) => {
+                    return Ok(Err(refused(None, Refusal::Transferring)));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        written
+            .await
+            .map_err(|_| crate::session::SessionError::NotFound(id))
+    }
+
+    /// Whether the prompt a confirmation was offered for still stands: the
+    /// stream shows the same agent, the offer is current, and the prompt's
+    /// revision, time, kind and source are unchanged. Under the record lock.
+    fn ticket_holds(&self, book: &Book, id: SessionId, ticket: &PromptTicket) -> bool {
+        book.current_stream_key(id).as_ref() == Some(&ticket.offer.key)
+            && book
+                .prompt_tickets
+                .get(&id)
+                .is_some_and(|current| current.offer == ticket.offer)
+            && self.sessions.meta(id).is_ok()
+            && book.records.get(&ticket.offer.key).is_some_and(|record| {
+                let state = record.state;
+                agent_gate::check(&state) == Err(Refusal::NeedsInput)
+                    && ticket.revision == state.prompt_revision()
+                    && ticket.changed_at == state.changed_at()
+                    && ticket.kind == state.input_kind()
+                    && Some(ticket.source) == state.source()
+            })
+    }
+
+    fn check_locked(
+        &self,
+        book: &mut Book,
+        id: SessionId,
+        confirmed: Option<&InputConfirmation>,
+    ) -> Result<(), Box<InputRefused>> {
+        let hard = |refusal| {
+            Box::new(InputRefused {
+                skip: GateSkip {
+                    id,
+                    key: None,
+                    refusal,
+                },
+                confirmation: None,
+            })
+        };
+        let meta = self.sessions.meta(id).map_err(|_| hard(Refusal::Gone))?;
+        if meta.software_flow {
+            return Err(hard(Refusal::SoftwareFlow));
+        }
+        let key = book.current_stream_key(id);
+        let Some(key) = key else {
+            return if confirmed.is_some() {
+                Err(hard(Refusal::Changed))
+            } else if meta.agent || meta.tmux_client {
+                Err(hard(Refusal::Unknown))
+            } else {
+                Ok(())
+            };
+        };
+        let state = book.records[&key].state;
+        let refused = |refusal, confirmation| {
+            Box::new(InputRefused {
+                skip: GateSkip {
+                    id,
+                    key: Some(key.clone()),
+                    refusal,
+                },
+                confirmation,
+            })
+        };
+        let reason = agent_gate::check(&state).err();
+        let prompt_source = state.source().filter(|_| {
+            !meta.tmux_client && !state.is_stale() && reason == Some(Refusal::NeedsInput)
+        });
+        let Some(source) = prompt_source else {
+            book.prompt_tickets.remove(&id);
+            return if confirmed.is_some() {
+                Err(refused(Refusal::Changed, None))
+            } else if let Some(reason) = reason {
+                Err(refused(reason, None))
+            } else {
+                Ok(())
+            };
+        };
+        let same_prompt = book
+            .prompt_tickets
+            .get(&id)
+            .filter(|ticket| {
+                ticket.offer.key == key
+                    && ticket.revision == state.prompt_revision()
+                    && ticket.changed_at == state.changed_at()
+                    && ticket.kind == state.input_kind()
+                    && ticket.source == source
+            })
+            .map(|ticket| ticket.offer.clone());
+        if let Some(offer) = &same_prompt
+            && confirmed == Some(offer)
+        {
+            return Ok(());
+        }
+        let offer = same_prompt.unwrap_or_else(|| {
+            book.next_ticket += 1;
+            // A per-process salt prevents an offer surviving an app restart.
+            let stamp = format!(
+                "{:016x}-{}",
+                book.by_stream.hasher().hash_one(0_u8),
+                book.next_ticket
+            );
+            let offer = InputConfirmation {
+                key: key.clone(),
+                stamp,
+            };
+            book.prompt_tickets.insert(
+                id,
+                PromptTicket {
+                    offer: offer.clone(),
+                    revision: state.prompt_revision(),
+                    changed_at: state.changed_at(),
+                    kind: state.input_kind(),
+                    source,
+                },
+            );
+            offer
+        });
+        Err(refused(
+            if confirmed.is_some() {
+                Refusal::Changed
+            } else {
+                Refusal::NeedsInput
+            },
+            Some(offer),
+        ))
+    }
+
+    /// Checks each target of an unattended send against its current stream.
     pub fn gate(&self, targets: &[SessionId]) -> Gated {
-        let mut book = self.book();
         let mut gated = Gated::default();
         for &id in targets {
-            let Some(key) = book.by_stream.get(&id).cloned() else {
-                let agent = self.sessions.meta(id).is_ok_and(|meta| meta.agent);
-                if agent {
-                    gated.skipped.push(GateSkip {
-                        id,
-                        key: None,
-                        refusal: Refusal::Unknown,
-                    });
-                } else {
-                    gated.allowed.push(id);
-                }
-                continue;
-            };
-            let checked = book
-                .records
-                .get(&key)
-                .map_or(Err(Refusal::Unknown), |record| {
-                    agent_gate::check(&record.state)
-                });
-            // A confirmation is for the next send, whatever the status then.
-            let confirmed = book.confirmed.remove(&key);
-            match checked {
+            match self.gate_input(id, None) {
                 Ok(()) => gated.allowed.push(id),
-                Err(_) if confirmed => gated.allowed.push(id),
-                Err(refusal) => gated.skipped.push(GateSkip {
-                    id,
-                    key: Some(key),
-                    refusal,
-                }),
+                Err(skipped) => gated.skipped.push(skipped.skip),
             }
         }
         gated

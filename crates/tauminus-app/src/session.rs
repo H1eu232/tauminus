@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use tauminus_domain::agent_gate::Refusal;
 use tauminus_domain::{
     FlowControl, FlowSignal, OutputBatcher, PROMPT_TAIL, SessionId, SessionMeta, TerminalSize,
-    Wants, Watermarks,
+    Wants, Watermarks, at_secret_prompt,
 };
 use thiserror::Error;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -17,8 +18,8 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::ports::{
-    LaunchError, OutputSink, OutputTap, Secret, TerminalEvent, TerminalInput, TerminalStream,
-    Terminator, TransferAnswer, TransferHost,
+    InputDelivery, LaunchError, OutputSink, OutputTap, Secret, TerminalEvent, TerminalInput,
+    TerminalStream, Terminator, TransferAnswer, TransferHost,
 };
 
 /// Limits and timings for terminal sessions.
@@ -116,6 +117,8 @@ struct SessionEntry {
 /// Signals from the manager to one session's pump.
 #[derive(Debug, Default)]
 struct SessionControl {
+    /// Managed input queued or in flight at the physical writer.
+    pending_writes: Arc<AtomicUsize>,
     /// The pump has ended and the session's permit is back.
     released: AtomicBool,
     released_wake: Notify,
@@ -136,8 +139,6 @@ struct SessionControl {
     /// `received` when a password was last filled. 0 at first, which no
     /// fill sees: a fill needs a prompt, so output.
     filled_at: AtomicU64,
-    /// A transfer's offer waits, or files come: no keys go to the session.
-    transferring: AtomicBool,
     /// The user's answer to an offer, and the offer's number, for the pump.
     transfer_answer: Mutex<Option<(u64, TransferAnswer)>>,
     transfer_answered: Notify,
@@ -163,6 +164,9 @@ pub const RECENT_OUTPUT: usize = 16 * 1024;
 /// O(min(chunk, `RECENT_OUTPUT`)) and moves nothing already kept.
 #[derive(Debug, Default)]
 struct Recent {
+    /// Held under the output lock so a transfer and the first automatic write
+    /// cannot both take ownership of the terminal.
+    transferring: bool,
     buf: Vec<u8>,
     /// Where the oldest byte is, once `buf` is full.
     start: usize,
@@ -190,6 +194,61 @@ impl Recent {
             self.start = (self.start + n) % RECENT_OUTPUT;
             rest = &rest[n..];
         }
+    }
+
+    fn moved_on(&self, received: u64, seen: u64) -> bool {
+        const MARK: &[u8] = b"\x1b]133;A";
+        let Some(gap) = received.checked_sub(seen).filter(|gap| *gap > 0) else {
+            return false;
+        };
+        let Ok(gap) = usize::try_from(gap) else {
+            return true;
+        };
+        if gap > RECENT_OUTPUT {
+            return true;
+        }
+        // A mark that began before `seen` and ends after it counts too.
+        let reach = usize::try_from(received)
+            .unwrap_or(usize::MAX)
+            .min(gap + MARK.len() - 1);
+        let after = self.last(reach);
+        after[after.len() - gap..].contains(&b'\n')
+            || after.windows(MARK.len()).any(|window| window == MARK)
+    }
+
+    /// Since the view accepted a completion, only display modes may
+    /// change. On a peer write the source may also have echoed all or a
+    /// prefix of the suffix it already received.
+    fn still_completing(&self, received: u64, seen: u64, mut echo: &[u8]) -> bool {
+        let gap = received.saturating_sub(seen);
+        if gap > self.buf.len() as u64 {
+            return false;
+        }
+        let bytes = self.last(usize::try_from(gap).unwrap_or(self.buf.len()));
+        let mut rest = bytes.as_slice();
+        while let Some((&byte, next)) = rest.split_first() {
+            if let Some(csi) = rest.strip_prefix(b"\x1b[") {
+                let Some(end) = csi.iter().position(|b| (0x40..=0x7e).contains(b)) else {
+                    return false;
+                };
+                let (params, command) = csi.split_at(end);
+                let appearance = command[0] == b'm'
+                    && params
+                        .iter()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'));
+                let mode = matches!(command[0], b'h' | b'l') && matches!(params, b"?25" | b"?2004");
+                if !appearance && !mode {
+                    return false;
+                }
+                rest = &command[1..];
+            } else if !byte.is_ascii_control() && echo.first() == Some(&byte) {
+                echo = &echo[1..];
+                rest = next;
+            } else {
+                return false;
+            }
+        }
+        true
     }
 
     /// The last `n` bytes, oldest first. O(n).
@@ -283,7 +342,7 @@ impl SessionManager {
     ) -> Result<(), SessionError> {
         let control = self.control(id)?;
         // Only the offer waiting now: none is kept for one still to come.
-        if !control.transferring.load(Ordering::Acquire)
+        if !lock(&control.recent).transferring
             || control.transfer_offer.load(Ordering::Relaxed) != offer
         {
             return Ok(());
@@ -312,7 +371,7 @@ impl SessionManager {
     /// none runs.
     pub fn cancel_transfer(&self, id: SessionId) -> Result<(), SessionError> {
         let control = self.control(id)?;
-        if control.transferring.load(Ordering::Acquire) {
+        if lock(&control.recent).transferring {
             Self::cancel(&control);
         }
         Ok(())
@@ -446,12 +505,57 @@ impl SessionManager {
         self.send(id, TerminalInput::Data(data)).await
     }
 
+    /// An automatic action belongs to the current prompt. If the PTY is busy,
+    /// report it immediately instead of retaining bytes (especially Ctrl+C).
+    pub(crate) fn try_reserve_input(
+        &self,
+        id: SessionId,
+    ) -> Result<Option<mpsc::OwnedPermit<TerminalInput>>, SessionError> {
+        let sender = lock(&self.sessions)
+            .get(&id)
+            .map(|entry| entry.input.clone())
+            .ok_or(SessionError::NotFound(id))?;
+        match sender.try_reserve_owned() {
+            Ok(permit) => Ok(Some(permit)),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(None),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(SessionError::NotFound(id)),
+        }
+    }
+
+    pub(crate) fn admit_text(
+        &self,
+        id: SessionId,
+        permit: mpsc::OwnedPermit<TerminalInput>,
+        text: String,
+        nonblocking: bool,
+        check: (crate::ports::BeginWrite, crate::ports::ReportWrite),
+    ) -> Result<bool, SessionError> {
+        let interrupt = text.contains(char::from(3));
+        if self.gate(id, false)? {
+            let sessions = lock(&self.sessions);
+            let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
+            if entry.input.is_closed() {
+                return Err(SessionError::NotFound(id));
+            }
+            let Some(delivery) =
+                InputDelivery::reserve(&entry.control.pending_writes, nonblocking, Some(check))
+            else {
+                return Ok(false);
+            };
+            if !interrupt {
+                entry.control.inputs.fetch_add(1, Ordering::Relaxed);
+            }
+            permit.send(TerminalInput::Text(text).with_delivery(Some(delivery)));
+        }
+        Ok(true)
+    }
+
     /// Nothing may reach a session while a transfer runs: keys would go
     /// into the protocol. A write with Ctrl+C in it cancels the transfer
     /// instead, and is not sent.
     fn gate(&self, id: SessionId, interrupt: bool) -> Result<bool, SessionError> {
         let control = self.control(id)?;
-        if !control.transferring.load(Ordering::Acquire) {
+        if !lock(&control.recent).transferring {
             return Ok(true);
         }
         if interrupt {
@@ -488,6 +592,62 @@ impl SessionManager {
             recent.last(PROMPT_TAIL),
             control.received.load(Ordering::Relaxed),
         ))
+    }
+
+    /// Whether the output after its first `seen` bytes holds a line feed
+    /// or a prompt mark (OSC 133;A), or more of it came than is kept: the
+    /// line the view had when it parsed `seen` bytes may be gone.
+    /// O(`RECENT_OUTPUT`).
+    pub fn moved_on(&self, id: SessionId, seen: u64) -> Result<bool, SessionError> {
+        let control = self.control(id)?;
+        let recent = lock(&control.recent);
+        Ok(recent.moved_on(control.received.load(Ordering::Relaxed), seen))
+    }
+
+    /// Hold every participating pane's output at one point through the
+    /// nonblocking first write. A source prompt can reach the pump before
+    /// the renderer tells us its input epoch changed.
+    pub(crate) fn start_guarded_input(
+        &self,
+        target: SessionId,
+        guards: &[crate::agents::InputGuard],
+        source_echo: &[u8],
+        start: impl FnOnce() -> std::task::Poll<bool>,
+    ) -> Result<(), Refusal> {
+        let mut panes = Vec::with_capacity(guards.len() + 1);
+        panes.push((target, None));
+        panes.extend(guards.iter().map(|guard| (guard.session, guard.seen)));
+        // Lock each ring once, in session order. The oldest seen offset
+        // covers all line guards for the same pane.
+        panes.sort_unstable_by_key(|&(id, seen)| (id, seen.unwrap_or(u64::MAX)));
+        panes.dedup_by_key(|(id, _)| *id);
+
+        let sessions = lock(&self.sessions);
+        let mut outputs = Vec::with_capacity(panes.len());
+        for (id, seen) in panes {
+            let entry = sessions.get(&id).ok_or(Refusal::Retargeted)?;
+            let recent = lock(&entry.control.recent);
+            if recent.transferring {
+                return Err(Refusal::Transferring);
+            }
+            let received = entry.control.received.load(Ordering::Relaxed);
+            let echo = if id == target { &[][..] } else { source_echo };
+            if seen.is_some_and(|seen| !recent.still_completing(received, seen, echo)) {
+                return Err(Refusal::PromptMoved);
+            }
+            outputs.push(recent);
+        }
+        if outputs
+            .iter()
+            .any(|recent| at_secret_prompt(&recent.last(PROMPT_TAIL)))
+        {
+            return Err(Refusal::SecretPrompt);
+        }
+        match start() {
+            std::task::Poll::Ready(true) => Ok(()),
+            std::task::Poll::Ready(false) => Err(Refusal::Failed),
+            std::task::Poll::Pending => Err(Refusal::Busy),
+        }
     }
 
     /// The last [`RECENT_OUTPUT`] bytes of output, kept in memory only.
@@ -631,7 +791,10 @@ impl SessionManager {
         let interrupt = match &message {
             TerminalInput::Data(bytes) => bytes.contains(&0x03),
             TerminalInput::Text(text) => text.contains('\u{3}'),
-            TerminalInput::Secret(_) | TerminalInput::Resize(_) => false,
+            TerminalInput::Secret(_) | TerminalInput::ControlLine(_) | TerminalInput::Resize(_) => {
+                false
+            }
+            TerminalInput::Pending(..) => unreachable!("tracking is attached below"),
         };
         if !matches!(message, TerminalInput::Resize(_)) {
             if !self.gate(id, interrupt)? {
@@ -643,12 +806,16 @@ impl SessionManager {
                 self.control(id)?.inputs.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let input = lock(&self.sessions)
-            .get(&id)
-            .map(|entry| entry.input.clone())
-            .ok_or(SessionError::NotFound(id))?;
+        let (input, delivery) = {
+            let sessions = lock(&self.sessions);
+            let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
+            (
+                entry.input.clone(),
+                InputDelivery::reserve(&entry.control.pending_writes, false, None),
+            )
+        };
         input
-            .send(message)
+            .send(message.with_delivery(delivery))
             .await
             .map_err(|_| SessionError::NotFound(id))
     }
@@ -848,9 +1015,7 @@ impl<S: OutputSink> Pump<S> {
             self.control
                 .transfer_waiting
                 .store(wants_code(transfer.waiting()), Ordering::Release);
-            self.control
-                .transferring
-                .store(transfer.busy(), Ordering::Release);
+            lock(&self.control.recent).transferring = transfer.busy();
             transfer.announce();
         }
         if shown.is_empty() {
@@ -924,9 +1089,7 @@ impl<S: OutputSink> Pump<S> {
                 self.control
                     .transfer_waiting
                     .store(wants_code(transfer.waiting()), Ordering::Release);
-                self.control
-                    .transferring
-                    .store(transfer.busy(), Ordering::Release);
+                lock(&self.control.recent).transferring = transfer.busy();
                 transfer.announce();
                 shown
             }
@@ -943,10 +1106,15 @@ impl<S: OutputSink> Pump<S> {
         if chunk.is_empty() {
             return Step::Continue;
         }
-        self.control
-            .received
-            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-        lock(&self.control.recent).push(&chunk);
+        {
+            // Counted under the ring's lock, so a reader of both sees the
+            // same output.
+            let mut recent = lock(&self.control.recent);
+            self.control
+                .received
+                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            recent.push(&chunk);
+        }
         for batch in self.batcher.push(chunk) {
             if matches!(self.deliver(batch), Step::Stop) {
                 return Step::Stop;

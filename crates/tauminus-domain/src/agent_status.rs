@@ -485,6 +485,7 @@ struct ScreenPrompt(Option<InputKind>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AgentState {
     view: View,
+    prompt_revision: u64,
     result_serial: u64,
     source: Option<Source>,
     changed_at: HostTime,
@@ -525,6 +526,7 @@ impl AgentState {
                 suggested: false,
             },
             result_serial: 0,
+            prompt_revision: 0,
             source: None,
             changed_at: at,
             confirmed_at: at,
@@ -597,6 +599,11 @@ impl AgentState {
         self.changed_at
     }
 
+    /// Distinguishes prompts across gaps and transitions with the same host timestamp.
+    pub const fn prompt_revision(&self) -> u64 {
+        self.prompt_revision
+    }
+
     /// When a report last changed or repeated the current status.
     pub const fn confirmed_at(&self) -> HostTime {
         self.confirmed_at
@@ -633,6 +640,9 @@ impl AgentState {
     /// neither Cancelled nor Interrupted (spec 2.2-R3). O(1).
     #[must_use]
     pub const fn mark_stale(mut self) -> Self {
+        if self.stale.is_none() {
+            self.prompt_revision = self.prompt_revision.wrapping_add(1);
+        }
         self.stale = Some(Stale::Connection);
         self
     }
@@ -642,6 +652,9 @@ impl AgentState {
     /// next report from `source` ends the mark. O(1).
     #[must_use]
     pub const fn mark_gap(mut self, source: Source) -> Self {
+        if self.stale.is_none() {
+            self.prompt_revision = self.prompt_revision.wrapping_add(1);
+        }
         self.stale = Some(Stale::Gap(source));
         self
     }
@@ -718,7 +731,11 @@ impl AgentState {
         // The mark ends after the report is taken, so a turn end in it still
         // sees the state stale.
         let gap_ends = self.stale == Some(Stale::Gap(source));
+        let before = (self.activity(), self.input_kind(), self.source());
         self.take(evidence);
+        if before != (self.activity(), self.input_kind(), self.source()) {
+            self.prompt_revision = self.prompt_revision.wrapping_add(1);
+        }
         if gap_ends {
             self.stale = None;
         }

@@ -73,8 +73,11 @@ async function start(
   await seed(settings, ids);
   const projects = fakeProjects({
     home: "/home/me",
-    folders: [{ host: null, path: "/home/me" }],
-    hosts: () => [],
+    folders: [
+      { host: null, path: "/home/me" },
+      { host: ids["web"]!, path: "/api" },
+    ],
+    hosts: () => Object.values(ids),
     windowsHosts: [],
   });
   const app = new AppShell({
@@ -355,6 +358,357 @@ describe("Terminal settings in the dialog", () => {
         "Ops",
       ]),
     );
+  });
+
+  it("keeps a stopped tunnel's listener status during a delayed Duplicate", async () => {
+    const forwards = fakeForwards((_host, rule) => rule);
+    const { app, web } = await start(async () => {}, { forwards });
+    const original = {
+      id: "relay",
+      label: "relay",
+      kind: "dynamic" as const,
+      port: 1080,
+      bind: "loopback",
+    };
+    await app.hosts.saveHost({ ...hostOf(app, "web"), forwards: [original] });
+    let release!: () => void;
+    const hold = new Promise<void>((done) => {
+      release = done;
+    });
+    vi.spyOn(forwards, "duplicate").mockImplementationOnce(async () => {
+      await hold;
+      const copy = { ...original, id: null, label: "relay copy" };
+      await app.hosts.editForward(web, { kind: "save", rule: copy });
+      return copy;
+    });
+    app.openHostTools(web, false, "Tunnels");
+    const tools = page.getByRole("dialog", { name: "Host tools" });
+    const card = tools.getByRole("listitem", { name: "relay", exact: true });
+    await card.getByText("More", { exact: true }).click();
+    await card.getByRole("button", { name: "Duplicate" }).click();
+    try {
+      await expect.element(card.getByRole("button", { name: "Start", exact: true })).toBeDisabled();
+      await expect.element(card.getByText("Stopped", { exact: true })).toBeVisible();
+    } finally {
+      release();
+    }
+    await expect
+      .element(tools.getByRole("listitem", { name: "relay copy", exact: true }))
+      .toBeVisible();
+    expect(app.forwards!.isRunning(web, original.id)).toBe(false);
+  });
+
+  it("keeps a stopped tunnel's listener status during a delayed Delete", async () => {
+    const { app, hosts, web } = await start(async () => {}, {
+      forwards: fakeForwards((_host, rule) => rule),
+    });
+    await app.hosts.saveHost({
+      ...hostOf(app, "web"),
+      forwards: [{ id: "relay", label: "relay", kind: "dynamic", port: 1080, bind: "loopback" }],
+    });
+    const write = hosts.editForward.bind(hosts);
+    let release!: () => void;
+    const hold = new Promise<void>((done) => {
+      release = done;
+    });
+    vi.spyOn(hosts, "editForward").mockImplementationOnce(async (...args) => {
+      await hold;
+      return write(...args);
+    });
+    app.openHostTools(web, false, "Tunnels");
+    const tools = page.getByRole("dialog", { name: "Host tools" });
+    const card = tools.getByRole("listitem", { name: "relay", exact: true });
+    await card.getByText("More", { exact: true }).click();
+    await card.getByRole("button", { name: "Delete", exact: true }).click();
+    await card.getByRole("button", { name: "Confirm delete" }).click();
+    try {
+      await expect.element(card.getByRole("button", { name: "Confirm delete" })).toBeDisabled();
+      await expect.element(card.getByText("Stopped", { exact: true })).toBeVisible();
+    } finally {
+      release();
+    }
+    await expect.element(card).not.toBeInTheDocument();
+    expect(app.forwards!.isRunning(web, "relay")).toBe(false);
+  });
+
+  it.each(["success", "failure"])(
+    "keeps a pending tunnel save visible after dismissal is requested (%s)",
+    async (outcome) => {
+      const { app, hosts, web } = await start(async () => {}, {
+        forwards: fakeForwards((_host, rule) => rule),
+      });
+      const write = hosts.editForward.bind(hosts);
+      let release!: () => void;
+      const held = new Promise<void>((done) => {
+        release = done;
+      });
+      vi.spyOn(hosts, "editForward").mockImplementationOnce(async (...args) => {
+        await held;
+        if (outcome === "failure") throw new Error("Unable to write the tunnel");
+        return write(...args);
+      });
+      app.openHostTools(web, false, "Tunnels");
+      const tools = page.getByRole("dialog", { name: "Host tools" });
+      await tools.getByRole("button", { name: "New", exact: true }).click();
+      const form = tools.getByRole("form", { name: "New tunnel" });
+      const name = form.getByLabelText("Name", { exact: true });
+      await name.fill("submitted");
+      await form.getByLabelText("Target", { exact: true }).fill("localhost:3000");
+      await form.getByLabelText("Listen port").fill("1080");
+      await form.getByRole("button", { name: "Save", exact: true }).click();
+      try {
+        await expect.element(name).toBeDisabled();
+        await expect.element(form.getByRole("button", { name: "Saving tunnel…" })).toBeVisible();
+        await expect
+          .element(form.getByRole("button", { name: "Cancel", exact: true }))
+          .toBeDisabled();
+        await expect
+          .element(tools.getByRole("button", { name: "Close", exact: true }))
+          .toBeDisabled();
+        await userEvent.keyboard("{Escape}");
+        await expect.element(form).toBeVisible();
+        await expect
+          .element(tools.getByRole("button", { name: "Discard", exact: true }))
+          .not.toBeInTheDocument();
+      } finally {
+        release();
+      }
+      const failed = outcome === "failure";
+      const error = form.getByText("Unable to write the tunnel");
+      await expect.poll(() => form.query() === null || error.query() !== null).toBe(true);
+      expect(error.query() !== null).toBe(failed);
+      expect(name.query()?.getAttribute("value")).toBe(failed ? "submitted" : undefined);
+      expect(name.query()?.hasAttribute("disabled")).toBe(failed ? false : undefined);
+      expect(hostOf(app, "web").forwards.map((rule) => rule.label)).toEqual(
+        failed ? [] : ["submitted"],
+      );
+      if (failed) {
+        await form.getByRole("button", { name: "Cancel", exact: true }).click();
+        await tools.getByRole("button", { name: "Keep editing" }).click();
+        await form.getByRole("button", { name: "Save", exact: true }).click();
+      }
+      await expect.element(form).not.toBeInTheDocument();
+      await app.hosts.load();
+      expect(hostOf(app, "web").forwards.map((rule) => rule.label)).toEqual(["submitted"]);
+    },
+  );
+
+  it("shows each tunnel's SSH host and live connection on This computer and in its editor", async () => {
+    const links = linkHub();
+    const { app, web } = await start(async () => {}, {
+      forwards: fakeForwards((_host, rule) => rule),
+      hostLinks: links.client,
+    });
+    const rule = {
+      id: "relay",
+      label: "relay",
+      kind: "dynamic" as const,
+      port: 1080,
+      bind: "loopback",
+    };
+    const { added } = await app.projects.add({ host: web, path: "/api", name: "API service" });
+    await app.hosts.saveHost({
+      ...hostOf(app, "web"),
+      forwards: [{ ...rule, project: added.id }],
+    });
+    await app.hosts.saveHost({
+      ...hostOf(app, "db"),
+      forwards: [{ ...rule, label: "database relay" }],
+    });
+    app.openHostTools(null, false, "Tunnels");
+    const tools = page.getByRole("dialog", { name: "Host tools" });
+    const webCard = tools.getByRole("listitem", { name: "relay", exact: true });
+    const dbCard = tools.getByRole("listitem", { name: "database relay", exact: true });
+    await expect.element(webCard.getByText("Project · API service", { exact: true })).toBeVisible();
+    await expect.element(dbCard.getByText("No project", { exact: true })).toBeVisible();
+    links.emit(web, connectedLink([], null));
+    await expect
+      .element(webCard.getByText("SSH host web · Connected", { exact: true }))
+      .toBeVisible();
+    await expect
+      .element(dbCard.getByText("SSH host db · Connecting", { exact: true }))
+      .toBeVisible();
+    await webCard.getByText("More", { exact: true }).click();
+    await webCard.getByRole("button", { name: "Edit", exact: true }).click();
+    const form = tools.getByRole("form", { name: "Edit tunnel" });
+    await expect.element(form.getByText("SSH host web · Connected", { exact: true })).toBeVisible();
+    links.emit(web, connectingLink());
+    await expect
+      .element(form.getByText("SSH host web · Connecting", { exact: true }))
+      .toBeVisible();
+    await form.getByLabelText("Name", { exact: true }).fill("web edit");
+    await form.getByRole("button", { name: "Save", exact: true }).click();
+    await expect.poll(() => hostOf(app, "web").forwards[0]?.label).toBe("web edit");
+    expect(hostOf(app, "db").forwards[0]?.label).toBe("database relay");
+    await app.projects.remove(added.id);
+    await expect
+      .element(tools.getByRole("listitem", { name: "web edit" }).getByText("Project unavailable"))
+      .toBeVisible();
+  });
+
+  it.each(["mosh", "ssh"] as const)(
+    "uses the live forwarding transport without an open %s terminal",
+    async (protocol) => {
+      const client = fakeForwards((_host, rule) => rule);
+      const links = linkHub();
+      const { app, web } = await start(async () => {}, {
+        forwards: client,
+        hostLinks: links.client,
+      });
+      await app.hosts.saveHost({
+        ...hostOf(app, "web"),
+        protocol,
+        forwards: [{ id: "relay", label: "relay", kind: "dynamic", port: 1080, bind: "loopback" }],
+      });
+      app.openHostTools(null, false, "Tunnels");
+      const tools = page.getByRole("dialog", { name: "Host tools" });
+      const card = tools.getByRole("listitem", { name: "relay", exact: true });
+      // A link nothing has connected yet reads as connecting.
+      const fallback = protocol === "mosh" ? "Status unknown" : "Connecting";
+      await expect
+        .element(card.getByText("SSH host web · " + fallback, { exact: true }))
+        .toBeVisible();
+      await card.getByRole("button", { name: "Start", exact: true }).first().click();
+      await tools.getByRole("combobox", { name: "Target host" }).selectOptions(web);
+      const headerScope = protocol === "ssh" ? "Supervised SSH link" : "Terminal connection";
+      await expect.element(tools.getByText(new RegExp(headerScope + " · "))).toBeVisible();
+      await expect
+        .element(card.getByText("SSH host web · Connected", { exact: true }))
+        .toBeVisible();
+      await card.getByText("More", { exact: true }).click();
+      await card.getByRole("button", { name: "Edit", exact: true }).click();
+      const form = tools.getByRole("form", { name: "Edit tunnel" });
+      await expect
+        .element(form.getByText("SSH host web · Connected", { exact: true }))
+        .toBeVisible();
+      const status = client.status.bind(client);
+      vi.spyOn(client, "status").mockImplementation(async () =>
+        (await status()).map((row) => Object.assign({}, row, { transportConnected: false })),
+      );
+      await app.forwards!.refresh();
+      await expect
+        .element(form.getByText("SSH host web · " + fallback, { exact: true }))
+        .toBeVisible();
+      await form.getByRole("button", { name: "Cancel", exact: true }).click();
+      await app.forwards!.stop(web, "relay");
+      await expect
+        .element(card.getByText("SSH host web · " + fallback, { exact: true }))
+        .toBeVisible();
+    },
+  );
+
+  it("keeps two overlapping tunnel card deletions after reloading the host", async () => {
+    const { app, hosts, web } = await start(async () => {}, {
+      forwards: fakeForwards((_host, rule) => rule),
+    });
+    const host = hostOf(app, "web");
+    await app.hosts.saveHost({
+      ...host,
+      forwards: ["one", "two", "keep"].map((id) => ({
+        id,
+        label: id,
+        kind: "dynamic",
+        port: 1080,
+        bind: "loopback",
+      })),
+    });
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const mutate = hosts.editForward.bind(hosts);
+    const writing = vi.spyOn(hosts, "editForward").mockImplementation(async (...args) => {
+      await hold;
+      return mutate(...args);
+    });
+    app.openHostTools(web, false, "Tunnels");
+    const tools = page.getByRole("dialog", { name: "Host tools" });
+    const remove = async (name: string) => {
+      const card = tools.getByRole("listitem", { name, exact: true });
+      await card.getByText("More", { exact: true }).click();
+      await card.getByRole("button", { name: "Delete", exact: true }).click();
+      await card.getByRole("button", { name: "Confirm delete" }).click();
+    };
+    try {
+      await remove("one");
+      await remove("two");
+      expect(writing).toHaveBeenCalledTimes(2);
+    } finally {
+      release();
+    }
+    await expect
+      .element(tools.getByRole("listitem", { name: "two", exact: true }))
+      .not.toBeInTheDocument();
+    await app.hosts.load();
+    expect(hostOf(app, "web").forwards.map((rule) => rule.id)).toEqual(["keep"]);
+  });
+
+  it("keeps a delayed SSH question visible while creating another tunnel", async () => {
+    const forwards = fakeForwards((_host, rule) => rule);
+    let ready!: () => void;
+    const delayed = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    vi.spyOn(forwards, "start").mockImplementation(async (_host, _rule, ask) => {
+      await delayed;
+      await ask({ kind: "password", endpoint: "web.test" });
+      return 4310;
+    });
+    const { app, web } = await start(async () => {}, { forwards });
+    await app.hosts.saveHost({
+      ...hostOf(app, "web"),
+      forwards: [{ id: "socks", label: "socks", kind: "dynamic", port: 1080, bind: "loopback" }],
+    });
+    app.openHostTools(web, false, "Tunnels");
+    const tools = page.getByRole("dialog", { name: "Host tools" });
+    await tools.getByRole("button", { name: "Start", exact: true }).click();
+    await tools.getByRole("button", { name: "New", exact: true }).click();
+    ready();
+    await expect.element(page.getByText("web.test", { exact: false }).last()).toBeVisible();
+    const password = page.getByLabelText("Password", { exact: true });
+    await expect.element(password).toBeVisible();
+    await expect.element(tools.getByRole("form", { name: "New tunnel" })).toBeInTheDocument();
+  });
+
+  it("selects the existing preview and counts only the stopped tunnel's tabs", async () => {
+    const forwards = fakeForwards((_host, rule) => rule);
+    const { app, web, db } = await start(async () => {}, { forwards });
+    const host = hostOf(app, "web");
+    await app.hosts.saveHost({
+      ...host,
+      forwards: [
+        {
+          id: "service",
+          label: "Service",
+          kind: "local",
+          bind: "loopback",
+          port: 4310,
+          toHost: "localhost",
+          toPort: 3000,
+          project: "project",
+        },
+      ],
+    });
+    await app.forwards!.start(web, "service");
+    const showPreview = (hostId: string, rule: string) => {
+      app.workspace.newTab({ host: hostId, project: "project", kind: "preview" }, undefined, {
+        previewRule: rule,
+      });
+      return app.workspace.activeTab!.id;
+    };
+    const first = showPreview(web, "service");
+    showPreview(web, "service");
+    showPreview(web, "other");
+    showPreview(db, "service");
+    app.openHostTools(web, false, "Tunnels");
+    const dialog = page.getByRole("dialog", { name: "Host tools" });
+    const card = dialog.getByRole("listitem", { name: "Service" });
+    await expect.element(card.getByText("2 preview tabs use this service.")).toBeVisible();
+    await card.getByRole("button", { name: "Open preview" }).click();
+    expect(app.workspace.activeTab?.id).toBe(first);
+    app.openHostTools(web, false, "Tunnels");
+    await card.getByRole("button", { name: "Stop", exact: true }).click();
+    await expect.element(card.getByText("Stopped. 2 preview tabs lost the service.")).toBeVisible();
   });
 
   it("keeps the active pane and running work when changing targets or editing inside Host tools", async () => {

@@ -36,6 +36,30 @@ pub enum Refusal {
     Starting,
     /// Not enough reliable data, also after the agent exited.
     Unknown,
+    /// The terminal input queue or its transport cannot take the action now.
+    Busy,
+    /// The terminal stream no longer exists.
+    Gone,
+    /// The stream no longer shows the confirmed session.
+    Changed,
+    /// The transport failed the first write: nothing reached the terminal.
+    Failed,
+    /// The session's output ends on a prompt for a password or another
+    /// secret ([`crate::secret_prompt`]): the input would be typed as one.
+    SecretPrompt,
+    /// A serial line under XON/XOFF: the device can hold a write it took
+    /// until a later prompt shows, and nothing here can see that.
+    SoftwareFlow,
+    /// A file transfer owns the terminal input.
+    Transferring,
+    /// The pane left the broadcast it was typed for, or its sign-in state
+    /// changed, after the input was decided and before it was sent.
+    Retargeted,
+    /// The pane the input was decided at showed a new line or prompt
+    /// before it was sent.
+    PromptMoved,
+    /// Only the agent or its pane reported the status.
+    Advisory,
     /// Only screen rules gave the status.
     Inferred,
 }
@@ -48,6 +72,20 @@ impl Refusal {
             Self::Stale => "the agent's status may be out of date",
             Self::Starting => "the agent has not confirmed it is ready",
             Self::Unknown => "the agent's status is unknown",
+            Self::Busy => "the terminal input queue is busy",
+            Self::Gone => "the terminal session is no longer open",
+            Self::Changed => "status changed since confirmation",
+            Self::Failed => "the terminal did not accept the input",
+            Self::SecretPrompt => "the terminal is asking for a password or another secret",
+            Self::Transferring => "a file transfer is using the terminal",
+            Self::SoftwareFlow => {
+                "the serial line uses XON/XOFF flow control, which can hold input for a later prompt"
+            }
+            Self::Retargeted => {
+                "the pane's broadcast or sign-in state changed before the input was sent"
+            }
+            Self::PromptMoved => "the prompt moved on before the input was sent",
+            Self::Advisory => "the agent reports its own status; type in this pane",
             Self::Inferred => "the agent's status is read from its screen only",
         }
     }
@@ -55,12 +93,9 @@ impl Refusal {
 
 /// Whether input may go into an agent whose status is `state` now.
 ///
-/// A Hook status is advisory: it comes from the hook journal, which is written by
-/// the same user as the agent and by every program that holds the launch key, and
-/// OSC 7501 comes through the pane's tty (ADR 0038). `Ok` here is what those
-/// sources say, not proof that the agent is ready, and it must not by itself
-/// unlock an unattended send once a send path calls this: that needs a source the
-/// agent cannot write.
+/// Hook and OSC 7501 can report a status for display but cannot establish
+/// readiness for unattended input. The caller may offer a separate confirmation
+/// only for an identified, current Needs input prompt.
 ///
 /// # Errors
 /// The [`Refusal`] the module's order gives first.
@@ -76,7 +111,7 @@ pub const fn check(state: &AgentState) -> Result<(), Refusal> {
         // Both are written by the agent's own channels (the launch key in its
         // environment, the pane's tty): advisory, and no proof against a
         // program that runs as the same user (ADR 0038).
-        Some(Source::Hook | Source::Osc7501) => Ok(()),
+        Some(Source::Hook | Source::Osc7501) => Err(Refusal::Advisory),
         Some(Source::Screen | Source::Weak | Source::Process) | None => Err(Refusal::Inferred),
     }
 }

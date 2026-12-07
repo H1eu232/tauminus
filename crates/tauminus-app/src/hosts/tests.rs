@@ -776,6 +776,28 @@ fn pg_rule(id: &str) -> ForwardRule {
 }
 
 #[tokio::test]
+async fn overlapping_tunnel_deletions_are_both_persisted() {
+    use tauminus_domain::ForwardId;
+    let (store, book) = book().await;
+    let mut host = sample(&book, "db");
+    host.forwards = vec![pg_rule("one"), pg_rule("two"), pg_rule("keep")];
+    let id = host.id.clone();
+    book.edit(|inventory| inventory.put_host(host))
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(
+        book.edit_forward(&id, ForwardEdit::Delete(ForwardId::parse("one").unwrap())),
+        book.edit_forward(&id, ForwardEdit::Delete(ForwardId::parse("two").unwrap()))
+    );
+    a.unwrap();
+    b.unwrap();
+    let reopened = HostBook::open(store as Arc<dyn HostStore>).await.unwrap();
+    let rules = reopened.forward_rules(&id).await.unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].id, ForwardId::parse("keep").unwrap());
+}
+
+#[tokio::test]
 async fn a_rule_is_duplicated_edited_and_deleted_with_its_host() {
     let (store, book) = book().await;
     let mut host = sample(&book, "db");

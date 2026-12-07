@@ -171,6 +171,11 @@ class FakeShell implements TerminalSession {
     });
   }
 
+  async writeAutomatic(data: string) {
+    await this.write(data);
+    return { kind: "allowed" } as const;
+  }
+
   async write(data: string): Promise<void> {
     // What the host received, for e2e tests: `window.tauminusSentToHost`.
     window.tauminusSentToHost ??= [];

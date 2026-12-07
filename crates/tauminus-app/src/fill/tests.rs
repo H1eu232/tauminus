@@ -67,12 +67,12 @@ fn session(
 ) -> (SessionId, mpsc::Sender<TerminalEvent>, Typed) {
     let meta_is_agent = meta.agent;
     let (events_tx, events) = mpsc::channel(64);
-    let (input, mut input_rx) = mpsc::channel(64);
+    let (input, mut input_rx) = mpsc::channel::<TerminalInput>(64);
     let typed: Typed = Arc::default();
     let seen = Arc::clone(&typed);
     tokio::spawn(async move {
         while let Some(message) = input_rx.recv().await {
-            if let TerminalInput::Secret(secret) = message {
+            if let Some((TerminalInput::Secret(secret), _delivery)) = message.at_writer() {
                 seen.lock().unwrap().push(secret.to_string());
             }
         }
@@ -207,6 +207,7 @@ impl World {
             transfers: false,
             agent: false,
             tmux_client: false,
+            software_flow: false,
         }
     }
 }

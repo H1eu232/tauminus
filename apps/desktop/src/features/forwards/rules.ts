@@ -26,6 +26,7 @@ export interface RuleRow {
   toHost: string;
   toPort: string;
   autoStart: boolean;
+  project?: string;
 }
 
 let nextUid = 0;
@@ -41,6 +42,7 @@ export function ruleRow(spec: ForwardSpec): RuleRow {
     toHost: spec.toHost ?? "",
     toPort: spec.toPort == null ? "" : String(spec.toPort),
     autoStart: spec.autoStart ?? false,
+    ...(spec.project ? { project: spec.project } : {}),
   };
 }
 
@@ -119,6 +121,7 @@ export function rulesToSave(rows: readonly RuleRow[]): ForwardSpec[] | RuleError
         toHost: null,
         toPort: null,
         autoStart: row.autoStart,
+        ...(row.project ? { project: row.project } : {}),
       });
       continue;
     }
@@ -140,6 +143,7 @@ export function rulesToSave(rows: readonly RuleRow[]): ForwardSpec[] | RuleError
       toHost,
       toPort,
       autoStart: row.autoStart,
+      ...(row.project ? { project: row.project } : {}),
     });
   }
   return specs;

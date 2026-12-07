@@ -50,6 +50,8 @@ export class ForwardsStore {
   /** Questions in the order they came; the first is shown. */
   #prompts: PendingPrompt[] = [];
   #watchers = 0;
+  #read = 0;
+  #published = 0;
   #timer: ReturnType<typeof setInterval> | undefined;
   /** Asks to unlock the vault, then runs `retry`. */
   readonly #unlock: (retry: () => void) => void;
@@ -86,8 +88,11 @@ export class ForwardsStore {
   }
 
   async refresh(): Promise<void> {
+    const read = ++this.#read;
     try {
       const states = await this.#client.status();
+      if (read < this.#published) return;
+      this.#published = read;
       // Entries that did not change keep their object, so rows that read
       // them skip rendering; nothing changed means no update at all. O(S).
       const before = this.#state.running;
@@ -96,14 +101,7 @@ export class ForwardsStore {
       for (const state of states) {
         const key = ruleKey(state.host, state.rule);
         const old = before.get(key);
-        const same =
-          old !== undefined &&
-          old.port === state.port &&
-          old.open === state.open &&
-          old.total === state.total &&
-          old.resets === state.resets &&
-          old.starting === state.starting &&
-          old.ended === state.ended;
+        const same = old !== undefined && JSON.stringify(old) === JSON.stringify(state);
         if (!same) changed = true;
         running.set(key, same ? old : state);
       }
@@ -133,18 +131,35 @@ export class ForwardsStore {
   }
 
   async start(host: string, rule: string): Promise<void> {
+    return this.#run(host, rule, "start");
+  }
+
+  async apply(host: string, rule: string): Promise<void> {
+    return this.#run(host, rule, "apply");
+  }
+
+  async duplicate(host: string, rule: string): Promise<void> {
+    await this.#client.duplicate(host, rule);
+  }
+
+  async check(host: string, rule: string): Promise<void> {
+    await this.#client.check(host, rule);
+    await this.refresh();
+  }
+
+  async #run(host: string, rule: string, action: "start" | "apply"): Promise<void> {
     const key = ruleKey(host, rule);
     if (this.#state.busy.has(key)) return;
     this.#mark(key, true);
     const mine = new Set<PendingPrompt>();
     try {
-      await this.#client.start(host, rule, (prompt, withdrawn) =>
+      await this.#client[action](host, rule, (prompt, withdrawn) =>
         this.#ask(prompt, mine, withdrawn),
       );
       this.#setError(key, undefined);
     } catch (error) {
       if (error instanceof SessionCommandError && error.code === "vault_locked") {
-        this.#unlock(() => void this.start(host, rule));
+        this.#unlock(() => void this.#run(host, rule, action));
       } else if (!(error instanceof SessionCommandError && error.code === "cancelled")) {
         this.#setError(key, messageOf(error));
       }

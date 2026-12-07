@@ -105,6 +105,114 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn a_running_forward_reports_its_transport_after_an_approved_rule_rename() {
+    use crate::connections::Connections;
+    use crate::fakes::{FakeConnector, FakePorts, login, prompter};
+    use crate::forwards::Forwards;
+    use crate::hosts::ForwardEdit;
+    use tauminus_domain::{Bind, BindAddress, Forward, ForwardId, ForwardRule, UserName};
+
+    let f = fixture().await;
+    let mut rule = ForwardRule {
+        id: ForwardId::parse("proxy").unwrap(),
+        label: Label::parse("Proxy").unwrap(),
+        forward: Forward::Dynamic {
+            bind: Bind {
+                address: BindAddress::Loopback,
+                port: 1080,
+            },
+        },
+        auto_start: false,
+        project: None,
+    };
+    let id = hid("theirs");
+    let mut saved = host("theirs");
+    saved.forwards.push(rule.clone());
+    let mut after = f.data().await;
+    after.hosts.put_host(saved).unwrap();
+    f.sync(after).await;
+    let shown = f.review("theirs").await;
+    assert!(
+        f.trust
+            .accept(
+                &f.hosts,
+                Some(&f.snippets),
+                &Prints::new(),
+                &[(sid("theirs"), shown.fingerprint)]
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let connector = Arc::new(FakeConnector::default());
+    let connections = Arc::new(Connections::new(connector.clone()));
+    let forwards = Forwards::new(connections.clone(), Arc::new(FakePorts::default()));
+    let (vault, original_vault) = tokio::sync::watch::channel(0);
+    let original = login("theirs", "db.internal")
+        .with_sign_in_sources([
+            f.hosts.login_changes(&id, &UserName::parse("me").unwrap()),
+            original_vault,
+        ])
+        .with_sign_in_sources(f.trust.sign_in_changes(&id, None));
+    forwards
+        .start(&original, &rule, forwards.ticket(&id, &rule.id), prompter())
+        .await
+        .unwrap();
+    assert!(forwards.list()[0].transport_connected);
+    rule.label = Label::parse("Renamed proxy").unwrap();
+    let (before, after) = f
+        .hosts
+        .edit_forward(&id, ForwardEdit::Replace(rule.clone()))
+        .await
+        .unwrap();
+    let library = f.snippets.snapshot().await;
+    f.trust
+        .rebase(
+            (&before, &library, &Prints::new()),
+            (&after, &library, &Prints::new()),
+        )
+        .await
+        .unwrap();
+    let observed = async || {
+        let revisions = f.trust.sign_in_changes(&id, None);
+        let approved = f.check("theirs").await.is_ok();
+        forwards.list_reviewed(|host, identity| {
+            (host == &id && identity.is_none() && approved).then_some(revisions.as_slice())
+        })[0]
+            .transport_connected
+    };
+    assert!(!forwards.list()[0].transport_connected);
+    assert!(observed().await);
+    // A new action still needs a fresh login, even after a successful status read.
+    assert!(
+        connections
+            .check_authorized(&crate::connections::LiveKey::of(&original), 0)
+            .is_err()
+    );
+    let mut synced = f.data().await;
+    let mut changed = synced.hosts.host(&id).unwrap().clone();
+    changed.forwards[0].label = Label::parse("From another device").unwrap();
+    synced.hosts.put_host(changed).unwrap();
+    f.sync(synced).await;
+    let held = f.review("theirs").await;
+    assert!(!observed().await);
+    f.trust
+        .accept(
+            &f.hosts,
+            Some(&f.snippets),
+            &Prints::new(),
+            &[(sid("theirs"), held.fingerprint)],
+        )
+        .await
+        .unwrap();
+    assert!(observed().await);
+    // Even a positive sync review cannot replace an original vault revision.
+    vault.send_modify(|r| *r += 2);
+    assert!(!observed().await);
+    assert_eq!(connector.logins(), 1);
+}
+
+#[tokio::test]
 async fn a_host_from_another_device_waits_until_accepted_as_shown() {
     let f = fixture().await;
     let mut after = f.data().await;

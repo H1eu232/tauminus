@@ -43,6 +43,48 @@ const text = (data: string) => ({ kind: "text", data }) as const;
 const bytes = (...values: number[]) => ({ kind: "bytes", data: new Uint8Array(values) }) as const;
 
 describe("InputQueue", () => {
+  it("holds an automatic write between manual writes and reports its admission result", async () => {
+    const sink = new ManualSink();
+    const queue = new InputQueue(sink, vi.fn<(error: unknown) => void>());
+    const write = vi.fn<() => Promise<boolean>>(async () => {
+      await sink.writeText("automatic");
+      return false;
+    });
+    const finish = vi.fn<(sent: boolean) => void>();
+    queue.push(text("before"));
+    queue.push({ kind: "automatic", write, finish });
+    queue.push(text("after"));
+    expect(write).not.toHaveBeenCalled();
+    await sink.complete();
+    expect(sink.calls).toEqual([text("before"), text("automatic")]);
+    expect(finish).not.toHaveBeenCalled();
+    await sink.complete();
+    expect(finish.mock.calls).toEqual([[false]]);
+    expect(sink.calls.at(-1)).toEqual(text("after"));
+    await sink.complete();
+    expect(queue.idle).toBe(true);
+  });
+
+  it("settles automatic writes dropped by clear, close, and pushes after close", async () => {
+    const sink = new ManualSink();
+    const queue = new InputQueue(sink, vi.fn<(error: unknown) => void>());
+    const write = vi.fn<() => Promise<boolean>>(async () => true);
+    const finishes = [
+      vi.fn<(sent: boolean) => void>(),
+      vi.fn<(sent: boolean) => void>(),
+      vi.fn<(sent: boolean) => void>(),
+    ] as const;
+    queue.push(text("pending"));
+    queue.push({ kind: "automatic", write, finish: finishes[0] });
+    queue.clear();
+    queue.push({ kind: "automatic", write, finish: finishes[1] });
+    queue.close();
+    queue.push({ kind: "automatic", write, finish: finishes[2] });
+    await sink.complete();
+    for (const finish of finishes) expect(finish.mock.calls).toEqual([[false]]);
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it("keeps one write in flight and merges what arrives meanwhile", async () => {
     const sink = new ManualSink();
     const queue = new InputQueue(sink, vi.fn<(error: unknown) => void>());

@@ -1,0 +1,85 @@
+/* SPDX-FileCopyrightText: 2026 Tauminus contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+.tm-tunnels-head,
+.tm-tunnel-title,
+.tm-tunnel-actions,
+.tm-tunnel-fix {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.tm-tunnels-head {
+  justify-content: space-between;
+}
+.tm-tunnel-list {
+  display: grid;
+  gap: 0.5rem;
+}
+.tm-tunnel-card,
+.tm-tunnel-form {
+  border: 1px solid var(--color-border, currentColor);
+  border-radius: 0.5rem;
+  padding: 0.75rem;
+}
+.tm-tunnel-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+.tm-tunnel-info,
+.tm-tunnel-form label {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+}
+.tm-tunnel-info code {
+  overflow-wrap: anywhere;
+}
+.tm-tunnel-pill {
+  font-size: 0.75rem;
+  border: 1px solid currentColor;
+  border-radius: 1em;
+  padding: 0 0.5em;
+}
+.tm-tunnel-pill[data-state="Running"] {
+  color: var(--color-success);
+}
+.tm-tunnel-pill[data-state="Error"],
+.tm-tunnel-pill[data-state="Port in use"],
+.tm-tunnel-form [role="alert"] {
+  color: var(--color-error);
+}
+.tm-tunnel-fix input {
+  width: 6rem;
+}
+.tm-tunnel-menu {
+  position: relative;
+}
+.tm-tunnel-menu > div {
+  position: absolute;
+  right: 0;
+  z-index: 2;
+  min-width: 7rem;
+  display: grid;
+  background: var(--color-panel, Canvas);
+  border: 1px solid currentColor;
+  border-radius: 0.375rem;
+  padding: 0.25rem;
+}
+.tm-tunnel-menu button {
+  text-align: left;
+  padding: 0.25rem 0.5rem;
+}
+.tm-tunnel-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr));
+  gap: 0.75rem;
+}
+.tm-tunnel-form h3,
+.tm-tunnel-form > div,
+.tm-tunnel-form > p {
+  grid-column: 1/-1;
+}

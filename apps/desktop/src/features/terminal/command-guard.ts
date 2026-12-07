@@ -54,6 +54,13 @@ export interface Marker {
   dispose(): void;
 }
 
+export interface GuardDelivery {
+  send(data: string): Promise<boolean>;
+  drop(): void;
+}
+
+type GuardSend = (data: string, accepted?: () => void) => Promise<void>;
+
 export interface GuardHost {
   send(data: string): void;
   screen(): Screen;
@@ -92,7 +99,9 @@ const COMMENT_AND_RUN = "\u001b#";
  * keyword may hold `:` itself, as git's `Password for 'https://…': ` does,
  * and a hint in parentheses may follow, as sudo-rs's does. A keyword right
  * after `/` or `\` is a path, as in a shell prompt `~/k8s/secrets> ` or
- * `PS C:\tokens> `, not a question.
+ * `PS C:\tokens> `, not a question. The backend refuses automatic input
+ * with the same rule (`tauminus_domain::secret_prompt`); both are tested on
+ * `crates/tauminus-domain/tests/secret_prompt/lines.txt`.
  */
 export const SECRET_PROMPT =
   /(?:(?<![/\\])\b(?:password|passphrase|pass phrase|passcode|passwort|pin|token|secret|otp|one-time code|verification code|authenticator code|mfa code|2fa code|unseal key|api key|access key|secret key|private key|credential)s?\b|mot de passe|contraseña|senha|mật khẩu|パスワード|密码).{0,120}[:>?](?:\s*\([^)]{0,80}\))?[\s*•●]*$/iu;
@@ -225,6 +234,7 @@ export class CommandGuard {
   #disposed = false;
   /** Counts interrupts: input queued before one is dropped, as the shell would drop it. */
   #epoch = 0;
+  readonly #deliveries = new Set<GuardDelivery>();
 
   constructor(source: GuardSource, host: GuardHost) {
     this.#source = source;
@@ -237,22 +247,54 @@ export class CommandGuard {
   }
 
   /** Input from the terminal: keystrokes, pastes, and terminal replies. */
-  input(data: string, onSent?: () => void): void {
-    if (this.#disposed) return;
-    if (this.#queued === 0 && !this.#source.active()) {
-      this.#forget();
-      this.#host.send(data);
-      onSent?.();
+  input(data: string, onSent?: () => void, delivery?: GuardDelivery): void {
+    if (this.#disposed) {
+      delivery?.drop();
       return;
     }
-    this.#queued += 1;
+    if (this.#queued === 0 && !this.#source.active()) {
+      this.#forget();
+      if (delivery) {
+        void delivery.send(data).then((sent) => {
+          if (sent) onSent?.();
+        });
+      } else {
+        this.#host.send(data);
+        onSent?.();
+      }
+      return;
+    }
+    if (delivery) this.#deliveries.add(delivery);
     const epoch = this.#epoch;
+    const send: GuardSend = async (text, accepted) => {
+      if (delivery) {
+        if (
+          !this.#deliveries.delete(delivery) ||
+          !(await delivery.send(text)) ||
+          epoch !== this.#epoch
+        )
+          return;
+        accepted?.();
+      } else {
+        accepted?.();
+        this.#host.send(text);
+      }
+      onSent?.();
+    };
+    this.#queued += 1;
     this.#tail = this.#tail
-      .then(() => (epoch === this.#epoch ? this.#handle(data, onSent) : undefined))
+      .then(() => (epoch === this.#epoch ? this.#handle(data, send) : undefined))
       .catch((error: unknown) => console.error("prod guard failed:", errorKind(error)))
       .finally(() => {
         this.#queued -= 1;
+        if (delivery && this.#deliveries.delete(delivery)) delivery.drop();
       });
+  }
+
+  #cancelPending(): void {
+    this.#epoch += 1;
+    for (const delivery of this.#deliveries) delivery.drop();
+    this.#deliveries.clear();
   }
 
   /**
@@ -260,11 +302,22 @@ export class CommandGuard {
    * clears the line, so what waited is dropped, not sent after it. A
    * question already shown stays for the user to answer.
    */
-  interrupt(): void {
-    if (this.#disposed) return;
-    this.#epoch += 1;
-    this.#forget();
-    this.#host.send(INTERRUPT);
+  interrupt(delivery?: GuardDelivery): void {
+    if (this.#disposed) {
+      delivery?.drop();
+      return;
+    }
+    this.#cancelPending();
+    if (delivery) {
+      const epoch = this.#epoch;
+      const sent = delivery.send(INTERRUPT).then((accepted) => {
+        if (accepted && this.#epoch === epoch) this.#forget();
+      });
+      this.#tail = Promise.all([this.#tail, sent]).then(() => {});
+    } else {
+      this.#forget();
+      this.#host.send(INTERRUPT);
+    }
   }
 
   /**
@@ -273,7 +326,7 @@ export class CommandGuard {
    */
   reset(): void {
     if (this.#disposed) return;
-    this.#epoch += 1;
+    this.#cancelPending();
     this.#forget();
   }
 
@@ -284,37 +337,46 @@ export class CommandGuard {
 
   dispose(): void {
     this.#disposed = true;
+    this.#cancelPending();
     this.#forget();
   }
 
-  async #handle(data: string, onSent?: () => void): Promise<void> {
+  async #handle(data: string, send: GuardSend): Promise<void> {
     if (this.#disposed) return;
     if (!this.#source.active()) {
-      this.#forget();
-      this.#host.send(data);
-      onSent?.();
+      await send(data, () => this.#forget());
       return;
     }
     const edits =
       (data === EDIT_KEY && this.#lastKey === EDIT_PREFIX) ||
       (data === VI_EDIT && this.#lastKey === "\u001b") ||
       data === `\u001b${VI_EDIT}`;
-    this.#lastKey = data;
     if (SUBMIT.has(data) || edits || data === COMMENT_AND_RUN) {
       const always = edits ? [EDIT] : data === COMMENT_AND_RUN ? [COMMENTED] : [];
-      await this.#submit(data, always, onSent);
+      await this.#submit(data, always, send);
     } else if (pasted(unbracketed(data))) {
-      await this.#paste(data, onSent);
+      await this.#paste(data, send);
     } else {
-      if (data === INTERRUPT) {
-        this.#forget();
-      } else {
-        this.#anchor ??= this.#mark();
-        this.#type(data);
-      }
-      this.#sentParse = this.#host.parsed();
-      this.#host.send(data);
-      onSent?.();
+      if (data === INTERRUPT) await send(data, () => this.#forget());
+      else await this.#sendKeys(data, send, () => this.#type(data));
+    }
+  }
+
+  /** Capture the line before its echo arrives, and track only keys the shell accepted. */
+  async #sendKeys(data: string, send: GuardSend, track: () => void): Promise<void> {
+    const anchor = this.#anchor ? undefined : this.#mark();
+    const parsed = this.#host.parsed();
+    let kept = false;
+    try {
+      await send(data, () => {
+        this.#anchor ??= anchor;
+        kept = true;
+        this.#lastKey = data;
+        this.#sentParse = parsed;
+        track();
+      });
+    } finally {
+      if (!kept) anchor?.marker?.dispose();
     }
   }
 
@@ -344,7 +406,7 @@ export class CommandGuard {
   }
 
   /** `always` are findings that ask whatever the check says. */
-  async #submit(key: string, always: GuardFinding[], onSent?: () => void): Promise<void> {
+  async #submit(key: string, always: GuardFinding[], send: GuardSend): Promise<void> {
     const epoch = this.#epoch;
     await this.#settle();
     if (this.#disposed || epoch !== this.#epoch) return;
@@ -359,9 +421,7 @@ export class CommandGuard {
       this.#typed !== "" &&
       SECRET_PROMPT.test(whole);
     if (secret) {
-      this.#forget();
-      this.#host.send(key);
-      onSent?.();
+      await send(key, () => this.#forget());
       return;
     }
     const prefix = this.#pending ? `${this.#pending}\n` : "";
@@ -376,9 +436,7 @@ export class CommandGuard {
       .slice(0, MAX_READINGS);
     const [first] = candidates;
     if (first === undefined && always.length === 0) {
-      this.#forget();
-      this.#host.send(key);
-      onSent?.();
+      await send(key, () => this.#forget());
       return;
     }
     const verdict = await this.#check(candidates);
@@ -395,13 +453,13 @@ export class CommandGuard {
     // Ctrl+C while the question was open cleared the line it was about.
     if (this.#disposed || epoch !== this.#epoch) return;
     const pending = first !== undefined && verdict.incomplete ? first : "";
-    this.#forget();
-    this.#pending = pending;
-    this.#host.send(key);
-    onSent?.();
+    await send(key, () => {
+      this.#forget();
+      this.#pending = pending;
+    });
   }
 
-  async #paste(data: string, onSent?: () => void): Promise<void> {
+  async #paste(data: string, send: GuardSend): Promise<void> {
     const epoch = this.#epoch;
     const bracketed = data.startsWith(PASTE_START) && data.endsWith(PASTE_END);
     const inner = bracketed ? data.slice(PASTE_START.length, -PASTE_END.length) : data;
@@ -427,11 +485,9 @@ export class CommandGuard {
       if (this.#disposed || epoch !== this.#epoch) return;
       // Where typing started still counts: the next Enter reads from there,
       // not from the whole line, whose prompt could hide the command.
-      this.#anchor ??= this.#mark();
-      this.#typedValid = false;
-      this.#sentParse = this.#host.parsed();
-      this.#host.send(data);
-      onSent?.();
+      await this.#sendKeys(data, send, () => {
+        this.#typedValid = false;
+      });
     }
   }
 

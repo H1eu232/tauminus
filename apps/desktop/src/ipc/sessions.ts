@@ -7,6 +7,9 @@ import {
   type AgentKeyView,
   type AgentStartView,
   type AnswerSpec,
+  type AgentInputGateView,
+  type AgentInputConfirmationView,
+  type AgentInputGuardView,
   type CommandError,
   type EndpointSpec,
   type EndView,
@@ -285,6 +288,22 @@ export interface TerminalSession {
   readonly agentKey?: AgentKeyView;
   readonly id: number;
   write(data: string): Promise<void>;
+  /**
+   * Checks the current prompt and admits automatic input in one native
+   * operation. It is sent only if its transport takes it at once and each
+   * of `guards` still holds there; a `busy` refusal sent nothing, and the
+   * caller checks its target again before it retries.
+   */
+  writeAutomatic?(
+    data: string,
+    confirmed: AgentInputConfirmationView | null,
+    guards: readonly AgentInputGuardView[],
+  ): Promise<AgentInputGateView>;
+  /**
+   * The pane's input epoch is now `epoch`: a write decided at an older one
+   * is refused where its transport takes it.
+   */
+  inputChanged?(epoch: number): void | Promise<void>;
   /** Bytes that are not valid UTF-8, such as legacy mouse reports. */
   writeBytes(data: Uint8Array): Promise<void>;
   resize(size: GridSize): Promise<void>;
@@ -465,6 +484,9 @@ export const tauriSessions: SessionClient = {
       id,
       ...(agentKey ? { agentKey } : {}),
       write: (data) => done(commands.sessionWrite(id, data)),
+      writeAutomatic: (data, confirmed, guards) =>
+        unwrap(commands.agentWriteInput(id, data, confirmed, [...guards])),
+      inputChanged: (epoch) => commands.agentInputChanged(id, epoch),
       writeBytes: (data) => done(commands.sessionWriteBytes(id, [...data])),
       resize: (next) => done(commands.sessionResize(id, next)),
       acknowledge: (bytes) => done(commands.sessionAcknowledge(id, bytes)),

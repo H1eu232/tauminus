@@ -41,7 +41,7 @@ afterEach(() => vi.useRealTimers());
 
 describe("the fake forwarding", () => {
   it("a busy rule fails as a port in use, with a free port beside it", async () => {
-    const { client } = setup([rule("a", "busy")]);
+    const { client } = setup([rule("a", "busy", 1080)]);
     await expect(client.start("db", "a", prompt)).rejects.toMatchObject({ code: "port_in_use" });
     const [state] = await client.status();
     expect(state).toMatchObject({ phase: "failed", port: null });
@@ -61,9 +61,9 @@ describe("the fake forwarding", () => {
   it("an edit of a running rule changes nothing until apply", async () => {
     const env = setup([rule("a", "web", 8080)]);
     const port = await env.client.start("db", "a", prompt);
-    expect(port).toBe(41_000);
+    expect(port).toBe(8080);
     env.set([rule("a", "web", 9090)]);
-    expect(await env.client.start("db", "a", prompt)).toBe(41_000);
+    expect(await env.client.start("db", "a", prompt)).toBe(8080);
     const [before] = await env.client.status();
     expect(before?.running).toMatchObject({ port: 8080 });
     expect(await env.client.apply("db", "a", prompt)).toBe(9090);
@@ -80,7 +80,7 @@ describe("the fake forwarding", () => {
       code: "port_in_use",
     });
     const [state] = await env.client.status();
-    expect(state).toMatchObject({ phase: "active", port: 41_000 });
+    expect(state).toMatchObject({ phase: "active", port: 8080 });
     expect(state?.failure?.kind).toBe("portInUse");
   });
 

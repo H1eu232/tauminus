@@ -719,6 +719,7 @@ it("scrolls Changes and Ports to their last rows in a short Inspector sheet", as
           total: 0,
           resets: 0,
           ended: null,
+          transportConnected: true,
           phase: "active" as const,
           spaces: [],
           failure: null,

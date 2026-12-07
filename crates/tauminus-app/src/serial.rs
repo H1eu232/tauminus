@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use tauminus_domain::{SerialPortInfo, SerialSettings, SessionId, SessionKind, SessionMeta};
+use tauminus_domain::{
+    SerialFlow, SerialPortInfo, SerialSettings, SessionId, SessionKind, SessionMeta,
+};
 
 use crate::ports::{OutputSink, SerialPorts};
 use crate::session::{SessionError, SessionManager};
@@ -41,8 +43,10 @@ impl SerialSessions {
     ) -> Result<SessionId, SessionError> {
         let slot = self.sessions.reserve()?;
         let stream = self.ports.open(settings).map_err(SessionError::Launch)?;
-        Ok(self
-            .sessions
-            .attach(slot, stream, sink, SessionMeta::of(SessionKind::Serial)))
+        let meta = SessionMeta {
+            software_flow: settings.flow == SerialFlow::Software,
+            ..SessionMeta::of(SessionKind::Serial)
+        };
+        Ok(self.sessions.attach(slot, stream, sink, meta))
     }
 }

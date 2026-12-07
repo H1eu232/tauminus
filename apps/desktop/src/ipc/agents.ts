@@ -5,6 +5,9 @@ import { Channel } from "@tauri-apps/api/core";
 
 import {
   type AgentCapabilitiesView,
+  type AgentInputConfirmationView,
+  type AgentInputGateView,
+  type AgentInputGuardView,
   type AgentKeyView,
   type AgentListEventView,
   type AgentRowView,
@@ -15,7 +18,15 @@ import {
 } from "./bindings.ts";
 import { SessionCommandError } from "./sessions.ts";
 
-export type { AgentKeyView, AgentListEventView, AgentRowView, AgentStartView };
+export type {
+  AgentInputConfirmationView,
+  AgentInputGateView,
+  AgentInputGuardView,
+  AgentKeyView,
+  AgentListEventView,
+  AgentRowView,
+  AgentStartView,
+};
 
 /**
  * The agent CLIs Tauminus knows and what it can use of each (spec 9.1-R5),
@@ -39,6 +50,12 @@ export interface AgentsClient {
    * function that stops this listener.
    */
   list(onEvent: (event: AgentListEventView) => void): Promise<() => void>;
+  /** Reads the record attached to this exact terminal stream at dispatch. */
+  gateInput(
+    this: void,
+    session: number,
+    confirmed: AgentInputConfirmationView | null,
+  ): AgentInputGateView | Promise<AgentInputGateView>;
   /** Sends the agent CLI's cancel key: the user asked to stop the turn. */
   cancel(key: AgentKeyView): Promise<void>;
   /** Starts the conversation again in a new session; the old row stays. */
@@ -128,6 +145,7 @@ export const tauriAgents: AgentsClient = {
       stream.listeners.delete(onEvent);
     };
   },
+  gateInput: (session, confirmed) => unwrap(commands.agentGateInput(session, confirmed)),
   cancel: async (key) => {
     await unwrap(commands.agentCancel(key));
   },

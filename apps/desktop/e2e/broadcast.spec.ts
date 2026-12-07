@@ -120,5 +120,5 @@ test("a snippet runs on several saved hosts, one pane each", async ({ page }) =>
       ),
     ),
   );
-  await expect(page.getByTestId("broadcast-badge")).toHaveCount(2);
+  await expect(page.getByTestId("broadcast-badge")).toHaveCount(0);
 });

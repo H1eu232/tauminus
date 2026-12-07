@@ -56,6 +56,8 @@ export interface Placement {
 export const HOME_TERMINAL: Placement = { host: null, project: HOME_PROJECT, kind: "terminal" };
 
 export interface Tab extends Placement {
+  /** Saved tunnel this preview tab uses. */
+  readonly previewRule?: string;
   readonly folder?: string;
   readonly diff?: {
     revision: number;
@@ -103,6 +105,7 @@ export function tabName(name: string): string {
 function withName(tab: Tab, name: string): Tab {
   const next: Tab = {
     ...(tab.diff ? { diff: tab.diff } : {}),
+    ...(tab.previewRule ? { previewRule: tab.previewRule } : {}),
     id: tab.id,
     ...(tab.folder !== undefined ? { folder: tab.folder } : {}),
     host: tab.host,
@@ -117,6 +120,7 @@ function withName(tab: Tab, name: string): Tab {
 
 /** What a new tab starts with besides its placement. */
 export interface TabOptions {
+  readonly previewRule?: string;
   readonly folder?: string;
   readonly diff?: Tab["diff"];
   /** A name the user gave it, such as one kept in `state.db`. */
@@ -815,6 +819,9 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     const opener = options?.restored === true ? options.opener : existing.activeTabId;
     const tab: Tab = {
       ...(options?.diff ? { diff: options.diff } : {}),
+      ...(placement.kind === "preview" && options?.previewRule
+        ? { previewRule: options.previewRule }
+        : {}),
       id: reserved ?? crypto.randomUUID(),
       ...(options?.folder !== undefined ? { folder: options.folder } : {}),
       host: placement.host,

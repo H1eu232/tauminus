@@ -338,6 +338,18 @@ async fn sources_changed(sources: &[SignInSource]) {
 }
 
 impl LiveKey {
+    /// A status-only copy of the original key. Only the sync review channels
+    /// verified by the caller can advance. Host and vault revisions stay pinned.
+    pub(crate) fn for_status(&self, reviewed: &[watch::Receiver<u64>]) -> Self {
+        let mut key = self.clone();
+        for source in &mut key.sign_in_sources {
+            if let Some(current) = reviewed.iter().find(|r| r.same_channel(&source.changes)) {
+                *source = SignInSource::approval(current.clone());
+            }
+        }
+        key
+    }
+
     /// Resolves when the sign-in this key was resolved under changes.
     pub(crate) async fn sign_in_changed(&self) {
         sources_changed(&self.sign_in_sources).await;

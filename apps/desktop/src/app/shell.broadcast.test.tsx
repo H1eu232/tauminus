@@ -22,6 +22,7 @@ afterEach(() => {
 
 function shell(hosts = fakeHosts(), sessions: SessionClient = fakeSessions): AppShell {
   const made = new AppShell({
+    gateInput: () => ({ kind: "allowed" }),
     sessions,
     hosts,
     vault: fakeVault(),
@@ -493,7 +494,7 @@ describe("AppShell broadcast", () => {
     expect(typed).toHaveBeenCalledExactlyOnceWith("w");
   });
 
-  it("opens many hosts as an even grid that broadcasts together", async () => {
+  it("runs a snippet on selected hosts without enabling broadcast for later keys", async () => {
     const hosts = fakeHosts();
     for (let i = 0; i < 5; i += 1) {
       // oxlint-disable-next-line no-await-in-loop -- each save returns the list so far
@@ -512,7 +513,7 @@ describe("AppShell broadcast", () => {
     const tab = made.workspace.activeTab!;
     const panes = paneIds(tab.root);
     expect(panes).toHaveLength(5);
-    expect(made.broadcast.getSnapshot().size).toBe(5);
+    expect(made.broadcast.getSnapshot().size).toBe(0);
     // Three columns, two rows: no pane under a sixth of the tab.
     const rects = [...paneRects(tab.root).values()];
     for (const rect of rects) expect(rect.width * rect.height).toBeGreaterThan(1 / 6 - 1e-9);

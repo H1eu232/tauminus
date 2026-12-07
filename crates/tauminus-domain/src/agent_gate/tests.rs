@@ -26,15 +26,15 @@ fn idle_by_hook() -> AgentState {
 }
 
 #[test]
-fn an_idle_or_working_agent_a_hook_or_osc_7501_reports_takes_input() {
-    assert_eq!(check(&idle_by_hook()), Ok(()));
+fn an_idle_or_working_agent_reported_by_hook_or_osc_requires_confirmation() {
+    assert_eq!(check(&idle_by_hook()), Err(Refusal::Advisory));
     let working = idle_by_hook().apply(Evidence::Hook(stamp(2), HookReport::Working));
-    assert_eq!(check(&working), Ok(()));
+    assert_eq!(check(&working), Err(Refusal::Advisory));
     let osc = after(
         AgentState::launched(HostTime(0)),
         &[Evidence::Osc7501(stamp(1), StatusState::Idle)],
     );
-    assert_eq!(check(&osc), Ok(()));
+    assert_eq!(check(&osc), Err(Refusal::Advisory));
 }
 
 /// The attack: a process with the launch key appends a Stop numbered
@@ -93,12 +93,12 @@ fn a_report_forged_in_the_pane_never_opens_the_gate_over_a_screen_prompt() {
             assert_eq!(check(&state), Err(Refusal::NeedsInput), "{trace:?}");
         }
     }
-    // With no prompt on screen the same report is trusted.
+    // With no prompt on screen, that report is still only advisory.
     let osc = after(
         AgentState::launched(HostTime(0)),
         &[Evidence::Osc7501(stamp(1), StatusState::Idle)],
     );
-    assert_eq!(check(&osc), Ok(()));
+    assert_eq!(check(&osc), Err(Refusal::Advisory));
 }
 
 #[test]
@@ -125,6 +125,15 @@ fn unknown_starting_stale_and_inferred_have_distinct_reasons() {
         Refusal::Starting,
         Refusal::Unknown,
         Refusal::Inferred,
+        Refusal::Busy,
+        Refusal::Gone,
+        Refusal::Changed,
+        Refusal::Failed,
+        Refusal::SecretPrompt,
+        Refusal::SoftwareFlow,
+        Refusal::Transferring,
+        Refusal::Retargeted,
+        Refusal::PromptMoved,
     ]
     .map(Refusal::reason);
     for (i, a) in reasons.iter().enumerate() {

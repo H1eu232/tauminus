@@ -11,10 +11,9 @@
 //!   `PowerShell` process, as it is, behind a one-character prefix that keeps
 //!   an empty field from deleting its variable. The command line holds only
 //!   the fixed script.
-//! - Over SSH the fields are JSON in a private file of the host's temporary
-//!   folder. A channel with no PTY writes the file from its stdin, and the
-//!   agent's exec request only names the file, so both requests fit cmd.exe,
-//!   the shell Windows `OpenSSH` runs them with, whatever the arguments.
+//! - Over SSH a non-PTY channel passes the JSON fields through a one-use
+//!   Windows named pipe restricted to the SSH account. Only its name travels
+//!   on either command line, so both requests fit cmd.exe.
 //!
 //! What remains is the limit of the process that receives the words: a
 //! native executable's command line, or cmd.exe's for a batch launcher.
@@ -70,11 +69,6 @@
 //! does, the letter stays mapped, since no other process can tell it from
 //! the user's, and the next launch from that share uses it by (2) instead
 //! of mapping another.
-//!
-//! A staged file the agent never read, because the connection dropped
-//! between the two requests, lives until the next launch on that host
-//! account: each staging removes the launch files older than
-//! [`STAGED_LIFETIME_MINUTES`].
 
 use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
@@ -104,10 +98,10 @@ const LAUNCH_PREFIX: &str = "TAUMINUS_LAUNCH_";
 /// Room on a native command line for the executable's path and the words
 /// the launch plan adds to the user's.
 const PLAN_ROOM: usize = 8 * 1024;
-/// How long a staged launch file may wait for its agent. An agent reads
-/// its file within seconds of the staging; one older than this was left by
-/// a connection that dropped in between.
-pub(super) const STAGED_LIFETIME_MINUTES: u32 = 5;
+/// Age at which the compatibility sweep removes files from older clients.
+const STAGED_LIFETIME_MINUTES: u32 = 5;
+/// Bound each wait for the other end of a launch pipe, including a stalled read.
+const PIPE_TIMEOUT_MS: u32 = 30_000;
 /// What npm's cmd-shim (6.0 to 8.0, npm 10 and 11) writes before the
 /// path of a `node` script, relative to the launcher's folder. The
 /// `node.exe` beside the launcher and the one on `PATH` share this text:
@@ -578,8 +572,8 @@ fn script() -> String {
         .replace("NO_DRIVE", NO_DRIVE)
 }
 
-/// Removes this account's launch files older than
-/// [`STAGED_LIFETIME_MINUTES`]: only names [`file_name`] makes, and never a
+/// Removes legacy launch files older than
+/// [`STAGED_LIFETIME_MINUTES`]: only the names older clients used, and never a
 /// file of another account, which its access list keeps from this one.
 fn sweep() -> String {
     format!(
@@ -708,10 +702,9 @@ fn unique() -> String {
     name
 }
 
-/// A file name for one launch's data. It only has to be unique: the file's
-/// access list keeps it to the account that wrote it.
-pub(super) fn file_name() -> String {
-    format!("tauminus-launch-{}.json", unique())
+/// An independent named pipe for one remote launch.
+pub(super) fn launch_pipe() -> String {
+    format!("tauminus-launch-{}", unique())
 }
 
 /// The pipe a local launch's script listens on for a stop, as a path, and
@@ -771,13 +764,8 @@ fn ask(pipe: &str) -> bool {
     options.open(pipe).is_ok()
 }
 
-fn temp_path(name: &str) -> String {
-    format!("[IO.Path]::Combine([IO.Path]::GetTempPath(), '{name}')")
-}
-
-/// The launch over SSH: the agent's exec request and the staging that
-/// writes its data to `name` in the host's temporary folder first. Every
-/// command has the same size whatever the plan.
+/// The non-PTY staging command hands the complete payload to a bounded relay
+/// in the SSH account. Its PTY reads from the relay over a second connection.
 ///
 /// # Errors
 /// What [`target`] refuses.
@@ -787,62 +775,86 @@ pub(super) fn remote_launch(
     name: &str,
 ) -> Result<(String, PlainStaging), CommandError> {
     let data = remote_data(plan, folder)?;
-    let path = temp_path(name);
-    // The transport ends complete data with the byte `1` (`atomic_stdin`):
-    // data without it was cut short and is never saved. Only this account
-    // may open the file, and CreateNew never takes over a file that is
-    // there already.
+    // Win32_Process.Create starts the relay outside the staging SSH job. The
+    // channel can close before the agent opens, including on one-slot hosts.
+    let relay = format!(
+        r"$ErrorActionPreference = 'Stop'
+try {{
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = New-Object IO.Pipes.PipeSecurity
+    $acl.SetOwner($user)
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.AddAccessRule([IO.Pipes.PipeAccessRule]::new($user, 'FullControl', 'Allow'))
+    $pipe = [IO.Pipes.NamedPipeServerStream]::new('{name}', 'InOut', 1, 'Byte', 'Asynchronous', 4096, 4096, $acl)
+    try {{
+        if (!$pipe.WaitForConnectionAsync().Wait({PIPE_TIMEOUT_MS})) {{ exit 1 }}
+        $buf = New-Object IO.MemoryStream
+        if (!$pipe.CopyToAsync($buf).Wait({PIPE_TIMEOUT_MS})) {{ exit 1 }}
+        $pipe.Disconnect()
+        if (!$pipe.WaitForConnectionAsync().Wait({PIPE_TIMEOUT_MS})) {{ exit 1 }}
+        $bytes = $buf.ToArray()
+        if (!$pipe.WriteAsync($bytes, 0, $bytes.Length).Wait({PIPE_TIMEOUT_MS})) {{ exit 1 }}
+    }} finally {{ $pipe.Dispose() }}
+}} catch {{ exit 1 }}"
+    );
+    // Verify the owner on the connected handle before sending data or
+    // trusting the script. Identification prevents server impersonation.
+    let client = |right: &str| {
+        format!(
+            r"$pipe = [IO.Pipes.NamedPipeClientStream]::new('.', '{name}', [IO.Pipes.PipeAccessRights]'{right}, ReadPermissions', 'Asynchronous', 'Identification', 'None')
+    $pipe.Connect({PIPE_TIMEOUT_MS})
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    if (!$pipe.GetAccessControl().GetOwner([Security.Principal.SecurityIdentifier]).Equals($user)) {{ throw 'owner' }}"
+        )
+    };
+    let writer = client("WriteData");
+    let reader = client("ReadData");
     let sweep = sweep();
     let write = format!(
-        r"$ErrorActionPreference = 'Stop'
-{sweep}$path = {path}
-$made = $false
-try {{
+        r#"$ErrorActionPreference = 'Stop'
+{sweep}try {{
     $buffer = New-Object IO.MemoryStream
     [Console]::OpenStandardInput().CopyTo($buffer)
     $bytes = $buffer.ToArray()
     if ($bytes.Length -eq 0 -or $bytes[$bytes.Length - 1] -ne 49) {{ throw 'incomplete' }}
-    $security = New-Object Security.AccessControl.FileSecurity
-    $security.SetAccessRuleProtection($true, $false)
-    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-    $security.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($user, 'FullControl', 'Allow')))
-    $file = New-Object IO.FileStream($path, [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]::FullControl, [IO.FileShare]::None, 4096, [IO.FileOptions]::None, $security)
-    $made = $true
-    try {{ $file.Write($bytes, 0, $bytes.Length - 1) }} finally {{ $file.Dispose() }}
+    $worker = @'
+{relay}
+'@
+    $cmd = '"' + (Join-Path $PSHOME 'powershell.exe') + '" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($worker))
+    if (([wmiclass]'Win32_Process').Create($cmd).ReturnValue -ne 0) {{ throw 'relay' }}
+    {writer}
+    try {{
+        if (!$pipe.WriteAsync($bytes, 0, $bytes.Length).Wait({PIPE_TIMEOUT_MS})) {{ throw 'timeout' }}
+    }} finally {{ $pipe.Dispose() }}
 }} catch {{
-    if ($made) {{ Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }}
-    [Console]::Error.WriteLine('Tauminus could not save the agent launch data.')
+    [Console]::Error.WriteLine('Tauminus could not stage the agent launch data.')
     exit 1
 }}
-exit 0"
+exit 0"#
     );
-    // The agent reads the file and removes it before anything starts, then
-    // runs the script the file holds. The file is this account's alone,
-    // like the program it names.
     let read = format!(
         r"$ErrorActionPreference = 'Stop'
-$path = {path}
 try {{
-    $p = ConvertFrom-Json ([IO.File]::ReadAllText($path, [Text.Encoding]::UTF8))
+    {reader}
+    try {{
+        $buffer = New-Object IO.MemoryStream
+        if (!$pipe.CopyToAsync($buffer).Wait({PIPE_TIMEOUT_MS})) {{ throw 'timeout' }}
+        $bytes = $buffer.ToArray()
+        if ($bytes.Length -eq 0 -or $bytes[$bytes.Length - 1] -ne 49) {{ throw 'incomplete' }}
+        $p = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString($bytes, 0, $bytes.Length - 1))
+        if ($p.script -isnot [string]) {{ throw 'missing script' }}
+    }} finally {{ $pipe.Dispose() }}
 }} catch {{
-    $p = $null
-}} finally {{
-    Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-}}
-if ($null -eq $p -or $p.script -isnot [string]) {{
     [Console]::Error.WriteLine('Tauminus could not read the agent launch data.')
     exit 1
 }}
 & ([ScriptBlock]::Create($p.script))"
     );
-    let remove =
-        format!("{sweep}Remove-Item -LiteralPath ({path}) -Force -ErrorAction SilentlyContinue");
     Ok((
         powershell("", &read),
         PlainStaging {
             write: powershell(" -NonInteractive", &write),
             data,
-            remove: powershell(" -NonInteractive", &remove),
         },
     ))
 }
@@ -854,7 +866,7 @@ mod tests {
     use tauminus_domain::agent_launch::AgentCli;
     use tauminus_domain::agent_status::Source;
 
-    const NAME: &str = "tauminus-launch-0123456789abcdef0123456789abcdef.json";
+    const NAME: &str = "tauminus-launch-0123456789abcdef0123456789abcdef";
 
     /// The script path of an npm launcher whose text is `text`, relative to
     /// the launcher's folder, or `None` for any other text. The script in
@@ -1670,24 +1682,9 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(sweep.contains(&format!("AddMinutes(-{STAGED_LIFETIME_MINUTES})")));
-        // Only the names `file_name` makes, under this account's temp folder.
         assert!(sweep.contains("[IO.Path]::GetTempPath()"));
         assert!(sweep.contains(r"-cmatch '^tauminus-launch-[0-9a-f]{32}\.json$'"));
-        let pattern = |name: &str| {
-            name.strip_prefix("tauminus-launch-")
-                .and_then(|rest| rest.strip_suffix(".json"))
-                .is_some_and(|hex| {
-                    hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                })
-        };
-        assert!(pattern(&file_name()));
-        assert!(pattern(NAME));
-        // The next staging and every cleanup sweep before they touch their
-        // own file; the agent's own read does not, so it never races a
-        // launch that is still opening.
-        let write = script_of(&staging.write);
-        assert!(write.find(&sweep).unwrap() < write.find("$path =").unwrap());
-        assert!(script_of(&staging.remove).starts_with(&sweep));
+        assert!(script_of(&staging.write).contains(&sweep));
         assert!(!script_of(&command).contains(&sweep));
     }
 
@@ -1751,7 +1748,7 @@ mod tests {
                 .count(),
             1
         );
-        for command in [&command, &staging.write, &staging.remove] {
+        for command in [&command, &staging.write] {
             let script = script_of(command);
             assert!(!script.contains(marker));
             assert!(script.contains(NAME));
@@ -1766,10 +1763,9 @@ mod tests {
         let large = remote_launch(&plan(r"C:\a.exe", &[&quotes]), Some(r"C:\Work"), NAME).unwrap();
         assert_eq!(small.0.len(), large.0.len());
         assert_eq!(small.1.write, large.1.write);
-        assert_eq!(small.1.remove, large.1.remove);
         // Every command fits cmd.exe, the shell Windows `OpenSSH` runs it
         // with; the local one too, though it starts without cmd.exe.
-        for command in [&large.0, &large.1.write, &large.1.remove] {
+        for command in [&large.0, &large.1.write] {
             assert!(command.len() <= CMD_LINE, "{}", command.len());
         }
         assert!(local_command().len() <= CMD_LINE);
@@ -1781,26 +1777,21 @@ mod tests {
         let local = fields(&local_env(&plan(r"C:\a.exe", &[]), None).unwrap());
         assert_eq!(local["SCRIPT"], script);
         assert!(script_of(&local_command()).ends_with("& ([ScriptBlock]::Create($p.script))"));
-        // The file is created for this account alone, read once, and its
-        // script runs only after it is gone.
         let write = script_of(&large.1.write);
-        assert!(write.contains("[IO.FileMode]::CreateNew"));
         assert!(write.contains("SetAccessRuleProtection($true, $false)"));
+        assert!(write.contains("$acl.SetOwner($user)"));
         let read = script_of(&large.0);
-        assert!(read.contains("} finally {\nRemove-Item -LiteralPath $path"));
+        assert!(read.contains("GetOwner([Security.Principal.SecurityIdentifier]).Equals($user)"));
         assert!(read.ends_with("& ([ScriptBlock]::Create($p.script))"));
     }
 
     #[test]
-    fn file_names_are_unique_and_need_no_quoting() {
-        let first = file_name();
-        let second = file_name();
+    fn pipe_names_are_unique_and_need_no_quoting() {
+        let first = launch_pipe();
+        let second = launch_pipe();
         assert_ne!(first, second);
         for name in [first, second] {
-            let middle = name
-                .strip_prefix("tauminus-launch-")
-                .and_then(|rest| rest.strip_suffix(".json"))
-                .unwrap();
+            let middle = name.strip_prefix("tauminus-launch-").unwrap();
             assert_eq!(middle.len(), 32);
             assert!(middle.bytes().all(|b| b.is_ascii_hexdigit()));
         }
@@ -1891,36 +1882,67 @@ mod tests {
         spawn_local(launch, folder).wait().unwrap()
     }
 
-    /// Runs a launch as Windows `OpenSSH` would: each request through
-    /// `cmd.exe /c`, the staging with its data on stdin.
     #[cfg(windows)]
-    fn run_remote(launch: &LaunchPlan, folder: &std::path::Path) -> std::process::ExitStatus {
-        use std::io::Write as _;
+    fn remote_shell(command: &str) -> std::process::Command {
         use std::os::windows::process::CommandExt as _;
-        let shell = |command: &str| {
-            let mut shell = std::process::Command::new("cmd.exe");
-            shell
-                .raw_arg("/c")
-                .raw_arg(command)
-                .env(NO_SCRIPTS.0, NO_SCRIPTS.1);
-            shell
-        };
-        let name = file_name();
-        let (command, staging) =
-            remote_launch(launch, Some(folder.to_str().unwrap()), &name).unwrap();
-        let mut write = shell(&staging.write)
+        let mut shell = std::process::Command::new("cmd.exe");
+        shell
+            .raw_arg("/c")
+            .raw_arg(command)
+            .env(NO_SCRIPTS.0, NO_SCRIPTS.1);
+        shell
+    }
+
+    #[cfg(windows)]
+    fn stage_remote(command: &str, data: &[u8], complete: bool) -> std::process::ExitStatus {
+        use std::io::Write as _;
+        let mut child = remote_shell(command)
             .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let mut stdin = write.stdin.take().unwrap();
-        // The SSH transport ends complete data with `1`.
-        stdin.write_all(&staging.data).unwrap();
-        stdin.write_all(b"1").unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(data).unwrap();
+        if complete {
+            stdin.write_all(b"1").unwrap();
+        }
         drop(stdin);
-        assert!(write.wait().unwrap().success());
-        let status = shell(&command).status().unwrap();
-        assert!(!std::env::temp_dir().join(&name).exists());
-        status
+        child.wait().unwrap()
+    }
+
+    /// Runs each request through cmd.exe, in the same order as Windows OpenSSH.
+    #[cfg(windows)]
+    fn run_remote(launch: &LaunchPlan, folder: &std::path::Path) -> std::process::ExitStatus {
+        let (command, staging) = remote_launch(launch, folder.to_str(), &launch_pipe()).unwrap();
+        assert!(stage_remote(&staging.write, &staging.data, true).success());
+        remote_shell(&command).status().unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unread_launch_expires_without_another_request() {
+        let name = launch_pipe();
+        let launch = plan(r"C:\Windows\System32\whoami.exe", &[]);
+        let (_, staging) = remote_launch(&launch, None, &name).unwrap();
+        // Enumerating the pipe namespace observes the relay without connecting.
+        let present = || {
+            std::fs::read_dir(r"\\.\pipe\")
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.file_name() == std::ffi::OsStr::new(&name))
+        };
+        let write = script_of(&staging.write).replace(&PIPE_TIMEOUT_MS.to_string(), "3000");
+        let write = powershell(" -NonInteractive", &write);
+        assert!(!stage_remote(&write, &staging.data, false).success());
+        assert!(!present());
+        assert!(stage_remote(&write, &staging.data, true).success());
+        assert!(present());
+        // The staging request exited. No reader, cleanup or subsequent SSH request.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while present() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!present());
+        assert!(run_remote(&launch, &std::env::temp_dir()).success());
     }
 
     #[cfg(windows)]
@@ -2771,9 +2793,9 @@ mod tests {
         let temp = std::env::temp_dir();
         // A connection dropped after its staging: the file stayed, and the
         // cleanup that would have run over that connection never did.
-        let left = temp.join(file_name());
-        let fresh = temp.join(file_name());
-        let other = temp.join(format!("{}.keep", file_name()));
+        let left = temp.join(format!("{}.json", launch_pipe()));
+        let fresh = temp.join(format!("{}.json", launch_pipe()));
+        let other = temp.join(format!("{}.json.keep", launch_pipe()));
         for path in [&left, &fresh, &other] {
             std::fs::write(path, b"{}").unwrap();
         }

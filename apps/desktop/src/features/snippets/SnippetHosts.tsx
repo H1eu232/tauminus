@@ -94,7 +94,7 @@ export function SnippetHosts({
             })}
           </ul>
           <p className="text-xs opacity-70">
-            Each host opens in its own pane of a new tab, and they broadcast together.{" "}
+            Each host opens in its own pane of a new tab.{" "}
             {full ? `A tab holds at most ${MAX_PANES_PER_TAB}.` : ""}
           </p>
           <div className="flex justify-end gap-2">

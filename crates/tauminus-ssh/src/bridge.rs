@@ -9,6 +9,7 @@
 //! buffer is full. One task doing both would wait on itself after a paste
 //! larger than the window into a program that echoes it.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -16,8 +17,8 @@ use std::time::Duration;
 use russh::client::Msg;
 use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Sig};
 use tauminus_app::ports::{
-    ExecChannelStream, ExecCloseState, ExecEvent, TerminalEvent, TerminalInput, TerminalStream,
-    Terminator,
+    ExecChannelStream, ExecCloseState, ExecEvent, InputDelivery, TerminalEvent, TerminalInput,
+    TerminalStream, Terminator,
 };
 use tauminus_charset::Transcoder;
 use tauminus_domain::Encoding;
@@ -382,20 +383,135 @@ async fn forward_input(
     codec: Transcoder,
 ) {
     while let Some(message) = input.recv().await {
-        let sent = match message {
-            TerminalInput::Text(text) => writer.data_bytes(codec.encode(&text)).await,
-            TerminalInput::Secret(secret) => writer.data_bytes(codec.encode(&secret)).await,
-            TerminalInput::Data(bytes) => writer.data_bytes(bytes).await,
+        let (message, delivery) = message.split_delivery();
+        let whole = matches!(message, TerminalInput::ControlLine(_));
+        let bytes = match message {
+            TerminalInput::Text(text) => codec.encode(&text),
+            TerminalInput::Secret(secret) | TerminalInput::ControlLine(secret) => {
+                codec.encode(&secret)
+            }
+            TerminalInput::Data(bytes) => bytes,
             TerminalInput::Resize(size) => {
-                writer
+                if writer
                     .window_change(u32::from(size.cols()), u32::from(size.rows()), 0, 0)
                     .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
             }
+            TerminalInput::Pending(..) => unreachable!("delivery split above"),
         };
-        if sent.is_err() {
+        if let Some(delivery) = delivery.as_ref().filter(|d| d.is_conditional()) {
+            match hand_off(writer.as_ref(), delivery, &bytes, whole).await {
+                Handed::Sent | Handed::Refused => {}
+                Handed::Broken => break,
+            }
+        } else if writer.data_bytes(bytes).await.is_err() {
             break;
         }
     }
+}
+
+/// The three calls a conditional handoff makes on the channel.
+trait Link {
+    /// The largest data packet the channel sends.
+    fn packet(&self) -> usize;
+    /// Queue `bytes` as one packet now, or queue nothing and spend no
+    /// window; `WouldBlock` when the channel cannot take it now.
+    fn try_send(&self, bytes: Vec<u8>) -> Result<(), russh::Error>;
+    fn send(&self, bytes: Vec<u8>) -> impl Future<Output = Result<(), russh::Error>> + Send;
+}
+
+impl Link for ChannelWriteHalf<Msg> {
+    fn packet(&self) -> usize {
+        self.max_packet_size()
+    }
+
+    fn try_send(&self, bytes: Vec<u8>) -> Result<(), russh::Error> {
+        self.try_data_bytes(bytes)
+    }
+
+    fn send(&self, bytes: Vec<u8>) -> impl Future<Output = Result<(), russh::Error>> + Send {
+        self.data_bytes(bytes)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Handed {
+    Sent,
+    Refused,
+    Broken,
+}
+
+/// Bytes up to and including the first line break, or all of them: a shell
+/// line ends at CR, a tmux control line at LF.
+fn first_line(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .position(|b| matches!(b, b'\r' | b'\n'))
+        .map_or(bytes.len(), |end| end + 1)
+}
+
+/// The bytes a conditional write must hand to the channel in one packet at
+/// its decision, or `None` if no packet of `packet` bytes can hold them. A
+/// tmux control line (`whole`) goes whole. Ordinary input goes as its first
+/// line, or as one full packet of a line longer than that; the packets
+/// after it follow on the same decision.
+fn first_packet(bytes: &[u8], whole: bool, packet: usize) -> Option<usize> {
+    let line = first_line(bytes);
+    if packet == 0 || (whole && line > packet) {
+        None
+    } else {
+        Some(line.min(packet))
+    }
+}
+
+fn would_block(error: &russh::Error) -> bool {
+    matches!(error, russh::Error::IO(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+/// Hand a conditional write to the channel. Its [`first_packet`] is queued
+/// inside the decision, under the lock the decision holds: russh reserves a
+/// place in the session queue, spends the window only with it in hand and
+/// queues the packet, with no await in between. A full queue or a short
+/// window is a busy refusal that spends no window and leaves nothing queued
+/// to go out later, so no prefix of a line leaves on an old decision. The
+/// rest of the write follows on the same decision.
+async fn hand_off<L: Link>(
+    link: &L,
+    delivery: &InputDelivery,
+    bytes: &[u8],
+    whole: bool,
+) -> Handed {
+    use std::task::Poll;
+    if bytes.is_empty() {
+        delivery.begin();
+        return Handed::Sent;
+    }
+    let Some(first) = first_packet(bytes, whole, link.packet()) else {
+        let _ = delivery.poll_start(|| Poll::Ready(()), |()| false);
+        return Handed::Refused;
+    };
+    let head = bytes[..first].to_vec();
+    let started = delivery.poll_start(
+        || match link.try_send(head) {
+            Err(error) if would_block(&error) => Poll::Pending,
+            queued => Poll::Ready(queued),
+        },
+        Result::is_ok,
+    );
+    match started {
+        Poll::Ready(Some(Ok(()))) => {}
+        Poll::Ready(Some(Err(_))) => return Handed::Broken,
+        // The check refused, or the channel was busy; either is answered.
+        Poll::Ready(None) | Poll::Pending => return Handed::Refused,
+    }
+    if first < bytes.len() && link.send(bytes[first..].to_vec()).await.is_err() {
+        return Handed::Broken;
+    }
+    Handed::Sent
 }
 
 #[cfg(test)]
@@ -693,5 +809,316 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// The packet limit of the fake channel, russh's default.
+    const PACKET: usize = 32_768;
+
+    /// A channel as the patched russh keeps one. `try_send` takes a place
+    /// in the session queue and then the window, or neither. `send` takes
+    /// window first, then waits for a place in the queue. Queued packets
+    /// are recorded.
+    struct FakeLink {
+        window: std::sync::atomic::AtomicUsize,
+        queue: tokio::sync::Semaphore,
+        fail: AtomicBool,
+        sent: std::sync::Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl FakeLink {
+        fn with_room(window: usize) -> Self {
+            let link = Self::with_full_queue(window);
+            link.drain();
+            link
+        }
+
+        /// The session queue is full until [`Self::drain`].
+        fn with_full_queue(window: usize) -> Self {
+            Self {
+                window: window.into(),
+                queue: tokio::sync::Semaphore::new(0),
+                fail: AtomicBool::new(false),
+                sent: std::sync::Mutex::default(),
+            }
+        }
+
+        fn drain(&self) {
+            self.queue.add_permits(64);
+        }
+
+        fn window(&self) -> usize {
+            self.window.load(Ordering::SeqCst)
+        }
+
+        fn sent(&self) -> Vec<Vec<u8>> {
+            self.sent.lock().unwrap().clone()
+        }
+    }
+
+    impl Link for FakeLink {
+        fn packet(&self) -> usize {
+            PACKET
+        }
+
+        fn try_send(&self, bytes: Vec<u8>) -> Result<(), russh::Error> {
+            let would_block = || russh::Error::IO(std::io::ErrorKind::WouldBlock.into());
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(russh::Error::SendError);
+            }
+            assert!(bytes.len() <= PACKET, "one packet at most");
+            let slot = self.queue.try_acquire().map_err(|_| would_block())?;
+            if self.window() < bytes.len() {
+                return Err(would_block());
+            }
+            slot.forget();
+            self.window.fetch_sub(bytes.len(), Ordering::SeqCst);
+            self.sent.lock().unwrap().push(bytes);
+            Ok(())
+        }
+
+        async fn send(&self, bytes: Vec<u8>) -> Result<(), russh::Error> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(russh::Error::SendError);
+            }
+            let taken = bytes.len().min(self.window());
+            self.window.fetch_sub(taken, Ordering::SeqCst);
+            self.queue.acquire().await.expect("open").forget();
+            self.sent.lock().unwrap().push(bytes);
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_line_wider_than_the_window_sends_no_prefix_and_is_busy() {
+        use tauminus_app::ports::TestOutcome;
+        let link = FakeLink::with_room(1);
+        let (delivery, outcome) = InputDelivery::for_test(false, || true);
+        let started = tokio::time::Instant::now();
+        let handed = hand_off(&link, &delivery, b"ls\r", false).await;
+        assert_eq!(handed, Handed::Refused);
+        assert_eq!(started.elapsed(), Duration::ZERO, "never waits");
+        assert_eq!(link.sent(), Vec::<Vec<u8>>::new());
+        assert_eq!(link.window(), 1, "a refusal spends no window");
+        assert_eq!(outcome.try_recv(), Ok(TestOutcome::Busy));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_change_while_only_a_prefix_fits_sends_nothing() {
+        use tauminus_app::ports::TestOutcome;
+        // A guarded tmux line with room for its first four bytes: nothing
+        // leaves, and once the window opens the prompt has changed, so the
+        // retry is refused before any byte.
+        let command = b"send-keys -t %1 -H 79 0d\n";
+        let link = FakeLink::with_room(4);
+        let (delivery, outcome) = InputDelivery::for_test(false, || true);
+        assert_eq!(
+            hand_off(&link, &delivery, command, true).await,
+            Handed::Refused
+        );
+        assert_eq!(outcome.try_recv(), Ok(TestOutcome::Busy));
+        link.window.store(64, Ordering::SeqCst);
+        let (retry, outcome) = InputDelivery::for_test(false, || false);
+        assert_eq!(
+            hand_off(&link, &retry, command, true).await,
+            Handed::Refused
+        );
+        assert_eq!(outcome.try_recv(), Ok(TestOutcome::Refused));
+        assert_eq!(link.sent(), Vec::<Vec<u8>>::new());
+        assert_eq!(link.window(), 64);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_line_that_fits_goes_out_as_one_packet() {
+        use tauminus_app::ports::TestOutcome;
+        let link = FakeLink::with_room(64);
+        let (delivery, outcome) = InputDelivery::for_test(false, || true);
+        let handed = hand_off(&link, &delivery, b"echo hi\r", false).await;
+        assert_eq!(handed, Handed::Sent);
+        assert_eq!(link.sent(), vec![b"echo hi\r".to_vec()]);
+        assert_eq!(outcome.try_recv(), Ok(TestOutcome::Sent));
+        drop(delivery);
+        assert!(outcome.try_recv().is_err(), "reported once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_rest_follows_once_the_first_line_went_out() {
+        let link = FakeLink::with_room(3);
+        let (delivery, _outcome) = InputDelivery::for_test(false, || true);
+        let handed = hand_off(&link, &delivery, b"ls\rpwd\r", false).await;
+        assert_eq!(handed, Handed::Sent);
+        assert_eq!(link.sent(), vec![b"ls\r".to_vec(), b"pwd\r".to_vec()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_interrupt_leaves_the_window_for_the_next_key() {
+        use tauminus_app::ports::TestOutcome;
+        // One byte of window and a full session queue: the refusal makes no
+        // russh call, so the byte is still there for the key typed next.
+        let link = FakeLink::with_full_queue(1);
+        let (delivery, outcome) = InputDelivery::for_test(true, || false);
+        assert_eq!(
+            hand_off(&link, &delivery, b"\x03", false).await,
+            Handed::Refused
+        );
+        assert_eq!(outcome.try_recv(), Ok(TestOutcome::Refused));
+        assert_eq!(link.window(), 1);
+        link.drain();
+        link.send(b"q".to_vec()).await.unwrap();
+        assert_eq!(link.sent(), vec![b"q".to_vec()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_interrupt_behind_a_full_queue_is_busy_and_never_sent_late() {
+        use tauminus_app::ports::TestOutcome;
+        // The gate allows it, but the session queue has no place: nothing is
+        // queued, no window is spent, and draining the queue later sends
+        // nothing. The manual key typed next still has its byte of window.
+        let link = FakeLink::with_full_queue(1);
+        let (delivery, outcome) = InputDelivery::for_test(true, || true);
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            hand_off(&link, &delivery, b"\x03", false).await,
+            Handed::Refused
+        );
+        assert_eq!(started.elapsed(), Duration::ZERO, "never waits");
+        assert_eq!(outcome.try_recv(), Ok(TestOutcome::Busy));
+        assert_eq!(link.window(), 1, "a busy write spends no window");
+        drop(delivery);
+        link.drain();
+        tokio::task::yield_now().await;
+        assert_eq!(link.sent(), Vec::<Vec<u8>>::new(), "nothing left queued");
+        assert!(
+            !outcome.try_iter().any(|seen| seen == TestOutcome::Sent),
+            "never reported sent"
+        );
+        link.send(b"q".to_vec()).await.unwrap();
+        assert_eq!(link.sent(), vec![b"q".to_vec()]);
+        assert_eq!(link.window(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_confirmed_control_line_behind_a_full_queue_is_never_sent_to_a_later_prompt() {
+        use tauminus_app::ports::TestOutcome;
+        // A tmux answer the user confirmed meets a full session queue. It is
+        // busy at once; by the time the queue drains the prompt has moved
+        // on, so the retry is refused and the answer never leaves.
+        let command = b"send-keys -t %1 -H 79 0d\n";
+        let link = FakeLink::with_full_queue(64);
+        let (delivery, outcome) = InputDelivery::for_test(false, || true);
+        assert_eq!(
+            hand_off(&link, &delivery, command, true).await,
+            Handed::Refused
+        );
+        assert_eq!(outcome.try_recv(), Ok(TestOutcome::Busy));
+        drop(delivery);
+        link.drain();
+        tokio::task::yield_now().await;
+        assert!(!outcome.try_iter().any(|seen| seen == TestOutcome::Sent));
+        let (retry, outcome) = InputDelivery::for_test(false, || false);
+        assert_eq!(
+            hand_off(&link, &retry, command, true).await,
+            Handed::Refused
+        );
+        assert_eq!(outcome.try_recv(), Ok(TestOutcome::Refused));
+        assert_eq!(link.sent(), Vec::<Vec<u8>>::new());
+        assert_eq!(link.window(), 64);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_control_line_longer_than_any_packet_is_refused_as_failed() {
+        use tauminus_app::ports::TestOutcome;
+        let link = FakeLink::with_room(usize::MAX);
+        let (delivery, outcome) = InputDelivery::for_test(false, || true);
+        let long = vec![b'a'; PACKET + 1];
+        assert_eq!(
+            hand_off(&link, &delivery, &long, true).await,
+            Handed::Refused
+        );
+        assert_eq!(outcome.try_recv(), Ok(TestOutcome::Failed));
+        assert_eq!(link.sent(), Vec::<Vec<u8>>::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_snippet_line_longer_than_a_packet_goes_out_in_packets() {
+        use tauminus_app::ports::TestOutcome;
+        // A 40 KiB one-line snippet on a direct shell: one full packet on
+        // the decision, the rest after it.
+        let mut snippet = vec![b'a'; 40 * 1024];
+        snippet.push(b'\r');
+        let link = FakeLink::with_room(64 * 1024);
+        let (delivery, outcome) = InputDelivery::for_test(false, || true);
+        assert_eq!(
+            hand_off(&link, &delivery, &snippet, false).await,
+            Handed::Sent
+        );
+        let sent = link.sent();
+        assert_eq!(sent[0].len(), PACKET);
+        assert_eq!(sent.concat(), snippet);
+        assert_eq!(outcome.try_recv(), Ok(TestOutcome::Sent));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_snippet_line_waits_for_a_full_packet_of_window() {
+        use tauminus_app::ports::TestOutcome;
+        let link = FakeLink::with_room(PACKET - 1);
+        let (delivery, outcome) = InputDelivery::for_test(false, || true);
+        let long = vec![b'a'; PACKET + 1];
+        assert_eq!(
+            hand_off(&link, &delivery, &long, false).await,
+            Handed::Refused
+        );
+        assert_eq!(outcome.try_recv(), Ok(TestOutcome::Busy));
+        assert_eq!(link.sent(), Vec::<Vec<u8>>::new());
+        assert_eq!(link.window(), PACKET - 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_first_send_reports_the_target_failed() {
+        use tauminus_app::ports::TestOutcome;
+        let link = FakeLink::with_room(64);
+        link.fail.store(true, Ordering::SeqCst);
+        let (delivery, outcome) = InputDelivery::for_test(false, || true);
+        let handed = hand_off(&link, &delivery, b"ls\r", false).await;
+        assert_eq!(handed, Handed::Broken);
+        drop(delivery);
+        assert_eq!(outcome.try_recv(), Ok(TestOutcome::Failed));
+        assert!(outcome.try_recv().is_err(), "reported once");
+    }
+
+    #[tokio::test]
+    async fn a_conditional_write_goes_through_a_russh_channel() {
+        use tauminus_app::ports::TestOutcome;
+        let (_client, channel) = exec_test_channel().await;
+        channel.exec(true, "echo").await.unwrap();
+        let (mut reader, writer) = channel.split();
+        assert!(writer.packet() > 0);
+        let (delivery, outcome) = InputDelivery::for_test(false, || true);
+        assert_eq!(
+            hand_off(&writer, &delivery, b"ls\rpwd\r", false).await,
+            Handed::Sent
+        );
+        assert_eq!(outcome.try_recv(), Ok(TestOutcome::Sent));
+        writer.eof().await.unwrap();
+        // The test server sends back what it received once input ends.
+        let echoed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match reader.wait().await {
+                    Some(ChannelMsg::Data { data }) => break data.to_vec(),
+                    Some(_) => {}
+                    None => panic!("closed before the echo"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(echoed, b"ls\rpwd\r");
+    }
+
+    #[test]
+    fn a_channel_with_no_packet_takes_no_conditional_write() {
+        assert_eq!(first_packet(b"ls\r", false, 0), None);
+        assert_eq!(first_packet(b"ls\rpwd\r", false, 64), Some(3));
+        assert_eq!(first_packet(b"abcdef", false, 4), Some(4));
+        assert_eq!(first_packet(b"abcdef\n", true, 4), None);
     }
 }

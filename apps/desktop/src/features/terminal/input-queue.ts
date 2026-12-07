@@ -3,6 +3,7 @@
 
 export type InputChunk =
   | { kind: "text"; data: string }
+  | { kind: "automatic"; write: () => Promise<boolean>; finish: (sent: boolean) => void }
   | { kind: "bytes"; data: Uint8Array }
   /**
    * The saved host's password, which the backend types: in turn with the
@@ -46,9 +47,10 @@ export class InputQueue {
   push(chunk: InputChunk): void {
     if (this.#closed) {
       if (chunk.kind === "secret") chunk.done(new Error("the pane is closed"));
+      if (chunk.kind === "automatic") chunk.finish(false);
       return;
     }
-    if (chunk.kind !== "secret" && chunk.data.length === 0) {
+    if ((chunk.kind === "text" || chunk.kind === "bytes") && chunk.data.length === 0) {
       return;
     }
     this.#pending.push(chunk);
@@ -71,6 +73,7 @@ export class InputQueue {
   #drop(): void {
     for (const chunk of this.#pending.slice(this.#head)) {
       if (chunk.kind === "secret") chunk.done(new Error("dropped"));
+      if (chunk.kind === "automatic") chunk.finish(false);
     }
     this.#pending = [];
     this.#head = 0;
@@ -84,6 +87,18 @@ export class InputQueue {
     this.#inFlight = true;
     try {
       for (let next = this.#takeMerged(); next; next = this.#takeMerged()) {
+        if (next.kind === "automatic") {
+          let sent = false;
+          try {
+            // oxlint-disable-next-line no-await-in-loop -- terminal writes are serialized
+            sent = await next.write();
+          } catch (error) {
+            this.#onError(error);
+          } finally {
+            next.finish(sent);
+          }
+          continue;
+        }
         if (next.kind === "secret") {
           try {
             // oxlint-disable-next-line no-await-in-loop -- sequential by design: order matters
@@ -114,8 +129,12 @@ export class InputQueue {
     if (!first) {
       return undefined;
     }
-    if (first.kind === "secret") {
+    if (first.kind === "secret" || first.kind === "automatic") {
       this.#head += 1;
+      if (this.#head === this.#pending.length) {
+        this.#pending = [];
+        this.#head = 0;
+      }
       return first;
     }
     let end = this.#head + 1;

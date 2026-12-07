@@ -112,6 +112,7 @@ impl SshSessions {
                 transfers: target.session.encoding == Encoding::Utf8,
                 agent,
                 tmux_client: false,
+                software_flow: false,
             },
         ))
     }
@@ -313,6 +314,18 @@ mod tests {
             IdentityInput,
             tests::{secret, vault},
         };
+        struct Confirm(mpsc::UnboundedSender<tokio::sync::oneshot::Sender<crate::ports::Answer>>);
+        impl Prompter for Confirm {
+            fn ask(&self, question: crate::ports::Prompt) -> BoxFuture<'_, crate::ports::Answer> {
+                assert!(matches!(
+                    question,
+                    crate::ports::Prompt::UnknownHostKey { .. }
+                ));
+                let (respond, answer) = tokio::sync::oneshot::channel();
+                self.0.send(respond).unwrap();
+                Box::pin(async { answer.await.unwrap_or(crate::ports::Answer::Cancel) })
+            }
+        }
         let (_, vault) = vault();
         vault.create(secret("test passphrase")).await.unwrap();
         let id = vault
@@ -339,18 +352,6 @@ mod tests {
         )
         .await
         .unwrap();
-        struct Confirm(mpsc::UnboundedSender<tokio::sync::oneshot::Sender<crate::ports::Answer>>);
-        impl Prompter for Confirm {
-            fn ask(&self, question: crate::ports::Prompt) -> BoxFuture<'_, crate::ports::Answer> {
-                assert!(matches!(
-                    question,
-                    crate::ports::Prompt::UnknownHostKey { .. }
-                ));
-                let (respond, answer) = tokio::sync::oneshot::channel();
-                self.0.send(respond).unwrap();
-                Box::pin(async { answer.await.unwrap_or(crate::ports::Answer::Cancel) })
-            }
-        }
         let (asking, mut prompts) = mpsc::unbounded_channel();
         let (started, mut authentication_attempts) = mpsc::unbounded_channel();
         let ssh = SshSessions::new(

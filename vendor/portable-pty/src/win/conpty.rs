@@ -82,6 +82,12 @@ pub struct ConPtySlavePty {
 }
 
 impl MasterPty for ConPtyMasterPty {
+    fn set_input_nonblocking(&self) -> std::io::Result<()> {
+        let inner = self.inner.lock().unwrap();
+        let pipe = inner.writable.as_ref().ok_or(std::io::ErrorKind::NotFound)?;
+        set_pipe_nowait(pipe)
+    }
+
     fn resize(&self, size: PtySize) -> anyhow::Result<()> {
         let mut inner = self.inner.lock().unwrap();
         inner.resize(size.rows, size.cols, size.pixel_width, size.pixel_height)
@@ -114,4 +120,26 @@ impl SlavePty for ConPtySlavePty {
         let child = inner.con.spawn_command(cmd)?;
         Ok(Box::new(child))
     }
+}
+
+/// Make a synchronous Windows pipe writer return immediately when its buffer is full.
+/// The read end retains its blocking mode.
+pub fn set_pipe_nowait(pipe: &FileDescriptor) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use winapi::um::{namedpipeapi::SetNamedPipeHandleState, winbase::PIPE_NOWAIT};
+
+    let mut mode = PIPE_NOWAIT;
+    // SAFETY: the pipe owns the handle for this call and mode points to a DWORD.
+    let ok = unsafe {
+        SetNamedPipeHandleState(
+            pipe.as_raw_handle().cast(),
+            &mut mode,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }

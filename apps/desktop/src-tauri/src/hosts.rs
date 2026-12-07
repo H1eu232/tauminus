@@ -853,22 +853,72 @@ pub(crate) async fn host_save(
         })
         .await?;
     gate.hosts_edited(library, &before, &inventory).await;
+    reconcile_rules(&forwards, &id, &before, &inventory);
+    stop_moved(&forwards, &before, &inventory);
+    Ok(listed(book))
+}
+
+fn reconcile_rules(forwards: &Forwards, id: &HostId, before: &Inventory, inventory: &Inventory) {
     // A running rule that was removed stops, so nothing keeps listening
     // where the list no longer says. One that was only edited keeps running
     // as it started until the user applies the change; a new name takes
     // effect at once.
     let rules = |inventory: &Inventory| {
         inventory
-            .host(&id)
+            .host(id)
             .map(|h| h.forwards.clone())
             .unwrap_or_default()
     };
-    let saved = rules(&inventory);
-    for rule in removed_rules(&rules(&before), &saved) {
-        forwards.stop(&id, &rule);
+    let saved = rules(inventory);
+    for rule in removed_rules(&rules(before), &saved) {
+        forwards.stop(id, &rule);
     }
-    forwards.renamed(&id, &saved);
-    stop_moved(&forwards, &before, &inventory);
+    forwards.renamed(id, &saved);
+}
+
+#[derive(Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum ForwardEditSpec {
+    Save { rule: ForwardSpec },
+    Port { id: String, port: u16 },
+    Delete { id: String },
+}
+
+/// Applies a tunnel card's change to the latest host under the inventory lock.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn host_edit_forward(
+    hosts: State<'_, Hosts>,
+    forwards: State<'_, Arc<Forwards>>,
+    gate: State<'_, crate::sync::Gate>,
+    id: String,
+    edit: ForwardEditSpec,
+) -> Result<HostsView, CommandError> {
+    use tauminus_app::ForwardEdit;
+    use tauminus_domain::ForwardId;
+    let book = hosts.book()?;
+    let id = HostId::parse(&id).map_err(invalid)?;
+    let change = match edit {
+        ForwardEditSpec::Save { rule } => {
+            let new = rule.id.is_none();
+            let rule = parse_rule(rule, || book.new_forward_id().map_err(invalid))?;
+            if new {
+                ForwardEdit::Add(rule)
+            } else {
+                ForwardEdit::Replace(rule)
+            }
+        }
+        ForwardEditSpec::Port { id, port } => {
+            ForwardEdit::Port(ForwardId::parse(&id).map_err(invalid)?, port)
+        }
+        ForwardEditSpec::Delete { id } => {
+            ForwardEdit::Delete(ForwardId::parse(&id).map_err(invalid)?)
+        }
+    };
+    let library = gate.library_before().await;
+    let (before, inventory) = book.edit_forward(&id, change).await?;
+    gate.hosts_edited(library, &before, &inventory).await;
+    reconcile_rules(&forwards, &id, &before, &inventory);
     Ok(listed(book))
 }
 

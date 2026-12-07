@@ -742,22 +742,15 @@ const LAUNCH_POLL: Duration = if cfg!(test) {
     Duration::from_millis(100)
 };
 
-/// Launch data a host reads from a private file, written before its
-/// agent's PTY opens: for a host whose command shell caps the exec request
-/// (cmd.exe on Windows, 8,191 characters).
+/// Launch data delivered outside the exec request for a host whose shell
+/// caps its command line (cmd.exe on Windows, 8,191 characters).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlainStaging {
-    /// Saves its stdin to the file and exits 0. Its size does not depend on
-    /// the data. Stdin is `data` and then the byte `1`, which only complete
-    /// data ends with: the command saves nothing without it.
+    /// Stages complete stdin until the PTY reads it or the host-side wait expires.
+    /// The transport appends the byte `1` to complete input only.
     pub write: String,
-    /// What the file holds, sent on stdin.
+    /// The launch payload sent on stdin.
     pub data: Vec<u8>,
-    /// Removes the file, for an agent that never opened to read it. It runs
-    /// over the same connection, so a file left by a connection that dropped
-    /// is the host's to expire: `write` and `remove` also clear launch files
-    /// past their lifetime.
-    pub remove: String,
 }
 
 /// Output kept from a staging command, which prints nothing when it works.
@@ -1255,8 +1248,7 @@ impl SshHosts {
     /// checks the fence at exec, after the PTY request, and owns no mux client.
     /// With `staging`, the launch data reaches the host first, on the stdin
     /// of a channel with no PTY, so `command` stays the same size whatever
-    /// the agent's arguments. When the agent does not open, the staged file is
-    /// removed in the background.
+    /// the agent's arguments. The host expires unread data independently.
     pub async fn open_plain_agent(
         &self,
         host: &HostRef,
@@ -1281,30 +1273,12 @@ impl SshHosts {
                 .await
                 .map_err(|error| AgentRuntimeError::Failed(error.to_string()))
         };
-        let opened = tokio::select! {
+        tokio::select! {
             biased;
             () = link.revoked() => Err(AgentRuntimeError::Unavailable("host disconnected".into())),
             () = link.sign_in_changed() => Err(AgentRuntimeError::Unavailable("saved host login changed".into())),
             opened = start => opened,
-        };
-        if opened.is_err()
-            && let Some(staging) = staging
-        {
-            let connection = Arc::clone(&link.connection);
-            let remove = staging.remove.clone();
-            tokio::spawn(async move {
-                let _ = run_command(
-                    &channels,
-                    OpenClass::Regular,
-                    &connection,
-                    &remove,
-                    STAGE_OUTPUT,
-                    STAGE_TIMEOUT,
-                )
-                .await;
-            });
         }
-        opened
     }
 
     /// Starts an agent over `link`, raced against the host being disabled

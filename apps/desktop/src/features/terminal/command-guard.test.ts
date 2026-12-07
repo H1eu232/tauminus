@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
 import { describe, expect, it, vi } from "vitest";
 
 import type { GuardFinding, GuardVerdict } from "@/ipc/index.ts";
@@ -175,19 +178,26 @@ function setup(answer = false) {
 }
 
 describe("SECRET_PROMPT", () => {
-  it.each([
-    "[sudo] password for me: ",
-    "[sudo] password for me: ****",
-    "Password for 'https://u@github.com': ",
-    "Enter MFA code for arn:aws:iam::1:mfa/me: ",
-    "Unseal Key (will be hidden): ",
-    "Enter passphrase for key '/home/me/.ssh/id': ",
-    "Password: (press TAB for no echo) ",
-  ])("knows %j asks for a secret", (line) => expect(SECRET_PROMPT.test(line)).toBe(true));
+  // The lines the domain's `secret_prompt` is tested on too, so the two
+  // rules cannot drift apart: `yes|<line>|` or `no|<line>|`.
+  const lines = readFileSync(
+    join(
+      import.meta.dirname,
+      "../../../../../crates/tauminus-domain/tests/secret_prompt/lines.txt",
+    ),
+    "utf8",
+  )
+    .split("\n")
+    .filter((entry) => entry && !entry.startsWith("#"))
+    .map((entry) => {
+      const [expected, ...rest] = entry.split("|");
+      return [rest.join("|").slice(0, -1), expected === "yes"] as const;
+    });
 
-  it.each(["me@host:~/passwords$ ", "$ echo token", "Do you want to continue? [Y/n] y"])(
-    "knows %j does not",
-    (line) => expect(SECRET_PROMPT.test(line)).toBe(false),
+  it("reads the shared lines", () => expect(lines.length).toBeGreaterThanOrEqual(30));
+
+  it.each(lines)("decides %j as the domain does (%s)", (line, secret) =>
+    expect(SECRET_PROMPT.test(line)).toBe(secret),
   );
 });
 
@@ -239,6 +249,72 @@ describe("afterPrompts", () => {
 });
 
 describe("CommandGuard", () => {
+  it.each(["erase line", "interrupt"])(
+    "keeps the unacknowledged manual line after a refused automatic %s",
+    async (action) => {
+      const { guard, type, link, source } = setup();
+      link.lagging = true;
+      await type("pwd");
+      const delivery = {
+        send: vi.fn<(text: string) => Promise<boolean>>(async () => false),
+        drop: vi.fn<() => void>(),
+      };
+      if (action === "interrupt") guard.interrupt(delivery);
+      else guard.input("\u0015", undefined, delivery);
+      await type("\r");
+      expect(source.checked).toContain("pwd");
+      expect(delivery.send).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([false, true])(
+    "keeps the automatic delivery attached through paste confirmation (%s)",
+    async (approve) => {
+      const { guard, sent, asked } = setup(approve);
+      const delivery = {
+        send: vi.fn<(text: string) => Promise<boolean>>(async () => true),
+        drop: vi.fn<() => void>(),
+      };
+      guard.input("ls\r", undefined, delivery);
+      await guard.settled();
+      expect(asked).toHaveLength(1);
+      expect(delivery.send.mock.calls).toEqual(approve ? [["ls\r"]] : []);
+      expect(delivery.drop).toHaveBeenCalledTimes(approve ? 0 : 1);
+      expect(sent).toEqual([]);
+    },
+  );
+
+  it("drops the automatic input being checked and the input waiting behind it on reset", async () => {
+    const { guard, source, sent, asked } = setup(true);
+    let release!: (verdict: GuardVerdict) => void;
+    const gate = new Promise<GuardVerdict>((resolve) => {
+      release = resolve;
+    });
+    const check = vi.spyOn(source, "check").mockReturnValue(gate);
+    const deliveries = [
+      {
+        send: vi.fn<(text: string) => Promise<boolean>>(async () => true),
+        drop: vi.fn<() => void>(),
+      },
+      {
+        send: vi.fn<(text: string) => Promise<boolean>>(async () => true),
+        drop: vi.fn<() => void>(),
+      },
+    ];
+    for (const delivery of deliveries) guard.input("ls\r", undefined, delivery);
+    await expect.poll(() => check.mock.calls.length).toBe(1);
+    guard.reset();
+    for (const delivery of deliveries) expect(delivery.drop).toHaveBeenCalledOnce();
+    release({ findings: [], incomplete: false, class: "clean" });
+    await guard.settled();
+    for (const delivery of deliveries) {
+      expect(delivery.drop).toHaveBeenCalledOnce();
+      expect(delivery.send).not.toHaveBeenCalled();
+    }
+    expect(asked).toEqual([]);
+    expect(sent).toEqual([]);
+  });
+
   it("sends a line the backend passes, after checking what the user typed", async () => {
     const { screen, source, sent, asked, type } = setup();
     screen.echo("user@db:~$ ");

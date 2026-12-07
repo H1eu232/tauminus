@@ -521,8 +521,13 @@ export function registerCommands(shell: AppShell): void {
   dialog("history.open", "Search the command history", ["commands", "past"], "history", () =>
     missing(shell.history, "History"),
   );
-  dialog("forwards.open", "Port forwarding", ["tunnel", "ssh -L"], "forwards", () =>
-    missing(shell.forwards, "Port forwarding"),
+  add(
+    "forwards.open",
+    "Port forwarding",
+    "Host tools",
+    ["tunnel", "ssh -L"],
+    () => shell.openHostTools(shell.focusedHost()?.id ?? null, false, "Tunnels"),
+    () => missing(shell.forwards, "Port forwarding"),
   );
   dialog("snippets.open", "Snippets", ["saved commands"], "snippets", () =>
     missing(shell.snippets, "Snippets"),

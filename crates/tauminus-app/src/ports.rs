@@ -36,7 +36,14 @@ pub enum TerminalInput {
     Data(Vec<u8>),
     /// A password from the vault, typed as text is; wiped once sent.
     Secret(Secret),
+    /// One line of tmux's control protocol, wiped once sent. A conditional
+    /// one is handed off whole or not at all: tmux acts on a line only once
+    /// its end arrives, so a prefix sent on one decision would run on a
+    /// later prompt.
+    ControlLine(Secret),
     Resize(TerminalSize),
+    /// Kept through every adapter queue until the transport starts this write.
+    Pending(Box<TerminalInput>, InputDelivery),
 }
 
 /// Shows a secret as `Secret(..)`, so no log or panic prints it.
@@ -46,8 +53,335 @@ impl fmt::Debug for TerminalInput {
             Self::Text(text) => f.debug_tuple("Text").field(text).finish(),
             Self::Data(bytes) => f.debug_tuple("Data").field(bytes).finish(),
             Self::Secret(_) => f.write_str("Secret(..)"),
+            Self::ControlLine(_) => f.write_str("ControlLine(..)"),
             Self::Resize(size) => f.debug_tuple("Resize").field(size).finish(),
+            Self::Pending(_, _) => f.write_str("Pending(..)"),
         }
+    }
+}
+
+/// Counts a managed write until its last byte leaves the native writer. A
+/// conditional write additionally makes a single prompt decision at handoff,
+/// and reports whether its first write reached the transport. It never
+/// waits for the transport: either the first write is taken at once, or the
+/// write is refused as busy and the caller, which knows its target, decides
+/// again before it retries.
+#[derive(Clone)]
+pub struct InputDelivery(Arc<DeliveryState>);
+
+/// The check runs once under the agent record lock. The first write
+/// returns Pending when busy, or Ready with whether it sent anything.
+/// The check answers refusals and returns true for an admitted delivery.
+pub(crate) type BeginWrite =
+    Box<dyn FnOnce(&mut dyn FnMut() -> std::task::Poll<bool>) -> bool + Send>;
+
+/// Receives whether the first write of an allowed delivery reached the
+/// transport. Called at most once; a delivery dropped undecided reports false.
+pub(crate) type ReportWrite = Box<dyn FnOnce(bool) + Send>;
+
+pub(crate) struct WriteDecision {
+    check: std::sync::Mutex<Option<BeginWrite>>,
+    report: std::sync::Mutex<Option<ReportWrite>>,
+    allowed: std::sync::OnceLock<bool>,
+}
+
+impl WriteDecision {
+    pub(crate) fn refused(&self) -> bool {
+        self.allowed.get() == Some(&false)
+    }
+
+    fn report(&self, sent: bool) {
+        // The gate already reported the reason for a refused handoff.
+        if self.refused() {
+            return;
+        }
+        let report = self
+            .report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(report) = report {
+            report(sent);
+        }
+    }
+}
+
+impl Drop for WriteDecision {
+    fn drop(&mut self) {
+        // Never handed off: nothing reached the transport.
+        self.report(false);
+    }
+}
+
+struct DeliveryState {
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+    /// An interrupt: also skipped behind a reply a shared writer awaits.
+    nonblocking: bool,
+    decision: Option<Arc<WriteDecision>>,
+}
+
+impl Drop for DeliveryState {
+    fn drop(&mut self) {
+        self.pending
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        // A writer that started the write and saw no failure.
+        if let Some(decision) = &self.decision
+            && decision.allowed.get() == Some(&true)
+        {
+            decision.report(true);
+        }
+    }
+}
+
+impl fmt::Debug for InputDelivery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InputDelivery")
+            .field("conditional", &self.is_conditional())
+            .field("nonblocking", &self.0.nonblocking)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for InputDelivery {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for InputDelivery {}
+
+impl InputDelivery {
+    pub(crate) fn reserve(
+        pending: &Arc<std::sync::atomic::AtomicUsize>,
+        nonblocking: bool,
+        check: Option<(BeginWrite, ReportWrite)>,
+    ) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        // A conditional write never queues behind another write of its
+        // session: it is refused as busy instead.
+        if check.is_some() {
+            pending
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .ok()?;
+        } else {
+            pending.fetch_add(1, Ordering::AcqRel);
+        }
+        Some(Self(Arc::new(DeliveryState {
+            pending: Arc::clone(pending),
+            nonblocking,
+            decision: check.map(|(check, report)| {
+                Arc::new(WriteDecision {
+                    check: std::sync::Mutex::new(Some(check)),
+                    report: std::sync::Mutex::new(Some(report)),
+                    allowed: std::sync::OnceLock::new(),
+                })
+            }),
+        })))
+    }
+
+    /// Whether the first transport handoff needs a fresh prompt decision.
+    pub fn is_conditional(&self) -> bool {
+        self.0.decision.is_some()
+    }
+
+    /// An interrupt: a writer shared by several targets skips it behind any
+    /// line still waiting for its answer.
+    pub fn is_nonblocking(&self) -> bool {
+        self.0.nonblocking && self.is_conditional()
+    }
+
+    pub(crate) fn decision(&self) -> Option<Arc<WriteDecision>> {
+        self.0.decision.clone()
+    }
+
+    /// Try the real writer once. A pending first write is a busy refusal.
+    /// After the first handoff, all chunks share its decision. `sent` says
+    /// whether a ready first write delivered anything: an error or a
+    /// zero-byte write is reported as a failed target.
+    ///
+    /// # Panics
+    /// If the check calls `start` twice. The check is taken when the
+    /// decision is set, under the same lock, so it is there while undecided.
+    pub fn poll_start<T>(
+        &self,
+        write: impl FnOnce() -> std::task::Poll<T>,
+        sent: impl FnOnce(&T) -> bool,
+    ) -> std::task::Poll<Option<T>> {
+        use std::task::Poll;
+        let Some(decision) = &self.0.decision else {
+            return write().map(Some);
+        };
+        let mut check = decision
+            .check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(allowed) = decision.allowed.get() {
+            return if *allowed {
+                write().map(Some)
+            } else {
+                Poll::Ready(None)
+            };
+        }
+        let mut attempt = Some((write, sent));
+        let mut result = Poll::Pending;
+        let allowed = check.take().expect("pending write check")(&mut || {
+            let (write, sent) = attempt.take().expect("one writer poll");
+            write().map(|first| {
+                let delivered = sent(&first);
+                result = Poll::Ready(Some(first));
+                delivered
+            })
+        });
+        let _ = decision.allowed.set(allowed);
+        drop(check);
+        if !allowed {
+            // Preserve a ready error or zero-byte result for the adapter.
+            // A refused delivery cannot start another chunk.
+            return if result.is_ready() {
+                result
+            } else {
+                Poll::Ready(None)
+            };
+        }
+        decision.report(true);
+        result
+    }
+
+    /// A blocking writer has reached its first write call. The outcome is
+    /// reported when the delivery is dropped, unless [`Self::failed`] said
+    /// otherwise first.
+    ///
+    /// # Panics
+    /// Never: the check is taken only when the decision is set, under the
+    /// same lock, so it is there while undecided.
+    pub fn begin(&self) -> bool {
+        self.begin_if(true)
+    }
+
+    /// As [`Self::begin`], for a writer that knows before it writes whether
+    /// its transport takes the first write now. `ready` false is a busy
+    /// refusal for a conditional write. Returns whether to write.
+    ///
+    /// # Panics
+    /// Never, as for [`Self::begin`].
+    pub fn begin_if(&self, ready: bool) -> bool {
+        let Some(decision) = &self.0.decision else {
+            return true;
+        };
+        if let Some(allowed) = decision.allowed.get() {
+            return *allowed;
+        }
+        let mut check = decision
+            .check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(allowed) = decision.allowed.get() {
+            return *allowed;
+        }
+        let allowed = check.take().expect("pending write check")(&mut || {
+            if ready {
+                std::task::Poll::Ready(true)
+            } else {
+                std::task::Poll::Pending
+            }
+        });
+        let _ = decision.allowed.set(allowed);
+        allowed
+    }
+
+    /// The first write of this delivery failed: the target is reported as
+    /// not sent.
+    pub fn failed(&self) {
+        if let Some(decision) = &self.0.decision {
+            decision.report(false);
+        }
+    }
+
+    /// Refuse a write that would have to wait for a queue or a transport.
+    /// Checks the prompt first, so the reason is the current one.
+    pub fn skip_busy(&self) {
+        debug_assert!(self.is_conditional());
+        let _ = self.poll_start(|| std::task::Poll::<()>::Pending, |()| false);
+    }
+}
+
+/// What a test delivery's check and report saw, for adapter tests.
+#[cfg(feature = "testing")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestOutcome {
+    /// The first write reached the transport.
+    Sent,
+    /// The first write failed or wrote nothing.
+    Failed,
+    /// The check refused at handoff.
+    Refused,
+    /// The transport could not take the first write at once.
+    Busy,
+}
+
+#[cfg(feature = "testing")]
+impl InputDelivery {
+    /// A conditional delivery whose prompt check is `allow`, as the agent gate
+    /// builds one, for adapter tests.
+    ///
+    /// # Panics
+    /// Never: the counter is new, so the reservation succeeds.
+    pub fn for_test(
+        nonblocking: bool,
+        allow: impl Fn() -> bool + Send + 'static,
+    ) -> (Self, std::sync::mpsc::Receiver<TestOutcome>) {
+        let (tell, outcome) = std::sync::mpsc::channel();
+        let refused = tell.clone();
+        let check: BeginWrite = Box::new(move |start| {
+            if !allow() {
+                let _ = refused.send(TestOutcome::Refused);
+                return false;
+            }
+            let outcome = match start() {
+                std::task::Poll::Ready(true) => return true,
+                std::task::Poll::Ready(false) => TestOutcome::Failed,
+                std::task::Poll::Pending => TestOutcome::Busy,
+            };
+            let _ = refused.send(outcome);
+            false
+        });
+        let report: ReportWrite = Box::new(move |sent| {
+            let _ = tell.send(if sent {
+                TestOutcome::Sent
+            } else {
+                TestOutcome::Failed
+            });
+        });
+        let pending = Arc::default();
+        let delivery = Self::reserve(&pending, nonblocking, Some((check, report)))
+            .expect("a fresh counter is idle");
+        (delivery, outcome)
+    }
+}
+
+impl TerminalInput {
+    /// Forward through another queue without making the writer's decision.
+    pub fn split_delivery(self) -> (Self, Option<InputDelivery>) {
+        match self {
+            Self::Pending(input, delivery) => (*input, Some(delivery)),
+            input => (input, None),
+        }
+    }
+
+    pub(crate) fn with_delivery(self, delivery: Option<InputDelivery>) -> Self {
+        match delivery {
+            Some(delivery) => Self::Pending(Box::new(self), delivery),
+            None => self,
+        }
+    }
+
+    /// Keep the returned lease until the native write completes, and call
+    /// [`InputDelivery::failed`] on it if that write fails.
+    pub fn at_writer(self) -> Option<(Self, Option<InputDelivery>)> {
+        let (input, delivery) = self.split_delivery();
+        if delivery.as_ref().is_some_and(|d| !d.begin()) {
+            return None;
+        }
+        Some((input, delivery))
     }
 }
 
