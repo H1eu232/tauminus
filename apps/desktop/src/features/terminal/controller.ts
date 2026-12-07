@@ -444,6 +444,9 @@ export class TerminalController {
    * any of those writes, is a whole screen of the session.
    */
   #seen: ScreenKeys | undefined;
+  /** Keys parsed during the current observer request, including local paint parsing.
+   * Its response can arrive after the rolling history has advanced past its capture. */
+  #duringRead: Set<string> | undefined;
   #paints: ScreenKeys | undefined;
   /** This pane's seed for `screenKey`. */
   readonly #keySeed = crypto.getRandomValues(new Uint32Array(1))[0]!;
@@ -1234,6 +1237,8 @@ export class TerminalController {
     const ask = () => {
       this.#checkTimer = undefined;
       if (!current() || this.#screenDrawn) return;
+      const duringRead = new Set([screenKey(this.terminal, this.#keySeed)]);
+      this.#duringRead = duringRead;
       void read()
         .then(async (screen) => {
           if (!current()) return;
@@ -1244,7 +1249,7 @@ export class TerminalController {
             // write since the reset: the paint is already in, so the
             // comparison waits for nothing.
             const key = screenKey(painted, this.#keySeed);
-            if (sameScreen(painted, this.terminal) || this.#seen?.has(key)) {
+            if (sameScreen(painted, this.terminal) || duringRead.has(key) || this.#seen?.has(key)) {
               this.#screenDrawn = true;
               this.#maybeFresh();
             } else {
@@ -1260,6 +1265,7 @@ export class TerminalController {
           // attempt asks again.
         })
         .finally(() => {
+          if (this.#duringRead === duringRead) this.#duringRead = undefined;
           if (!current() || this.#screenDrawn) return;
           this.#checkTimer = setTimeout(ask, wait);
           wait = Math.min(wait * 2, CHECK_MAX_MS);
@@ -1287,6 +1293,7 @@ export class TerminalController {
       return;
     }
     seen.add(key);
+    this.#duringRead?.add(key);
   }
 
   /**
@@ -2999,6 +3006,7 @@ export class TerminalController {
     this.#checkScreen = undefined;
     this.#readScreen = undefined;
     this.#comparing = false;
+    this.#duringRead = undefined;
     this.#seen = undefined;
     this.#paints = undefined;
     this.#checking = false;

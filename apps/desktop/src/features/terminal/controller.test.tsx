@@ -2631,6 +2631,52 @@ describe("a cached runtime pane on a host link", () => {
     return { controller, sessions, view, readScreen, stop: () => clearInterval(counter) };
   };
 
+  it("opens the same Herdr session when its observer paint arrives more than 128 parsed writes late", async () => {
+    const { links, sessions, controller, view } = await cachedPane("old screen\r\n", {
+      checkRetryMs: 50,
+    });
+    let deliver!: (screen: HerdrScreen) => void;
+    const pending = new Promise<HerdrScreen>((resolve) => {
+      deliver = resolve;
+    });
+    const readScreen = vi.fn<() => Promise<HerdrScreen>>(() => pending);
+    links.publish(FRESH);
+    sessions.opened[1]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: false,
+      readScreen,
+    });
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.canShowLiveSession).toBe(true));
+    await view.getByRole("button", { name: "Show live session" }).click();
+    await vi.waitFor(() => expect(readScreen).toHaveBeenCalledOnce());
+    await settledSize(controller);
+    const session = sessions.session;
+    const screen = {
+      cols: controller.terminal.cols,
+      rows: controller.terminal.rows,
+      paint: bytesOf(`\u0018${counterFrame(0)}\u001b[?9001l`),
+    };
+    for (let frame = 0; frame <= 140; frame += 1) {
+      sessions.events.onOutput(bytesOf(counterFrame(frame)));
+      // oxlint-disable-next-line no-await-in-loop -- each distinct screen must have been parsed.
+      await vi.waitFor(
+        () => expect(viewportText(controller).split("\n")[0]).toBe(`count ${frame}`),
+        { interval: 1 },
+      );
+    }
+    expect(controller.terminal.options.disableStdin).toBe(true);
+    deliver(screen);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(sessions.opened).toHaveLength(2);
+    expect(sessions.session).toBe(session);
+    await view.getByTestId("terminal-host").click();
+    await userEvent.keyboard("{Control>}c{/Control}b");
+    await expect.poll(() => sent(sessions)).toBe("\u0003b");
+  }, 15000);
+
   it("opens a Herdr live screen that changes every 100 ms when a read paints a frame it already showed", async () => {
     // Each read paints the frame two before the last one the pane got: the
     // live screen never equals it at the moment it is compared.
