@@ -5549,7 +5549,6 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
- "tauminus-charset",
  "tauminus-domain",
  "tempfile",
  "thiserror 2.0.21",

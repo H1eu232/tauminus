@@ -373,7 +373,26 @@ fn exec_stream(bytes: Vec<u8>) -> TerminalStream {
     }
 }
 
+pub(super) struct Utf8;
+
+impl crate::ports::TerminalCodec for Utf8 {
+    fn decode(&mut self, bytes: &[u8], _last: bool) -> Vec<u8> {
+        bytes.to_vec()
+    }
+    fn encode(&self, text: &str) -> Vec<u8> {
+        text.as_bytes().to_vec()
+    }
+}
+
 impl SshConnection for Host {
+    fn terminal_codec(
+        &self,
+        encoding: Encoding,
+    ) -> Result<Box<dyn crate::ports::TerminalCodec>, ConnectError> {
+        assert_eq!(encoding, Encoding::Utf8);
+        Ok(Box::new(Utf8))
+    }
+
     fn open_shell<'a>(
         &'a self,
         _size: TerminalSize,
@@ -1260,7 +1279,8 @@ where
             witness: 1_700_000_000_123,
             size: TerminalSize::new(80, 24).unwrap(),
             chord: b'\\',
-            encoding: Encoding::Utf8,
+            input_codec: Box::new(Utf8),
+            output_codec: Box::new(Utf8),
         },
     )
     .await

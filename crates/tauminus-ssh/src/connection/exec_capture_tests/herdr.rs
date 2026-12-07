@@ -132,3 +132,15 @@ async fn cancelled_herdr_closes_a_late_session_without_using_it() {
         abandon_open(action, false).await;
     }
 }
+
+#[tokio::test]
+async fn herdr_codecs_keep_split_legacy_output_and_encode_text_independently() {
+    let connection = connected_fixture(Arc::new(Fixture::default())).await;
+    let mut output = connection.terminal_codec(Encoding::ShiftJis).unwrap();
+    let input = connection.terminal_codec(Encoding::ShiftJis).unwrap();
+    assert!(output.decode(&[0x82], false).is_empty());
+    assert_eq!(input.encode("\u{3042}"), [0x82, 0xa0]);
+    assert_eq!(output.decode(&[0xa0], false), "\u{3042}".as_bytes());
+    assert!(output.decode(&[0x82], false).is_empty());
+    assert_eq!(output.decode(&[], true), "\u{fffd}".as_bytes());
+}

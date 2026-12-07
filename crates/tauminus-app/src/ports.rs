@@ -1021,9 +1021,26 @@ pub trait SshLink: Send + Sync {
     fn disconnect(&self);
 }
 
+/// Converts only terminal payloads. An output decoder retains incomplete
+/// characters between chunks and flushes them when `last` is true.
+pub trait TerminalCodec: Send + 'static {
+    fn decode(&mut self, bytes: &[u8], last: bool) -> Vec<u8>;
+    fn encode(&self, text: &str) -> Vec<u8>;
+}
+
 /// One login to a host, shared by the shell, SFTP, and forwards that use
 /// it. It closes when the last of them drops it.
 pub trait SshConnection: Send + Sync + 'static {
+    /// An independent codec for one direction of a framed terminal.
+    fn terminal_codec(
+        &self,
+        _encoding: tauminus_domain::Encoding,
+    ) -> Result<Box<dyn TerminalCodec>, ConnectError> {
+        Err(ConnectError::Protocol(
+            "framed terminal conversion unavailable".into(),
+        ))
+    }
+
     fn link(&self) -> Option<&dyn SshLink> {
         None
     }

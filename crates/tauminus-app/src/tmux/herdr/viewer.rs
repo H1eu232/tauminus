@@ -4,13 +4,12 @@
 //! Herdr's generation-one input-capable viewer over the pinned raw PTY.
 
 use super::{
-    Duration, Encoding, FOCUS_ON, HerdrChange, HerdrError, HerdrReply, HerdrStatus, Instant,
-    MAX_HELD, TerminalEvent, TerminalInput, TerminalSize, TryRecvError, client_error,
-    ended_after_attach, hold, judge_status, lost, mpsc, step2,
+    Duration, FOCUS_ON, HerdrChange, HerdrError, HerdrReply, HerdrStatus, Instant, MAX_HELD,
+    TerminalEvent, TerminalInput, TerminalSize, TryRecvError, client_error, ended_after_attach,
+    hold, judge_status, lost, mpsc, step2,
 };
 use crate::host_access::herdr_cli::screen::{frame, validate_hello, viewer_reply, viewer_request};
-use crate::ports::InputDelivery;
-use tauminus_charset::Transcoder;
+use crate::ports::{InputDelivery, TerminalCodec};
 use tauminus_domain::RuntimeId;
 
 const HEADER: usize = 9;
@@ -227,7 +226,8 @@ impl Viewer {
         answered: Instant,
         rescanned: &HerdrStatus,
         chord: u8,
-        encoding: Encoding,
+        input_codec: Box<dyn TerminalCodec>,
+        output_codec: Box<dyn TerminalCodec>,
     ) -> Result<(mpsc::Sender<TerminalInput>, mpsc::Receiver<TerminalEvent>), HerdrError>
     where
         F: Future<Output = (Instant, Result<HerdrReply, HerdrError>)>,
@@ -267,7 +267,7 @@ impl Viewer {
         {
             return Err(ended_after_attach());
         }
-        Ok(self.start(chord, encoding))
+        Ok(self.start(chord, input_codec, output_codec))
     }
 
     fn hold(&mut self, event: Option<TerminalEvent>) -> Result<(), HerdrError> {
@@ -281,7 +281,8 @@ impl Viewer {
     fn start(
         self,
         chord: u8,
-        encoding: Encoding,
+        input_codec: Box<dyn TerminalCodec>,
+        output_codec: Box<dyn TerminalCodec>,
     ) -> (mpsc::Sender<TerminalInput>, mpsc::Receiver<TerminalEvent>) {
         let Self {
             mut reader,
@@ -297,10 +298,10 @@ impl Viewer {
             to_view.clone(),
             channel,
             chord,
-            encoding,
+            input_codec,
         ));
         tokio::spawn(async move {
-            let mut codec = Transcoder::new(encoding);
+            let mut codec = output_codec;
             let mut paint = Paint::default();
             let mut early = early.into_iter();
             let ending = loop {
@@ -377,9 +378,8 @@ async fn forward_keys(
     display: mpsc::Sender<TerminalEvent>,
     channel: u32,
     chord: u8,
-    encoding: Encoding,
+    codec: Box<dyn TerminalCodec>,
 ) {
-    let codec = Transcoder::new(encoding);
     let mut asking = None;
     while let Some(key) = keys.recv().await {
         let (key, delivery) = key.split_delivery();
@@ -654,7 +654,11 @@ mod tests {
             channel: 3,
             early: vec![(4, 0, b"\x18wrong\x1b[?9001l".to_vec())],
         };
-        let (_keys, mut output) = viewer.start(b'\\', Encoding::Utf8);
+        let (_keys, mut output) = viewer.start(
+            b'\\',
+            Box::new(super::super::tests::Utf8),
+            Box::new(super::super::tests::Utf8),
+        );
         let mut bytes = frame(3, 0, b"\x18partial");
         let tail = frame(3, 0, b" delayed\x1b[?9001l");
         bytes.extend(&tail[..tail.len() - 1]);
@@ -674,6 +678,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_mark_follows_decoded_bytes_when_a_character_spans_two_data_frames() {
+        // The fake consumes two wire bytes for one three-byte UTF-8 character.
+        // Control bytes and later live text pass through unchanged.
+        #[derive(Default)]
+        struct Decoder {
+            lead: bool,
+        }
+        impl TerminalCodec for Decoder {
+            fn decode(&mut self, bytes: &[u8], _: bool) -> Vec<u8> {
+                let mut out = Vec::new();
+                for &byte in bytes {
+                    if self.lead {
+                        assert_eq!(byte, 0xa0);
+                        out.extend("\u{3042}".as_bytes());
+                        self.lead = false;
+                    } else if byte == 0x82 {
+                        self.lead = true;
+                    } else {
+                        out.push(byte);
+                    }
+                }
+                out
+            }
+            fn encode(&self, _: &str) -> Vec<u8> {
+                panic!("output codec handles no input")
+            }
+        }
+
+        let (wire, _input) = mpsc::channel(8);
+        let (_send, events) = mpsc::channel(8);
+        let viewer = Viewer {
+            reader: Reader {
+                events,
+                pending: Vec::new(),
+                pos: 0,
+            },
+            input: wire,
+            channel: 3,
+            early: vec![
+                (3, 0, b"\x18\x82".to_vec()),
+                (3, 0, b"\xa0\x1b[?9001lupdated".to_vec()),
+                (3, CLOSE, Vec::new()),
+            ],
+        };
+        let (_keys, mut output) = viewer.start(
+            b'\\',
+            Box::new(super::super::tests::Utf8),
+            Box::new(Decoder::default()),
+        );
+        let mut visible = Vec::new();
+        let mut marks = Vec::new();
+        while let Some(event) = output.recv().await {
+            match event {
+                TerminalEvent::Output(bytes) => visible.extend(bytes),
+                TerminalEvent::Drawn => marks.push(visible.len()),
+                TerminalEvent::Closed => break,
+                event => panic!("unexpected event {event:?}"),
+            }
+        }
+        assert_eq!(marks, [4]);
+        assert_eq!(visible, "\u{18}\u{3042}updated".as_bytes());
+    }
+
+    #[tokio::test]
     async fn encoded_vault_input_remains_redacted_through_the_viewer_queue() {
         let (keys, recv) = mpsc::channel(4);
         let (wire, mut input) = mpsc::channel(4);
@@ -684,7 +752,15 @@ mod tests {
         .await
         .unwrap();
         drop(keys);
-        forward_keys(recv, wire, display, 3, b'\\', Encoding::Utf8).await;
+        forward_keys(
+            recv,
+            wire,
+            display,
+            3,
+            b'\\',
+            Box::new(super::super::tests::Utf8),
+        )
+        .await;
         let value = input.recv().await.unwrap();
         assert_eq!(format!("{value:?}"), "Secret(..)");
         assert!(matches!(value, TerminalInput::SecretBytes(b) if *b == frame(3, 0, b"sensitive")));

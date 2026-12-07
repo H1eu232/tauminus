@@ -20,7 +20,6 @@ toml.workspace = true
 sha2 = { version = "0.11.1", default-features = false }
 # Already locked transitively; Git SHA-1 object IDs, never authentication.
 sha1 = { version = "=0.11.0", default-features = false }
-tauminus-charset.workspace = true
 tauminus-domain.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync", "time"] }

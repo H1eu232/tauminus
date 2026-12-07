@@ -16,7 +16,7 @@ use russh::client::{Handle, Msg};
 use russh::{Channel, ChannelMsg, Disconnect};
 use tauminus_app::ports::{
     BoxFuture, ConnectError, ControlChannel, ForwardHandle, ProjectFs, SftpPort, SshConnection,
-    SshLink, TerminalStream, TunnelError,
+    SshLink, TerminalCodec, TerminalStream, TunnelError,
 };
 use tauminus_domain::{Encoding, Forward, HostPath, SessionOptions, TerminalSize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
@@ -456,7 +456,25 @@ impl ControlChannel for Session {
     }
 }
 
+struct TerminalTranscoder(tauminus_charset::Transcoder);
+
+impl TerminalCodec for TerminalTranscoder {
+    fn decode(&mut self, bytes: &[u8], last: bool) -> Vec<u8> {
+        self.0.decode(bytes, last)
+    }
+
+    fn encode(&self, text: &str) -> Vec<u8> {
+        self.0.encode(text)
+    }
+}
+
 impl SshConnection for Connection {
+    fn terminal_codec(&self, encoding: Encoding) -> Result<Box<dyn TerminalCodec>, ConnectError> {
+        Ok(Box::new(TerminalTranscoder(
+            tauminus_charset::Transcoder::new(encoding),
+        )))
+    }
+
     fn link(&self) -> Option<&dyn SshLink> {
         Some(self)
     }

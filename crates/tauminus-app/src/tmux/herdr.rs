@@ -293,7 +293,8 @@ impl TmuxSessions {
                 witness,
                 size: request.size,
                 chord,
-                encoding: login.target.session.encoding,
+                input_codec: connection.terminal_codec(login.target.session.encoding)?,
+                output_codec: connection.terminal_codec(login.target.session.encoding)?,
             },
         )
         .await?;
@@ -466,7 +467,8 @@ struct ViewerTarget<'a> {
     witness: u64,
     size: TerminalSize,
     chord: u8,
-    encoding: Encoding,
+    input_codec: Box<dyn crate::ports::TerminalCodec>,
+    output_codec: Box<dyn crate::ports::TerminalCodec>,
 }
 
 /// Release the gate, verify the framed viewer's identity and check that the
@@ -525,7 +527,8 @@ where
             rescan_answered,
             rescanned,
             target.chord,
-            target.encoding,
+            target.input_codec,
+            target.output_codec,
         )
         .await?;
     let terminator = guard.0.take();
