@@ -623,32 +623,24 @@ impl SshHosts {
         })
     }
 
-    /// The width, in columns, of this app's own tmux client on terminal
-    /// `tty`, read in one invocation that carries the server's and the
-    /// session's identity.
+    /// Which of the title options session `identity` sets itself, read in
+    /// one invocation that carries the server's and the session's identity.
     ///
     /// # Errors
     /// [`TmuxError::Changed`] when the server or the session is not the one
-    /// named, and a failed check for any reply but the documented shapes
-    /// (tmux names no such client, for one).
-    pub(crate) async fn client_width(
+    /// named, and a failed check for any reply but the documented shape.
+    pub(crate) async fn title_options(
         &self,
         host: &HostId,
         connection: &Arc<dyn SshConnection>,
         identity: &TmuxSessionIdentity,
-        tty: &str,
-    ) -> Result<u16, TmuxError> {
-        let command = guarded_command(
-            identity,
-            &Guarded::ClientWidth {
-                tty: tty.to_owned(),
-            },
-        )?;
+    ) -> Result<TitleOptions, TmuxError> {
+        let command = guarded_command(identity, &Guarded::TitleOptions)?;
         let output = self.exec_tmux(host, connection, &command).await?;
         if output.truncated {
             return Err(unreadable());
         }
-        read_client_width(
+        read_title_options(
             output.code,
             std::str::from_utf8(&output.stdout).unwrap_or("\u{fffd}"),
         )
@@ -1780,45 +1772,29 @@ pub(crate) fn guarded_command(
             format!("rename-session -t '{id}' '{}'", name.as_str()),
         ),
         Guarded::End => (format!("{id}:"), guard, format!("kill-session -t '{id}'")),
-        Guarded::ClientWidth { tty } => {
-            if !client_tty_ok(tty) {
-                return Err(TmuxError::Refused(
-                    "the screen check names no client".into(),
-                ));
-            }
-            (
-                format!("{id}:"),
-                guard,
-                format!("display-message -p -c '{tty}' 'W #{{client_width}}'"),
-            )
-        }
-        Guarded::ScreenCheck {
-            tty,
-            redraw,
-            token,
-            display_ms,
-        } => {
+        Guarded::TitleOptions => (
+            format!("{id}:"),
+            guard,
+            format!(
+                "show-options -t '{id}' set-titles ; show-options -t '{id}' set-titles-string ; display-message -p T"
+            ),
+        ),
+        Guarded::TitleSignal { tty, nonce, save } => {
             if !client_tty_ok(tty)
-                || token.is_empty()
-                || token.len() > 64
-                || !token.bytes().all(|b| b.is_ascii_alphanumeric())
+                || nonce.len() != 32
+                || !nonce.bytes().all(|b| b.is_ascii_hexdigit())
             {
                 return Err(TmuxError::Refused(
                     "the screen check names no client".into(),
                 ));
             }
-            let duration = display_ms.map_or_else(String::new, |ms| format!("-d {ms} "));
-            let refresh = if *redraw {
-                format!("refresh-client -t '{tty}' ; ")
-            } else {
-                String::new()
-            };
             (
                 format!("{id}:"),
                 guard,
-                format!("{refresh}display-message -c '{tty}' {duration}'{token}'"),
+                title_signal_text(&id, tty, nonce, *save),
             )
         }
+        Guarded::TitleRestore => (format!("{id}:"), guard, title_restore_text(&id)),
         Guarded::SendKey { key, pane, launch } => {
             if !token_ok(launch) {
                 return Err(TmuxError::Refused("the agent key is not 128 bits".into()));
@@ -2247,43 +2223,104 @@ pub(crate) enum Guarded {
         /// the pid: `<launch key>:<pid>`, as the launch wrapper wrote it.
         launch: String,
     },
-    /// Prints the width of this app's own tmux client, the one on terminal
-    /// `tty`: `W <columns>`.
-    ClientWidth {
+    /// Prints which of `set-titles` and `set-titles-string` the session
+    /// sets itself, one `show-options` line each, then `T`. A screen check
+    /// reads it first, to put back what it changes as it was.
+    TitleOptions,
+    /// Sets the title of this app's own tmux client, the one on terminal
+    /// `tty`, to `nonce`: the session's `set-titles` on, and its
+    /// `set-titles-string` a format that is `nonce` for that client and the
+    /// session's own title for every other one. With `save`, it first keeps
+    /// both options' values and whether the session set each one itself
+    /// (unless a check that never ended kept them already), and asks for the
+    /// client's whole screen again. tmux writes a client's title just
+    /// before a full redraw, in a pass that starts only once the client's
+    /// output buffer is empty, so the second nonce's title comes after every
+    /// byte of the redraw that followed the first's.
+    TitleSignal {
         tty: String,
+        nonce: String,
+        save: Option<TitleOptions>,
     },
-    /// Shows `token`, letters and digits, on the status line of this app's
-    /// own tmux client, the one on terminal `tty`, after drawing its whole
-    /// screen again when `redraw`. tmux draws a client's panes before its
-    /// status line in one pass, and a redraw it defers carries the message
-    /// with it, so the token reaches the client's terminal after every byte
-    /// of the redraw. `display_ms` is how long the message stays (`-d`, tmux
-    /// 3.2 and later); `None` leaves tmux's `display-time`.
-    ScreenCheck {
-        tty: String,
-        redraw: bool,
-        token: String,
-        display_ms: Option<u32>,
-    },
+    /// Puts back the two options a [`Guarded::TitleSignal`] kept, as they
+    /// were: the session's own value, or none when it had none. Nothing when
+    /// none were kept.
+    TitleRestore,
 }
 
-/// Reads the reply of [`Guarded::ClientWidth`]: `W ` and 1 to 5 digits of a
-/// width above zero, then a newline, and nothing else. O(n) in the text.
-fn read_client_width(code: Option<i32>, text: &str) -> Result<u16, TmuxError> {
+/// Which of the title options a session sets itself, rather than taking
+/// the global value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TitleOptions {
+    pub(crate) set_titles: bool,
+    pub(crate) string: bool,
+}
+
+/// The session's user options a screen check keeps the title options in
+/// while it runs: the two values, and `l` (the session's own) or `i`
+/// (inherited) for each.
+const SAVED_TITLES: &str = "@tauminus-check-titles";
+const SAVED_SET_TITLES: &str = "@tauminus-check-set-titles";
+const SAVED_FROM: &str = "@tauminus-check-saved";
+
+/// Reads the reply of [`Guarded::TitleOptions`]: at most one `set-titles`
+/// line and one `set-titles-string` line, in that order, then `T`, and
+/// nothing else. O(n) in the text.
+fn read_title_options(code: Option<i32>, text: &str) -> Result<TitleOptions, TmuxError> {
     match (code, text) {
         (Some(0), "MISMATCH\n") => Err(TmuxError::Changed(Change::Mismatch)),
-        (Some(0), text) => text
-            .strip_prefix("W ")
-            .and_then(|rest| rest.strip_suffix('\n'))
-            .filter(|n| !n.is_empty() && n.len() <= 5 && n.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|n| n.parse::<u16>().ok())
-            .filter(|&width| width > 0)
-            .ok_or_else(unreadable),
+        (Some(0), text) => {
+            let body = if text == "T\n" {
+                ""
+            } else {
+                text.strip_suffix("\nT\n").ok_or_else(unreadable)?
+            };
+            let lines: Vec<&str> = body.lines().collect();
+            let set_titles = lines.first().is_some_and(|l| l.starts_with("set-titles "));
+            let rest = &lines[usize::from(set_titles)..];
+            let string = rest
+                .first()
+                .is_some_and(|l| l.starts_with("set-titles-string "));
+            if rest.len() != usize::from(string) {
+                return Err(unreadable());
+            }
+            Ok(TitleOptions { set_titles, string })
+        }
         (Some(1), text) if no_server(text.trim_end_matches('\n')) => {
             Err(TmuxError::Changed(Change::NotRunning))
         }
         _ => Err(unreadable()),
     }
+}
+
+/// The `set-titles-string` that is `nonce` for the client on `tty` and the
+/// kept string, expanded as the session's own, for any other client.
+fn title_format(tty: &str, nonce: &str) -> String {
+    format!("#{{?#{{==:#{{client_tty}},{tty}}},{nonce},#{{E:{SAVED_TITLES}}}}}")
+}
+
+/// What [`Guarded::TitleSignal`] runs on session `id`.
+fn title_signal_text(id: &str, tty: &str, nonce: &str, save: Option<TitleOptions>) -> String {
+    let set = format!(
+        "set -t '{id}' set-titles on ; set -t '{id}' set-titles-string '{}'",
+        title_format(tty, nonce)
+    );
+    let Some(save) = save else {
+        return set;
+    };
+    let from = |own: bool| if own { 'l' } else { 'i' };
+    format!(
+        "if -F '#{{==:#{{{SAVED_FROM}}},}}' {{ set -F -t '{id}' {SAVED_TITLES} '#{{set-titles-string}}' ; set -F -t '{id}' {SAVED_SET_TITLES} '#{{set-titles}}' ; set -t '{id}' {SAVED_FROM} '{}{}' }} ; {set} ; refresh-client -t '{tty}'",
+        from(save.set_titles),
+        from(save.string),
+    )
+}
+
+/// What [`Guarded::TitleRestore`] runs on session `id`.
+fn title_restore_text(id: &str) -> String {
+    format!(
+        "if -F '#{{{SAVED_FROM}}}' {{ if -F '#{{m:l?,#{{{SAVED_FROM}}}}}' {{ set -F -t '{id}' set-titles '#{{{SAVED_SET_TITLES}}}' }} {{ set -u -t '{id}' set-titles }} ; if -F '#{{m:?l,#{{{SAVED_FROM}}}}}' {{ set -F -t '{id}' set-titles-string '#{{{SAVED_TITLES}}}' }} {{ set -u -t '{id}' set-titles-string }} ; set -u -t '{id}' {SAVED_TITLES} ; set -u -t '{id}' {SAVED_SET_TITLES} ; set -u -t '{id}' {SAVED_FROM} }}"
+    )
 }
 
 /// A client terminal's path as `tty` prints it: `/dev/` and at most 64 bytes
@@ -5292,7 +5329,7 @@ mod tests {
     }
 
     #[test]
-    fn a_screen_check_names_only_a_terminal_device_and_a_short_alphanumeric_token() {
+    fn a_screen_check_names_only_a_terminal_device_and_a_128_bit_hex_nonce() {
         for tty in ["/dev/pts/7", "/dev/ttys004", "/dev/tty1"] {
             assert!(client_tty_ok(tty), "{tty}");
         }
@@ -5316,98 +5353,119 @@ mod tests {
             ),
             created_seconds: 1_700_000_101,
         };
-        let check = |tty: &str, redraw: bool, token: &str, display_ms| {
+        let signal = |tty: &str, nonce: &str, save| {
             guarded_command(
                 &identity,
-                &Guarded::ScreenCheck {
+                &Guarded::TitleSignal {
                     tty: tty.to_owned(),
-                    redraw,
-                    token: token.to_owned(),
-                    display_ms,
+                    nonce: nonce.to_owned(),
+                    save,
                 },
             )
         };
         // The command line quotes each word for `sh`: a quote inside one
         // reads as `'"'"'`.
         let quoted = |then: &str| then.replace('\'', r#"'"'"'"#);
-        let command = check("/dev/pts/7", true, "Q7kM2xP9aLz", Some(250)).unwrap();
-        assert!(
-            command.contains(&quoted(
-                "refresh-client -t '/dev/pts/7' ; display-message -c '/dev/pts/7' -d 250 'Q7kM2xP9aLz"
-            )),
-            "{command}"
+        let nonce = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+        let format = format!(
+            "set-titles-string '#{{?#{{==:#{{client_tty}},/dev/pts/7}},{nonce},#{{E:@tauminus-check-titles}}}}"
         );
-        // A later chunk: the message only.
-        let command = check("/dev/pts/7", false, "Q7k", None).unwrap();
-        assert!(
-            command.contains(&quoted("display-message -c '/dev/pts/7' 'Q7k")),
-            "{command}"
-        );
-        assert!(!command.contains("refresh-client"), "{command}");
-        let command = guarded_command(
-            &identity,
-            &Guarded::ClientWidth {
-                tty: "/dev/pts/7".into(),
-            },
+        let first = signal(
+            "/dev/pts/7",
+            nonce,
+            Some(TitleOptions {
+                set_titles: true,
+                string: false,
+            }),
         )
         .unwrap();
+        for part in [
+            "if -F '#{==:#{@tauminus-check-saved},}' { set -F -t '$3' @tauminus-check-titles '#{set-titles-string}' ; set -F -t '$3' @tauminus-check-set-titles '#{set-titles}' ; set -t '$3' @tauminus-check-saved 'li' } ;",
+            "set -t '$3' set-titles on ;",
+            &format,
+            // The last word's closing quote is the command line's.
+            "; refresh-client -t '/dev/pts/7",
+        ] {
+            assert!(first.contains(&quoted(part)), "{part} in {first}");
+        }
+        // The second nonce: the title only, nothing kept again, no redraw
+        // asked for (setting the option redraws every client).
+        let second = signal("/dev/pts/7", nonce, None).unwrap();
+        assert!(second.contains(&quoted(&format)), "{second}");
+        assert!(!second.contains("refresh-client"), "{second}");
+        assert!(!second.contains("@tauminus-check-saved"), "{second}");
+        let restore = guarded_command(&identity, &Guarded::TitleRestore).unwrap();
         assert!(
-            command.contains(&quoted(
-                "display-message -p -c '/dev/pts/7' 'W #{client_width}"
-            )),
-            "{command}"
+            restore.contains(
+                &quoted(
+                    "if -F '#{@tauminus-check-saved}' { if -F '#{m:l?,#{@tauminus-check-saved}}' { set -F -t '$3' set-titles '#{@tauminus-check-set-titles}' } { set -u -t '$3' set-titles } ; if -F '#{m:?l,#{@tauminus-check-saved}}' { set -F -t '$3' set-titles-string '#{@tauminus-check-titles}' } { set -u -t '$3' set-titles-string } ; set -u -t '$3' @tauminus-check-titles ; set -u -t '$3' @tauminus-check-set-titles ; set -u -t '$3' @tauminus-check-saved }"
+                )
+            ),
+            "{restore}"
         );
-        for (tty, token) in [
-            ("/dev/pts/7'", "0a1b"),
+        let read = guarded_command(&identity, &Guarded::TitleOptions).unwrap();
+        assert!(
+            read.contains(
+                &quoted(
+                    "show-options -t '$3' set-titles ; show-options -t '$3' set-titles-string ; display-message -p T"
+                )
+            ),
+            "{read}"
+        );
+        for (tty, nonce) in [
+            ("/dev/pts/7'", nonce),
+            ("/dev/pts/7'; kill-server", nonce),
             ("/dev/pts/7", ""),
-            ("/dev/pts/7", "0a1b'; kill-server"),
-            ("/dev/pts/7", "#{pane_id}"),
-            ("/dev/pts/7", "Q7k M2x"),
-            ("/dev/pts/7", &"Q7".repeat(33)),
+            ("/dev/pts/7", "0f1e2d3c4b5a69788796a5b4c3d2e1f"),
+            ("/dev/pts/7", "0f1e2d3c4b5a69788796a5b4c3d2e1f0a"),
+            ("/dev/pts/7", "0f1e2d3c4b5a69788796a5b4c3d2e1f'"),
+            ("/dev/pts/7", "#{pane_id}0f1e2d3c4b5a69788796a5b"),
+            ("/dev/pts/7", "0f1e2d3c4b5a6978 796a5b4c3d2e1f0"),
         ] {
             assert!(
-                matches!(check(tty, true, token, None), Err(TmuxError::Refused(_))),
-                "{tty:?} {token:?}"
+                matches!(signal(tty, nonce, None), Err(TmuxError::Refused(_))),
+                "{tty:?} {nonce:?}"
             );
         }
-        assert!(matches!(
-            guarded_command(
-                &identity,
-                &Guarded::ClientWidth {
-                    tty: "/dev/pts/7'; kill-server".into()
-                }
-            ),
-            Err(TmuxError::Refused(_))
-        ));
     }
 
     #[test]
-    fn a_client_width_is_read_only_from_its_documented_reply() {
-        assert_eq!(read_client_width(Some(0), "W 23\n").unwrap(), 23);
-        assert_eq!(read_client_width(Some(0), "W 1\n").unwrap(), 1);
-        assert_eq!(read_client_width(Some(0), "W 65535\n").unwrap(), 65535);
+    fn title_options_are_read_only_from_their_documented_reply() {
+        let read = |text: &str| read_title_options(Some(0), text).unwrap();
+        let options = |set_titles, string| TitleOptions { set_titles, string };
+        assert_eq!(read("T\n"), options(false, false));
+        assert_eq!(read("set-titles on\nT\n"), options(true, false));
+        assert_eq!(
+            read("set-titles-string \"#S:#I \\\"#T\\\"\"\nT\n"),
+            options(false, true)
+        );
+        assert_eq!(
+            read("set-titles off\nset-titles-string x\nT\n"),
+            options(true, true)
+        );
         assert!(matches!(
-            read_client_width(Some(0), "MISMATCH\n"),
+            read_title_options(Some(0), "MISMATCH\n"),
             Err(TmuxError::Changed(Change::Mismatch))
         ));
         assert!(matches!(
-            read_client_width(Some(1), "no server running on /tmp/tmux-1000/default\n"),
+            read_title_options(Some(1), "no server running on /tmp/tmux-1000/default\n"),
             Err(TmuxError::Changed(Change::NotRunning))
         ));
         for (code, text) in [
-            (Some(0), "W 0\n"),
-            (Some(0), "W \n"),
-            (Some(0), "W 65536\n"),
-            (Some(0), "W 23"),
-            (Some(0), "W 23\nW 24\n"),
-            (Some(0), "W -1\n"),
             (Some(0), ""),
-            (Some(1), "can't find client: /dev/pts/7\n"),
-            (None, "W 23\n"),
+            (Some(0), "T"),
+            (Some(0), "set-titles on\n"),
+            (Some(0), "set-titles-string x\nset-titles on\nT\n"),
+            (Some(0), "set-titles on\nset-titles on\nT\n"),
+            (Some(0), "status off\nT\n"),
+            (Some(0), "T\nT\n"),
+            (Some(0), "set-titles onT\n"),
+            (Some(1), "invalid option: set-titles\n"),
+            (None, "T\n"),
         ] {
             assert!(
                 matches!(
-                    read_client_width(code, text),
+                    read_title_options(code, text),
                     Err(TmuxError::CheckFailed(_))
                 ),
                 "{code:?} {text:?}"
@@ -5417,10 +5475,12 @@ mod tests {
 
     /// The screen check on a real tmux, against the client the app's own
     /// attach command starts on a PTY, at 80 columns and at narrow ones down
-    /// to 1: the start marker names the client's terminal, the width the
-    /// check reads is the client's, and every chunk of the token, each sent
-    /// once the one before was shown, comes whole, in order, and after the
-    /// whole redraw the first one asked for, the status line included.
+    /// to 1: the start marker names the client's terminal; what a pane
+    /// prints (the nonces as text, the alphabet over and over, its own
+    /// titles with the nonces in them) never becomes a title tmux writes;
+    /// the first nonce's title comes before a whole redraw and the second's
+    /// after all of it; and the title options are as they were afterwards,
+    /// whether the session set them itself or not.
     #[tokio::test]
     #[cfg(unix)]
     async fn a_real_tmux_shows_a_screen_check_s_token_after_the_redraw_it_asked_for() {
@@ -5441,19 +5501,39 @@ mod tests {
         let identity = real.identity(&name, real.sh(&command, &[]).await);
         // A split window, as the review's case: two panes and a border.
         real.tmux(&["split-window", "-h", "-t", "check:"]);
-        for width in [80, 23, 10, 2, 1] {
-            screen_check_at(&real, &identity, width).await;
+        // Each width with one way the session may hold the title options.
+        let id = identity.key.runtime_id.as_str().to_owned();
+        for (width, local) in [
+            (80, None),
+            (23, Some(("off", "#S %Y a,b} \"q\" 'x' ##"))),
+            (10, Some(("on", "#T"))),
+            (2, None),
+            (1, Some(("off", "x"))),
+        ] {
+            real.tmux(&["set", "-u", "-t", &id, "set-titles"]);
+            real.tmux(&["set", "-u", "-t", &id, "set-titles-string"]);
+            if let Some((on, string)) = local {
+                real.tmux(&["set", "-t", &id, "set-titles", on]);
+                real.tmux(&["set", "-t", &id, "set-titles-string", string]);
+            }
+            screen_check_at(&real, &identity, width, local.is_some()).await;
         }
     }
 
-    /// One client `width` columns wide and 24 rows high, one check of a
-    /// fixed token on it, and what the client was sent, in order.
+    /// One client `width` columns wide and 24 rows high, one check with
+    /// fixed nonces on it, and what the client was sent, in order. `local`:
+    /// the session sets both title options itself.
     #[cfg(unix)]
     #[expect(
         clippy::too_many_lines,
-        reason = "one attach, one check, and what the client was sent, in order"
+        reason = "one attach, one check, what the client was sent, in order, and the options after"
     )]
-    async fn screen_check_at(real: &RealTmux, identity: &TmuxSessionIdentity, width: u16) {
+    async fn screen_check_at(
+        real: &RealTmux,
+        identity: &TmuxSessionIdentity,
+        width: u16,
+        local: bool,
+    ) {
         use std::sync::{Arc, Mutex};
         use tokio::io::AsyncReadExt as _;
         let nonce = "fedcba9876543210fedcba9876543210";
@@ -5527,6 +5607,38 @@ mod tests {
         assert!(listed.lines().any(|line| line == tty), "{listed:?} {tty}");
         // Quiet first: the attach's own redraw is over.
         tokio::time::sleep(Duration::from_millis(500)).await;
+        let id = identity.key.runtime_id.as_str();
+        let options = || real.tmux(&["show-options", "-t", id]).1;
+        let n1 = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+        let n2 = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let title_at = |hay: &[u8], from: usize, nonce: &str| {
+            [&b"\x1b]0;"[..], b"\x1b]2;"]
+                .iter()
+                .flat_map(|start| {
+                    [&b"\x07"[..], b"\x1b\\"].map(|end| [*start, nonce.as_bytes(), end].concat())
+                })
+                .filter_map(|title| {
+                    find(&hay[from..], &title).map(|at| (from + at, from + at + title.len()))
+                })
+                .min()
+        };
+        let pane = format!("{id}:.0");
+        // What a pane prints: the alphabet over and over, both nonces as
+        // text, and its own titles that are the nonces.
+        let print = |nonce: &str| {
+            real.tmux(&[
+                "send-keys",
+                "-t",
+                &pane,
+                &format!(
+                    "for i in 1 2 3 4 5 6 7 8; do printf 0123456789abcdef; done; printf '\\033]0;{nonce}\\007\\033]2;{nonce}\\033\\\\{n1}{n2}'"
+                ),
+                "Enter",
+            ]);
+        };
+        print(n1);
+        print(n2);
+        tokio::time::sleep(Duration::from_millis(500)).await;
 
         // What a plain redraw of this client sends, to compare with the
         // check's: the screen is idle, so both draw the same panes.
@@ -5548,96 +5660,157 @@ mod tests {
             .filter_map(|mark| reference.windows(mark.len()).rposition(|w| w == *mark))
             .max()
             .unwrap_or_else(|| panic!("{width}: {:?}", String::from_utf8_lossy(&reference)));
-        let panes = crate::tmux::printed_text(&reference[..status_row]);
-        let panes = panes.as_slice();
-
-        // The width the check reads.
-        let command =
-            guarded_command(identity, &Guarded::ClientWidth { tty: tty.clone() }).unwrap();
-        let reply = real.sh(&command, &[]).await;
+        let panes = printed_text(&reference[..status_row]);
+        assert!(!panes.is_empty(), "{width}");
         assert_eq!(
-            read_client_width(reply.0, &reply.1).unwrap(),
-            width,
-            "{reply:?}"
+            title_at(&bytes(), 0, n1).or(title_at(&bytes(), 0, n2)),
+            None,
+            "{width}: a pane's output made a title"
         );
 
-        // tmux cuts a message to the client's width: the 24 characters of a
-        // single token show as the first `width` of them.
-        let long = "a1b2c3d4e5f6a7b8c9d0e1f2";
-        let before = bytes().len();
-        real.tmux(&["display-message", "-c", &tty, "-d", "1", long]);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let cut = &long[..usize::from(width).min(long.len())];
-        let sent = bytes()[before..].to_vec();
-        assert!(
-            crate::tmux::find_printed(&sent, 0, cut.as_bytes()).is_some(),
-            "{width}: {:?}",
-            String::from_utf8_lossy(&sent)
+        // The options as the session holds them, and as the check reads them.
+        let held = options();
+        let reply = real
+            .sh(
+                &guarded_command(identity, &Guarded::TitleOptions).unwrap(),
+                &[],
+            )
+            .await;
+        let parsed = read_title_options(reply.0, &reply.1).unwrap();
+        assert_eq!(
+            parsed,
+            TitleOptions {
+                set_titles: local,
+                string: local
+            },
+            "{width}: {reply:?}"
         );
-        if usize::from(width) < long.len() {
-            let more = &long[..=usize::from(width)];
-            assert_eq!(
-                crate::tmux::find_printed(&sent, 0, more.as_bytes()),
-                None,
-                "{width}"
-            );
-        }
 
-        let token = "Q7kM2xP9aLz";
-        let chunks: Vec<&str> = token
-            .as_bytes()
-            .chunks(crate::tmux::chunk_chars(width))
-            .map(|c| std::str::from_utf8(c).unwrap())
-            .collect();
-        assert!(chunks.iter().all(|c| c.len() < usize::from(width).max(2)));
         let asked = bytes().len();
-        let mut shown = Vec::new();
-        for (index, chunk) in chunks.iter().enumerate() {
-            let command = guarded_command(
+        let signal = |nonce: &str, save| {
+            guarded_command(
                 identity,
-                &Guarded::ScreenCheck {
+                &Guarded::TitleSignal {
                     tty: tty.clone(),
-                    redraw: index == 0,
-                    token: (*chunk).to_owned(),
-                    // The first attempt's: the shortest a message stays.
-                    display_ms: Some(1),
+                    nonce: nonce.to_owned(),
+                    save,
                 },
             )
-            .unwrap();
-            let reply = real.sh(&command, &[]).await;
-            assert_eq!(read_action(reply.0, &reply.1), Acted::Done, "{reply:?}");
-            let from = shown.last().map_or(0, |at| at + 1);
-            let mut found = None;
-            for _ in 0..100 {
-                found = crate::tmux::find_printed(&bytes()[asked..], from, chunk.as_bytes());
-                if found.is_some() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            .unwrap()
+        };
+        let reply = real.sh(&signal(n1, Some(parsed)), &[]).await;
+        assert_eq!(read_action(reply.0, &reply.1), Acted::Done, "{reply:?}");
+        let mut first = None;
+        for _ in 0..100 {
+            first = title_at(&bytes(), asked, n1);
+            if first.is_some() {
+                break;
             }
-            let after = bytes()[asked..].to_vec();
-            shown.push(found.unwrap_or_else(|| {
-                panic!(
-                    "{width}: chunk {index} {chunk:?} not shown: {:?}",
-                    String::from_utf8_lossy(&after)
-                )
-            }));
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let after = bytes()[asked..].to_vec();
-        // The whole redraw came first: all a plain redraw draws of the
-        // panes, then the move to the status row, where the first chunk is.
-        let redraw = crate::tmux::printed_text(&after[..shown[0]]);
+        let (_, first_end) = first.unwrap_or_else(|| {
+            panic!(
+                "{width}: no first title: {:?}",
+                String::from_utf8_lossy(&bytes()[asked..])
+            )
+        });
+        // The pane prints both nonces and sets its title to the second:
+        // still no title of tmux's.
+        print(n2);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            title_at(&bytes(), first_end, n2),
+            None,
+            "{width}: {:?}",
+            String::from_utf8_lossy(&bytes()[first_end..])
+        );
+
+        let reply = real.sh(&signal(n2, None), &[]).await;
+        assert_eq!(read_action(reply.0, &reply.1), Acted::Done, "{reply:?}");
+        let mut second = None;
+        for _ in 0..100 {
+            second = title_at(&bytes(), first_end, n2);
+            if second.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (second_at, _) = second.unwrap_or_else(|| {
+            panic!(
+                "{width}: no second title: {:?}",
+                String::from_utf8_lossy(&bytes()[first_end..])
+            )
+        });
+        // Right after the first title, a whole redraw: all a plain redraw
+        // draws of the panes, and its end (the cursor shown again), all
+        // before the second title.
+        let between = bytes()[first_end..second_at].to_vec();
         assert!(
-            redraw.starts_with(panes),
+            between.starts_with(b"\x1b[?25l"),
+            "{width}: {:?}",
+            String::from_utf8_lossy(&between)
+        );
+        assert!(
+            find(&between, b"\x1b[?25h").is_some(),
+            "{width}: {:?}",
+            String::from_utf8_lossy(&between)
+        );
+        let redraw = printed_text(&between);
+        assert!(
+            redraw.starts_with(&panes),
             "{width}: {:?} is not {:?}",
             String::from_utf8_lossy(&redraw),
-            String::from_utf8_lossy(panes)
+            String::from_utf8_lossy(&panes)
         );
-        assert!(!panes.is_empty(), "{width}");
-        // Each chunk whole and in order.
-        assert!(shown.windows(2).all(|w| w[0] < w[1]), "{width}: {shown:?}");
+
+        let reply = real
+            .sh(
+                &guarded_command(identity, &Guarded::TitleRestore).unwrap(),
+                &[],
+            )
+            .await;
+        assert_eq!(read_action(reply.0, &reply.1), Acted::Done, "{reply:?}");
+        assert_eq!(options(), held, "{width}: the options are as they were");
         let _ = client.kill().await;
         reader.abort();
+    }
+
+    /// The bytes a stream prints, escape sequences left out: CSI, `ESC`
+    /// with intermediates, and the strings (OSC, DCS, APC, PM, SOS) up to
+    /// BEL or ST. For tests that read a real client.
+    #[cfg(unix)]
+    fn printed_text(bytes: &[u8]) -> Vec<u8> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Vt {
+            Ground,
+            Escape,
+            Intermediate,
+            Csi,
+            Str,
+            StrEscape,
+        }
+        let mut vt = Vt::Ground;
+        let mut out = Vec::new();
+        for &byte in bytes {
+            if vt == Vt::Ground && byte != 0x1b {
+                out.push(byte);
+            }
+            vt = match (vt, byte) {
+                (Vt::Str, 0x07) | (Vt::StrEscape, b'\\') => Vt::Ground,
+                (Vt::Str | Vt::StrEscape, 0x1b) => Vt::StrEscape,
+                (Vt::Str | Vt::StrEscape, _) | (Vt::Escape, b']' | b'P' | b'_' | b'^' | b'X') => {
+                    Vt::Str
+                }
+                (_, 0x1b) => Vt::Escape,
+                (Vt::Escape, b'[') => Vt::Csi,
+                (Vt::Escape | Vt::Intermediate, 0x20..=0x2f) => Vt::Intermediate,
+                (Vt::Csi, 0x40..=0x7e) | (Vt::Escape | Vt::Intermediate | Vt::Ground, _) => {
+                    Vt::Ground
+                }
+                (Vt::Csi, _) => Vt::Csi,
+            };
+        }
+        out
     }
 
     #[test]

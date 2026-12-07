@@ -2,40 +2,44 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The screen check of tmux's own client on a PTY: the one signal that a
-//! client whose redraw carries no synchronized-output marks (tmux before 3.2,
-//! or a `Sync` that terminal-overrides took away) has drawn a complete
-//! screen.
+//! client whose redraw carries no synchronized-output marks (a `Sync` that
+//! terminal-overrides took away) has drawn a complete screen.
 //!
-//! A check asks the server, on a channel of its own, to draw this client's
-//! whole screen again (`refresh-client`) and then to show a token on its
-//! status line (`display-message -c`). tmux draws a client's panes before
-//! its status line in one pass, and a redraw it defers while the client's
-//! terminal is behind carries the message with it, so the token reaches the
-//! client's terminal after every byte of that redraw. A redraw tmux drops
-//! (its output buffer grew past what the terminal reads) drops the message
-//! too, or the message expires first: the token then never comes, and the
-//! pane stays locked until a later check's does. Measured with tmux 3.4 and
-//! 3.1c on split windows, with the status line on and off, with and
-//! without `Sync`, and under a reader slower than the redraw.
+//! The signal is a window title that only tmux writes. A check sets the
+//! session's `set-titles` on and its `set-titles-string` to a format that
+//! is a fresh 128-bit nonce for this client's terminal (`client_tty`) and
+//! the session's own title for any other client, then asks for a redraw.
+//! tmux 3.4 writes a client's title in exactly one place,
+//! `server_client_check_redraw` (server-client.c:2659): when the client
+//! needs a full redraw and its output buffer is empty (server-client.c:2599
+//! defers a redraw while bytes are queued), it writes the title if the
+//! expanded string changed (server-client.c:2697-2700) and then the whole
+//! screen (`screen_redraw_screen`, server-client.c:2662),
+//! in one synchronous pass into the client's ordered output buffer. A
+//! title comes before the redraw of its pass, so one title proves nothing
+//! about that redraw. Two do: once the stream showed the first nonce
+//! (`N1`), its redraw is already queued behind it; the check then sets a
+//! second nonce (`N2`), whose title tmux can only write in a later pass,
+//! after every byte of the first redraw. `N2` marks the screen drawn.
 //!
-//! tmux cuts a message to the client's width (tmux 3.4 shows the first
-//! `client_width` characters, down to 1), and of several messages in one
-//! command sequence it draws only the last. So the token is 11 characters,
-//! more than 64 bits, sent as chunks no wider than the client's width less
-//! one column, each in a command of its own: the first with the redraw, and
-//! each later one once the stream showed the one before. A message drawn
-//! after the first chunk's also comes after that redraw, as tmux writes a
-//! client's output in order.
+//! Pane output cannot forge it. tmux parses every byte a pane writes and
+//! draws the result: a pane's own title (OSC 0 or 2) becomes `pane_title`
+//! (input.c:2375),
+//! which the literal nonce never names, and printed text, however it
+//! repeats the nonce's characters, is never the escape sequence the reader
+//! wants. Only `allow-passthrough` (off by default, input.c:2323) passes a
+//! pane's raw bytes on, and those would have to carry the fresh 128-bit
+//! nonce, which only a process that can run tmux commands on this server
+//! can read.
 //!
-//! The reader of the client's stream looks for a chunk only while a check
-//! is armed, only for the latest check's token, which is made of fresh
-//! random bits when the check is asked for, and only for the chunk after
-//! the last one it found: output that came before, a token an earlier
-//! check made, or a chunk out of order opens nothing. Each chunk is
-//! replaced with spaces of the same width before the view gets it, and
-//! [`TerminalEvent::Drawn`] follows the last one.
+//! The reader of the client's stream looks for a title only while a check
+//! is armed, only the latest check's nonces, and only the next one in
+//! order. Each title it finds is taken out of the stream, so the view
+//! never shows it, and [`TerminalEvent::Drawn`] follows the second. A
+//! terminal without titles (`tsl`) gets none: the check then times out and
+//! the pane stays locked.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
@@ -43,96 +47,57 @@ use tokio::sync::watch;
 
 use crate::host_links::TmuxSessionIdentity;
 
-/// Characters in a token: 11, each one of the 62 letters and digits and
-/// never the one before it, so 62 x 61^10, about 65 bits.
-const TOKEN_CHARS: usize = 11;
-
-/// The letters and digits a token is made of: nothing tmux's format
-/// expansion or a shell's quoting reads as anything but itself.
-const ALPHANUMERIC: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-
-/// Columns of the client a chunk leaves free: one, so a chunk still fits
-/// when the measured width counted a column the message cannot use.
-const MARGIN: u16 = 1;
-
-/// How long tmux's own client may take to show one chunk before the check
+/// How long tmux's own client may take to show one title before the check
 /// gives up and the view asks again: a redraw tmux deferred behind a slow
 /// reader comes later than an idle client's.
-pub(super) const CHUNK_WAIT: Duration = Duration::from_secs(5);
+pub(super) const SIGNAL_WAIT: Duration = Duration::from_secs(5);
 
-/// How long the token stays on the status line, by attempt: short first, so
-/// an idle client shows it for a moment only, and longer once a check went
-/// unanswered, so a redraw that tmux deferred behind a slow reader still
-/// finds the message there.
-const DISPLAY_MS: [u32; 3] = [1, 250, 1000];
+/// How tmux starts a title: `ESC ] 0 ;` (its `title` terminal feature,
+/// tty-features.c:51-54), or
+/// `ESC ] 2 ;` (a terminfo `tsl` that sets the window title only).
+const TITLE_STARTS: [&[u8]; 2] = [b"\x1b]0;", b"\x1b]2;"];
 
-/// The characters of one chunk for a client `client_width` columns wide:
-/// the width less [`MARGIN`], at least 1 and at most the whole token.
-pub(crate) fn chunk_chars(client_width: u16) -> usize {
-    usize::from(client_width.saturating_sub(MARGIN)).clamp(1, TOKEN_CHARS)
-}
+/// How tmux ends a title: BEL (the feature's `fsl`), or ST.
+const TITLE_ENDS: [&[u8]; 2] = [b"\x07", b"\x1b\\"];
 
-/// One PTY client's check: what names it to the server, and the token its
+/// One PTY client's check: what names it to the server, and the nonces its
 /// stream's reader looks for.
 #[derive(Debug)]
 pub(super) struct ScreenCheck {
     pub(super) identity: TmuxSessionIdentity,
     /// The client's terminal, as the attach's own shell read it.
     pub(super) tty: String,
-    /// tmux 3.2 or later: `display-message -d` exists.
-    pub(super) timed: bool,
     pub(super) sentinel: std::sync::Arc<Sentinel>,
-    attempts: AtomicU32,
 }
 
-/// A check armed on the stream: its token's chunks, in the order they are
-/// sent, and how long each message stays.
+/// A check armed on the stream: its two nonces, in the order they are set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Armed {
     /// Which check this is: a later one replaces it on the sentinel.
     pub(super) generation: u64,
-    pub(super) chunks: Vec<String>,
-    /// `None` before tmux 3.2, which has no `-d`.
-    pub(super) display_ms: Option<u32>,
+    pub(super) nonces: [String; 2],
 }
 
 impl ScreenCheck {
     pub(super) fn new(
         identity: TmuxSessionIdentity,
         tty: String,
-        timed: bool,
         sentinel: std::sync::Arc<Sentinel>,
     ) -> Self {
         Self {
             identity,
             tty,
-            timed,
             sentinel,
-            attempts: AtomicU32::new(0),
         }
     }
 
-    /// A new token for a client `client_width` columns wide, armed on the
-    /// stream before any of it is sent.
-    pub(super) fn arm(&self, client_width: u16) -> Armed {
-        let attempt = self.attempts.fetch_add(1, Ordering::Relaxed) as usize;
-        let token = new_token();
-        let chunks: Vec<String> = token
-            .as_bytes()
-            .chunks(chunk_chars(client_width))
-            .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
-            .collect();
+    /// Two new nonces, armed on the stream before either is set.
+    pub(super) fn arm(&self) -> Armed {
+        let nonces = [super::attach::attach_nonce(), super::attach::attach_nonce()];
         let generation = self
             .sentinel
-            .arm(chunks.iter().map(|c| c.as_bytes().to_vec()).collect());
-        let display_ms = self
-            .timed
-            .then(|| DISPLAY_MS[attempt.min(DISPLAY_MS.len() - 1)]);
-        Armed {
-            generation,
-            chunks,
-            display_ms,
-        }
+            .arm(nonces.iter().map(|n| n.as_bytes().to_vec()).collect());
+        Armed { generation, nonces }
     }
 
     /// The stream of the client ended: the check names nothing any more.
@@ -141,20 +106,21 @@ impl ScreenCheck {
     }
 }
 
-/// The token a check armed, and how many of its chunks the stream showed.
+/// The nonces a check armed, and how many of their titles the stream
+/// showed.
 #[derive(Debug)]
 struct Wanted {
     generation: u64,
-    chunks: Vec<Vec<u8>>,
+    nonces: Vec<Vec<u8>>,
     found: usize,
 }
 
-/// The token the reader of one client's stream looks for, set by a check
-/// and cleared when its last chunk is found.
+/// The nonces the reader of one client's stream looks for, set by a check
+/// and cleared when the last one's title is found.
 #[derive(Debug)]
 pub(super) struct Sentinel {
     wanted: StdMutex<Option<Wanted>>,
-    /// The check armed last, and how many of its chunks were found; also
+    /// The check armed last, and how many of its titles were found; also
     /// bumped when the stream ends.
     progress: watch::Sender<(u64, usize)>,
     generations: std::sync::atomic::AtomicU64,
@@ -173,31 +139,32 @@ impl Default for Sentinel {
 }
 
 impl Sentinel {
-    /// Arms `chunks` as the token to look for, replacing any other. The new
-    /// check's generation.
-    fn arm(&self, chunks: Vec<Vec<u8>>) -> u64 {
+    /// Arms `nonces` as the titles to look for, replacing any others. The
+    /// new check's generation.
+    fn arm(&self, nonces: Vec<Vec<u8>>) -> u64 {
         let mut wanted = self.wanted.lock().unwrap_or_else(PoisonError::into_inner);
         let generation = self.generations.fetch_add(1, Ordering::SeqCst) + 1;
         *wanted = Some(Wanted {
             generation,
-            chunks,
+            nonces,
             found: 0,
         });
         self.progress.send_replace((generation, 0));
         generation
     }
 
-    /// The chunk to look for next: the check's generation, and the chunk.
+    /// The nonce to look for next: the check's generation, and the nonce.
     fn next(&self) -> Option<(u64, Vec<u8>)> {
         self.wanted
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .and_then(|w| Some((w.generation, w.chunks.get(w.found)?.clone())))
+            .and_then(|w| Some((w.generation, w.nonces.get(w.found)?.clone())))
     }
 
-    /// Notes that the chunk [`next`](Self::next) gave for `generation` came.
-    /// Whether it was the token's last; a check armed since keeps its own.
+    /// Notes that the title of the nonce [`next`](Self::next) gave for
+    /// `generation` came. Whether it was the last; a check armed since keeps
+    /// its own.
     fn found(&self, generation: u64) -> bool {
         let mut wanted = self.wanted.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(current) = wanted.as_mut().filter(|w| w.generation == generation) else {
@@ -205,7 +172,7 @@ impl Sentinel {
         };
         current.found += 1;
         let found = current.found;
-        let last = found == current.chunks.len();
+        let last = found == current.nonces.len();
         if last {
             *wanted = None;
         }
@@ -213,7 +180,7 @@ impl Sentinel {
         last
     }
 
-    /// Waits until the stream showed `count` chunks of check `generation`.
+    /// Waits until the stream showed `count` titles of check `generation`.
     /// False when another check replaced it, the stream ended, or `wait`
     /// passed first.
     pub(super) async fn wait_found(&self, generation: u64, count: usize, wait: Duration) -> bool {
@@ -245,104 +212,51 @@ impl Sentinel {
     }
 }
 
-/// What the reader passes on for one chunk.
+/// What the reader passes on for one read.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Piece {
     Output(Vec<u8>),
-    /// The token's last chunk was here: what came before is a complete
+    /// The second nonce's title was here: what came before is a complete
     /// screen.
     Drawn,
 }
 
-/// Scans a client's stream for the armed token's next chunk, in the text the
-/// stream prints: a chunk's characters inside an escape sequence (a cursor
-/// move's digits, an SGR's `m`, a title) are no chunk, and are never
-/// blanked. While a chunk is armed, the longest end of a read that could
-/// begin it is held back until the next read, so a chunk split across reads
-/// is found and blanked whole; the caller flushes what is held when no read
-/// follows soon. O(n c) per read of n bytes, for chunks of c, at most
-/// [`TOKEN_CHARS`], bytes.
+/// The titles tmux may write for `nonce`: each start, the nonce, each end.
+fn titles(nonce: &[u8]) -> Vec<Vec<u8>> {
+    TITLE_STARTS
+        .iter()
+        .flat_map(|start| {
+            TITLE_ENDS
+                .iter()
+                .map(move |end| [*start, nonce, *end].concat())
+        })
+        .collect()
+}
+
+/// The first of `titles` in `bytes` from `from` on: where, and its length.
+/// O(n t) for t bytes of titles.
+fn first_title(bytes: &[u8], from: usize, titles: &[Vec<u8>]) -> Option<(usize, usize)> {
+    titles
+        .iter()
+        .filter_map(|title| {
+            bytes[from..]
+                .windows(title.len())
+                .position(|w| w == title.as_slice())
+                .map(|at| (from + at, title.len()))
+        })
+        .min()
+}
+
+/// Scans a client's stream for the armed check's next title, byte for
+/// byte: tmux writes no raw escape sequence of a pane's, so a title in the
+/// stream is tmux's own. While a check is armed, the longest end of a read
+/// that could begin the title is held back until the next read, so a title
+/// split across reads is found and taken out whole; the caller flushes what
+/// is held when no read follows soon. O(n t) per read of n bytes, for the 4
+/// forms of a title of at most 38 bytes.
 #[derive(Debug, Default)]
 pub(super) struct Scan {
     held: Vec<u8>,
-    /// Where the escape sequence parser is before `held`, or before the next
-    /// read when nothing is held.
-    vt: Vt,
-}
-
-/// Where a byte of the stream falls: printed text, or inside an escape
-/// sequence. Enough of ECMA-48 to tell the two apart in what tmux writes:
-/// `ESC` sequences with intermediates, CSI, and the strings (OSC, DCS, APC,
-/// PM, SOS) up to BEL or ST.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum Vt {
-    #[default]
-    Ground,
-    Escape,
-    Intermediate,
-    Csi,
-    Str,
-    StrEscape,
-}
-
-impl Vt {
-    fn next(self, byte: u8) -> Self {
-        match (self, byte) {
-            (Self::Str, 0x07) | (Self::StrEscape, b'\\') => Self::Ground,
-            (Self::Str | Self::StrEscape, 0x1b) => Self::StrEscape,
-            (Self::Str | Self::StrEscape, _) | (Self::Escape, b']' | b'P' | b'_' | b'^' | b'X') => {
-                Self::Str
-            }
-            (_, 0x1b) => Self::Escape,
-            (Self::Escape, b'[') => Self::Csi,
-            (Self::Escape | Self::Intermediate, 0x20..=0x2f) => Self::Intermediate,
-            (Self::Csi, 0x40..=0x7e | 0x18 | 0x1a)
-            | (Self::Escape | Self::Intermediate | Self::Ground, _) => Self::Ground,
-            (Self::Csi, _) => Self::Csi,
-        }
-    }
-}
-
-/// The parser's state before each byte of `bytes`, and after the last,
-/// from `start`. O(n).
-fn states(start: Vt, bytes: &[u8]) -> Vec<Vt> {
-    let mut before = Vec::with_capacity(bytes.len() + 1);
-    let mut vt = start;
-    for &byte in bytes {
-        before.push(vt);
-        vt = vt.next(byte);
-    }
-    before.push(vt);
-    before
-}
-
-/// Where `needle` first occurs in `bytes` from `from` on as printed text:
-/// every byte of it in [`Vt::Ground`] by `before`. O(n m).
-fn find_text(bytes: &[u8], before: &[Vt], from: usize, needle: &[u8]) -> Option<usize> {
-    let len = needle.len();
-    (from..(bytes.len() + 1).saturating_sub(len)).find(|&at| {
-        bytes[at..at + len] == *needle && before[at..at + len].iter().all(|&s| s == Vt::Ground)
-    })
-}
-
-/// Where `needle` first occurs from `from` on in the text a stream that
-/// starts in [`Vt::Ground`] prints, for tests that read a real client.
-#[cfg(test)]
-pub(crate) fn find_printed(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
-    find_text(bytes, &states(Vt::Ground, bytes), from, needle)
-}
-
-/// The bytes a stream that starts in [`Vt::Ground`] prints, escape
-/// sequences left out, for tests that read a real client.
-#[cfg(test)]
-pub(crate) fn printed_text(bytes: &[u8]) -> Vec<u8> {
-    let before = states(Vt::Ground, bytes);
-    bytes
-        .iter()
-        .zip(&before)
-        .filter(|&(&byte, &vt)| vt == Vt::Ground && byte != 0x1b)
-        .map(|(&byte, _)| byte)
-        .collect()
 }
 
 impl Scan {
@@ -355,16 +269,14 @@ impl Scan {
         } else {
             seen.extend(chunk);
         }
-        let before = states(self.vt, &seen);
-        let vt = before[seen.len()];
-        let text = |at: usize, len: usize| before[at..at + len].iter().all(|&s| s == Vt::Ground);
         let mut pieces = Vec::new();
         let mut from = 0;
-        while let Some((generation, token)) = sentinel.next() {
-            let len = token.len();
-            if let Some(at) = find_text(&seen, &before, from, &token) {
-                seen[at..at + len].fill(b' ');
-                pieces.push(Piece::Output(seen[from..at + len].to_vec()));
+        while let Some((generation, nonce)) = sentinel.next() {
+            let forms = titles(&nonce);
+            if let Some((at, len)) = first_title(&seen, from, &forms) {
+                if at > from {
+                    pieces.push(Piece::Output(seen[from..at].to_vec()));
+                }
                 from = at + len;
                 if sentinel.found(generation) {
                     pieces.push(Piece::Drawn);
@@ -372,19 +284,17 @@ impl Scan {
                 continue;
             }
             let end = seen.len();
-            let keep = (1..len.min(end - from + 1))
+            let longest = forms.iter().map(Vec::len).max().unwrap_or(0);
+            let keep = (1..longest.min(end - from + 1))
                 .rev()
-                .find(|&n| seen[end - n..] == token[..n] && text(end - n, n))
+                .find(|&n| forms.iter().any(|form| form.starts_with(&seen[end - n..])))
                 .unwrap_or(0);
             self.held = seen.split_off(end - keep);
-            self.vt = before[end - keep];
-            if seen.len() > from {
-                pieces.push(Piece::Output(seen[from..].to_vec()));
-            }
-            return pieces;
+            break;
         }
-        self.vt = vt;
-        if seen.len() > from {
+        if from == 0 && !seen.is_empty() {
+            pieces.push(Piece::Output(seen));
+        } else if seen.len() > from {
             pieces.push(Piece::Output(seen[from..].to_vec()));
         }
         pieces
@@ -400,61 +310,20 @@ impl Scan {
         if self.held.is_empty() {
             return None;
         }
-        let held = std::mem::take(&mut self.held);
-        self.vt = held.iter().fold(self.vt, |vt, &byte| vt.next(byte));
-        Some(held)
+        Some(std::mem::take(&mut self.held))
     }
-}
-
-/// A token for one check: [`TOKEN_CHARS`] letters and digits, no two
-/// neighbours equal, so no terminal shorthand for a repeated character can
-/// split it. The bits come from the process's randomly keyed hasher, a
-/// counter and the clock, as the attach's nonce.
-fn new_token() -> String {
-    use std::hash::{BuildHasher as _, Hasher as _};
-    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let count = COUNT.fetch_add(1, Ordering::Relaxed);
-    let mut bits = [0_u64; 2];
-    for (lane, word) in (0_u8..).zip(bits.iter_mut()) {
-        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-        hasher.write_u8(lane);
-        hasher.write_u64(count);
-        hasher.write_u128(nanos);
-        *word = hasher.finish();
-    }
-    let mut pool = u128::from(bits[0]) << 64 | u128::from(bits[1]);
-    let mut out = String::with_capacity(TOKEN_CHARS);
-    let mut last: Option<usize> = None;
-    while out.len() < TOKEN_CHARS {
-        let index = match last {
-            None => {
-                let d = (pool % 62) as usize;
-                pool /= 62;
-                d
-            }
-            // One of the 61 characters that differ from the last.
-            Some(previous) => {
-                let pick = (pool % 61) as usize;
-                pool /= 61;
-                if pick >= previous { pick + 1 } else { pick }
-            }
-        };
-        out.push(char::from(ALPHANUMERIC[index]));
-        last = Some(index);
-    }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn armed(chunks: &[&str]) -> Sentinel {
+    const N1: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    const N2: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+    fn armed() -> Sentinel {
         let sentinel = Sentinel::default();
-        sentinel.arm(chunks.iter().map(|c| c.as_bytes().to_vec()).collect());
+        sentinel.arm(vec![N1.as_bytes().to_vec(), N2.as_bytes().to_vec()]);
         sentinel
     }
 
@@ -462,7 +331,11 @@ mod tests {
         Piece::Output(bytes.to_vec())
     }
 
-    fn check(timed: bool, sentinel: std::sync::Arc<Sentinel>) -> ScreenCheck {
+    fn title(nonce: &str) -> Vec<u8> {
+        format!("\x1b]0;{nonce}\x07").into_bytes()
+    }
+
+    fn check(sentinel: std::sync::Arc<Sentinel>) -> ScreenCheck {
         let identity = TmuxSessionIdentity {
             key: tauminus_domain::SessionKey::new(
                 tauminus_domain::HostRef::Saved(tauminus_domain::HostId::parse("host-a").unwrap()),
@@ -471,48 +344,24 @@ mod tests {
             ),
             created_seconds: 1,
         };
-        ScreenCheck::new(identity, "/dev/pts/3".into(), timed, sentinel)
+        ScreenCheck::new(identity, "/dev/pts/3".into(), sentinel)
     }
 
     #[test]
-    fn a_token_has_11_alphanumerics_no_equal_neighbours_and_over_64_bits() {
-        // 62 choices for the first character, 61 for each later one.
-        assert!(62 * 61_u128.pow(10) > 1 << 64);
-        let tokens: std::collections::HashSet<String> = (0..1000).map(|_| new_token()).collect();
-        assert_eq!(tokens.len(), 1000);
-        for token in &tokens {
-            assert_eq!(token.len(), TOKEN_CHARS);
-            assert!(token.bytes().all(|b| b.is_ascii_alphanumeric()), "{token}");
-            assert!(token.as_bytes().windows(2).all(|w| w[0] != w[1]), "{token}");
-        }
-    }
-
-    #[test]
-    fn a_chunk_fits_the_client_less_one_column_down_to_one_character() {
-        let widths = [0, 1, 2, 3, 10, 11, 12, 23, 80, u16::MAX];
-        let chars: Vec<usize> = widths.into_iter().map(chunk_chars).collect();
-        assert_eq!(chars, [1, 1, 1, 2, 9, 10, 11, 11, 11, 11]);
-    }
-
-    #[test]
-    fn a_check_splits_its_token_into_chunks_that_fit_the_client() {
+    fn a_check_arms_two_fresh_128_bit_nonces() {
         let sentinel = std::sync::Arc::new(Sentinel::default());
-        let check = check(true, std::sync::Arc::clone(&sentinel));
-        for (width, sizes) in [
-            (80, vec![11]),
-            (23, vec![11]),
-            (10, vec![9, 2]),
-            (4, vec![3, 3, 3, 2]),
-            (2, vec![1; 11]),
-            (1, vec![1; 11]),
-        ] {
-            let armed = check.arm(width);
-            let lengths: Vec<usize> = armed.chunks.iter().map(String::len).collect();
-            assert_eq!(lengths, sizes, "{width}");
-            assert_eq!(armed.chunks.concat().len(), TOKEN_CHARS);
+        let check = check(std::sync::Arc::clone(&sentinel));
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..500 {
+            let armed = check.arm();
+            for nonce in &armed.nonces {
+                assert_eq!(nonce.len(), 32);
+                assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit()), "{nonce}");
+                assert!(seen.insert(nonce.clone()), "{nonce} again");
+            }
             assert_eq!(
                 sentinel.next(),
-                Some((armed.generation, armed.chunks[0].clone().into_bytes()))
+                Some((armed.generation, armed.nonces[0].clone().into_bytes()))
             );
         }
     }
@@ -521,217 +370,177 @@ mod tests {
     fn nothing_is_looked_for_while_no_check_is_armed() {
         let sentinel = Sentinel::default();
         let mut scan = Scan::default();
-        assert_eq!(
-            scan.feed(&sentinel, b"0a1b2c3d".to_vec()),
-            vec![out(b"0a1b2c3d")]
-        );
+        let stream = [&b"0a1b2c3d"[..], &title(N1)].concat();
+        assert_eq!(scan.feed(&sentinel, stream.clone()), vec![out(&stream)]);
         assert!(!scan.holding());
     }
 
     #[test]
-    fn a_partial_redraw_without_the_token_marks_nothing() {
-        let sentinel = armed(&["Q7kM2xP9aLz"]);
+    fn printed_nonces_and_the_alphabet_over_and_over_mark_nothing() {
+        // What a pane can make tmux draw: any text, the nonces' characters
+        // in order, alone, one per row, one per status message, and the
+        // nonces inside sequences that are no title.
+        let sentinel = armed();
         let mut scan = Scan::default();
-        let pieces = scan.feed(&sentinel, b"\x1b[1;1Hleft$ \xe2\x94\x82 right$".to_vec());
-        assert!(!pieces.contains(&Piece::Drawn));
-        assert_eq!(sentinel.next().map(|n| n.1), Some(b"Q7kM2xP9aLz".to_vec()));
+        let mut pending = Vec::new();
+        for _ in 0..64 {
+            pending.extend_from_slice(b"0123456789abcdefghijklmnopqrstuvwxyz\r\n");
+        }
+        for nonce in [N1, N2] {
+            pending.extend_from_slice(nonce.as_bytes());
+            for c in nonce.bytes() {
+                pending.extend_from_slice(b"\x1b[24;1H\x1b[30m\x1b[43m");
+                pending.push(c);
+                pending.extend_from_slice(b"\x1b[m\r\n");
+            }
+            for wrong in ["\x1b]1;", "\x1b]7;", "\x1b]52;c;", "\x1b]0; ", "]0;"] {
+                pending.extend_from_slice(wrong.as_bytes());
+                pending.extend_from_slice(nonce.as_bytes());
+                pending.push(0x07);
+            }
+        }
+        let pieces = scan.feed(&sentinel, pending.clone());
+        assert_eq!(pieces, vec![out(&pending)]);
+        assert_eq!(sentinel.next().map(|n| n.1), Some(N1.as_bytes().to_vec()));
     }
 
     #[test]
-    fn the_token_after_the_redraw_is_blanked_and_marks_the_screen_drawn() {
-        let sentinel = armed(&["Q7kM2xP9aLz"]);
+    fn the_first_title_alone_marks_nothing_and_the_second_marks_the_screen_drawn() {
+        let sentinel = armed();
         let mut scan = Scan::default();
-        let pieces = scan.feed(
-            &sentinel,
-            b"screen\x1b[30m\x1b[43m\r\nQ7kM2xP9aLz   \x1b[Hafter".to_vec(),
-        );
+        let first = [&b"old"[..], &title(N1), b"\x1b[?25l\x1b[Hredraw"].concat();
         assert_eq!(
-            pieces,
+            scan.feed(&sentinel, first),
+            vec![out(b"old"), out(b"\x1b[?25l\x1b[Hredraw")]
+        );
+        assert_eq!(sentinel.next().map(|n| n.1), Some(N2.as_bytes().to_vec()));
+        let second = [&b" end\x1b[?25h"[..], &title(N2), b"\x1b[?25l\x1b[Hagain"].concat();
+        assert_eq!(
+            scan.feed(&sentinel, second),
             vec![
-                out(b"screen\x1b[30m\x1b[43m\r\n           "),
+                out(b" end\x1b[?25h"),
                 Piece::Drawn,
-                out(b"   \x1b[Hafter"),
+                out(b"\x1b[?25l\x1b[Hagain")
             ]
         );
-        // Found once: the same bytes again are output.
-        assert_eq!(
-            scan.feed(&sentinel, b"Q7kM2xP9aLz".to_vec()),
-            vec![out(b"Q7kM2xP9aLz")]
-        );
-    }
-
-    #[test]
-    fn chunks_mark_the_screen_only_all_of_them_and_in_order() {
-        let sentinel = armed(&["Q7k", "M2x", "P9"]);
-        let mut scan = Scan::default();
-        // A later chunk before the first is output, and counts for nothing.
-        assert_eq!(scan.feed(&sentinel, b"M2x ".to_vec()), vec![out(b"M2x ")]);
-        assert_eq!(
-            scan.feed(&sentinel, b"\r\nQ7k\x1b[m".to_vec()),
-            vec![out(b"\r\n   "), out(b"\x1b[m")]
-        );
-        assert_eq!(sentinel.next().map(|n| n.1), Some(b"M2x".to_vec()));
-        // The last before the middle one: still output.
-        assert_eq!(scan.feed(&sentinel, b"P9 ".to_vec()), vec![out(b"P9 ")]);
-        assert_eq!(
-            scan.feed(&sentinel, b"\r\nM2x".to_vec()),
-            vec![out(b"\r\n   ")]
-        );
-        assert_eq!(
-            scan.feed(&sentinel, b"\r\nP9\x1b[m".to_vec()),
-            vec![out(b"\r\n  "), Piece::Drawn, out(b"\x1b[m")]
-        );
         assert_eq!(sentinel.next(), None);
+        // Found once: the same title again is output.
+        assert_eq!(scan.feed(&sentinel, title(N2)), vec![out(&title(N2))]);
     }
 
     #[test]
-    fn one_character_chunks_need_every_one_in_order() {
-        let token = "Q7kM2xP9aLz";
-        let chunks: Vec<String> = token.chars().map(String::from).collect();
-        let sentinel = armed(&chunks.iter().map(String::as_str).collect::<Vec<_>>());
+    fn the_second_title_before_the_first_counts_for_nothing() {
+        let sentinel = armed();
         let mut scan = Scan::default();
-        let mut drawn = 0;
-        for (i, c) in token.chars().enumerate() {
-            let pieces = scan.feed(&sentinel, format!("\r\n{c}").into_bytes());
-            assert_eq!(pieces.first(), Some(&out(b"\r\n ")), "{i}");
-            drawn += pieces.iter().filter(|p| **p == Piece::Drawn).count();
-            assert_eq!(drawn, usize::from(i + 1 == token.len()), "{i}");
+        assert_eq!(scan.feed(&sentinel, title(N2)), vec![out(&title(N2))]);
+        assert_eq!(scan.feed(&sentinel, title(N1)), Vec::<Piece>::new());
+        assert_eq!(scan.feed(&sentinel, title(N2)), vec![Piece::Drawn]);
+    }
+
+    #[test]
+    fn every_form_of_a_title_tmux_writes_is_found() {
+        for (start, end) in [
+            ("\x1b]0;", "\x07"),
+            ("\x1b]2;", "\x07"),
+            ("\x1b]0;", "\x1b\\"),
+            ("\x1b]2;", "\x1b\\"),
+        ] {
+            let sentinel = armed();
+            let mut scan = Scan::default();
+            let stream = format!("a{start}{N1}{end}b{start}{N2}{end}c").into_bytes();
+            assert_eq!(
+                scan.feed(&sentinel, stream),
+                vec![out(b"a"), out(b"b"), Piece::Drawn, out(b"c")],
+                "{start:?} {end:?}"
+            );
         }
     }
 
     #[test]
-    fn a_chunk_inside_an_escape_sequence_is_no_chunk_and_stays_as_it_is() {
-        // An SGR's `m`, a cursor move's digits, a title: none is printed.
-        let sentinel = armed(&["m", "43m", "Q7k", "H"]);
+    fn a_title_split_across_reads_is_found_and_taken_out_whole() {
+        let sentinel = armed();
         let mut scan = Scan::default();
-        let stream = b"\x1b[30m\x1b[43m\x1b]2;Q7k 43m\x07\x1bP=1s\x1b\\\x1b(B\x1b[24;1H\r\nm";
-        assert_eq!(
-            scan.feed(&sentinel, stream.to_vec()),
-            vec![out(&[&stream[..stream.len() - 1], &b" "[..]].concat())]
-        );
-        // Split across reads, mid sequence: still inside it.
-        assert_eq!(
-            scan.feed(&sentinel, b"\x1b[4".to_vec()),
-            vec![out(b"\x1b[4")]
-        );
-        assert_eq!(scan.feed(&sentinel, b"3m43m".to_vec()), vec![out(b"3m   ")]);
-        assert_eq!(
-            scan.feed(&sentinel, b"\x1b]0;".to_vec()),
-            vec![out(b"\x1b]0;")]
-        );
-        assert_eq!(
-            scan.feed(&sentinel, b"Q7k\x1b\\Q7".to_vec()),
-            vec![out(b"Q7k\x1b\\")]
-        );
-        assert_eq!(
-            scan.feed(&sentinel, b"k\x1b[1;1H".to_vec()),
-            vec![out(b"   "), out(b"\x1b[1;1H")]
-        );
-        assert_eq!(
-            scan.feed(&sentinel, b"H".to_vec()),
-            vec![out(b" "), Piece::Drawn]
-        );
-    }
-
-    #[test]
-    fn a_token_split_across_reads_is_found_and_blanked_whole() {
-        let sentinel = armed(&["Q7kM2xP9aLz"]);
-        let mut scan = Scan::default();
-        assert_eq!(
-            scan.feed(&sentinel, b"screen\r\nQ7kM".to_vec()),
-            vec![out(b"screen\r\n")]
-        );
-        assert!(scan.holding());
-        assert_eq!(scan.feed(&sentinel, b"2xP".to_vec()), Vec::<Piece>::new());
-        assert_eq!(
-            scan.feed(&sentinel, b"9aLz  ".to_vec()),
-            vec![out(b"           "), Piece::Drawn, out(b"  ")]
-        );
+        let whole = [&b"screen"[..], &title(N1), b"x", &title(N2), b"rest"].concat();
+        // Every byte a read of its own.
+        let mut pieces = Vec::new();
+        for byte in whole {
+            pieces.extend(scan.feed(&sentinel, vec![byte]));
+        }
+        let mut shown = Vec::new();
+        let mut drawn_at = None;
+        for piece in pieces {
+            match piece {
+                Piece::Output(bytes) => shown.extend(bytes),
+                Piece::Drawn => drawn_at = Some(shown.len()),
+            }
+        }
+        assert_eq!(shown, b"screenxrest");
+        assert_eq!(drawn_at, Some(b"screenx".len()));
     }
 
     #[test]
     fn output_held_back_as_a_possible_start_goes_on_when_flushed_or_unmatched() {
-        let sentinel = armed(&["Q7kM2xP9aLz"]);
+        let sentinel = armed();
         let mut scan = Scan::default();
-        assert_eq!(scan.feed(&sentinel, b"$ Q7".to_vec()), vec![out(b"$ ")]);
-        assert_eq!(scan.flush(), Some(b"Q7".to_vec()));
-        assert_eq!(scan.feed(&sentinel, b"Q7".to_vec()), Vec::<Piece>::new());
-        assert_eq!(scan.feed(&sentinel, b"x".to_vec()), vec![out(b"Q7x")]);
+        assert_eq!(
+            scan.feed(&sentinel, b"$ \x1b]0;0f".to_vec()),
+            vec![out(b"$ ")]
+        );
+        assert!(scan.holding());
+        assert_eq!(scan.flush(), Some(b"\x1b]0;0f".to_vec()));
+        assert_eq!(scan.feed(&sentinel, b"\x1b]".to_vec()), Vec::<Piece>::new());
+        assert_eq!(
+            scan.feed(&sentinel, b"1;x\x07".to_vec()),
+            vec![out(b"\x1b]1;x\x07")]
+        );
         assert!(!scan.holding());
     }
 
     #[test]
-    fn a_token_printed_before_the_check_was_armed_opens_nothing() {
-        // The pane's program printed what later is the token: no check was
-        // armed, so it went on as output.
-        let sentinel = Sentinel::default();
+    fn only_the_latest_check_s_nonces_count() {
+        let sentinel = armed();
+        // A second check replaced the first before its titles came.
+        sentinel.arm(vec![b"ff".repeat(16), b"ee".repeat(16)]);
         let mut scan = Scan::default();
-        assert_eq!(
-            scan.feed(&sentinel, b"Q7kM2xP9aLz".to_vec()),
-            vec![out(b"Q7kM2xP9aLz")]
+        let late = [title(N1), title(N2)].concat();
+        assert_eq!(scan.feed(&sentinel, late.clone()), vec![out(&late)]);
+        let pieces = scan.feed(
+            &sentinel,
+            [title(&"ff".repeat(16)), title(&"ee".repeat(16))].concat(),
         );
-        sentinel.arm(vec![b"Q7kM2xP9aLz".to_vec()]);
-        let pieces = scan.feed(&sentinel, b"\x1b[Hredraw".to_vec());
-        assert!(!pieces.contains(&Piece::Drawn));
-    }
-
-    #[test]
-    fn only_the_latest_check_token_marks_the_screen() {
-        let sentinel = armed(&["Q7kM2xP9aLz"]);
-        // A second check replaced the first before its token came.
-        sentinel.arm(vec![b"zLa9Px2Mk7Q".to_vec()]);
-        let mut scan = Scan::default();
-        let late = scan.feed(&sentinel, b"\r\nQ7kM2xP9aLz\x1b[H".to_vec());
-        assert!(!late.contains(&Piece::Drawn));
-        let pieces = scan.feed(&sentinel, b"\r\nzLa9Px2Mk7Q".to_vec());
-        assert_eq!(pieces, vec![out(b"\r\n           "), Piece::Drawn]);
+        assert_eq!(pieces, vec![Piece::Drawn]);
         assert_eq!(sentinel.next(), None);
     }
 
     #[tokio::test]
-    async fn a_check_waits_for_each_chunk_and_stops_for_a_newer_check_or_an_ended_stream() {
+    async fn a_check_waits_for_each_title_and_stops_for_a_newer_check_or_an_ended_stream() {
         let sentinel = std::sync::Arc::new(Sentinel::default());
-        let first = sentinel.arm(vec![b"Q7k".to_vec(), b"M2x".to_vec()]);
+        let first = sentinel.arm(vec![N1.as_bytes().to_vec(), N2.as_bytes().to_vec()]);
         let short = Duration::from_millis(20);
         assert!(!sentinel.wait_found(first, 1, short).await, "nothing came");
         let waiting = tokio::spawn({
             let sentinel = std::sync::Arc::clone(&sentinel);
-            async move { sentinel.wait_found(first, 1, CHUNK_WAIT).await }
+            async move { sentinel.wait_found(first, 1, SIGNAL_WAIT).await }
         });
         tokio::task::yield_now().await;
         let mut scan = Scan::default();
-        scan.feed(&sentinel, b"Q7k".to_vec());
-        assert!(waiting.await.unwrap(), "the first chunk came");
+        scan.feed(&sentinel, title(N1));
+        assert!(waiting.await.unwrap(), "the first title came");
 
         let waiting = tokio::spawn({
             let sentinel = std::sync::Arc::clone(&sentinel);
-            async move { sentinel.wait_found(first, 2, CHUNK_WAIT).await }
+            async move { sentinel.wait_found(first, 2, SIGNAL_WAIT).await }
         });
         tokio::task::yield_now().await;
-        let second = sentinel.arm(vec![b"zLa".to_vec()]);
+        let second = sentinel.arm(vec![b"ff".repeat(16), b"ee".repeat(16)]);
         assert!(!waiting.await.unwrap(), "a newer check replaced it");
 
         let waiting = tokio::spawn({
             let sentinel = std::sync::Arc::clone(&sentinel);
-            async move { sentinel.wait_found(second, 1, CHUNK_WAIT).await }
+            async move { sentinel.wait_found(second, 1, SIGNAL_WAIT).await }
         });
         tokio::task::yield_now().await;
         sentinel.end();
         assert!(!waiting.await.unwrap(), "the stream ended");
-    }
-
-    #[test]
-    fn a_check_without_display_time_leaves_tmux_its_own() {
-        let sentinel = std::sync::Arc::new(Sentinel::default());
-        let old = check(false, std::sync::Arc::clone(&sentinel));
-        let armed = old.arm(80);
-        assert_eq!(armed.display_ms, None);
-        assert_eq!(
-            sentinel.next(),
-            Some((armed.generation, armed.chunks[0].clone().into_bytes()))
-        );
-        let new = check(true, sentinel);
-        let shown: Vec<Option<u32>> = (0..4).map(|_| new.arm(80).display_ms).collect();
-        assert_eq!(shown, [Some(1), Some(250), Some(1000), Some(1000)]);
     }
 }

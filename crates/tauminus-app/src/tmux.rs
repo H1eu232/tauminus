@@ -302,6 +302,9 @@ pub struct TmuxSessions {
     claims: AtomicU64,
     /// The screen check of each PTY client that has one, by its session.
     checks: StdMutex<HashMap<SessionId, Arc<screen_check::ScreenCheck>>>,
+    /// One turn at a time for the screen checks of each tmux session: a
+    /// check sets the session's title options and puts them back.
+    title_turns: StdMutex<HashMap<SessionKey, Arc<tokio::sync::Mutex<()>>>>,
     /// What a screen read of each Herdr client needs, by its session.
     herdr_reads: StdMutex<HashMap<SessionId, Arc<herdr::HerdrRead>>>,
     #[cfg(test)]
@@ -705,6 +708,7 @@ impl TmuxSessions {
             open: StdMutex::default(),
             claims: AtomicU64::new(1),
             checks: StdMutex::default(),
+            title_turns: StdMutex::default(),
             herdr_reads: StdMutex::default(),
             #[cfg(test)]
             handoff_hook: StdMutex::default(),
@@ -2648,8 +2652,6 @@ pub(crate) mod herdr;
 pub(crate) use attach::interruptible;
 mod pane_life;
 mod screen_check;
-#[cfg(test)]
-pub(crate) use screen_check::{chunk_chars, find_printed, printed_text};
 
 pub use attach::{
     AttachRequest, Attached, AttachedHow, CreateProgress, EndOutcome, HerdrOrigin, ScreenProof,

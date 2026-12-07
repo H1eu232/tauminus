@@ -12,7 +12,7 @@
 //! both open a client, and a key whose client ended is free again without
 //! anyone telling the table. Each claim and lookup is O(1).
 
-use super::screen_check::{CHUNK_WAIT, Piece, Scan, ScreenCheck, Sentinel};
+use super::screen_check::{Piece, SIGNAL_WAIT, Scan, ScreenCheck, Sentinel};
 use super::*;
 use crate::host_access::AgentMarks;
 use crate::ports::SshConnection;
@@ -691,7 +691,7 @@ impl TmuxSessions {
                 tmux_client: true,
             },
         );
-        let proof = self.keep_check(session, identity, confirmed.client, sync);
+        let proof = self.keep_check(session, identity, confirmed.client);
         Ok(attached(AttachedHow::Pty(session), confirmed.marked, proof))
     }
 
@@ -703,29 +703,28 @@ impl TmuxSessions {
         session: SessionId,
         identity: TmuxSessionIdentity,
         client: Option<(String, Arc<Sentinel>)>,
-        timed: bool,
     ) -> ScreenProof {
         let Some((tty, sentinel)) = client else {
             return ScreenProof::None;
         };
         let mut checks = lock(&self.checks);
         checks.retain(|_, check| !check.ended());
-        checks.insert(
-            session,
-            Arc::new(ScreenCheck::new(identity, tty, timed, sentinel)),
-        );
+        checks.insert(session, Arc::new(ScreenCheck::new(identity, tty, sentinel)));
         ScreenProof::Check
     }
 
-    /// Asks tmux to draw the whole screen of `session`'s client again and to
-    /// show a new token after it ([`screen_check`](super::screen_check)), in
-    /// chunks that fit the client's width, each sent once the stream showed
-    /// the one before. The stream marks the screen drawn when the last chunk
-    /// comes; a chunk that does not come within [`CHUNK_WAIT`] ends the check
-    /// with nothing marked, and the caller asks again. Only the latest
-    /// check's token counts. Runs on `connection`, the live one of the
-    /// session's host, each invocation carrying the server's and the
-    /// session's identity.
+    /// Asks tmux to draw the whole screen of `session`'s client again and
+    /// marks it drawn once a title only tmux can write comes after all of
+    /// that redraw ([`screen_check`](super::screen_check)): it reads which
+    /// title options the session sets itself, sets the first nonce with the
+    /// redraw, and the second once the stream showed the first. A title that
+    /// does not come within [`SIGNAL_WAIT`] ends the check with nothing
+    /// marked, and the caller asks again. Whatever happens after the first
+    /// nonce was sent, the title options are put back as they were. Checks
+    /// of one tmux session take turns, as its title options are the
+    /// session's. Only the latest check's nonces count. Runs on
+    /// `connection`, the live one of the session's host, each invocation
+    /// carrying the server's and the session's identity.
     ///
     /// # Errors
     /// [`TmuxError::Refused`] when `session` is no PTY client with a check,
@@ -749,38 +748,65 @@ impl TmuxSessions {
         if check.identity.key.host != HostRef::Saved(login.host.clone()) {
             return Err(TmuxError::WrongHost);
         }
-        let width = access
-            .client_width(&login.host, connection, &check.identity, &check.tty)
+        let turn = {
+            let mut turns = lock(&self.title_turns);
+            turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+            Arc::clone(turns.entry(check.identity.key.clone()).or_default())
+        };
+        let _turn = turn.lock().await;
+        let options = access
+            .title_options(&login.host, connection, &check.identity)
             .await?;
-        let armed = check.arm(width);
-        for (index, token) in armed.chunks.iter().enumerate() {
-            let action = Guarded::ScreenCheck {
-                tty: check.tty.clone(),
-                redraw: index == 0,
-                token: token.clone(),
-                display_ms: armed.display_ms,
-            };
+        let armed = check.arm();
+        let run = async |action: Guarded| {
             let sent = Arc::new(AtomicBool::new(false));
-            match access
+            access
                 .run_guarded_tmux(&login.host, connection, &check.identity, &action, &sent)
-                .await?
-            {
+                .await
+        };
+        let signal = |index: usize| Guarded::TitleSignal {
+            tty: check.tty.clone(),
+            nonce: armed.nonces[index].clone(),
+            save: (index == 0).then_some(options),
+        };
+        let signalled: Result<Result<(), TmuxError>, TmuxError> = async {
+            match run(signal(0)).await? {
                 Acted::Done | Acted::Unclear => {}
-                Acted::Mismatch => return Err(TmuxError::Changed(Change::Mismatch)),
-                Acted::NoServer => return Err(TmuxError::Changed(Change::NotRunning)),
+                // The guard failed: nothing was set, nothing to put back.
+                Acted::Mismatch => return Ok(Err(TmuxError::Changed(Change::Mismatch))),
+                Acted::NoServer => return Ok(Err(TmuxError::Changed(Change::NotRunning))),
             }
-            // The next chunk goes once this one was shown: a message tmux
-            // has not drawn yet is replaced by the next one.
-            if index + 1 < armed.chunks.len()
-                && !check
-                    .sentinel
-                    .wait_found(armed.generation, index + 1, CHUNK_WAIT)
-                    .await
+            // The second nonce goes once the first's title came: its own
+            // title then comes after all of the first one's redraw.
+            if check
+                .sentinel
+                .wait_found(armed.generation, 1, SIGNAL_WAIT)
+                .await
             {
-                return Ok(());
+                run(signal(1)).await?;
+                check
+                    .sentinel
+                    .wait_found(armed.generation, 2, SIGNAL_WAIT)
+                    .await;
             }
+            Ok(Ok(()))
         }
-        Ok(())
+        .await;
+        let signalled = match signalled {
+            Ok(Err(unchanged)) => return Err(unchanged),
+            Ok(Ok(())) => Ok(()),
+            Err(error) => Err(error),
+        };
+        let restored = run(Guarded::TitleRestore).await;
+        signalled?;
+        match restored? {
+            // A restore whose result is not known left the kept values in
+            // the session: the next check keeps those, not its own, and puts
+            // them back.
+            Acted::Done | Acted::Unclear => Ok(()),
+            Acted::Mismatch => Err(TmuxError::Changed(Change::Mismatch)),
+            Acted::NoServer => Err(TmuxError::Changed(Change::NotRunning)),
+        }
     }
 }
 
@@ -1173,7 +1199,7 @@ async fn relay(
 /// A nonce for one attach: 128 bits from the process's randomly keyed
 /// hasher, a counter and the clock. It is sent to the host inside the command,
 /// where it can be read, and never reused.
-fn attach_nonce() -> String {
+pub(super) fn attach_nonce() -> String {
     use std::fmt::Write as _;
     use std::hash::{BuildHasher as _, Hasher as _};
     static COUNT: AtomicU64 = AtomicU64::new(0);

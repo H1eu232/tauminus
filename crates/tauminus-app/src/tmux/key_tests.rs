@@ -2127,16 +2127,19 @@ async fn an_acknowledgement_cut_across_two_chunks_is_found() {
     }
 }
 
-/// A PTY client whose start marker named its terminal: a screen check's
-/// token, found after the redraw, becomes the mark that the screen is drawn
-/// and never reaches the view. Output before the check, a token-like string
-/// in it, and a partial redraw mark nothing.
+/// A PTY client whose start marker named its terminal: the screen is
+/// marked drawn only at the second nonce's title, which tmux writes after
+/// all of the redraw that followed the first's, and neither title reaches
+/// the view. Pending pane output (the alphabet over and over, the nonces'
+/// characters in order, one per row and as a whole, inside sequences that
+/// are no title) while the redraw and the titles are held marks nothing,
+/// and so does the first title alone.
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "one client's stream, chunk by chunk, and what the view gets of each"
+    reason = "one client's stream, read by read, and what the view gets of each"
 )]
-async fn a_screen_check_s_token_after_the_redraw_marks_it_drawn_and_is_never_shown() {
+async fn a_screen_check_marks_the_screen_only_at_tmux_s_second_title_never_at_pane_output() {
     let nonce = "0123456789abcdef0123456789abcdef";
     let ack = format!("\x1b]777;tauminus-ack;{nonce}\x07").into_bytes();
     let start = attach_start(nonce);
@@ -2162,7 +2165,7 @@ async fn a_screen_check_s_token_after_the_redraw_marks_it_drawn_and_is_never_sho
     } = attach::confirm_client(stream, &ack, b"MISMATCH x", Some(&start), false)
         .await
         .unwrap();
-    assert!(!marked, "tmux before 3.2 marks no first screen");
+    assert!(!marked, "no synchronized output, no mark of its own");
     let (tty, sentinel) = client.expect("the start marker named the terminal");
     assert_eq!(tty, "/dev/pts/7");
     let check = screen_check::ScreenCheck::new(
@@ -2175,7 +2178,6 @@ async fn a_screen_check_s_token_after_the_redraw_marks_it_drawn_and_is_never_sho
             created_seconds: 1_700_000_101,
         },
         tty,
-        false,
         Arc::clone(&sentinel),
     );
     let mut next = async || {
@@ -2190,96 +2192,90 @@ async fn a_screen_check_s_token_after_the_redraw_marks_it_drawn_and_is_never_sho
     };
     assert_eq!(output(next().await), b"\x1b[?1049h");
 
-    // What the pane printed before the check, a token from an earlier
-    // check among it: shown as it is, and nothing is marked. The client is
-    // 4 columns wide, so the token goes in chunks of 3 characters.
-    let earlier = check.arm(80).chunks.concat();
-    let mut armed = check.arm(4);
-    // One chance in about 60^3 a chunk of 3 is in an earlier token.
-    while earlier.contains(&armed.chunks[0]) {
-        armed = check.arm(4);
-    }
-    assert_eq!(armed.display_ms, None, "tmux before 3.2 has no -d");
-    let token = armed.chunks.concat();
-    assert_ne!(earlier, token);
-    assert_eq!(
-        armed.chunks.iter().map(String::len).collect::<Vec<_>>(),
-        [3, 3, 3, 2]
-    );
-    let pane = format!("$ echo {earlier}\r\n");
-    events_tx
-        .send(TerminalEvent::Output(pane.clone().into_bytes()))
-        .await
-        .unwrap();
-    let mut echoed = Vec::new();
-    while let Some(event) = next().await {
-        echoed.extend(output(Some(event)));
-    }
-    assert_eq!(echoed, pane.as_bytes());
+    let armed = check.arm();
+    let [n1, n2] = armed.nonces.clone();
+    let title = |nonce: &str| format!("\x1b]0;{nonce}\x07").into_bytes();
 
-    // The redraw tmux was asked for, cut before its last row: no mark.
-    events_tx
-        .send(TerminalEvent::Output(b"\x1b[H$ vim\x1b[K\r\n".to_vec()))
-        .await
-        .unwrap();
-    assert_eq!(output(next().await), b"\x1b[H$ vim\x1b[K\r\n");
-    assert!(next().await.is_none(), "a partial redraw marks nothing");
-
-    // Its last row, then the message with the first chunk, cut in two;
-    // then each later chunk in a message of its own, the last one marking
-    // the screen drawn.
-    let (head, tail) = armed.chunks[0].as_bytes().split_at(1);
-    events_tx
-        .send(TerminalEvent::Output(
-            [&b"\x1b[K\x1b[30m\x1b[43m\r\n"[..], head].concat(),
-        ))
-        .await
-        .unwrap();
-    events_tx
-        .send(TerminalEvent::Output([tail, &b"\x1b[m"[..]].concat()))
-        .await
-        .unwrap();
-    let mut shown = Vec::new();
-    for chunk in &armed.chunks[1..] {
-        while let Some(event) = next().await {
-            match event {
-                TerminalEvent::Output(bytes) => shown.extend(bytes),
-                other => panic!("marked before the last chunk: {other:?}"),
-            }
+    // Output the pane wrote before tmux drew anything the check asked for:
+    // the alphabet over and over, both nonces as text, each of their
+    // characters on a status row of its own, and the nonces inside
+    // sequences that are no title. The redraw and both titles are held.
+    let mut pending = Vec::new();
+    for _ in 0..32 {
+        pending.extend_from_slice(b"0123456789abcdefghijklmnopqrstuvwxyz\r\n");
+    }
+    for nonce in [&n1, &n2] {
+        pending.extend_from_slice(nonce.as_bytes());
+        for c in nonce.bytes() {
+            pending.extend_from_slice(b"\x1b[24;1H\x1b[30m\x1b[43m");
+            pending.push(c);
+            pending.extend_from_slice(b"\x1b[m");
         }
+        for wrong in ["\x1b]1;", "\x1b]7;", "\x1b]52;c;", "\x1b]0; "] {
+            pending.extend_from_slice(wrong.as_bytes());
+            pending.extend_from_slice(nonce.as_bytes());
+            pending.push(0x07);
+        }
+    }
+    for piece in pending.chunks(97) {
         events_tx
-            .send(TerminalEvent::Output(
-                [&b"\x1b[30m\x1b[43m\r"[..], chunk.as_bytes(), b"\x1b[m"].concat(),
-            ))
+            .send(TerminalEvent::Output(piece.to_vec()))
             .await
             .unwrap();
     }
-    loop {
-        match next().await {
-            Some(TerminalEvent::Output(bytes)) => shown.extend(bytes),
-            Some(TerminalEvent::Drawn) => break,
-            other => panic!("no mark: {other:?} after {shown:?}"),
-        }
+    let mut shown = Vec::new();
+    while let Some(event) = next().await {
+        shown.extend(output(Some(event)));
     }
-    let mut expected = [&b"\x1b[K\x1b[30m\x1b[43m\r\n"[..], b"   \x1b[m"].concat();
-    for chunk in &armed.chunks[1..armed.chunks.len() - 1] {
-        expected.extend_from_slice(b"\x1b[30m\x1b[43m\r");
-        expected.extend(std::iter::repeat_n(b' ', chunk.len()));
-        expected.extend_from_slice(b"\x1b[m");
-    }
-    expected.extend_from_slice(b"\x1b[30m\x1b[43m\r  ");
-    assert_eq!(shown, expected);
-    assert_eq!(output(next().await), b"\x1b[m");
-    // Found once: the same token again is output.
+    assert_eq!(shown, pending, "pending output goes on as it is, unmarked");
+
+    // The first title and the redraw after it, cut before its last row:
+    // still no mark, and the title is not shown.
     events_tx
-        .send(TerminalEvent::Output(token.clone().into_bytes()))
+        .send(TerminalEvent::Output(
+            [&title(&n1)[..], b"\x1b[?25l\x1b[H$ vim\x1b[K\r\n"].concat(),
+        ))
         .await
         .unwrap();
-    let mut again = Vec::new();
-    while let Some(event) = next().await {
-        again.extend(output(Some(event)));
-    }
-    assert_eq!(again, token.as_bytes());
+    assert_eq!(output(next().await), b"\x1b[?25l\x1b[H$ vim\x1b[K\r\n");
+    assert!(next().await.is_none(), "the first title marks nothing");
+    // Its last row, then more pane output with the second nonce in it.
+    let after = [
+        &b"\x1b[K\x1b[24;1Hstatus\x1b[?25h"[..],
+        n2.as_bytes(),
+        b"\r\n",
+    ]
+    .concat();
+    events_tx
+        .send(TerminalEvent::Output(after.clone()))
+        .await
+        .unwrap();
+    assert_eq!(output(next().await), after);
+    assert!(
+        next().await.is_none(),
+        "the second nonce as text marks nothing"
+    );
+
+    // The second title, cut in two reads: the mark, where it was.
+    let second = title(&n2);
+    let (head, tail) = second.split_at(7);
+    events_tx
+        .send(TerminalEvent::Output([&b"x"[..], head].concat()))
+        .await
+        .unwrap();
+    events_tx
+        .send(TerminalEvent::Output([tail, &b"\x1b[?25l"[..]].concat()))
+        .await
+        .unwrap();
+    assert_eq!(output(next().await), b"x");
+    assert!(matches!(next().await, Some(TerminalEvent::Drawn)));
+    assert_eq!(output(next().await), b"\x1b[?25l");
+    // Found once: the same title again is output.
+    events_tx
+        .send(TerminalEvent::Output(second.clone()))
+        .await
+        .unwrap();
+    assert_eq!(output(next().await), second);
     drop(events_tx);
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(check.ended(), "the stream ended, and the check with it");
