@@ -2645,6 +2645,8 @@ pub(crate) mod herdr;
 pub(crate) use attach::interruptible;
 mod pane_life;
 mod screen_check;
+#[cfg(test)]
+pub(crate) use screen_check::{chunk_chars, find_printed, printed_text};
 
 pub use attach::{AttachRequest, Attached, AttachedHow, CreateProgress, EndOutcome, HerdrOrigin};
 

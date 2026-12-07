@@ -12,7 +12,7 @@
 //! both open a client, and a key whose client ended is free again without
 //! anyone telling the table. Each claim and lookup is O(1).
 
-use super::screen_check::{Piece, Scan, ScreenCheck, Sentinel};
+use super::screen_check::{CHUNK_WAIT, Piece, Scan, ScreenCheck, Sentinel};
 use super::*;
 use crate::host_access::AgentMarks;
 use crate::ports::SshConnection;
@@ -701,11 +701,13 @@ impl TmuxSessions {
     }
 
     /// Asks tmux to draw the whole screen of `session`'s client again and to
-    /// show a new token after it ([`screen_check`](super::screen_check)). The
-    /// stream marks the screen drawn when the token comes; a token that
-    /// never comes marks nothing, and the caller asks again. Only the latest
+    /// show a new token after it ([`screen_check`](super::screen_check)), in
+    /// chunks that fit the client's width, each sent once the stream showed
+    /// the one before. The stream marks the screen drawn when the last chunk
+    /// comes; a chunk that does not come within [`CHUNK_WAIT`] ends the check
+    /// with nothing marked, and the caller asks again. Only the latest
     /// check's token counts. Runs on `connection`, the live one of the
-    /// session's host, in one invocation that carries the server's and the
+    /// session's host, each invocation carrying the server's and the
     /// session's identity.
     ///
     /// # Errors
@@ -730,21 +732,38 @@ impl TmuxSessions {
         if check.identity.key.host != HostRef::Saved(login.host.clone()) {
             return Err(TmuxError::WrongHost);
         }
-        let (token, display_ms) = check.arm();
-        let action = Guarded::ScreenCheck {
-            tty: check.tty.clone(),
-            token,
-            display_ms,
-        };
-        let sent = Arc::new(AtomicBool::new(false));
-        match access
-            .run_guarded_tmux(&login.host, connection, &check.identity, &action, &sent)
-            .await?
-        {
-            Acted::Done | Acted::Unclear => Ok(()),
-            Acted::Mismatch => Err(TmuxError::Changed(Change::Mismatch)),
-            Acted::NoServer => Err(TmuxError::Changed(Change::NotRunning)),
+        let width = access
+            .client_width(&login.host, connection, &check.identity, &check.tty)
+            .await?;
+        let armed = check.arm(width);
+        for (index, token) in armed.chunks.iter().enumerate() {
+            let action = Guarded::ScreenCheck {
+                tty: check.tty.clone(),
+                redraw: index == 0,
+                token: token.clone(),
+                display_ms: armed.display_ms,
+            };
+            let sent = Arc::new(AtomicBool::new(false));
+            match access
+                .run_guarded_tmux(&login.host, connection, &check.identity, &action, &sent)
+                .await?
+            {
+                Acted::Done | Acted::Unclear => {}
+                Acted::Mismatch => return Err(TmuxError::Changed(Change::Mismatch)),
+                Acted::NoServer => return Err(TmuxError::Changed(Change::NotRunning)),
+            }
+            // The next chunk goes once this one was shown: a message tmux
+            // has not drawn yet is replaced by the next one.
+            if index + 1 < armed.chunks.len()
+                && !check
+                    .sentinel
+                    .wait_found(armed.generation, index + 1, CHUNK_WAIT)
+                    .await
+            {
+                return Ok(());
+            }
         }
+        Ok(())
     }
 }
 

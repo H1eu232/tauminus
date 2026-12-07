@@ -623,6 +623,37 @@ impl SshHosts {
         })
     }
 
+    /// The width, in columns, of this app's own tmux client on terminal
+    /// `tty`, read in one invocation that carries the server's and the
+    /// session's identity.
+    ///
+    /// # Errors
+    /// [`TmuxError::Changed`] when the server or the session is not the one
+    /// named, and a failed check for any reply but the documented shapes
+    /// (tmux names no such client, for one).
+    pub(crate) async fn client_width(
+        &self,
+        host: &HostId,
+        connection: &Arc<dyn SshConnection>,
+        identity: &TmuxSessionIdentity,
+        tty: &str,
+    ) -> Result<u16, TmuxError> {
+        let command = guarded_command(
+            identity,
+            &Guarded::ClientWidth {
+                tty: tty.to_owned(),
+            },
+        )?;
+        let output = self.exec_tmux(host, connection, &command).await?;
+        if output.truncated {
+            return Err(unreadable());
+        }
+        read_client_width(
+            output.code,
+            std::str::from_utf8(&output.stdout).unwrap_or("\u{fffd}"),
+        )
+    }
+
     /// As [`exec_tmux`](Self::exec_tmux) for a command that changes something
     /// (create, rename, end). Once the request was sent the command may have
     /// run, so a lost link, a closed channel or a timeout after that is
@@ -1629,26 +1660,43 @@ pub(crate) fn guarded_command(
             format!("rename-session -t '{id}' '{}'", name.as_str()),
         ),
         Guarded::End => (format!("{id}:"), guard, format!("kill-session -t '{id}'")),
+        Guarded::ClientWidth { tty } => {
+            if !client_tty_ok(tty) {
+                return Err(TmuxError::Refused(
+                    "the screen check names no client".into(),
+                ));
+            }
+            (
+                format!("{id}:"),
+                guard,
+                format!("display-message -p -c '{tty}' 'W #{{client_width}}'"),
+            )
+        }
         Guarded::ScreenCheck {
             tty,
+            redraw,
             token,
             display_ms,
         } => {
             if !client_tty_ok(tty)
                 || token.is_empty()
-                || !token.bytes().all(|b| b.is_ascii_hexdigit())
+                || token.len() > 64
+                || !token.bytes().all(|b| b.is_ascii_alphanumeric())
             {
                 return Err(TmuxError::Refused(
                     "the screen check names no client".into(),
                 ));
             }
             let duration = display_ms.map_or_else(String::new, |ms| format!("-d {ms} "));
+            let refresh = if *redraw {
+                format!("refresh-client -t '{tty}' ; ")
+            } else {
+                String::new()
+            };
             (
                 format!("{id}:"),
                 guard,
-                format!(
-                    "refresh-client -t '{tty}' ; display-message -c '{tty}' {duration}'{token}'"
-                ),
+                format!("{refresh}display-message -c '{tty}' {duration}'{token}'"),
             )
         }
         Guarded::SendKey { key, pane, launch } => {
@@ -2079,18 +2127,43 @@ pub(crate) enum Guarded {
         /// the pid: `<launch key>:<pid>`, as the launch wrapper wrote it.
         launch: String,
     },
-    /// Asks this app's own tmux client, the one on terminal `tty`, to draw its
-    /// whole screen again, then shows `token` on its status line. tmux draws a
-    /// client's panes before its status line in one pass, and a redraw it
-    /// defers carries the message with it, so the token reaches the client's
-    /// terminal after every byte of the redraw. `display_ms` is how long the
-    /// message stays (`-d`, tmux 3.2 and later); `None` leaves tmux's
-    /// `display-time`.
+    /// Prints the width of this app's own tmux client, the one on terminal
+    /// `tty`: `W <columns>`.
+    ClientWidth {
+        tty: String,
+    },
+    /// Shows `token`, letters and digits, on the status line of this app's
+    /// own tmux client, the one on terminal `tty`, after drawing its whole
+    /// screen again when `redraw`. tmux draws a client's panes before its
+    /// status line in one pass, and a redraw it defers carries the message
+    /// with it, so the token reaches the client's terminal after every byte
+    /// of the redraw. `display_ms` is how long the message stays (`-d`, tmux
+    /// 3.2 and later); `None` leaves tmux's `display-time`.
     ScreenCheck {
         tty: String,
+        redraw: bool,
         token: String,
         display_ms: Option<u32>,
     },
+}
+
+/// Reads the reply of [`Guarded::ClientWidth`]: `W ` and 1 to 5 digits of a
+/// width above zero, then a newline, and nothing else. O(n) in the text.
+fn read_client_width(code: Option<i32>, text: &str) -> Result<u16, TmuxError> {
+    match (code, text) {
+        (Some(0), "MISMATCH\n") => Err(TmuxError::Changed(Change::Mismatch)),
+        (Some(0), text) => text
+            .strip_prefix("W ")
+            .and_then(|rest| rest.strip_suffix('\n'))
+            .filter(|n| !n.is_empty() && n.len() <= 5 && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<u16>().ok())
+            .filter(|&width| width > 0)
+            .ok_or_else(unreadable),
+        (Some(1), text) if no_server(text.trim_end_matches('\n')) => {
+            Err(TmuxError::Changed(Change::NotRunning))
+        }
+        _ => Err(unreadable()),
+    }
 }
 
 /// A client terminal's path as `tty` prints it: `/dev/` and at most 64 bytes
@@ -5099,7 +5172,7 @@ mod tests {
     }
 
     #[test]
-    fn a_screen_check_names_only_a_terminal_device_and_a_hex_token() {
+    fn a_screen_check_names_only_a_terminal_device_and_a_short_alphanumeric_token() {
         for tty in ["/dev/pts/7", "/dev/ttys004", "/dev/tty1"] {
             assert!(client_tty_ok(tty), "{tty}");
         }
@@ -5123,11 +5196,12 @@ mod tests {
             ),
             created_seconds: 1_700_000_101,
         };
-        let check = |tty: &str, token: &str, display_ms| {
+        let check = |tty: &str, redraw: bool, token: &str, display_ms| {
             guarded_command(
                 &identity,
                 &Guarded::ScreenCheck {
                     tty: tty.to_owned(),
+                    redraw,
                     token: token.to_owned(),
                     display_ms,
                 },
@@ -5136,16 +5210,31 @@ mod tests {
         // The command line quotes each word for `sh`: a quote inside one
         // reads as `'"'"'`.
         let quoted = |then: &str| then.replace('\'', r#"'"'"'"#);
-        let command = check("/dev/pts/7", "0a1b2c3d4e5f", Some(250)).unwrap();
+        let command = check("/dev/pts/7", true, "Q7kM2xP9aLz", Some(250)).unwrap();
         assert!(
             command.contains(&quoted(
-                "refresh-client -t '/dev/pts/7' ; display-message -c '/dev/pts/7' -d 250 '0a1b2c3d4e5f"
+                "refresh-client -t '/dev/pts/7' ; display-message -c '/dev/pts/7' -d 250 'Q7kM2xP9aLz"
             )),
             "{command}"
         );
-        let command = check("/dev/pts/7", "0a1b2c3d4e5f", None).unwrap();
+        // A later chunk: the message only.
+        let command = check("/dev/pts/7", false, "Q7k", None).unwrap();
         assert!(
-            command.contains(&quoted("display-message -c '/dev/pts/7' '0a1b2c3d4e5f")),
+            command.contains(&quoted("display-message -c '/dev/pts/7' 'Q7k")),
+            "{command}"
+        );
+        assert!(!command.contains("refresh-client"), "{command}");
+        let command = guarded_command(
+            &identity,
+            &Guarded::ClientWidth {
+                tty: "/dev/pts/7".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            command.contains(&quoted(
+                "display-message -p -c '/dev/pts/7' 'W #{client_width}"
+            )),
             "{command}"
         );
         for (tty, token) in [
@@ -5153,27 +5242,68 @@ mod tests {
             ("/dev/pts/7", ""),
             ("/dev/pts/7", "0a1b'; kill-server"),
             ("/dev/pts/7", "#{pane_id}"),
+            ("/dev/pts/7", "Q7k M2x"),
+            ("/dev/pts/7", &"Q7".repeat(33)),
         ] {
             assert!(
-                matches!(check(tty, token, None), Err(TmuxError::Refused(_))),
+                matches!(check(tty, true, token, None), Err(TmuxError::Refused(_))),
                 "{tty:?} {token:?}"
+            );
+        }
+        assert!(matches!(
+            guarded_command(
+                &identity,
+                &Guarded::ClientWidth {
+                    tty: "/dev/pts/7'; kill-server".into()
+                }
+            ),
+            Err(TmuxError::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn a_client_width_is_read_only_from_its_documented_reply() {
+        assert_eq!(read_client_width(Some(0), "W 23\n").unwrap(), 23);
+        assert_eq!(read_client_width(Some(0), "W 1\n").unwrap(), 1);
+        assert_eq!(read_client_width(Some(0), "W 65535\n").unwrap(), 65535);
+        assert!(matches!(
+            read_client_width(Some(0), "MISMATCH\n"),
+            Err(TmuxError::Changed(Change::Mismatch))
+        ));
+        assert!(matches!(
+            read_client_width(Some(1), "no server running on /tmp/tmux-1000/default\n"),
+            Err(TmuxError::Changed(Change::NotRunning))
+        ));
+        for (code, text) in [
+            (Some(0), "W 0\n"),
+            (Some(0), "W \n"),
+            (Some(0), "W 65536\n"),
+            (Some(0), "W 23"),
+            (Some(0), "W 23\nW 24\n"),
+            (Some(0), "W -1\n"),
+            (Some(0), ""),
+            (Some(1), "can't find client: /dev/pts/7\n"),
+            (None, "W 23\n"),
+        ] {
+            assert!(
+                matches!(
+                    read_client_width(code, text),
+                    Err(TmuxError::CheckFailed(_))
+                ),
+                "{code:?} {text:?}"
             );
         }
     }
 
     /// The screen check on a real tmux, against the client the app's own
-    /// attach command starts on a PTY: the start marker names the client's
-    /// terminal, and the token tmux shows for the check comes after the
-    /// whole redraw it asked for, the status line included.
+    /// attach command starts on a PTY, at 80 columns and at narrow ones down
+    /// to 1: the start marker names the client's terminal, the width the
+    /// check reads is the client's, and every chunk of the token, each sent
+    /// once the one before was shown, comes whole, in order, and after the
+    /// whole redraw the first one asked for, the status line included.
     #[tokio::test]
     #[cfg(unix)]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one attach, one check, and what the client was sent, in order"
-    )]
     async fn a_real_tmux_shows_a_screen_check_s_token_after_the_redraw_it_asked_for() {
-        use std::sync::{Arc, Mutex};
-        use tokio::io::AsyncReadExt as _;
         if tokio::process::Command::new("script")
             .arg("--version")
             .output()
@@ -5189,13 +5319,30 @@ mod tests {
         let args = new_session_args(&name, "0123456789abcdef0123456789abcdef", None, None);
         let command = created_tmux_command(args.iter().map(String::as_str)).unwrap();
         let identity = real.identity(&name, real.sh(&command, &[]).await);
+        // A split window, as the review's case: two panes and a border.
+        real.tmux(&["split-window", "-h", "-t", "check:"]);
+        for width in [80, 23, 10, 2, 1] {
+            screen_check_at(&real, &identity, width).await;
+        }
+    }
+
+    /// One client `width` columns wide and 24 rows high, one check of a
+    /// fixed token on it, and what the client was sent, in order.
+    #[cfg(unix)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one attach, one check, and what the client was sent, in order"
+    )]
+    async fn screen_check_at(real: &RealTmux, identity: &TmuxSessionIdentity, width: u16) {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::AsyncReadExt as _;
         let nonce = "fedcba9876543210fedcba9876543210";
         let attach = verified_tmux_attach(
-            &identity,
+            identity,
             Attach::Pty {
                 utf8: true,
                 nonce,
-                sync: true,
+                sync: false,
                 agent: false,
             },
         )
@@ -5204,7 +5351,7 @@ mod tests {
         let mut client = tokio::process::Command::new("script")
             .args([
                 "-qfec",
-                "stty rows 24 cols 80; exec sh ./attach.sh",
+                &format!("stty rows 24 cols {width}; exec sh ./attach.sh"),
                 "/dev/null",
             ])
             .current_dir(&real.dir)
@@ -5243,7 +5390,7 @@ mod tests {
         let first = bytes();
         assert!(
             find(&first, &ack).is_some(),
-            "no acknowledgement: {first:?}"
+            "{width}: no acknowledgement: {first:?}"
         );
         // The marker the outer shell printed names the client's terminal.
         let start = attach_start(nonce);
@@ -5261,47 +5408,114 @@ mod tests {
         // Quiet first: the attach's own redraw is over.
         tokio::time::sleep(Duration::from_millis(500)).await;
 
-        let token = "a1b2c3d4e5f6a7b8c9d0e1f2";
-        let asked = bytes().len();
-        let command = guarded_command(
-            &identity,
-            &Guarded::ScreenCheck {
-                tty: tty.clone(),
-                token: token.to_owned(),
-                display_ms: Some(1000),
-            },
-        )
-        .unwrap();
+        // What a plain redraw of this client sends, to compare with the
+        // check's: the screen is idle, so both draw the same panes.
+        let before = bytes().len();
+        real.tmux(&["refresh-client", "-t", &tty]);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // One redraw: tmux hides the cursor while it draws. Its panes are
+        // what comes before its last move to the status row, row 24: a line
+        // feed, or a cursor move.
+        let sent = bytes()[before..].to_vec();
+        let hidden = find(&sent, b"\x1b[?25l")
+            .unwrap_or_else(|| panic!("{width}: {:?}", String::from_utf8_lossy(&sent)));
+        let shown_again = hidden
+            + find(&sent[hidden..], b"\x1b[?25h")
+                .unwrap_or_else(|| panic!("{width}: {:?}", String::from_utf8_lossy(&sent)));
+        let reference = sent[hidden..shown_again].to_vec();
+        let status_row = [&b"\r\n"[..], b"\x1b[24;1H"]
+            .iter()
+            .filter_map(|mark| reference.windows(mark.len()).rposition(|w| w == *mark))
+            .max()
+            .unwrap_or_else(|| panic!("{width}: {:?}", String::from_utf8_lossy(&reference)));
+        let panes = crate::tmux::printed_text(&reference[..status_row]);
+        let panes = panes.as_slice();
+
+        // The width the check reads.
+        let command =
+            guarded_command(identity, &Guarded::ClientWidth { tty: tty.clone() }).unwrap();
         let reply = real.sh(&command, &[]).await;
-        assert_eq!(read_action(reply.0, &reply.1), Acted::Done, "{reply:?}");
-        let mut shown = None;
-        for _ in 0..100 {
-            shown = find(&bytes()[asked..], token.as_bytes());
-            if shown.is_some() {
-                break;
+        assert_eq!(
+            read_client_width(reply.0, &reply.1).unwrap(),
+            width,
+            "{reply:?}"
+        );
+
+        // tmux cuts a message to the client's width: the 24 characters of a
+        // single token show as the first `width` of them.
+        let long = "a1b2c3d4e5f6a7b8c9d0e1f2";
+        let before = bytes().len();
+        real.tmux(&["display-message", "-c", &tty, "-d", "1", long]);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let cut = &long[..usize::from(width).min(long.len())];
+        let sent = bytes()[before..].to_vec();
+        assert!(
+            crate::tmux::find_printed(&sent, 0, cut.as_bytes()).is_some(),
+            "{width}: {:?}",
+            String::from_utf8_lossy(&sent)
+        );
+        if usize::from(width) < long.len() {
+            let more = &long[..=usize::from(width)];
+            assert_eq!(
+                crate::tmux::find_printed(&sent, 0, more.as_bytes()),
+                None,
+                "{width}"
+            );
+        }
+
+        let token = "Q7kM2xP9aLz";
+        let chunks: Vec<&str> = token
+            .as_bytes()
+            .chunks(crate::tmux::chunk_chars(width))
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+        assert!(chunks.iter().all(|c| c.len() < usize::from(width).max(2)));
+        let asked = bytes().len();
+        let mut shown = Vec::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let command = guarded_command(
+                identity,
+                &Guarded::ScreenCheck {
+                    tty: tty.clone(),
+                    redraw: index == 0,
+                    token: (*chunk).to_owned(),
+                    // The first attempt's: the shortest a message stays.
+                    display_ms: Some(1),
+                },
+            )
+            .unwrap();
+            let reply = real.sh(&command, &[]).await;
+            assert_eq!(read_action(reply.0, &reply.1), Acted::Done, "{reply:?}");
+            let from = shown.last().map_or(0, |at| at + 1);
+            let mut found = None;
+            for _ in 0..100 {
+                found = crate::tmux::find_printed(&bytes()[asked..], from, chunk.as_bytes());
+                if found.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let after = bytes()[asked..].to_vec();
+            shown.push(found.unwrap_or_else(|| {
+                panic!(
+                    "{width}: chunk {index} {chunk:?} not shown: {:?}",
+                    String::from_utf8_lossy(&after)
+                )
+            }));
         }
         let after = bytes()[asked..].to_vec();
-        let shown = shown.unwrap_or_else(|| panic!("no token: {after:?}"));
-        // The whole redraw came first: from the top left, the pane's prompt
-        // (which may wrap onto a second row of the 80 columns) and every row
-        // under it, down to the status row on row 24, where the message
-        // with the token is.
-        let redraw = &after[..shown];
-        let home = find(redraw, b"\x1b[H").unwrap_or_else(|| panic!("{redraw:?}")) + 3;
-        let prompt = &redraw[home..home + find(&redraw[home..], b"\x1b[K").unwrap()];
-        assert!(find(prompt, b"screencheck$").is_some(), "{redraw:?}");
-        let prompt_rows = prompt.len().div_ceil(80);
-        let row_moves = redraw[home..].windows(2).filter(|w| *w == b"\r\n").count();
-        assert_eq!(prompt_rows + row_moves, 24, "{redraw:?}");
-        assert_eq!(
-            after
-                .windows(token.len())
-                .filter(|w| *w == token.as_bytes())
-                .count(),
-            1
+        // The whole redraw came first: all a plain redraw draws of the
+        // panes, then the move to the status row, where the first chunk is.
+        let redraw = crate::tmux::printed_text(&after[..shown[0]]);
+        assert!(
+            redraw.starts_with(panes),
+            "{width}: {:?} is not {:?}",
+            String::from_utf8_lossy(&redraw),
+            String::from_utf8_lossy(panes)
         );
+        assert!(!panes.is_empty(), "{width}");
+        // Each chunk whole and in order.
+        assert!(shown.windows(2).all(|w| w[0] < w[1]), "{width}: {shown:?}");
         let _ = client.kill().await;
         reader.abort();
     }

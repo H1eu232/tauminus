@@ -2191,17 +2191,31 @@ async fn a_screen_check_s_token_after_the_redraw_marks_it_drawn_and_is_never_sho
     assert_eq!(output(next().await), b"\x1b[?1049h");
 
     // What the pane printed before the check, a token from an earlier
-    // check among it: shown as it is, and nothing is marked.
-    let (earlier, _) = check.arm();
-    let (token, display) = check.arm();
-    assert_eq!(display, None, "tmux before 3.2 has no -d");
+    // check among it: shown as it is, and nothing is marked. The client is
+    // 4 columns wide, so the token goes in chunks of 3 characters.
+    let earlier = check.arm(80).chunks.concat();
+    let mut armed = check.arm(4);
+    // One chance in about 60^3 a chunk of 3 is in an earlier token.
+    while earlier.contains(&armed.chunks[0]) {
+        armed = check.arm(4);
+    }
+    assert_eq!(armed.display_ms, None, "tmux before 3.2 has no -d");
+    let token = armed.chunks.concat();
     assert_ne!(earlier, token);
+    assert_eq!(
+        armed.chunks.iter().map(String::len).collect::<Vec<_>>(),
+        [3, 3, 3, 2]
+    );
     let pane = format!("$ echo {earlier}\r\n");
     events_tx
         .send(TerminalEvent::Output(pane.clone().into_bytes()))
         .await
         .unwrap();
-    assert_eq!(output(next().await), pane.as_bytes());
+    let mut echoed = Vec::new();
+    while let Some(event) = next().await {
+        echoed.extend(output(Some(event)));
+    }
+    assert_eq!(echoed, pane.as_bytes());
 
     // The redraw tmux was asked for, cut before its last row: no mark.
     events_tx
@@ -2211,8 +2225,10 @@ async fn a_screen_check_s_token_after_the_redraw_marks_it_drawn_and_is_never_sho
     assert_eq!(output(next().await), b"\x1b[H$ vim\x1b[K\r\n");
     assert!(next().await.is_none(), "a partial redraw marks nothing");
 
-    // Its last row, then the message with the token, cut in two.
-    let (head, tail) = token.as_bytes().split_at(9);
+    // Its last row, then the message with the first chunk, cut in two;
+    // then each later chunk in a message of its own, the last one marking
+    // the screen drawn.
+    let (head, tail) = armed.chunks[0].as_bytes().split_at(1);
     events_tx
         .send(TerminalEvent::Output(
             [&b"\x1b[K\x1b[30m\x1b[43m\r\n"[..], head].concat(),
@@ -2224,6 +2240,20 @@ async fn a_screen_check_s_token_after_the_redraw_marks_it_drawn_and_is_never_sho
         .await
         .unwrap();
     let mut shown = Vec::new();
+    for chunk in &armed.chunks[1..] {
+        while let Some(event) = next().await {
+            match event {
+                TerminalEvent::Output(bytes) => shown.extend(bytes),
+                other => panic!("marked before the last chunk: {other:?}"),
+            }
+        }
+        events_tx
+            .send(TerminalEvent::Output(
+                [&b"\x1b[30m\x1b[43m\r"[..], chunk.as_bytes(), b"\x1b[m"].concat(),
+            ))
+            .await
+            .unwrap();
+    }
     loop {
         match next().await {
             Some(TerminalEvent::Output(bytes)) => shown.extend(bytes),
@@ -2231,10 +2261,14 @@ async fn a_screen_check_s_token_after_the_redraw_marks_it_drawn_and_is_never_sho
             other => panic!("no mark: {other:?} after {shown:?}"),
         }
     }
-    assert_eq!(
-        shown,
-        [&b"\x1b[K\x1b[30m\x1b[43m\r\n"[..], &[b' '; 24]].concat()
-    );
+    let mut expected = [&b"\x1b[K\x1b[30m\x1b[43m\r\n"[..], b"   \x1b[m"].concat();
+    for chunk in &armed.chunks[1..armed.chunks.len() - 1] {
+        expected.extend_from_slice(b"\x1b[30m\x1b[43m\r");
+        expected.extend(std::iter::repeat_n(b' ', chunk.len()));
+        expected.extend_from_slice(b"\x1b[m");
+    }
+    expected.extend_from_slice(b"\x1b[30m\x1b[43m\r  ");
+    assert_eq!(shown, expected);
     assert_eq!(output(next().await), b"\x1b[m");
     // Found once: the same token again is output.
     events_tx
