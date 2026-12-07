@@ -923,6 +923,7 @@ export function HostsPanel({
           onReconnect={() => hostReconnect.reconnect(fixing.host.id)}
           onVerifyIdentity={() => setVerifying(fixing.host)}
           onEditHost={() => setEditing({ kind: "host", host: fixing.host })}
+          onOpenUpdates={() => shell.settings.open({ group: "updates", host: fixing.host.id })}
           onClose={() => setFixing(undefined)}
         />
       )}

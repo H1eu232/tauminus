@@ -5,13 +5,13 @@ import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
-import type { ConnectionView, HostLinkClient, LinkView } from "@/ipc/index.ts";
+import type { ConnectionView, ErrorClassView, HostLinkClient, LinkView } from "@/ipc/index.ts";
 
 import { ConnectionCounts } from "./ConnectionCounts.tsx";
 import { HostFixDialog, HostLinkStatus } from "./HostLinkStatus.tsx";
-import type { HostStatusView } from "./host-status.ts";
+import { ERROR_CLASSES, type HostStatusView } from "./host-status.ts";
 
-function status(connection: ConnectionView): LinkView {
+function status(connection: ConnectionView): HostStatusView {
   return {
     kind: "status",
     connection,
@@ -50,6 +50,8 @@ function fakeClient(initial: Record<string, LinkView>) {
 
 const ignore = () => {};
 
+const isClass = (key: string): key is ErrorClassView => key in ERROR_CLASSES;
+
 function Row({
   client,
   onEditHost = ignore,
@@ -78,6 +80,7 @@ function Row({
           onReconnect={() => client.reconnect("db", async () => ({ kind: "cancel" }))}
           onVerifyIdentity={onVerifyIdentity}
           onEditHost={onEditHost}
+          onOpenUpdates={ignore}
           onClose={() => setFixing(undefined)}
         />
       )}
@@ -183,6 +186,7 @@ describe("HostFixDialog", () => {
         onReconnect={async () => {}}
         onVerifyIdentity={() => {}}
         onEditHost={() => {}}
+        onOpenUpdates={() => {}}
         onClose={() => {}}
       />,
     );
@@ -198,6 +202,149 @@ describe("HostFixDialog", () => {
     await expect.element(dialog.getByText("Running 3.6a")).toBeVisible();
     await expect.element(dialog.getByText(/^Cached at /)).toBeVisible();
     await expect.element(dialog.getByRole("button", { name: "Reconnect" })).toBeVisible();
+  });
+
+  type Leads = "reconnect" | "verifyIdentity" | "editHost" | "openUpdates" | "requirements";
+
+  /**
+   * Each class's own action in the dialog and where it leads (spec 4.3-R1).
+   * A Record, so a ninth class fails to compile until it has a row.
+   */
+  const CLASS_ACTIONS: Record<ErrorClassView, { title: string; button: string; leads: Leads }> = {
+    networkOrDns: { title: "Reconnect", button: "Reconnect", leads: "reconnect" },
+    timeout: { title: "Reconnect", button: "Reconnect", leads: "reconnect" },
+    proxyOrJump: { title: "Check jump hosts", button: "Edit host", leads: "editHost" },
+    authentication: { title: "Sign in", button: "Sign in", leads: "reconnect" },
+    hostKey: { title: "Review host key", button: "Verify identity", leads: "verifyIdentity" },
+    missingPermission: { title: "Review access", button: "Review access", leads: "reconnect" },
+    runtimeNeedsUpdate: {
+      title: "Update the runtime",
+      button: "Open updates",
+      leads: "openUpdates",
+    },
+    unsupportedPlatform: {
+      title: "Unsupported platform",
+      button: "Show requirements",
+      leads: "requirements",
+    },
+  };
+
+  type Spies = Record<Exclude<Leads, "requirements">, () => void>;
+
+  function Fix({ klass, spies }: { klass: ErrorClassView; spies: Spies }) {
+    const [open, setOpen] = useState(true);
+    if (!open) return <p>closed</p>;
+    return (
+      <HostFixDialog
+        name="db"
+        status={status({ kind: "needsAttention", reason: "x", retryAtMs: null, class: klass })}
+        onReconnect={async () => spies.reconnect()}
+        onVerifyIdentity={spies.verifyIdentity}
+        onEditHost={spies.editHost}
+        onOpenUpdates={spies.openUpdates}
+        onClose={() => setOpen(false)}
+      />
+    );
+  }
+
+  const rows = Object.entries(CLASS_ACTIONS).flatMap(([klass, row]) =>
+    isClass(klass) ? [[klass, row] as const] : [],
+  );
+
+  it.each(rows)("gives %s its own action", async (klass, { title, button, leads }) => {
+    const spies = {
+      reconnect: vi.fn<() => void>(),
+      verifyIdentity: vi.fn<() => void>(),
+      editHost: vi.fn<() => void>(),
+      openUpdates: vi.fn<() => void>(),
+    };
+    const view = await render(<Fix klass={klass} spies={spies} />);
+    const dialog = view.getByRole("dialog", { name: `${title}: db` });
+    await expect.element(dialog.getByText(ERROR_CLASSES[klass].message)).toBeVisible();
+    // The generic label is gone: every class names its own fix.
+    await expect
+      .element(dialog.getByRole("button", { name: "Review and connect" }))
+      .not.toBeInTheDocument();
+    await dialog.getByRole("button", { name: button, exact: true }).click();
+    // Show requirements opens them in place; every other action leaves the dialog.
+    const stays = leads === "requirements";
+    const shown = stays
+      ? dialog.getByRole("region", { name: "Platform requirements" })
+      : view.getByText("closed");
+    await expect.element(shown).toBeVisible();
+    expect(dialog.query() !== null).toBe(stays);
+    const calls = Object.fromEntries(
+      Object.entries(spies).map(([name, spy]) => [name, spy.mock.calls.length]),
+    );
+    expect(calls).toEqual({
+      reconnect: leads === "reconnect" ? 1 : 0,
+      verifyIdentity: leads === "verifyIdentity" ? 1 : 0,
+      editHost: leads === "editHost" ? 1 : 0,
+      openUpdates: leads === "openUpdates" ? 1 : 0,
+    });
+  });
+
+  it("shows the platform requirements in place, and edits the host from them", async () => {
+    const onEditHost = vi.fn<() => void>();
+    const onReconnect = vi.fn<() => Promise<void>>(async () => {});
+    const view = await render(
+      <HostFixDialog
+        name="db"
+        status={status({
+          kind: "needsAttention",
+          reason: "This host uses a different connection protocol",
+          retryAtMs: null,
+          class: "unsupportedPlatform",
+        })}
+        onReconnect={onReconnect}
+        onVerifyIdentity={ignore}
+        onEditHost={onEditHost}
+        onOpenUpdates={ignore}
+        onClose={ignore}
+      />,
+    );
+    const dialog = view.getByRole("dialog", { name: "Unsupported platform: db" });
+    await expect.element(dialog.getByText("The host's platform is not supported.")).toBeVisible();
+    await expect
+      .element(dialog.getByText("This host uses a different connection protocol"))
+      .toBeVisible();
+    const show = dialog.getByRole("button", { name: "Show requirements" });
+    await expect.element(show).toHaveAttribute("aria-expanded", "false");
+    await expect
+      .element(dialog.getByRole("region", { name: "Platform requirements" }))
+      .not.toBeInTheDocument();
+    // Reconnect stays beside it, for after the protocol is changed back.
+    await expect.element(dialog.getByRole("button", { name: "Reconnect" })).toBeVisible();
+
+    await show.click();
+    const requirements = dialog.getByRole("region", { name: "Platform requirements" });
+    await expect.element(requirements).toBeVisible();
+    await expect
+      .element(requirements.getByText("The host is saved with the SSH protocol."))
+      .toBeVisible();
+    await expect
+      .element(
+        requirements.getByText(
+          "Telnet and Mosh hosts open terminals, but the app does not watch their link.",
+        ),
+      )
+      .toBeVisible();
+    await expect
+      .element(
+        requirements.getByText(
+          "To watch this host, edit it and choose SSH as its protocol, then reconnect.",
+        ),
+      )
+      .toBeVisible();
+    const hide = dialog.getByRole("button", { name: "Hide requirements" });
+    await expect.element(hide).toHaveAttribute("aria-expanded", "true");
+    await expect
+      .element(hide)
+      .toHaveAttribute("aria-controls", requirements.element().getAttribute("id") ?? "");
+
+    await requirements.getByRole("button", { name: "Edit host" }).click();
+    expect(onEditHost).toHaveBeenCalledOnce();
+    expect(onReconnect).not.toHaveBeenCalled();
   });
 });
 

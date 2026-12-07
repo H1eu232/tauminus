@@ -75,6 +75,8 @@ interface Options {
   links?: HostLinkClient;
   /** web's address, `web.test` by default. */
   address?: string;
+  /** Gives the shell a settings client, so Settings can open. */
+  settings?: boolean;
 }
 
 /** This computer with Home and one tab, and host web with project api. */
@@ -121,7 +123,7 @@ async function setup(options: Options = {}): Promise<Setup> {
     root: document.documentElement,
     clipboard: undefined,
     // Show repository avatars is read from the settings, on by default.
-    ...(options.repo && { settings: fakeSettings() }),
+    ...((options.repo || options.settings) && { settings: fakeSettings() }),
   });
   shells.push(app);
   if (options.repo) await app.settings.load();
@@ -845,6 +847,51 @@ describe("HostsPanel", () => {
     // The supervised link comes back, and the row says so.
     links.emit(linkStatus({ kind: "connected" }));
     await expect.element(page.getByText("Connected", { exact: true })).toBeInTheDocument();
+  });
+
+  it("opens Updates and dependencies for the host from a runtime that needs an update", async () => {
+    const links = new DrivenLinks();
+    const { app } = await setup({ links, settings: true });
+    await show(app);
+    links.emit(
+      linkStatus({
+        kind: "needsAttention",
+        reason: "Herdr 0.1.20 needs an update",
+        retryAtMs: null,
+        class: "runtimeNeedsUpdate",
+      }),
+    );
+    await page.getByRole("button", { name: "More actions for web" }).click();
+    await page.getByRole("menuitem", { name: "Connection details…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Update the runtime: web" });
+    await dialog.getByRole("button", { name: "Open updates" }).click();
+    const web = app.hosts.getSnapshot().view.hosts.find((host) => host.label === "web");
+    expect(app.settings.controller.request).toEqual({ group: "updates", host: web?.id });
+    await expect.element(dialog).not.toBeInTheDocument();
+    expect(links.reconnected).toEqual([]);
+  });
+
+  it("edits the host from the platform requirements of an unsupported platform", async () => {
+    const links = new DrivenLinks();
+    const { app } = await setup({ links });
+    await show(app);
+    links.emit(
+      linkStatus({
+        kind: "needsAttention",
+        reason: "This host uses a different connection protocol",
+        retryAtMs: null,
+        class: "unsupportedPlatform",
+      }),
+    );
+    await page.getByRole("button", { name: "More actions for web" }).click();
+    await page.getByRole("menuitem", { name: "Connection details…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Unsupported platform: web" });
+    await dialog.getByRole("button", { name: "Show requirements" }).click();
+    const requirements = dialog.getByRole("region", { name: "Platform requirements" });
+    await requirements.getByRole("button", { name: "Edit host" }).click();
+    await expect.element(page.getByRole("textbox", { name: "Name" })).toHaveValue("web");
+    await expect.element(dialog).not.toBeInTheDocument();
+    expect(links.reconnected).toEqual([]);
   });
 
   describe("session scans", () => {

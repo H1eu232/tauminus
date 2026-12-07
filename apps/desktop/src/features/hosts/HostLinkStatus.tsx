@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
@@ -262,6 +262,7 @@ export function HostFixDialog({
   onReconnect,
   onVerifyIdentity,
   onEditHost,
+  onOpenUpdates,
   onClose,
 }: {
   name: string;
@@ -270,6 +271,8 @@ export function HostFixDialog({
   /** Opens the host's Verify identity step, which connects as it opens. */
   onVerifyIdentity: () => void;
   onEditHost: () => void;
+  /** Opens Updates and dependencies for this host, where its runtime updates. */
+  onOpenUpdates: () => void;
   onClose: () => void;
 }) {
   const connection = status.connection;
@@ -278,6 +281,8 @@ export function HostFixDialog({
   const action = copy?.action;
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
+  const [requirements, setRequirements] = useState(false);
+  const requirementsId = useId();
   const alive = useRef(true);
   useEffect(
     () => () => {
@@ -299,12 +304,21 @@ export function HostFixDialog({
       },
     );
   };
-  const reviews =
-    action === "reviewSignIn" || action === "reviewHostKey" || action === "reviewPermission";
-  const verifies = action === "reviewHostKey";
+  // Sign-in and access are reviewed by connecting: the prompts and the
+  // connect check ask the person, so the class's own button runs the
+  // reconnect under the class's label.
+  const reviews = action === "reviewSignIn" || action === "reviewPermission";
   // Reconnect stays wherever the link is not up, beside a class's own fix.
+  // A changed host key goes to Verify identity only.
   const canReconnect =
-    !reviews && connection.kind !== "connected" && connection.kind !== "disabled";
+    !reviews &&
+    action !== "reviewHostKey" &&
+    connection.kind !== "connected" &&
+    connection.kind !== "disabled";
+  const leave = (open: () => void) => () => {
+    open();
+    onClose();
+  };
   return (
     <Dialog
       title={action ? `${HEADINGS[action]}: ${name}` : `Connection: ${name}`}
@@ -313,30 +327,25 @@ export function HostFixDialog({
       footer={
         <>
           <Button onClick={onClose}>Close</Button>
-          {action === "editJumpHosts" && (
+          {action === "editJumpHosts" && <Button onClick={leave(onEditHost)}>Edit host</Button>}
+          {action === "openUpdates" && <Button onClick={leave(onOpenUpdates)}>Open updates</Button>}
+          {action === "showRequirements" && (
             <Button
-              onClick={() => {
-                onEditHost();
-                onClose();
-              }}
+              aria-expanded={requirements}
+              aria-controls={requirementsId}
+              onClick={() => setRequirements((open) => !open)}
             >
-              Edit host
+              {requirements ? "Hide requirements" : "Show requirements"}
             </Button>
           )}
-          {verifies && (
-            <Button
-              variant="primary"
-              onClick={() => {
-                onVerifyIdentity();
-                onClose();
-              }}
-            >
+          {action === "reviewHostKey" && (
+            <Button variant="primary" onClick={leave(onVerifyIdentity)}>
               Verify identity
             </Button>
           )}
-          {reviews && !verifies && (
+          {reviews && copy && (
             <Button variant="primary" busy={busy} onClick={reconnect}>
-              Review and connect
+              {copy.label}
             </Button>
           )}
           {canReconnect && (
@@ -349,6 +358,9 @@ export function HostFixDialog({
     >
       <div className="flex flex-col gap-2 text-sm">
         {copy && <p>{copy.message}</p>}
+        {action === "showRequirements" && requirements && (
+          <PlatformRequirements id={requirementsId} onEditHost={leave(onEditHost)} />
+        )}
         <HostStatusDetails status={status} />
         {failure && (
           <p role="alert" className="text-error">
@@ -357,6 +369,27 @@ export function HostFixDialog({
         )}
       </div>
     </Dialog>
+  );
+}
+
+/**
+ * What a host needs for its link to be watched. The app watches the SSH
+ * link of a saved SSH host; a host saved with another protocol fails the
+ * check with an unsupported platform. No other page lists these, so the fix
+ * dialog shows them in place.
+ */
+function PlatformRequirements({ id, onEditHost }: { id: string; onEditHost: () => void }) {
+  return (
+    <section id={id} aria-label="Platform requirements" className="flex flex-col gap-2">
+      <ul className="list-disc pl-5">
+        <li>The host is saved with the SSH protocol.</li>
+        <li>Telnet and Mosh hosts open terminals, but the app does not watch their link.</li>
+      </ul>
+      <p>To watch this host, edit it and choose SSH as its protocol, then reconnect.</p>
+      <div>
+        <Button onClick={onEditHost}>Edit host</Button>
+      </div>
+    </section>
   );
 }
 
