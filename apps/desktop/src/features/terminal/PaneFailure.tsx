@@ -135,7 +135,7 @@ function heading(
   sessionOnHost: boolean,
 ): string {
   // One code covers several classes: the class names the cause.
-  if (code === "connect_failed" && klass === "timeout") return `${target} did not answer in time`;
+  if (code === "connect_failed" && klass === "timeout") return `Timed out connecting to ${target}`;
   if (code === "connect_failed" && klass === "proxyOrJump") {
     return `Could not reach ${target} through its jump host`;
   }
@@ -203,7 +203,7 @@ function advice(
   sessionOnHost: boolean,
 ): string {
   if (code === "connect_failed" && klass === "timeout") {
-    return "The host was reached but did not finish the SSH sign-in in time. Check that it is up and not overloaded, then try again.";
+    return "Check your network connection and the host address, then try again.";
   }
   if (code === "connect_failed" && klass === "proxyOrJump") {
     return "A jump host or proxy refused to pass the connection on. Check the jump hosts in this host's settings.";

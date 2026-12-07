@@ -193,9 +193,7 @@ describe("HostFixDialog", () => {
     const dialog = view.getByRole("dialog", { name: "Reconnect: db" });
     await expect
       .element(
-        dialog.getByText(
-          /^Reconnecting, attempt 3, next try .+: The host did not answer in time\.$/,
-        ),
+        dialog.getByText(/^Reconnecting, attempt 3, next try .+: The connection timed out\.$/),
       )
       .toBeVisible();
     await expect.element(dialog.getByText("The SSH link stopped answering")).toBeVisible();

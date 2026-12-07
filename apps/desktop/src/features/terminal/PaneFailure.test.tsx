@@ -47,22 +47,32 @@ describe("PaneFailure", () => {
     expect(onRetry).toHaveBeenCalledOnce();
   });
 
-  it("names a timeout the backend classed, not the code's usual class", async () => {
+  it("offers a retry when TCP dialing times out before SSH sign-in", async () => {
+    const onRetry = vi.fn<() => void>();
     const view = await render(
       <PaneFailure
-        target="slow"
+        target="target.example"
         code="connect_failed"
         errorClass="timeout"
-        message="timed out after 15s"
-        onRetry={vi.fn<() => void>()}
+        message="target.example:22 did not answer within 5 s"
+        onRetry={onRetry}
       />,
     );
     const alert = view.getByRole("alert");
     await expect.element(alert).toHaveAttribute("data-class", "timeout");
     await expect
-      .element(alert.getByRole("heading", { name: "slow did not answer in time" }))
+      .element(alert.getByRole("heading", { name: "Timed out connecting to target.example" }))
       .toBeVisible();
-    await expect.element(alert.getByRole("button", { name: "Try again" })).toBeVisible();
+    await expect
+      .element(
+        alert.getByText("Check your network connection and the host address, then try again."),
+      )
+      .toBeVisible();
+    await expect
+      .element(alert.getByText("target.example:22 did not answer within 5 s"))
+      .toBeVisible();
+    await alert.getByRole("button", { name: "Try again" }).click();
+    expect(onRetry).toHaveBeenCalledOnce();
   });
 
   it("names a refused jump host and points at the host's jump hosts", async () => {

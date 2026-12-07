@@ -175,9 +175,7 @@ describe("host status", () => {
         class: "timeout",
       }),
     );
-    expect(detail).toMatch(
-      /^Reconnecting, attempt 3, next try .+: The host did not answer in time\.$/,
-    );
+    expect(detail).toMatch(/^Reconnecting, attempt 3, next try .+: The connection timed out\.$/);
     expect(reason).toBe("The SSH link stopped answering");
   });
 

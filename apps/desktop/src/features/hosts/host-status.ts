@@ -68,7 +68,7 @@ export const ERROR_CLASSES: Readonly<Record<ErrorClassView, ClassCopy>> = {
     label: "Reconnect",
   },
   timeout: {
-    message: "The host did not answer in time.",
+    message: "The connection timed out.",
     action: "reconnect",
     label: "Reconnect",
   },

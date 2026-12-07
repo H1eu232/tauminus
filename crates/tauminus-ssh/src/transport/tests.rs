@@ -376,7 +376,19 @@ async fn later_addresses_share_one_deadline() {
                 }
             })
             .await;
-        assert_eq!(result.is_ok(), reachable);
+        if reachable {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(&error, ConnectError::Timeout { host, port: 22, seconds: 5 } if host == "target.example")
+            );
+            assert_eq!(
+                error.to_string(),
+                "target.example:22 did not answer within 5 s"
+            );
+            assert_eq!(tokio::time::Instant::now(), deadline);
+        }
         assert_eq!(attempts, 5);
         assert!(tokio::time::Instant::now() <= deadline);
     }
