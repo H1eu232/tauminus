@@ -141,6 +141,12 @@ export interface WindowPage {
   windows: TabWindowView[];
 }
 
+/**
+ * A Herdr terminal's screen as its core painted it for a new observer: its
+ * size, and the paint from its start to the mode that ends it.
+ */
+export type HerdrScreen = { cols: number; rows: number; paint: Uint8Array };
+
 /** How a session reached the view, once the backend confirmed its key. */
 export type RuntimeAttached = {
   key: SessionKeyView;
@@ -164,6 +170,14 @@ export type RuntimeAttached = {
        * whose terminal the backend knows, never for Herdr.
        */
       checkScreen?: () => Promise<void>;
+      /**
+       * Reads a Herdr terminal's screen as its core paints it for a new
+       * observer now: a request made after the call, bound to the core,
+       * terminal and creation time the attach verified. It rejects when the
+       * paint did not arrive whole. A view whose own screen matches it has a
+       * whole screen. Only for a Herdr client.
+       */
+      readScreen?: () => Promise<HerdrScreen>;
     }
   | {
       path: "control";
@@ -517,6 +531,14 @@ async function openRuntime(
       firstScreenMark: view.firstScreenMark,
       ...(view.screenCheck
         ? { checkScreen: () => done(commands.runtimeScreenCheck(spec.hostId, view.session)) }
+        : {}),
+      ...(view.screenRead
+        ? {
+            readScreen: async () => {
+              const screen = await unwrap(commands.runtimeHerdrScreen(spec.hostId, view.session));
+              return { cols: screen.cols, rows: screen.rows, paint: Uint8Array.from(screen.paint) };
+            },
+          }
         : {}),
       ...(herdr
         ? {

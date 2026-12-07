@@ -17,7 +17,7 @@ use specta::Type;
 use tauminus_app::ports::SinkClosed;
 use tauminus_app::{
     AttachRequest, AttachedHow, Change, ControlId, EndOutcome, HerdrChange, HerdrError,
-    SshOpenError, TabWindow, TmuxError, TmuxSessions, TopologyEvent, TopologySink,
+    ScreenProof, SshOpenError, TabWindow, TmuxError, TmuxSessions, TopologyEvent, TopologySink,
 };
 use tauminus_domain::workspace::MAX_WITNESS;
 use tauminus_domain::{
@@ -331,7 +331,21 @@ pub(crate) enum RuntimeAttachedView {
         /// screen again: the stream then sends the empty chunk after that
         /// redraw. Not for a Herdr client.
         screen_check: bool,
+        /// `runtime_herdr_screen` can read this Herdr client's screen as its
+        /// core paints it for a new observer: a view whose screen matches it
+        /// has a whole screen.
+        screen_read: bool,
     },
+}
+
+/// A Herdr terminal's screen as its core painted it for a new observer: the
+/// terminal's size, and the paint from its start to the mode that ends it.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HerdrScreenView {
+    cols: u16,
+    rows: u16,
+    paint: Vec<u8>,
 }
 
 /// A Herdr terminal's name, and the space its label names.
@@ -449,7 +463,8 @@ fn attached_view(attached: tauminus_app::Attached) -> Result<RuntimeAttachedView
                 space: origin.space,
             }),
             first_screen_mark: attached.first_screen_mark,
-            screen_check: attached.screen_check,
+            screen_check: attached.proof == ScreenProof::Check,
+            screen_read: attached.proof == ScreenProof::Read,
         },
     })
 }
@@ -898,6 +913,43 @@ pub(crate) async fn runtime_screen_check<R: tauri::Runtime>(
     Ok(tmux
         .check_screen(&connection, &login, session.into(), &access)
         .await?)
+}
+
+/// Reads the screen of `session`, a Herdr client of a terminal on saved
+/// host `id`, as the terminal's core paints it for a new observer now, on
+/// the socket and for the core, terminal and creation time the attach
+/// verified. Runs on the host's live connection only, and never asks the
+/// person anything: with no live connection it fails as `unavailable`, and
+/// the view asks again later. A paint that did not arrive whole fails as
+/// `check_failed`.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn runtime_herdr_screen<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    id: String,
+    session: SessionHandle,
+) -> Result<HerdrScreenView, CommandError> {
+    use tauri::Manager as _;
+    let host = parse_host(&id)?;
+    check_saved_host(&app.state::<crate::hosts::Hosts>(), &host).await?;
+    let connections = app.state::<Arc<tauminus_app::Connections>>();
+    let tmux = app.state::<Arc<TmuxSessions>>();
+    let hosts = app.state::<crate::hosts::Hosts>();
+    let vault = app.state::<Arc<tauminus_app::vault::Vault>>();
+    let gate = app.state::<crate::sync::Gate>();
+    let login = login(&hosts, &vault, &gate, &id).await?;
+    let connection = connections
+        .live(&login)
+        .ok_or_else(|| CommandError::new(ErrorCode::Unavailable, "The host is not connected."))?;
+    let access = ssh_hosts(&app)?;
+    let screen = tmux
+        .read_herdr_screen(&connection, &login, session.into(), &access)
+        .await?;
+    Ok(HerdrScreenView {
+        cols: screen.cols,
+        rows: screen.rows,
+        paint: screen.paint,
+    })
 }
 
 /// Renames the session in the server that holds it, which checks the key and

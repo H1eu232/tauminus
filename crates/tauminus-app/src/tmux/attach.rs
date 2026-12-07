@@ -92,16 +92,33 @@ pub struct Attached {
     /// may never come: tmux writes no synchronized-output marks to a client
     /// whose terminal-overrides take `Sync` away, and nothing on the stream
     /// tells that apart from a slow redraw. A pane waiting for a fresh screen
-    /// keeps its lock until the mark, or until a screen check's
-    /// (`screen_check`): either verifies that a whole screen is in. A client
-    /// with neither stays read only in that pane.
+    /// keeps its lock until the mark, or until its [`ScreenProof`] verifies
+    /// that a whole screen is in. A client with neither stays read only in
+    /// that pane.
     pub first_screen_mark: bool,
+    /// How the view can verify a whole screen when the mark does not come.
+    pub proof: ScreenProof,
+}
+
+/// How a view verifies that a client's whole screen is in, besides the
+/// client's own mark. A tmux client and a Herdr client each have at most
+/// one way, so this is one value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenProof {
+    /// Nothing besides the mark: a control client, or a client whose shell
+    /// named no terminal.
+    None,
     /// tmux's own client on a PTY that a screen check can ask for a complete
     /// screen ([`TmuxSessions::check_screen`]): the stream then marks it
-    /// ([`TerminalEvent::Drawn`]) when tmux's token comes. Not for a control
-    /// client, a Herdr client (its core has no request that writes to a
-    /// viewer after a paint), or a client whose shell named no terminal.
-    pub screen_check: bool,
+    /// ([`TerminalEvent::Drawn`]) when tmux's token comes. A Herdr client
+    /// cannot be asked: its core writes nothing to a viewer that ends a
+    /// paint.
+    Check,
+    /// A Herdr client whose terminal's screen can be read as its core paints
+    /// it for a new observer ([`TmuxSessions::read_herdr_screen`]). The view
+    /// compares that screen with its own: a match verifies a whole screen,
+    /// at a time after the read was asked for.
+    Read,
 }
 
 /// A Herdr terminal's name and the space its label names, as its verified
@@ -573,7 +590,7 @@ impl TmuxSessions {
             created_seconds: probe.created,
         };
         let utf8 = login.target.session.encoding == Encoding::Utf8;
-        let attached = |how, first_screen_mark, screen_check| Attached {
+        let attached = |how, first_screen_mark, proof| Attached {
             key: request.key.clone(),
             witness: probe.created,
             how,
@@ -596,7 +613,7 @@ impl TmuxSessions {
                 .collect(),
             origin: None,
             first_screen_mark,
-            screen_check,
+            proof,
         };
         // Control mode when the session allows it, an agent's session too: each pane
         // a control client shows is a stream of its own, bound to that pane, so
@@ -624,7 +641,11 @@ impl TmuxSessions {
             {
                 Ok(opened) => {
                     self.set_server(opened.control, request.key.clone());
-                    return Ok(attached(AttachedHow::Control(opened), true, false));
+                    return Ok(attached(
+                        AttachedHow::Control(opened),
+                        true,
+                        ScreenProof::None,
+                    ));
                 }
                 // A window was split, or tmux changed its mind about the
                 // version, between the probe and the attach: the session
@@ -670,26 +691,22 @@ impl TmuxSessions {
                 tmux_client: true,
             },
         );
-        let checked = self.keep_check(session, identity, confirmed.client, sync);
-        Ok(attached(
-            AttachedHow::Pty(session),
-            confirmed.marked,
-            checked,
-        ))
+        let proof = self.keep_check(session, identity, confirmed.client, sync);
+        Ok(attached(AttachedHow::Pty(session), confirmed.marked, proof))
     }
 
     /// Keeps the screen check of a PTY client whose start marker named its
-    /// terminal, and forgets those whose stream ended. Whether `session` has
-    /// one. O(n) in the clients open.
+    /// terminal, and forgets those whose stream ended. [`ScreenProof::Check`]
+    /// when `session` has one. O(n) in the clients open.
     fn keep_check(
         &self,
         session: SessionId,
         identity: TmuxSessionIdentity,
         client: Option<(String, Arc<Sentinel>)>,
         timed: bool,
-    ) -> bool {
+    ) -> ScreenProof {
         let Some((tty, sentinel)) = client else {
-            return false;
+            return ScreenProof::None;
         };
         let mut checks = lock(&self.checks);
         checks.retain(|_, check| !check.ended());
@@ -697,7 +714,7 @@ impl TmuxSessions {
             session,
             Arc::new(ScreenCheck::new(identity, tty, timed, sentinel)),
         );
-        true
+        ScreenProof::Check
     }
 
     /// Asks tmux to draw the whole screen of `session`'s client again and to

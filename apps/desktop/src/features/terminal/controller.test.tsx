@@ -9,6 +9,7 @@ import {
   type GridSize,
   type ConnectionView,
   type FreshnessView,
+  type HerdrScreen,
   type HostLinkClient,
   type LinkView,
   type HostRuntimeView,
@@ -2339,6 +2340,75 @@ describe("a cached runtime pane on a host link", () => {
     expect(sent(sessions)).toBe("");
     expect(controller.status.kind).toBe("cached");
     expect(controller.terminal.options.disableStdin).toBe(true);
+  });
+
+  it("opens a Herdr live screen to the same session once it matches a screen read after the reset, never over a partial redraw", async () => {
+    const pane = await cachedPane("cached top\r\n", { checkRetryMs: 50 });
+    const { links, sessions, controller, view } = pane;
+    // What the core paints for a new observer when the pane reads; until
+    // the reset, nothing may be read.
+    let core: string | undefined;
+    const readScreen = vi.fn<() => Promise<HerdrScreen>>(async () => {
+      if (core === undefined) {
+        throw new SessionCommandError({ code: "check_failed", message: "not whole" });
+      }
+      return {
+        cols: controller.terminal.cols,
+        rows: controller.terminal.rows,
+        paint: bytesOf(`\u0018\u001b[H\u001b[2J${core}\u001b]2;vim\u001b\\\u001b[?9001l`),
+      };
+    });
+    links.publish(FRESH);
+    sessions.opened[1]?.events.runtime?.attached({
+      key: VERIFIED.key,
+      witness: VERIFIED.witness,
+      path: "pty",
+      firstScreenMark: false,
+      readScreen,
+    });
+    sessions.resolveOpen();
+    await vi.waitFor(() => expect(controller.canShowLiveSession).toBe(true));
+    expect(controller.getLiveSession()).toBe("comparable");
+    await expect.element(view.getByText(/matches the screen Herdr paints/u)).toBeVisible();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(readScreen).not.toHaveBeenCalled();
+    await view.getByRole("button", { name: "Show live session" }).click();
+    await vi.waitFor(() => expect(controller.liveSessionReadOnly).toBe(true));
+    expect(controller.getLiveSession()).toBe("comparing");
+    await expect.element(view.getByText(/compares it with the screen Herdr/u)).toBeVisible();
+    await settledSize(controller);
+    // The core's screen is whole; the pane got its redraw up to the line
+    // feed into the last row, the status line still to come.
+    const full = redraw(controller, ["$ vim", "press a key"], "[0] 0:vim*");
+    const held = full.lastIndexOf("\r\n") + 2;
+    core = full;
+    sessions.events.onOutput(bytesOf(`\u001b[?1004h${full.slice(0, held)}`));
+    await vi.waitFor(() => expect(viewportText(controller)).toContain("press a key"));
+    const asked = readScreen.mock.calls.length;
+    await vi.waitFor(() => expect(readScreen.mock.calls.length).toBeGreaterThan(asked + 1));
+    // Every read differs from the partial redraw: Ctrl+C and keys reach
+    // nothing.
+    await view.getByTestId("terminal-host").click();
+    await userEvent.keyboard("{Control>}c{/Control}a");
+    await parsed();
+    expect(sent(sessions)).toBe("");
+    expect(controller.status.kind).toBe("cached");
+    expect(controller.terminal.options.disableStdin).toBe(true);
+    // The rest of the redraw comes: the next read matches, and input opens
+    // to the same session, with no attach in between.
+    const session = sessions.session;
+    sessions.events.onOutput(bytesOf(full.slice(held)));
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"), { timeout: 5000 });
+    expect(sessions.opened).toHaveLength(2);
+    expect(sessions.session).toBe(session);
+    expect(viewportText(controller)).toContain("[0] 0:vim*");
+    await view.getByTestId("terminal-host").click();
+    await userEvent.keyboard("{Control>}c{/Control}b");
+    await expect.poll(() => sent(sessions)).toBe("\u0003b");
+    // Reads stop once the screen is fresh.
+    const reads = readScreen.mock.calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(readScreen).toHaveBeenCalledTimes(reads);
   });
 
   it("discards the cached screen only after the old stream's queued output", async () => {

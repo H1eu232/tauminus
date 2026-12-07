@@ -31,6 +31,7 @@ import {
   type SessionSpec,
   type SettingView,
   type TerminalSession,
+  type HerdrScreen,
   type RuntimeAttached,
   type RuntimeEvents,
 } from "@/ipc/index.ts";
@@ -79,6 +80,7 @@ import {
 } from "./paste.ts";
 import { type RendererPreference, chooseRenderer } from "./renderer.ts";
 import { hardenParser } from "./repeat-guard.ts";
+import { paintScreen, sameScreen } from "./screen-compare.ts";
 import { TextareaPin } from "./textarea-pin.ts";
 import { webglBudget } from "./webgl-budget.ts";
 import { type HighlightSource, Highlighter } from "./highlighter.ts";
@@ -191,13 +193,22 @@ export type TerminalStatus =
 /**
  * A reattach over a cached screen, as the Cached bar shows it: `offered`
  * (a client that marks no first screen and cannot be asked to: Show live
- * session), `marking` (the live screen of a marked attach, waiting for its
- * mark), `checking` (tmux was asked to draw the screen again and mark it:
- * input opens on that mark), `unmarked` (the live screen of a client that
- * marks no first screen and cannot be asked to, or whose mark is overdue:
- * read only, since nothing verifies that its screen is complete).
+ * session), `comparable` (the same, for a client whose screen can be read
+ * as its server paints it: input opens once the live screen matches it),
+ * `comparing` (the live screen of such a client, read only until a read
+ * matches it), `marking` (the live screen of a marked attach, waiting for
+ * its mark), `checking` (tmux was asked to draw the screen again and mark
+ * it: input opens on that mark), `unmarked` (the live screen of a client
+ * that marks no first screen and cannot be asked to, or whose mark is
+ * overdue: read only, since nothing verifies that its screen is complete).
  */
-export type LiveSessionStep = "offered" | "marking" | "checking" | "unmarked";
+export type LiveSessionStep =
+  | "offered"
+  | "comparable"
+  | "comparing"
+  | "marking"
+  | "checking"
+  | "unmarked";
 
 /** An inaccessible project folder prevents starting a restored pane in another directory. */
 export class RestoreFolderError extends Error {}
@@ -372,6 +383,14 @@ export class TerminalController {
    * tmux's own client on a PTY; a Herdr client cannot be asked.
    */
   #checkScreen: (() => Promise<void>) | undefined;
+  /**
+   * Reads the current attach's screen as its server paints it for a new
+   * viewer now: a Herdr client's. A live screen that matches a read made
+   * after it was shown is a whole screen.
+   */
+  #readScreen: (() => Promise<HerdrScreen>) | undefined;
+  /** Screen reads run for the current attach, until its screen is fresh. */
+  #comparing = false;
   /** Screen checks run for the current attach, until its screen is fresh. */
   #checking = false;
   #checkTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1039,7 +1058,9 @@ export class TerminalController {
    * so none of their output lands after it. Input stays locked: the client
    * says nowhere when its screen is complete, and a redraw may still be on
    * its way, so nothing verifies a fresh screen to open it over (spec
-   * 4.6-R7, 4.6-R10).
+   * 4.6-R7, 4.6-R10). A client whose screen can be read (a Herdr client)
+   * opens input once the live screen matches a read made after the reset
+   * (`#startComparing`).
    */
   showLiveSession(): void {
     if (!this.canShowLiveSession) return;
@@ -1051,6 +1072,8 @@ export class TerminalController {
       this.terminal.write("\u001bc\u001b[3J", () => {
         if (epoch !== this.#openEpoch) return;
         this.#discardShown = true;
+        // Every read from here on is asked for after the reset.
+        this.#startComparing();
         this.#notify();
       });
       const waiting = this.#held ?? [];
@@ -1107,6 +1130,56 @@ export class TerminalController {
         })
         .finally(() => {
           if (this.#disposed || epoch !== this.#openEpoch || !this.#staleScreen) return;
+          this.#checkTimer = setTimeout(ask, wait);
+          wait = Math.min(wait * 2, CHECK_MAX_MS);
+        });
+    };
+    ask();
+  }
+
+  /**
+   * Reads the attach's screen as its server paints it for a new viewer now,
+   * and compares the pane's live screen with it, until they match or the
+   * screen is fresh another way. Each read is asked for after the reset that
+   * discarded the cached screen, so its paint is the session's screen at a
+   * time after that reset; a live screen equal to it, every visible cell,
+   * the cursor and the modes, shows a whole screen of the session, and
+   * input opens. A partial redraw differs from it and stays locked. A read
+   * that fails, a paint that did not arrive whole, or a screen that differs
+   * (still drawing, or already changed) is asked again later, the wait
+   * doubling up to `CHECK_MAX_MS`.
+   */
+  #startComparing(): void {
+    const read = this.#readScreen;
+    if (!read || this.#comparing) return;
+    this.#comparing = true;
+    const epoch = this.#openEpoch;
+    let wait = this.#checkRetryMs;
+    const current = () => !this.#disposed && epoch === this.#openEpoch && this.#staleScreen;
+    const ask = () => {
+      this.#checkTimer = undefined;
+      if (!current() || this.#screenDrawn) return;
+      void read()
+        .then(async (screen) => {
+          if (!current()) return;
+          const painted = await paintScreen(screen);
+          try {
+            // The live screen as xterm parsed it now: the paint is already
+            // in, so the comparison waits for nothing.
+            if (current() && sameScreen(painted, this.terminal)) {
+              this.#screenDrawn = true;
+              this.#maybeFresh();
+            }
+          } finally {
+            painted.dispose();
+          }
+        })
+        .catch(() => {
+          // No live link, the client went, or the paint was cut: the next
+          // attempt asks again.
+        })
+        .finally(() => {
+          if (!current() || this.#screenDrawn) return;
           this.#checkTimer = setTimeout(ask, wait);
           wait = Math.min(wait * 2, CHECK_MAX_MS);
         });
@@ -1275,6 +1348,7 @@ export class TerminalController {
     this.#controlPane = info.path === "control";
     this.#ptyAttach = info.path === "pty";
     this.#checkScreen = info.path === "pty" ? info.checkScreen : undefined;
+    this.#readScreen = info.path === "pty" ? info.readScreen : undefined;
     // A client tmux can be asked to mark a redraw of is never unmarked: the
     // screen check marks what its first screen does not.
     this.#unmarked = info.path === "pty" && !info.firstScreenMark && !info.checkScreen;
@@ -2226,8 +2300,8 @@ export class TerminalController {
    * store, since a getter read in memoized JSX goes stale.
    */
   getLiveSession = (): LiveSessionStep | undefined => {
-    if (this.canShowLiveSession) return "offered";
-    if (this.liveSessionReadOnly) return "unmarked";
+    if (this.canShowLiveSession) return this.#readScreen ? "comparable" : "offered";
+    if (this.liveSessionReadOnly) return this.#readScreen ? "comparing" : "unmarked";
     if (this.#checking && this.#staleScreen && this.#session && !this.#opening) return "checking";
     if (!this.liveReadOnly) return undefined;
     return this.#markOverdue ? "unmarked" : "marking";
@@ -2623,6 +2697,8 @@ export class TerminalController {
     this.#unmarked = false;
     this.#markless = false;
     this.#checkScreen = undefined;
+    this.#readScreen = undefined;
+    this.#comparing = false;
     this.#checking = false;
     clearTimeout(this.#checkTimer);
     this.#checkTimer = undefined;
@@ -2725,9 +2801,11 @@ export class TerminalController {
         }
         if (this.#staleScreen && this.#ptyAttach && this.#unmarked) {
           // Attached again by a client that marks no first screen and
-          // cannot be asked to: nothing says when its screen is complete. The cached screen stays, input
-          // stays locked and the output stays held until the person shows
-          // the live session (`showLiveSession`), which stays read only.
+          // cannot be asked to: nothing says when its screen is complete.
+          // The cached screen stays, input stays locked and the output stays
+          // held until the person shows the live session
+          // (`showLiveSession`), which stays read only unless a screen read
+          // matches it.
           this.#held = held;
           this.#showCached();
         } else if (this.#staleScreen && this.#ptyAttach && setAside) {

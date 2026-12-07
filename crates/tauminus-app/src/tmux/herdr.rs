@@ -53,10 +53,11 @@ use tauminus_domain::{RuntimeKind, SessionOptions, shown_text};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::time::Instant;
 
-use super::attach::{AttachRequest, Attached, AttachedHow, HerdrOrigin, Slot};
+use super::attach::{AttachRequest, Attached, AttachedHow, HerdrOrigin, ScreenProof, Slot};
 use super::*;
 use crate::host_access::{
-    GATE_GO, HerdrAction, HerdrReply, HerdrRescan, HerdrStatus, herdr_attach_command, read_gate,
+    GATE_GO, HerdrAction, HerdrReply, HerdrRescan, HerdrStatus, SCREEN_WAITS, ScreenRead,
+    herdr_attach_command, read_gate,
 };
 use crate::ports::SshConnection;
 
@@ -109,6 +110,16 @@ pub enum HerdrError {
     /// Nothing is attached.
     #[error("The Herdr core on this host was reset while attaching. Nothing is attached.")]
     Reset,
+}
+
+/// A Herdr terminal's screen as its core paints it for a new observer
+/// ([`TmuxSessions::read_herdr_screen`]): the terminal's size, and the paint
+/// from its start up to and including the mode that ends it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HerdrScreen {
+    pub cols: u16,
+    pub rows: u16,
+    pub paint: Vec<u8>,
 }
 
 /// What `hc attach` writes once the core answered its `terminal.attach`
@@ -289,6 +300,20 @@ impl TmuxSessions {
                 tmux_client: false,
             },
         );
+        {
+            let mut reads = lock(&self.herdr_reads);
+            reads.retain(|id, _| self.sessions.meta(*id).is_ok());
+            reads.insert(
+                session,
+                Arc::new(HerdrRead {
+                    key: request.key.clone(),
+                    witness,
+                    socket,
+                    size: request.size,
+                    reads: AtomicUsize::new(0),
+                }),
+            );
+        }
         Ok(Attached {
             key: request.key,
             witness,
@@ -298,13 +323,73 @@ impl TmuxSessions {
             session_cli: None,
             launches: Vec::new(),
             origin: Some(origin),
-            // A Herdr client says nowhere where its first screen ends.
+            // A Herdr client says nowhere where its first screen ends: the
+            // core ends a paint with a mode `hc attach` strips.
             first_screen_mark: false,
             // Nor can it be asked to: herdr-core 0.1.22 has no request that
-            // writes to a viewer after its paint.
-            screen_check: false,
+            // writes to a viewer after its paint. Its core paints the screen
+            // for a new observer, and ends that paint where the app can see
+            // it: the view compares.
+            proof: ScreenProof::Read,
         })
     }
+
+    /// Reads the screen of `session`'s Herdr terminal as its core paints it
+    /// for a new observer now ([`HerdrScreen`]): a request made after the
+    /// call, bound to the core, the terminal and the creation time the
+    /// attach verified, on the socket it was pinned to. Each read of a
+    /// session waits longer for the paint ([`SCREEN_WAITS`]). Runs on
+    /// `connection`, the live one of the session's host. O(paint).
+    ///
+    /// # Errors
+    /// [`HerdrError::Refused`] when `session` is no Herdr client,
+    /// [`HerdrError::WrongHost`], [`HerdrError::Changed`] when the core or
+    /// the terminal is not the one attached, [`HerdrError::CheckFailed`]
+    /// when the host could not be asked or the paint did not arrive whole.
+    pub async fn read_herdr_screen(
+        &self,
+        connection: &Arc<dyn SshConnection>,
+        login: &Login,
+        session: SessionId,
+        access: &SshHosts,
+    ) -> Result<HerdrScreen, HerdrError> {
+        let read = lock(&self.herdr_reads).get(&session).cloned();
+        let read = read
+            .filter(|_| self.sessions.meta(session).is_ok())
+            .ok_or_else(|| HerdrError::Refused("this terminal is no Herdr client".into()))?;
+        if read.key.host != HostRef::Saved(login.host.clone()) {
+            return Err(HerdrError::WrongHost);
+        }
+        let attempt = read.reads.fetch_add(1, Ordering::SeqCst);
+        let wait = SCREEN_WAITS[attempt.min(SCREEN_WAITS.len() - 1)];
+        access
+            .read_herdr_screen(
+                &login.host,
+                connection,
+                &ScreenRead {
+                    instance: &read.key.instance,
+                    id: &read.key.runtime_id,
+                    witness: read.witness,
+                    socket: &read.socket,
+                    cols: read.size.cols(),
+                    rows: read.size.rows(),
+                },
+                wait,
+            )
+            .await
+    }
+}
+
+/// What [`TmuxSessions::read_herdr_screen`] needs of an attached Herdr
+/// client: the key and creation time the attach verified, the socket it was
+/// pinned to, its size at the attach, and how many reads it had.
+#[derive(Debug)]
+pub(super) struct HerdrRead {
+    key: SessionKey,
+    witness: u64,
+    socket: String,
+    size: TerminalSize,
+    reads: AtomicUsize,
 }
 
 /// Judges `key` against what a Rescan read: the core first, so a reset core

@@ -769,5 +769,8 @@ fn exec_failure(error: &ExecError) -> HerdrError {
     })
 }
 
+mod screen;
+pub(crate) use screen::{SCREEN_WAITS, ScreenRead};
+
 #[cfg(test)]
 mod tests;

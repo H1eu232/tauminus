@@ -2948,7 +2948,8 @@ mod herdr_scan;
 mod journal_scan;
 mod tmux_scan;
 pub(crate) use herdr_cli::{
-    GATE_GO, HerdrAction, HerdrReply, HerdrRescan, HerdrStatus, herdr_attach_command, read_gate,
+    GATE_GO, HerdrAction, HerdrReply, HerdrRescan, HerdrStatus, SCREEN_WAITS, ScreenRead,
+    herdr_attach_command, read_gate,
 };
 pub(crate) use tmux_scan::{AgentLink, AgentMarks};
 pub(crate) use tmux_scan::{

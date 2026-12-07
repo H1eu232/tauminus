@@ -38,6 +38,7 @@
     "allow-runtime-detach",
     "allow-runtime-rename",
     "allow-runtime-screen-check",
+    "allow-runtime-herdr-screen",
     "allow-runtime-end",
     "allow-runtime-herdr-start",
     "allow-zmodem-listen",

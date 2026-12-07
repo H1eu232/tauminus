@@ -145,6 +145,16 @@ export const commands = {
 	 */
 	runtimeScreenCheck: (id: string, session: SessionHandle) => typedError<null, CommandError>(__TAURI_INVOKE("runtime_screen_check", { id, session })),
 	/**
+	 *  Reads the screen of `session`, a Herdr client of a terminal on saved
+	 *  host `id`, as the terminal's core paints it for a new observer now, on
+	 *  the socket and for the core, terminal and creation time the attach
+	 *  verified. Runs on the host's live connection only, and never asks the
+	 *  person anything: with no live connection it fails as `unavailable`, and
+	 *  the view asks again later. A paint that did not arrive whole fails as
+	 *  `check_failed`.
+	 */
+	runtimeHerdrScreen: (id: string, session: SessionHandle) => typedError<HerdrScreenView, CommandError>(__TAURI_INVOKE("runtime_herdr_screen", { id, session })),
+	/**
 	 *  Ends the session in the server that holds it, bound to the verified key
 	 *  and witness. An answer that is not one of the documented ones is
 	 *  `unconfirmed`: the call is not repeated, and a scan decides.
@@ -1813,6 +1823,16 @@ export type HerdrOriginView = {
 	space: string | null,
 };
 
+/**
+ *  A Herdr terminal's screen as its core painted it for a new observer: the
+ *  terminal's size, and the paint from its start to the mode that ends it.
+ */
+export type HerdrScreenView = {
+	cols: number,
+	rows: number,
+	paint: number[],
+};
+
 export type HistoryHitSpec = {
 	/**  Pass to `history_output` for the full output. */
 	id: number,
@@ -2770,7 +2790,13 @@ firstScreenMark: boolean;
  *  screen again: the stream then sends the empty chunk after that
  *  redraw. Not for a Herdr client.
  */
-screenCheck: boolean };
+screenCheck: boolean; 
+/**
+ *  `runtime_herdr_screen` can read this Herdr client's screen as its
+ *  core paints it for a new observer: a view whose screen matches it
+ *  has a whole screen.
+ */
+screenRead: boolean };
 
 /**
  *  A failed create. When the host had made the session already, `created`

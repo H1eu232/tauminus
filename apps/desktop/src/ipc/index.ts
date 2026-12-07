@@ -319,6 +319,7 @@ export {
   type SshTargetSpec,
   type TabWindowView,
   type TerminalSession,
+  type HerdrScreen,
   type RuntimeAttached,
   type RuntimeClient,
   type WindowPage,
